@@ -40,7 +40,7 @@ use crate::capture::input::{
     publication::{ModifierKnowledge, MotionCounts, Outcomes, modifier_bits, per_second},
 };
 use super::{
-    provisional::ProvisionalRequests, text::{KeyboardText, TextCommit, TextOrigin, TextStatus, Typing, text_key},
+    provisional::ProvisionalRequests, text::{ImeRun, ImeRuns, KeyboardText, TextCommit, TextOrigin, TextStatus, Typing, text_key},
     writer::InputWriter,
 };
 
@@ -75,6 +75,8 @@ pub(super) struct Gate {
     last_text_key: Option<(VisitKey, SessionTimeUs)>,
     last_pointer_move: Option<(VisitKey, SessionTimeUs)>,
     confirmed_text: VecDeque<(SessionTimeUs, ConfirmedText)>,
+    /// The unresolved IME composition run (INP-3).
+    ime_runs: ImeRuns,
     outcomes: Outcomes,
     /// Controller processes running at start (CTX-12), the injector hints of
     /// every injected row (INP-7).
@@ -291,6 +293,7 @@ impl Gate {
             redactions: Redactions::new(),
             motion: None, overflow_at: None, overflow: false, active_key_visit: None,
             keyboard_text: KeyboardText::default(), last_text_key: None, last_pointer_move: None, confirmed_text: VecDeque::with_capacity(MAX_CONFIRMED_TEXT),
+            ime_runs: ImeRuns::default(),
             outcomes: Outcomes::default(), injector_hints, suppression_log: SuppressionLog::default(),
         }
     }
@@ -530,6 +533,9 @@ impl Gate {
         if text.callback_at < receipt.boundary.qpc { return; }
         let Ok(at) = receipt.clock.time(text.observed_at) else { return };
         if self.confirmed_text.len() >= MAX_CONFIRMED_TEXT {
+            // A lost commit of an IME run resolves it: the loss row stands for its text.
+            let callback = receipt.clock.time(text.callback_at).unwrap_or(at);
+            self.ime_runs.commit(text.visit.generation, callback, MAX_WAIT_US);
             self.overflow = true;
             self.note_loss(text_loss(LossReason::CommitCapacity, at));
             return;
@@ -583,6 +589,14 @@ impl Gate {
                     }
                 }
             }
+        }
+        // An IME run whose commit window passed without a commit, or any
+        // run at a closing boundary, is unknown text (INP-3).
+        let confirmed_text = &self.confirmed_text;
+        let pending = |generation, first| confirmed_text.iter().any(|(at, text)| text.visit.generation == generation
+            && receipt.clock.time(text.callback_at).unwrap_or(*at) >= first);
+        while let Some(run) = self.ime_runs.due(observed, final_boundary, MAX_WAIT_US, pending) {
+            publish_ime_unknown(output, run, receipt)?;
         }
         if self.slots.is_empty() && self.overflow_at.is_some_and(|at| at <= through)
             && let Some(at) = self.overflow_at.take() {
@@ -640,7 +654,8 @@ impl Gate {
             return Ok(None);
         }
         if text.source_read.is_some() && let Some(last) = output.published().filter(|last| *last > at) {
-            let (at, _) = self.confirmed_text.pop_front().expect("confirmed text was present");
+            let (at, text) = self.confirmed_text.pop_front().expect("confirmed text was present");
+            self.ime_runs.commit(text.visit.generation, receipt.clock.time(text.callback_at).unwrap_or(at), MAX_WAIT_US);
             output.record_loss(text_loss(LossReason::LateCommit, at), last)?;
             return Ok(Some(ControlFlow::Continue(())));
         }
@@ -652,6 +667,8 @@ impl Gate {
         }
         let (at, text) = self.confirmed_text.pop_front().expect("confirmed text was present");
         self.flush_motion(at, false, receipt, output)?;
+        // A published or lost commit resolves its IME run (INP-3, I7).
+        self.ime_runs.commit(text.visit.generation, receipt.clock.time(text.callback_at).unwrap_or(at), MAX_WAIT_US);
         let callback_fresh = text.source_read.is_none() || receipt.clock.time(text.callback_at)
             .is_ok_and(|callback| observed.0.saturating_sub(callback.0) <= MAX_WAIT_US);
         if at <= through && elapsed <= MAX_WAIT_US && callback_fresh
@@ -916,6 +933,7 @@ impl Gate {
             target
         };
         if let Some(old) = self.active_key_visit.filter(|old| *old != visit) {
+            self.ime_runs.end(at);
             let end = old.generation.and_then(|generation| context.focus_end(generation, receipt.clock));
             self.finish_redaction(end);
             let public_at = end.filter(|end| *end <= at).unwrap_or(receipt.boundary.time)
@@ -924,6 +942,7 @@ impl Gate {
         }
         self.active_key_visit = Some(visit);
         if matches!(target, TextTarget::Password | TextTarget::PossiblySensitive) {
+            self.ime_runs.end(at);
             self.modifier_knowledge.conceal(u8::MAX);
             self.keyboard_text.reset();
             if key.down {
@@ -955,6 +974,16 @@ impl Gate {
         } else {
             Typing::NonText
         };
+        // A composing text key opens or extends the field's IME run; any
+        // other key down but a modifier ends it (INP-3).
+        if key.down && matches!(typing, Typing::ImeComposing) {
+            if text_key(key.virtual_key) && let Some(run) = self.ime_runs.compose(visit.generation, at, MAX_WAIT_US) {
+                publish_ime_unknown(output, run, receipt)?;
+            }
+        } else if key.down && (key.modifier.is_none() || target == TextTarget::Editable && ime != ImeState::Composing) {
+            // A modifier ends it only when its IME state read shows a change.
+            self.ime_runs.end(at);
+        }
         // A text key whose text could not be inferred is written as unknown text (INP-3).
         let text_target = matches!(target, TextTarget::Editable | TextTarget::TypingUnknown);
         if text_target && key.down && matches!(typing, Typing::Unknown) && text_key(key.virtual_key) {
@@ -1323,6 +1352,11 @@ impl Gate {
         };
         // Losses are typed `gap` rows; hook loss and device removal are blind
         // intervals written by the input owner. A boundary adds no marker row.
+        // Every boundary ends the IME run; a closing one resolves it before its rows.
+        self.ime_runs.end(at);
+        while is_closing(kind) && let Some(run) = self.ime_runs.due(at, true, MAX_WAIT_US, |_, _| false) {
+            publish_ime_unknown(output, run, receipt)?;
+        }
         if kind == HeldBoundary::FocusChanged || is_closing(kind) {
             if let Some(commit) = self.keyboard_text.finish_packet() {
                 publish_text(output, at, receipt, self.active_key_visit.and_then(|visit| visit.generation), None, commit)?;
@@ -1389,6 +1423,12 @@ fn publish_text(
     });
     output.submit(at, row)?;
     Ok(())
+}
+
+/// The unknown text of an uncommitted IME run, at its last composing key
+/// raised to the published prefix.
+fn publish_ime_unknown(output: &mut InputWriter, run: ImeRun, receipt: Receipt) -> Result<(), ProbeError> {
+    publish_text(output, output.raised(run.last), receipt, run.generation, None, TextCommit::unknown())
 }
 
 fn clean_null_pointer(input: &crate::capture::input::NormalizedInput) -> bool {

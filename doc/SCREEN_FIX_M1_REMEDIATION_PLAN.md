@@ -1105,7 +1105,8 @@ Stages that are not blocked can run in parallel within these dependencies. A sug
 - **`text_commit` status `unknown`.** It is written:
   - when typing is Unknown in a non-sensitive field and key evidence suggests text;
   - when the IME state is unknown while typing (INP-3: "text typed meanwhile is status: unknown");
-  - for Alt+Numpad entry, which M1 does not rebuild (INP-3 allows "or write status unknown").
+  - for Alt+Numpad entry, which M1 does not rebuild (INP-3 allows "or write status unknown");
+  - once per IME composition run that no TextEdit commit resolved (amended 2026-11-27, ALG §7.2).
 
   The row has `text:null`.
 - **Late or invalid commits.** They are recorded:

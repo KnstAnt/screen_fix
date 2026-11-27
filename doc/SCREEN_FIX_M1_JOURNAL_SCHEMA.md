@@ -112,7 +112,7 @@ The input stream holds at most 32 pending health conditions. Beyond that, a cond
 | `os` | PDF | Windows evidence. |
 | `streams` | PDF | `{stream: StreamSummary}` (§3.1). The PDF's per-stream count is `rows`. |
 | `health` | PDF | Health summary (§3.2). |
-| `profile`, `monitor_capture`, `monitor_epochs`, `failed_step`, `monitor_video`, `input_capture`, `input_registration`, `source_evidence`, `png`, `images`, `cursors`, `disk_preflight` | ext | Inventories and producer counters. `input_capture.pen.pen_pressure` is PDF. `images` and `cursors` list `{file, bytes, width, height}` sorted by `file`. |
+| `profile`, `monitor_capture`, `monitor_epochs`, `failed_step`, `monitor_video`, `input_capture`, `input_registration`, `source_evidence`, `png`, `images`, `cursors`, `disk_preflight` | ext | Inventories and producer counters. `input_capture.pen.pen_pressure` is PDF (`captured`, `unavailable_wintab`, `unavailable_no_hid_collection`, `unavailable_vm_or_remote`, `unavailable_unknown`); M1 never writes `unavailable_wintab`, and `driver_mode` is always `unknown` (SPEC_ADDENDUM A7.10). `images` and `cursors` list `{file, bytes, width, height}` sorted by `file`. |
 
 ### 3.1 StreamSummary
 
@@ -225,7 +225,7 @@ Synthetic edges close or reopen held state at a boundary. They carry `synthetic:
 
 | Kind | Mark | Fields |
 | --- | --- | --- |
-| `text_commit` | PDF | `text`, `status` (`inferred`, `confirmed`, `injected`, `invalid`, `unknown`; PDF); `provenance` (`layout_inferred`, `injected_unicode`, `text_edit_composition_finalized`), `focus_generation`, `admission_epoch`, `text_edit_receipt_t_us` (ext). |
+| `text_commit` | PDF | `text`, `status` (`inferred`, `confirmed`, `injected`, `invalid`, `unknown`; PDF); `provenance` (`layout_inferred`, `injected_unicode`, `text_edit_composition_finalized`), `focus_generation`, `admission_epoch`, `text_edit_receipt_t_us` (ext). Under IME, one `unknown` with `text:null` is written per composition run without an observed commit, timed at its last composing key (ALG §7.2). |
 | `redacted` | ext | `field_start_t_us`, `field_end_t_us`, `key_count`, `admission_epoch`: one row per password or possibly sensitive field visit. |
 | `suppressed_interval` | ext | `reason` (`ineligible_token`, `elevated_source_unavailable`, `non_approved_app`, `unknown_foreground`), `start_t_us`, `end_t_us`, `input_suppressed` (count), `admission_epoch` (C5, D-3 A). |
 | `blind` | PDF | `reason`, `start_us`, `end_us` (PDF); `producers` (ext, present only when the interval covers some producers). `reason` is an input blind reason (`helper_exited`, `registration_lost`, `hook_lost`, `helper_communication_failed`, `helper_cleanup_failed`, `producer_stall`, `resync_unavailable`, `elevated_window`, `foreground_inaccessible`, `device_removed`) or, for a pause interval, `secure_desktop`, `elevation_transition`, `user`, `sleep` or `low_disk`. |

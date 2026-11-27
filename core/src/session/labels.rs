@@ -147,5 +147,13 @@ mod tests {
         assert!(matches!(pressure((true, true), registration, true, true), PenPressure::Captured));
         let capture = pen_capture((false, false), registration, false, &[], false);
         assert!(capture.pen_hid_collection_enabled && capture.observed_path.is_none());
+        // Pens are tagged by the observed input path, not by driver mode
+        // (INP-8): HID pen reports with pressure do not establish
+        // `windows_ink`, and their absence does not establish `wintab`.
+        let capture = pen_capture((true, true), registration, false, &[], false);
+        assert!(matches!(capture.observed_path, Some(TabletInputPath::NativeDigitizerHid)));
+        assert!(matches!(capture.driver_mode, TabletDriverMode::Unknown));
+        let capture = pen_capture((true, false), registration, false, &[], true);
+        assert!(matches!((capture.pressure, capture.driver_mode), (PenPressure::UnavailableUnknown, TabletDriverMode::Unknown)));
     }
 }
