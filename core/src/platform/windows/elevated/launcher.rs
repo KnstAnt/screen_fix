@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     mem::size_of,
-    os::windows::io::{FromRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc, Mutex, MutexGuard, mpsc,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -18,7 +18,8 @@ use super::{super::wide, visit::matches_target};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows_sys::Win32::{
-    Foundation::{ERROR_CANCELLED, GetLastError, INVALID_HANDLE_VALUE},
+    Foundation::{ERROR_CANCELLED, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+    System::Threading::{GetExitCodeProcess, WaitForSingleObject},
     UI::{
         Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
         WindowsAndMessaging::SW_SHOWNORMAL,
@@ -269,7 +270,23 @@ fn attach(shared: &Shared, flight: &Arc<StaticLease>, attempt: AttemptId, sessio
         }
     };
     shared.enter_binding(returned)?;
-    bootstrap.authenticate(child, returned, &permit.cancellation)
+    let watch = if crate::devlog::ENABLED { child.try_clone().ok() } else { None };
+    let result = bootstrap.authenticate(child, returned, &permit.cancellation);
+    if let (Err(failure), Some(watch)) = (&result, watch) {
+        log_collector_exit(*failure, &watch);
+    }
+    result
+}
+
+/// dev.log: the collector's exit code after a failed authentication
+/// (`screen_fix_protocol::exit`), waiting briefly for its exit.
+fn log_collector_exit(failure: Failure, process: &OwnedHandle) {
+    const EXIT_WAIT_MS: u32 = 100;
+    let handle = process.as_raw_handle();
+    let mut code = 0;
+    let exit_code = (unsafe { WaitForSingleObject(handle, EXIT_WAIT_MS) } == WAIT_OBJECT_0
+        && unsafe { GetExitCodeProcess(handle, &mut code) } != 0).then_some(code);
+    crate::devlog::devlog!("elevated", "authentication failed failure={failure:?} collector_exit_code={exit_code:?}");
 }
 
 fn shell(request: LaunchRequest, permit: &Permit, source: &SourceDispatch) -> Result<(OwnedHandle, Instant)> {

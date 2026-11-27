@@ -385,3 +385,62 @@ pub struct DroppedTotal {
     /// Privacy-sensitive losses with an unknown count.
     pub sensitive_unknown: u64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count(value: u64) -> NonZeroU64 {
+        NonZeroU64::new(value).expect("a nonzero count")
+    }
+
+    fn ordinary(first: i64, last: i64) -> LossEvidence {
+        LossEvidence::ordinary(LossReason::QueueOverflow, Some(LossProducer::RawInput), count(2), SessionTimeUs(first), SessionTimeUs(last))
+    }
+
+    fn record() -> GapRecord {
+        GapRecord {
+            reason: LossReason::QueueOverflow, producer: None, count: Some(1), count_known: true,
+            first_recv_t_us: SessionTimeUs(10), last_recv_t_us: SessionTimeUs(20),
+            first_source_seq: None, last_source_seq: None, first_qpc: None, last_qpc: None,
+        }
+    }
+
+    #[test]
+    fn loss_merge_privacy() {
+        let sensitive = LossEvidence::sensitive(LossReason::QueueOverflow, Some(LossProducer::RawInput), count(1));
+        assert_eq!(ordinary(10, 20).merge(sensitive), Err(sensitive));
+        assert_eq!(sensitive.merge(ordinary(10, 20)), Err(ordinary(10, 20)));
+        let other_producer = LossEvidence { producer: Some(LossProducer::KeyboardHook), ..sensitive };
+        assert_eq!(sensitive.merge(other_producer), Err(other_producer));
+        assert_eq!(sensitive.merge(sensitive).map(|merged| (merged.count, merged.scope)), Ok((LossCount::Known(count(2)), LossScope::Sensitive)));
+
+        let merged = ordinary(10, 20).merge(ordinary(5, 15)).expect("the same key merges");
+        assert_eq!(merged.count, LossCount::Known(count(4)));
+        assert!(matches!(merged.scope, LossScope::Ordinary(range) if (range.first_t_us, range.last_t_us) == (SessionTimeUs(5), SessionTimeUs(20))));
+        let unknown = LossEvidence { count: LossCount::Unknown, ..ordinary(30, 30) };
+        assert_eq!(ordinary(10, 20).merge(unknown).map(|merged| merged.count), Ok(LossCount::Unknown));
+        assert_eq!(LossCount::Known(count(u64::MAX)).merge(LossCount::Known(count(1))), LossCount::Known(count(u64::MAX)));
+
+        assert_eq!(merge_bounds(Some([3, 9]), None), Some([3, 9]));
+        assert_eq!(merge_bounds(None, Some([3, 9])), Some([3, 9]));
+        assert_eq!(merge_bounds(Some([3, 9]), Some([1, 4])), Some([1, 9]));
+        assert_eq!(merge_bounds::<u64>(None, None), None);
+    }
+
+    #[test]
+    fn gap_record_validity() {
+        let admitted = SessionTimeUs(20);
+        assert!(record().is_valid(admitted));
+        assert!(!record().is_valid(SessionTimeUs(19)), "last after the admission");
+        assert!(!GapRecord { count_known: false, ..record() }.is_valid(admitted));
+        assert!(!GapRecord { count: None, ..record() }.is_valid(admitted));
+        assert!(GapRecord { count: None, count_known: false, ..record() }.is_valid(admitted));
+        assert!(!GapRecord { count: Some(0), ..record() }.is_valid(admitted));
+        assert!(!GapRecord { first_recv_t_us: SessionTimeUs(21), last_recv_t_us: SessionTimeUs(20), ..record() }.is_valid(SessionTimeUs(30)));
+        assert!(!GapRecord { first_source_seq: Some(1), ..record() }.is_valid(admitted), "a half-present pair");
+        assert!(!GapRecord { last_qpc: Some(QpcTick(1)), ..record() }.is_valid(admitted), "a half-present pair");
+        assert!(!GapRecord { first_source_seq: Some(2), last_source_seq: Some(1), ..record() }.is_valid(admitted));
+        assert!(GapRecord { first_qpc: Some(QpcTick(-1)), last_qpc: Some(QpcTick(-1)), ..record() }.is_valid(admitted));
+    }
+}

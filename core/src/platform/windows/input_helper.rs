@@ -30,9 +30,11 @@ use windows_sys::Win32::{
 
 use screen_fix_native_observation::{channel::RecorderEndpoint, wake::WakeEvent};
 
+use crate::devlog::devlog;
+
 use crate::protocol::{
-    QpcTick, SourceSequence,
-    ipc::{ConfigureInput, CoreToHelper, HelperFailure, HelperFailureStage, HelperToCore,
+    DeviceId, QpcTick, SourceSequence,
+    ipc::{ConfigureInput, CoreToHelper, EnvironmentChange, HelperFailure, HelperFailureStage, HelperToCore,
         InputRegistration, PacketError, Producer},
 };
 
@@ -66,6 +68,9 @@ pub(super) struct InputHelper {
     received: [Option<(SourceSequence, QpcTick)>; Producer::ALL.len()],
     progress: [Option<QpcTick>; Producer::ALL.len()],
     registration: Option<InputRegistration>,
+    /// Devices already logged as present (`dev-log` only): the helper repeats
+    /// its inventory, and dev.log names each device once while it is present.
+    logged_devices: std::collections::BTreeSet<DeviceId>,
 }
 
 impl InputHelper {
@@ -126,6 +131,7 @@ impl InputHelper {
         }
         Ok(Self {
             channel, wake, process, job: Some(job), received: [None; Producer::ALL.len()], progress: [None; Producer::ALL.len()], registration: None,
+            logged_devices: Default::default(),
         })
     }
 
@@ -157,6 +163,7 @@ impl InputHelper {
         for _ in 0..POLL_BATCH {
             let Some(record) = self.channel.receive().map_err(HelperError::Protocol)? else { return Ok(true) };
             self.validate(&record)?;
+            if crate::devlog::ENABLED { devlog_record(&record, &mut self.logged_devices); }
             consume(record);
         }
         Ok(false)
@@ -260,6 +267,26 @@ impl Drop for InputHelper {
     }
 }
 
+/// A brief dev.log line for a status-like helper record. Input and progress
+/// records are not logged; a device logs its id and kind only, never its
+/// descriptor strings, and only when it becomes present.
+fn devlog_record(record: &HelperToCore, logged_devices: &mut std::collections::BTreeSet<DeviceId>) {
+    match record {
+        HelperToCore::DeviceArrived { descriptor, .. } => if logged_devices.insert(descriptor.id) {
+            devlog!("input", "device arrived id={:?} kind={:?}", descriptor.id, descriptor.kind);
+        },
+        HelperToCore::DeviceRemoved { id, .. } => if logged_devices.remove(id) {
+            devlog!("input", "device removed id={id:?}");
+        },
+        HelperToCore::Gap(gap) => devlog!("input", "helper gap producer={:?} cause={:?} records={}", gap.producer, gap.cause,
+            gap.last_sequence.0.saturating_sub(gap.first_sequence.0).saturating_add(1)),
+        HelperToCore::Environment(state) => devlog!("input", "helper environment changes={:?} swapped_buttons={}",
+            EnvironmentChange::ALL.iter().filter(|change| state.changes & change.bit() != 0).collect::<Vec<_>>(), state.swapped_buttons),
+        HelperToCore::OptionalUnavailable { collection, .. } => devlog!("input", "optional collection unavailable {collection:?}"),
+        _ => {}
+    }
+}
+
 fn configured_job() -> Result<OwnedHandle, HelperError> {
     let job = own(unsafe { CreateJobObjectW(null(), null()) }, "Create the input helper job")?;
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -334,6 +361,22 @@ impl Drop for HandleList {
 }
 
 impl HelperError {
+    /// The variant and its typed detail for dev.log: never OS message text.
+    pub(super) fn devlog_detail(&self) -> String {
+        match self {
+            Self::Missing => "Missing".into(),
+            Self::Windows(stage, error) => format!("Windows({stage:?}, os_error={:?})", error.raw_os_error()),
+            Self::Protocol(error) => format!("Protocol({error:?})"),
+            Self::Reported(failure) => format!("Reported({failure:?})"),
+            Self::UnexpectedExit(code) => format!("UnexpectedExit(exit_code={code} {:?})",
+                crate::protocol::exit::HelperExit::from_code(*code)),
+            Self::ReadyTimeout => "ReadyTimeout".into(),
+            Self::ShutdownTimeout => "ShutdownTimeout".into(),
+            Self::SuspectedHookLoss(producer) => format!("SuspectedHookLoss(producer={producer:?})"),
+            Self::ProducerStalled(producer) => format!("ProducerStalled(producer={producer:?})"),
+        }
+    }
+
     /// The operation text reported for this failure.
     fn stage(&self) -> &'static str {
         match self {
@@ -389,13 +432,13 @@ impl HelperError {
     }
 
     pub(super) fn runtime_failure(
-        self, at: crate::protocol::SessionTimeUs, first_missing: crate::protocol::SessionTimeUs,
+        &self, at: crate::protocol::SessionTimeUs, first_missing: crate::protocol::SessionTimeUs,
     ) -> crate::platform::windows::controller::InputFailure {
         use crate::{
             package::{diagnostics::{Failure, FailureComponent}, metadata::InputBlindReason},
             platform::windows::controller::InputFailure,
         };
-        let reason = match &self {
+        let reason = match self {
             Self::UnexpectedExit(_) => InputBlindReason::HelperExited,
             Self::ShutdownTimeout => InputBlindReason::HelperCleanupFailed,
             Self::SuspectedHookLoss(_) => InputBlindReason::HookLost,

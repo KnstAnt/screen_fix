@@ -8,9 +8,9 @@ use screen_fix_native_observation::{
     channel::HelperEndpoint,
     input::{self, Collector, NativeError, Settings, last_error, loss::{Backlog, Sent}},
 };
-use screen_fix_protocol::ipc::{
-    CoreToHelper, HelperFailureStage, HelperToCore,
-    InputRegistration, PacketError, Producer,
+use screen_fix_protocol::{
+    exit::HelperExit,
+    ipc::{CoreToHelper, HelperFailureStage, HelperToCore, InputRegistration, PacketError, Producer},
 };
 use windows_sys::Win32::{
     Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
@@ -22,25 +22,49 @@ const FINAL_FLUSH: Duration = Duration::from_millis(400);
 const FINAL_FLUSH_POLL_MS: u32 = 4;
 
 pub(super) fn run_child() -> ExitCode {
-    let Some([mapping, wake, parent]) = inherited_handles() else { return ExitCode::FAILURE };
-    // The parent passed this mapping through CreateProcess's explicit
-    // inheritance list. Each process has just one owning endpoint.
-    let Ok(channel) = (unsafe { HelperEndpoint::attach(mapping.as_handle()) }) else {
-        return ExitCode::FAILURE;
-    };
-    drop(mapping);
-    let mut output = Output::new(channel);
-    let result = receive_settings(&mut output).and_then(|settings| {
-        input::run(settings, parent.as_handle(), wake.as_handle(), &mut output)
-    });
-    if let Err(error) = result {
-        let _ = output.status(HelperToCore::Failed(error.into_helper_failure()));
-        return ExitCode::FAILURE;
+    match child() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(exit) => ExitCode::from(exit.code()),
     }
-    ExitCode::SUCCESS
 }
 
-fn inherited_handles() -> Option<[OwnedHandle; 3]> {
+fn child() -> Result<(), HelperExit> {
+    let [mapping, wake, parent] = inherited_handles()?;
+    // The parent passed this mapping through CreateProcess's explicit
+    // inheritance list. Each process has just one owning endpoint.
+    let channel = unsafe { HelperEndpoint::attach(mapping.as_handle()) }.map_err(|_| HelperExit::Mapping)?;
+    drop(mapping);
+    let mut output = Output::new(channel);
+    let (result, exit) = match receive_settings(&mut output) {
+        Ok(settings) => (input::run(settings, parent.as_handle(), wake.as_handle(), &mut output), HelperExit::Run),
+        Err(error) => (Err(error), HelperExit::Configuration),
+    };
+    if let Err(error) = result {
+        let _ = output.status(HelperToCore::Failed(error.into_helper_failure()));
+        return Err(exit);
+    }
+    Ok(())
+}
+
+fn inherited_handles() -> Result<[OwnedHandle; 3], HelperExit> {
+    let handles = handle_arguments().ok_or(HelperExit::Arguments)?;
+    for value in handles {
+        let mut attributes = 0;
+        let handle = value as HANDLE;
+        if unsafe { GetHandleInformation(handle, &mut attributes) } == 0
+            || attributes & HANDLE_FLAG_INHERIT == 0
+            || unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(HelperExit::InheritedHandles);
+        }
+    }
+    // The successful checks above prove three distinct, live inherited handles
+    // in this child. Ownership transfers once and their inheritance is cleared.
+    Ok(handles.map(|value| unsafe { OwnedHandle::from_raw_handle(value as HANDLE) }))
+}
+
+/// The three distinct handle values of `--recorder-child <mapping> <wake> <parent>`.
+fn handle_arguments() -> Option<[usize; 3]> {
     let mut args = std::env::args_os().skip(1);
     if args.next()?.to_str()? != "--recorder-child" { return None; }
     let handles: [usize; 3] = [
@@ -53,19 +77,7 @@ fn inherited_handles() -> Option<[OwnedHandle; 3]> {
     {
         return None;
     }
-    for value in handles {
-        let mut attributes = 0;
-        let handle = value as HANDLE;
-        if unsafe { GetHandleInformation(handle, &mut attributes) } == 0
-            || attributes & HANDLE_FLAG_INHERIT == 0
-            || unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
-        {
-            return None;
-        }
-    }
-    // The successful checks above prove three distinct, live inherited handles
-    // in this child. Ownership transfers once and their inheritance is cleared.
-    Some(handles.map(|value| unsafe { OwnedHandle::from_raw_handle(value as HANDLE) }))
+    Some(handles)
 }
 
 struct Output {

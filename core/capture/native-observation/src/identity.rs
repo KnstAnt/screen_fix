@@ -175,3 +175,36 @@ impl MetadataScrubber {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scrubber() -> MetadataScrubber {
+        MetadataScrubber { substitutions: vec![
+            (r"C:\Users\dev".to_owned(), "<home>"),
+            ("box".to_owned(), "<host>"),
+            ("dev".to_owned(), "<user>"),
+        ] }
+    }
+
+    #[test]
+    fn scrubber_boundaries() {
+        let scrubber = scrubber();
+        let scrub = |source: &str| scrubber.scrub(source, 256);
+        assert_eq!(scrub("Device dev1 devdev"), "Device dev1 devdev");
+        assert_eq!(scrub("_dev_ DEV Dev."), "_<user>_ <user> <user>.");
+        assert_eq!(scrub(r"c:\users\DEV\notes on box"), r"<home>\notes on <host>");
+        assert_eq!(scrub(r"D:\Users\dev"), r"D:\Users\<user>");
+        // Unicode letters and digits are word characters on both sides.
+        assert_eq!(scrub("édev devé dev٣ dev-é"), "édev devé dev٣ <user>-é");
+        assert_eq!(scrub(""), "");
+
+        // The bound never splits a token or a UTF-8 sequence.
+        assert_eq!(scrubber.scrub("a dev", 7), "a ");
+        assert_eq!(scrubber.scrub("a dev", 8), "a <user>");
+        assert_eq!(scrubber.scrub("aé", 2), "a");
+        assert_eq!(scrubber.scrub("aé", 3), "aé");
+        assert_eq!(scrubber.scrub("dev", 0), "");
+    }
+}

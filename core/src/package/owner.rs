@@ -81,7 +81,7 @@ impl MetadataOwner {
             match fs::create_dir(&root) {
                 Ok(()) => {
                     // Development-only and not inventoried (`dev-log` feature).
-                    crate::devlog::open(&root);
+                    crate::devlog::open(&root, config);
                     layout = Some(AttemptLayout { id, root });
                     break;
                 }

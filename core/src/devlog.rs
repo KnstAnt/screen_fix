@@ -11,8 +11,13 @@
 //! windows of the approved process are logged; never the class of another
 //! process's window, key codes, text, window titles, paths or user names
 //! (spec addendum A7.5).
+//!
+//! Each line is `<unix secs>.<micros> t_us=<session µs> [thread] tag: msg`;
+//! `t_us` is `-` until `set_origin` at Start and is on the journals' clock.
 
 use std::{fmt::Arguments, path::Path};
+
+use crate::{config::ResolvedCaptureConfig, protocol::{QpcFrequency, QpcTick}};
 
 /// Whether the development log is compiled in.
 pub(crate) const ENABLED: bool = cfg!(feature = "dev-log");
@@ -34,34 +39,119 @@ pub(crate) use devlog;
 #[cfg(feature = "dev-log")]
 mod sink {
     use std::{
+        fmt,
         fs::File,
         io::{LineWriter, Write},
-        sync::Mutex,
+        sync::{Mutex, atomic::{AtomicI64, AtomicU64, Ordering}},
         time::{SystemTime, UNIX_EPOCH},
     };
 
     pub(super) static SINK: Mutex<Option<LineWriter<File>>> = Mutex::new(None);
+    /// The session clock origin; a zero frequency means no origin yet.
+    pub(super) static ORIGIN_QPC: AtomicI64 = AtomicI64::new(0);
+    pub(super) static FREQUENCY: AtomicU64 = AtomicU64::new(0);
+
+    /// The session time of now, `-` before Start.
+    struct SessionTime(Option<i128>);
+
+    impl fmt::Display for SessionTime {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self.0 {
+                Some(us) => write!(f, "{us}"),
+                None => f.write_str("-"),
+            }
+        }
+    }
+
+    /// The session clock origin and frequency, once set.
+    fn origin() -> Option<(i64, u64)> {
+        let frequency = FREQUENCY.load(Ordering::Acquire);
+        (frequency != 0).then(|| (ORIGIN_QPC.load(Ordering::Relaxed), frequency))
+    }
+
+    fn scale(qpc: i64, (origin, frequency): (i64, u64)) -> i128 {
+        (i128::from(qpc) - i128::from(origin)) * 1_000_000 / i128::from(frequency)
+    }
+
+    /// The session time of a QPC value, once the origin is set.
+    pub(super) fn session_us(qpc: i64) -> Option<i128> {
+        origin().map(|origin| scale(qpc, origin))
+    }
+
+    /// The session time of now; no QPC read before Start.
+    fn session_time() -> SessionTime {
+        SessionTime(origin().and_then(|origin| {
+            crate::platform::windows::clock::qpc().ok().map(|now| scale(now.0, origin))
+        }))
+    }
 
     pub(super) fn line(tag: &str, message: std::fmt::Arguments<'_>) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let t_us = session_time();
         let thread = std::thread::current();
         let mut sink = SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(file) = sink.as_mut() {
+            let (secs, micros) = (now.as_secs(), now.subsec_micros());
             let _ = match thread.name() {
-                Some(name) => writeln!(file, "{}.{:06} [{name}] {tag}: {message}", now.as_secs(), now.subsec_micros()),
-                None => writeln!(file, "{}.{:06} [{:?}] {tag}: {message}", now.as_secs(), now.subsec_micros(), thread.id()),
+                Some(name) => writeln!(file, "{secs}.{micros:06} t_us={t_us} [{name}] {tag}: {message}"),
+                None => writeln!(file, "{secs}.{micros:06} t_us={t_us} [{:?}] {tag}: {message}", thread.id()),
             };
         }
     }
 }
 
-/// Start `dev.log` in a newly created attempt directory, replacing any previous sink.
-pub(crate) fn open(_attempt: &Path) {
+/// Start `dev.log` in a newly created attempt directory, replacing any
+/// previous sink, and log the attempt configuration without paths or
+/// executable names.
+pub(crate) fn open(_attempt: &Path, _config: &ResolvedCaptureConfig) {
     #[cfg(feature = "dev-log")]
     {
+        use std::sync::atomic::Ordering;
         let file = std::fs::File::create(_attempt.join(FILE_NAME)).ok().map(std::io::LineWriter::new);
         *sink::SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = file;
-        write("devlog", format_args!("opened"));
+        sink::FREQUENCY.store(0, Ordering::Release);
+        let profile = _config.profile();
+        write("devlog", format_args!(
+            "opened build={} features=[dev-log] debug_assertions={} monitors={} profile_revision={} fps={} clipboard={:?} pen_hid={} approved_executables={} calibrations={}",
+            env!("CARGO_PKG_VERSION"), cfg!(debug_assertions), _config.monitors().len(), profile.revision(),
+            profile.capture_pace().frames_per_second(), profile.clipboard(), profile.pen_hid(),
+            profile.approved_identities().len(), _config.calibrations().len(),
+        ));
+    }
+}
+
+/// Stamp later lines with the session time of the clock created at Start.
+pub(crate) fn set_origin(_origin: QpcTick, _frequency: QpcFrequency) {
+    #[cfg(feature = "dev-log")]
+    {
+        use std::sync::atomic::Ordering;
+        sink::ORIGIN_QPC.store(_origin.0, Ordering::Relaxed);
+        sink::FREQUENCY.store(_frequency.0.get(), Ordering::Release);
+    }
+}
+
+/// The session time of `qpc` in µs for a log line; `None` before Start or
+/// without the feature.
+pub(crate) fn session_us(_qpc: QpcTick) -> Option<i128> {
+    #[cfg(feature = "dev-log")]
+    return sink::session_us(_qpc.0);
+    #[cfg(not(feature = "dev-log"))]
+    None
+}
+
+/// A native code for a log line: `0x%08x`, or `none`.
+pub(crate) fn native_code(code: Option<i32>) -> NativeCode {
+    NativeCode(code)
+}
+
+pub(crate) struct NativeCode(Option<i32>);
+
+impl std::fmt::Display for NativeCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(code) => write!(f, "{:#010x}", code as u32),
+            None => f.write_str("none"),
+        }
     }
 }
 
@@ -70,6 +160,7 @@ pub(crate) fn close() {
     #[cfg(feature = "dev-log")]
     {
         write("devlog", format_args!("closed"));
+        sink::FREQUENCY.store(0, std::sync::atomic::Ordering::Release);
         let file = sink::SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let Some(mut file) = file {
             let _ = std::io::Write::flush(&mut file);

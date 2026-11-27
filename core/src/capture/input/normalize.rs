@@ -393,3 +393,90 @@ fn hook_pointer(pointer: HookPointer) -> Option<Action> {
     };
     Some(Action::Button { logical, physical: None, down })
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::protocol::{PhysicalRect, ipc::RawPointer};
+
+    use super::{super::test_support::{collected, hook_key, hook_pointer, raw_key, raw_pointer}, *};
+
+    fn first(sample: InputSample) -> Option<Action> {
+        parts(&collected(sample, 0, None), |_| None)[0]
+    }
+
+    fn key(prefix: ScanPrefix, code: u8, virtual_key: u16, down: bool) -> Option<Action> {
+        Some(Action::Key(Key { scan: Some(ScanCode { prefix, code }), virtual_key, down, modifier: Modifier::from_vk(virtual_key) }))
+    }
+
+    #[test]
+    fn key_normalization() {
+        // An E0-prefixed shift is a fake shift, on either scan code.
+        assert_eq!(first(raw_key(VK_SHIFT, 0x2a, RI_KEY_E0)), None);
+        assert_eq!(first(raw_key(VK_SHIFT, 0x36, RI_KEY_E0)), None);
+        // Scan 0x36 is the right Shift, 0x2a the left one.
+        assert_eq!(first(raw_key(VK_SHIFT, 0x36, 0)), key(ScanPrefix::None, 0x36, VK_RSHIFT, true));
+        assert_eq!(first(raw_key(VK_SHIFT, 0x2a, RI_KEY_BREAK)), key(ScanPrefix::None, 0x2a, VK_LSHIFT, false));
+        // Pause is E1 45 from raw input (E1 1D) and from the hook (plain 45); Num Lock is E0 45.
+        assert_eq!(first(raw_key(VK_PAUSE, 0x1d, RI_KEY_E1)), key(ScanPrefix::E1, 0x45, VK_PAUSE, true));
+        assert_eq!(first(hook_key(u32::from(VK_PAUSE), 0x45, 0)), key(ScanPrefix::E1, 0x45, VK_PAUSE, true));
+        assert_eq!(first(raw_key(VK_NUMLOCK, 0x45, 0)), key(ScanPrefix::E0, 0x45, VK_NUMLOCK, true));
+        // Extended Ctrl and Alt are the right keys.
+        assert_eq!(first(raw_key(VK_CONTROL, 0x1d, RI_KEY_E0)), key(ScanPrefix::E0, 0x1d, VK_RCONTROL, true));
+        assert_eq!(first(raw_key(VK_CONTROL, 0x1d, 0)), key(ScanPrefix::None, 0x1d, VK_LCONTROL, true));
+        assert_eq!(first(raw_key(VK_MENU, 0x38, RI_KEY_E0)), key(ScanPrefix::E0, 0x38, VK_RMENU, true));
+        // `LLKHF_EXTENDED` is the E0 prefix; `LLKHF_UP` a release.
+        assert_eq!(first(hook_key(0x2e, 0x53, LLKHF_EXTENDED | LLKHF_UP)), key(ScanPrefix::E0, 0x53, 0x2e, false));
+        // Make code 0 takes the fallback scan; the overrun code and VK 0xFF have no key.
+        let fallback = ScanCode { prefix: ScanPrefix::None, code: 0x1e };
+        let packet = collected(raw_key(0x41, 0, 0), 0, None);
+        assert_eq!(parts(&packet, |vk| (vk == 0x41).then_some(fallback))[0], key(ScanPrefix::None, 0x1e, 0x41, true));
+        assert_eq!(first(raw_key(0x41, KEYBOARD_OVERRUN_MAKE_CODE, 0)), None);
+        assert_eq!(first(hook_key(u32::from(VK_NONE), 0x1e, 0)), None);
+        // A packet code unit is not a scan code.
+        let packet = Some(Action::Key(Key { scan: None, virtual_key: VK_PACKET, down: false, modifier: None }));
+        assert_eq!(first(raw_key(VK_PACKET, 0x41, RI_KEY_BREAK)), packet);
+        assert_eq!(first(hook_key(u32::from(VK_PACKET), 0x41, LLKHF_UP)), packet);
+        // The AltGr left-Ctrl companion is never a left Ctrl.
+        assert_eq!(first(hook_key(u32::from(VK_LCONTROL), ALTGR_COMPANION_SCAN, 0)), Some(Action::AltGrCompanion));
+    }
+
+    #[test]
+    fn pointer_parts() {
+        // Button flag pairs in `Button::ALL` order, then the wheels, then motion.
+        let compound = RawPointer { button_flags: 0x01 | 0x08 | 0x0400, button_data: 0xff88, x: 3, y: -2, ..raw_pointer() };
+        let all = parts(&collected(InputSample::RawPointer(compound), 0, None), |_| None);
+        assert_eq!(all[..5], [
+            Some(Action::Button { logical: Button::Left, physical: Some(Button::Left), down: true }),
+            Some(Action::Button { logical: Button::Right, physical: Some(Button::Right), down: false }),
+            Some(Action::Wheel { axis: WheelAxis::Vertical, value: -120 }),
+            Some(Action::Motion(Motion::Relative { x: 3, y: -2 })),
+            None,
+        ]);
+        // Swapped buttons apply only with a device; without one there is no physical button.
+        let left_down = RawPointer { button_flags: 0x01, ..raw_pointer() };
+        let mut packet = collected(InputSample::RawPointer(left_down), 0, None);
+        packet.swapped_buttons = Some(true);
+        assert_eq!(parts(&packet, |_| None)[0], Some(Action::Button { logical: Button::Right, physical: Some(Button::Left), down: true }));
+        packet.sample = InputSample::RawPointer(RawPointer { device: None, ..left_down });
+        assert_eq!(parts(&packet, |_| None)[0], Some(Action::Button { logical: Button::Left, physical: None, down: true }));
+        // The hook wheel value is the signed high word; an X button names itself there.
+        assert_eq!(first(hook_pointer(WM_MOUSEHWHEEL, 0xff88_0000)), Some(Action::Wheel { axis: WheelAxis::Horizontal, value: -120 }));
+        assert_eq!(first(hook_pointer(WM_XBUTTONUP, XBUTTON2 << 16)), Some(Action::Button { logical: Button::X2, physical: None, down: false }));
+        assert_eq!(first(hook_pointer(WM_XBUTTONDOWN, 3 << 16)), None);
+        // Absolute 0..=65535 maps onto the desktop; outside it is unsupported, without a desktop unobserved.
+        let absolute = |x, y, desktop| {
+            let mut packet = collected(InputSample::RawPointer(RawPointer { move_flags: MOUSE_MOVE_ABSOLUTE, x, y, ..raw_pointer() }), 0, None);
+            packet.absolute_desktop = desktop;
+            match parts(&packet, |_| None)[0] {
+                Some(Action::Motion(Motion::Absolute { desktop_point, .. })) => desktop_point,
+                other => panic!("not an absolute motion: {other:?}"),
+            }
+        };
+        let desktop = PhysicalRect::new(-1920, 0, 0, 1080);
+        assert_eq!(absolute(0, 0, desktop), Evidence::Observed(PhysicalPoint { x: -1920, y: 0 }));
+        assert_eq!(absolute(65_535, 65_535, desktop), Evidence::Observed(PhysicalPoint { x: -1, y: 1079 }));
+        assert_eq!(absolute(65_536, 0, desktop), Evidence::Unavailable(UnavailableReason::Unsupported));
+        assert_eq!(absolute(-1, 0, desktop), Evidence::Unavailable(UnavailableReason::Unsupported));
+        assert_eq!(absolute(0, 0, None), Evidence::Unavailable(UnavailableReason::NotObserved));
+    }
+}

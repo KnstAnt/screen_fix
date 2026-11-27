@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::{
     package::{
         journal::{Flush, FlushOutcome, FlushRequest, HealthRecord, JournalIngress, Submit},
-        outcome::{HealthKind, LossEvidence, SuppressionClass},
+        outcome::{HealthKind, LossEvidence, LossScope, SuppressionClass},
         row::RowEnvelope,
     },
     platform::windows::controller::{Budget, Receipt, WorkerSession},
@@ -147,6 +147,12 @@ impl ContextWriter {
     /// Record a context loss admitted at `at` raised to the published prefix.
     pub(super) fn record_loss(&mut self, evidence: LossEvidence, at: SessionTimeUs) -> Result<(), ProbeError> {
         let admitted = self.prefix.raised(at);
+        let span = match evidence.scope {
+            LossScope::Ordinary(range) => Some((range.first_t_us.0, range.last_t_us.0)),
+            LossScope::Sensitive => None,
+        };
+        crate::devlog::devlog!("context", "loss reason={:?} producer={:?} count={:?} span_us={span:?} sensitive={} admitted_us={}",
+            evidence.reason, evidence.producer, evidence.count, span.is_none(), admitted.0);
         Ok(self.journal.record_loss(evidence, admitted)?)
     }
 
@@ -408,4 +414,39 @@ pub(super) fn input_timing(
 fn apply_context_envelope(event: &mut Value, timing: InputTiming) -> Result<(), ProbeError> {
     RowEnvelope::new(timing.time, None, timing.epoch).write_keeping_tick(event)
         .map_err(|_| unavailable("The input record is not an object"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use crate::{
+        protocol::{ClockOrigin, MessageTickAnchor, QpcFrequency},
+        session::AdmissionBoundary,
+    };
+
+    use super::*;
+
+    /// A 10 MHz clock whose admission boundary and tick anchor are at 1 s
+    /// (tick 1 000 ms, a 1 µs bracket); the record is received at 1.01 s.
+    fn timing(received: i64, tick: u32) -> Result<Option<InputTiming>, ProbeError> {
+        let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(NonZeroU64::new(10_000_000).expect("nonzero")) };
+        let receipt = Receipt {
+            qpc: QpcTick(received), clock,
+            boundary: AdmissionBoundary { epoch: AdmissionEpoch(2), qpc: QpcTick(10_000_000), time: SessionTimeUs(1_000_000) },
+            tick_anchor: Some(MessageTickAnchor { qpc: QpcTick(10_000_000), tick64_ms: 1_000, qpc_bracket_ticks: 10 }),
+        };
+        input_timing(receipt, QpcTick(received), Some(MessageTickMs(tick)))
+    }
+
+    #[test]
+    fn input_timing_boundary() {
+        // Tick 983 ends at 983 000 + 16 000 + 1 µs, wholly before the boundary.
+        assert!(matches!(timing(10_100_000, 983), Ok(None)));
+        // Tick 984 reaches 1 000 001 µs: it straddles the boundary and is kept.
+        assert!(matches!(timing(10_100_000, 984), Ok(Some(kept)) if kept.time.recv_t_us == SessionTimeUs(1_010_000)
+            && kept.epoch == AdmissionEpoch(2) && kept.admitted_100ns == 10_100_000));
+        // A receipt before the boundary QPC is excluded whatever its tick.
+        assert!(matches!(timing(9_999_999, 1_000), Ok(None)));
+    }
 }

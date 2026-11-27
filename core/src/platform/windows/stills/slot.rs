@@ -291,9 +291,12 @@ impl Public {
     /// The row of this slot. A seen slot is the second half of its trigger's
     /// row, which `still_rows` joins to the before half (IMG-2).
     pub(super) fn row(&self, outcome: &SlotOutcome) -> StillRow {
-        crate::devlog::devlog!("stills", "slot m{} trigger={} role={} trigger_t_us={} outcome={} reason={}",
-            self.geometry.monitor.0, json_text(&self.trigger), json_text(&self.role), self.at.0, json_text(outcome),
-            json_text(&outcome.reason()));
+        // A saved image is in the stills journal; dev.log names the others.
+        if !matches!(outcome, SlotOutcome::Saved { .. }) {
+                crate::devlog::devlog!("stills", "slot m{} trigger={} role={} trigger_t_us={} outcome={} reason={}",
+                self.geometry.monitor.0, json_text(&self.trigger), json_text(&self.role), self.at.0, json_text(outcome),
+                json_text(&outcome.reason()));
+        }
         self.row_value(outcome)
     }
 

@@ -351,3 +351,77 @@ fn definite_modifiers(held: u8) -> u8 {
     let alt = if alt.count_ones() == 1 { alt } else { 0 };
     ctrl | alt
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{super::{PhysicalHeld, normalize::LLKHF_UP, test_support::{hook_key, observe}}, *};
+
+    use ControlDisposition::{Application, Recorder, Uncertain};
+
+    /// The Recorder hotkeys F9–F12; F12 has scan 0x58.
+    const KEYS: [u16; 4] = [0x78, 0x79, 0x7a, 0x7b];
+    const F12: u16 = 0x7b;
+    const TICK: u32 = 1_000;
+
+    /// Stages hook keys `(vk, scan, up, at)` through one held state; the key tick
+    /// equals `TICK` at receipt 0 and advances with it.
+    fn staged(keys: &[(u16, u32, bool, i64)]) -> ControlChords {
+        let mut chords = ControlChords::new(KEYS);
+        let mut held = PhysicalHeld::default();
+        for &(vk, scan, up, at) in keys {
+            let flags = if up { LLKHF_UP } else { 0 };
+            let tick = TICK + u32::try_from(at / 1_000).expect("a small receipt");
+            chords.stage(observe(&mut held, hook_key(u32::from(vk), scan, flags), at, Some(tick))).ok().expect("staged");
+        }
+        chords
+    }
+
+    fn confirm(chords: &mut ControlChords, key_at: i64, at: i64) {
+        let message_tick = MessageTickMs(TICK + u32::try_from(key_at / 1_000).expect("a small receipt"));
+        chords.confirm(ControlNotice { virtual_key: F12, message_tick }, SessionTimeUs(at));
+    }
+
+    fn release(chords: &mut ControlChords, input_before: Option<i64>, now: i64) -> Vec<ControlDisposition> {
+        chords.release(input_before.map(SessionTimeUs), SessionTimeUs(now), false).into_iter()
+            .map(|classified| classified.disposition).collect()
+    }
+
+    const CTRL: (u16, u32) = (0xa2, 0x1d);
+    const C: (u16, u32) = (0x43, 0x2e);
+
+    #[test]
+    fn hotkey_chords() {
+        let end = 1_000_000;
+        // A confirmed Ctrl+F12: the chord, its prefix and both consumed releases go
+        // to the Recorder; a later unrelated key is not swallowed.
+        let mut chords = staged(&[
+            (CTRL.0, CTRL.1, false, 0), (F12, 0x58, false, 10_000), (F12, 0x58, true, 50_000),
+            (CTRL.0, CTRL.1, true, 60_000), (C.0, C.1, false, 70_000),
+        ]);
+        confirm(&mut chords, 10_000, 12_000);
+        chords.progress(SessionTimeUs(end));
+        let classified = chords.release(Some(SessionTimeUs(end)), SessionTimeUs(end), false);
+        assert_eq!(classified.iter().map(|item| item.disposition).collect::<Vec<_>>(),
+            [Recorder, Recorder, Recorder, Recorder, Application]);
+        assert!(classified[1].boundary.is_some_and(|boundary|
+            boundary.at == SessionTimeUs(12_000) && boundary.modifiers == modifier_bit(Modifier::LeftCtrl)));
+
+        // A Ctrl prefix resolved by ordinary use belongs to the application.
+        let mut chords = staged(&[(CTRL.0, CTRL.1, false, 0), (C.0, C.1, false, 10_000)]);
+        chords.progress(SessionTimeUs(end));
+        assert_eq!(release(&mut chords, Some(end), end), [Application, Application]);
+
+        // A loss within the association window makes even a confirmed chord uncertain.
+        let mut chords = staged(&[(CTRL.0, CTRL.1, false, 0), (F12, 0x58, false, 10_000)]);
+        confirm(&mut chords, 10_000, 12_000);
+        chords.note_loss(SessionTimeUs(5_000));
+        chords.progress(SessionTimeUs(end));
+        assert_eq!(release(&mut chords, Some(end), end), [Uncertain, Uncertain]);
+
+        // A hotkey awaiting its confirmation is uncertain after 200 ms, not before.
+        let mut chords = staged(&[(F12, 0x58, false, 0)]);
+        confirm(&mut chords, 0, 5_000);
+        assert!(release(&mut chords, None, 199_999).is_empty());
+        assert_eq!(release(&mut chords, None, 200_000), [Uncertain]);
+    }
+}

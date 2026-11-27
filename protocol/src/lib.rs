@@ -2,6 +2,7 @@
 
 mod bounded;
 mod evidence;
+pub mod exit;
 mod identity;
 pub mod ipc;
 mod time;

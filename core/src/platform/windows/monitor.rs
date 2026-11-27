@@ -104,6 +104,8 @@ pub(super) struct VideoTarget {
     pub adapter: display::AdapterId,
     pub source_bounds: crate::protocol::PhysicalRect,
     pub encoding: gpu::Encoding,
+    /// Hardware encoder candidates rejected before `encoding` qualified.
+    pub rejected: usize,
     pub unavailable: Arc<AtomicBool>,
     pub evidence: Arc<slots::Evidence>,
     pub reconfigure: SyncSender<FormatRequest>,
@@ -154,7 +156,8 @@ struct AdmissionLog {
     approval_run: bool,
     approval: u64,
     window_start: Option<Instant>,
-    accepted: bool,
+    /// The capture epoch whose first accepted frame was logged.
+    accepted: Option<AdmissionEpoch>,
 }
 
 impl AdmissionLog {
@@ -187,8 +190,9 @@ impl AdmissionLog {
         if !crate::devlog::ENABLED {
             return;
         }
-        self.approval += 1;
-        if !std::mem::replace(&mut self.approval_run, true) {
+        if std::mem::replace(&mut self.approval_run, true) {
+            self.approval += 1;
+        } else {
             devlog!("monitor", "frames rejected by approval from: {}", detail());
         }
         self.tick();
@@ -199,16 +203,19 @@ impl AdmissionLog {
         self.approval_run = false;
     }
 
-    fn accept(&mut self, detail: impl FnOnce() -> String) {
-        if crate::devlog::ENABLED && !std::mem::replace(&mut self.accepted, true) {
-            devlog!("monitor", "first frame accepted by time admission: {}", detail());
+    /// The first accepted frame of each capture epoch, after the summary of
+    /// the rejections before it.
+    fn accept(&mut self, epoch: AdmissionEpoch, detail: impl FnOnce() -> String) {
+        if crate::devlog::ENABLED && self.accepted.replace(epoch) != Some(epoch) {
+            self.summarize();
+            devlog!("monitor", "first frame accepted by time admission epoch={}: {}", epoch.0, detail());
         }
     }
 
     fn summarize(&mut self) {
         let approval = std::mem::take(&mut self.approval);
         if approval != 0 {
-            devlog!("monitor", "frames rejected by approval since last summary: {approval}");
+            devlog!("monitor", "further frames rejected by approval since last summary: {approval}");
         }
         if self.counts.iter().any(|&count| count != 0) {
             let [closed, boundary, negative, geometry, monotonic, after] = std::mem::take(&mut self.counts);
@@ -226,6 +233,75 @@ impl Drop for AdmissionLog {
     }
 }
 
+/// Development log of one frequent condition: the first of a run in full,
+/// then the count of the further ones once per second while the run lasts.
+/// A note at least `WINDOW` after the previous one first prints the pending
+/// count of the last run, then starts a new run with a full line. Inert
+/// without `dev-log`.
+struct RunLog {
+    what: &'static str,
+    count: u64,
+    window_start: Option<Instant>,
+    previous: Option<Instant>,
+}
+
+impl RunLog {
+    const fn new(what: &'static str) -> Self {
+        Self { what, count: 0, window_start: None, previous: None }
+    }
+
+    fn note(&mut self, detail: impl FnOnce() -> String) {
+        if !crate::devlog::ENABLED {
+            return;
+        }
+        let now = Instant::now();
+        let quiet = self.previous.replace(now).is_none_or(|previous| now.duration_since(previous) >= AdmissionLog::WINDOW);
+        if quiet {
+            self.summarize();
+            self.window_start = Some(now);
+            devlog!("monitor", "{}: {}", self.what, detail());
+            return;
+        }
+        self.count += 1;
+        if self.window_start.is_some_and(|start| now.duration_since(start) >= AdmissionLog::WINDOW) {
+            self.summarize();
+            self.window_start = Some(now);
+        }
+    }
+
+    fn summarize(&mut self) {
+        let count = std::mem::take(&mut self.count);
+        if count != 0 {
+            devlog!("monitor", "{} since last summary: {count}", self.what);
+        }
+    }
+}
+
+impl Drop for RunLog {
+    fn drop(&mut self) {
+        if crate::devlog::ENABLED {
+            self.summarize();
+        }
+    }
+}
+
+/// The three video pressure conditions of a capture owner (`dev-log` only).
+struct PressureLog {
+    queue_full: RunLog,
+    no_input: RunLog,
+    busy: RunLog,
+}
+
+impl Default for PressureLog {
+    fn default() -> Self {
+        Self {
+            queue_full: RunLog::new("video pressure: video queue full"),
+            no_input: RunLog::new("video pressure: no encoder input for converted frame"),
+            busy: RunLog::new("video pressure: conversion busy"),
+        }
+    }
+}
+
 struct StopOnError<'a>(Option<&'a WorkerSession>);
 
 impl Drop for StopOnError<'_> {
@@ -236,8 +312,10 @@ impl Drop for StopOnError<'_> {
     }
 }
 
-pub(super) fn report_video_ready(worker: &WorkerSession, monitor: MonitorId, encoding: gpu::Encoding) {
+pub(super) fn report_video_ready(worker: &WorkerSession, monitor: MonitorId, encoding: gpu::Encoding, rejected: usize) {
     let format = encoding.format;
+    devlog!("video", "encoder ready m{} source={:?} encoded={:?} fps={} software={} rejected_candidates={rejected}",
+        monitor.0, format.source, format.encoded, format.fps, encoding.software);
     worker.video_ready(crate::session::ReadyVideo {
         monitor, physical_size: format.source, encoded_size: format.encoded, fps: format.fps, software: encoding.software,
     });
@@ -278,7 +356,7 @@ fn capture(
     let still_budget = Arc::new(readback::Budget::default());
     let readbacks = readback::Readbacks::new(Arc::clone(&still_budget));
     let (stills, observations) = stills::Stills::new(rows, still_budget);
-    report_video_ready(worker, selected.id, video.encoding);
+    report_video_ready(worker, selected.id, video.encoding, video.rejected);
     ready.try_send(Ready { capture: mode.clone(), stills })
         .map_err(|_| unavailable("The capture coordinator is unavailable"))?;
     let mut owner = CaptureOwner {
@@ -286,7 +364,8 @@ fn capture(
         native_capture: Some(capture),
         observations,
         readbacks,
-        video: VideoFeed { target: &video, converter: Some(converter), pending: None, waiting: TimelineWait::default() },
+        video: VideoFeed { target: &video, converter: Some(converter), pending: None, waiting: TimelineWait::default(),
+            pressure: PressureLog::default() },
         output, mode, images, painter, device, interop,
         selected, worker, frame_policy, topology, borderless, png: &png, counters, epochs,
         reopen_after: None, reconfiguring: false, frozen_final: None,
@@ -596,10 +675,12 @@ impl CaptureOwner<'_> {
                 Ok(active)
             }
             FormatReply::Missing => {
+                devlog!("video", "format reply m{} Missing: the monitor has no output or device", self.mode.geometry.id.monitor.0);
                 self.format.requested_missing = true;
                 Ok(None)
             }
             FormatReply::ChangedAgain => {
+                devlog!("video", "format reply m{} ChangedAgain", self.mode.geometry.id.monitor.0);
                 self.format.rejected_snapshot = received;
                 Ok(None)
             }
@@ -814,7 +895,7 @@ impl CaptureOwner<'_> {
             intake.log.reject(Reject::SourceAfterReceipt, || detail(Some(source_time), Some(dequeued_time)));
             return Ok(Err(Reject::SourceAfterReceipt));
         }
-        intake.log.accept(|| detail(Some(source_time), Some(dequeued_time)));
+        intake.log.accept(receipt.boundary.epoch, || detail(Some(source_time), Some(dequeued_time)));
         Ok(Ok(Admitted { receipt, wgc_time_100ns, source_time, dequeued_time, recv_time }))
     }
 
@@ -1037,6 +1118,7 @@ struct VideoFeed<'a> {
     converter: Option<gpu::Converter>,
     pending: Option<PendingConversion>,
     waiting: TimelineWait,
+    pressure: PressureLog,
 }
 
 impl VideoFeed<'_> {
@@ -1055,7 +1137,7 @@ impl VideoFeed<'_> {
         let Some(converter) = &mut self.converter else { return Ok(()) };
         match timeline {
             Some(timeline) => convert(self.target, converter, &mut self.pending, &mut self.waiting.converted_slot,
-                owned, metadata, timeline, size, now, counters),
+                owned, metadata, timeline, size, now, counters, &mut self.pressure.busy),
             None => {
                 self.waiting.hold(Arc::clone(owned), metadata.clone(), counters);
                 Ok(())
@@ -1081,7 +1163,7 @@ impl VideoFeed<'_> {
         let Some((owned, metadata)) = self.waiting.frame.take() else { return Ok(()) };
         match &mut self.converter {
             Some(converter) if metadata.admission == epoch => convert(self.target, converter, &mut self.pending,
-                &mut self.waiting.converted_slot, &owned, &metadata, timeline, size, now, counters),
+                &mut self.waiting.converted_slot, &owned, &metadata, timeline, size, now, counters, &mut self.pressure.busy),
             _ => {
                 counters.timeline_pending = counters.timeline_pending.saturating_add(1);
                 if metadata.admission == epoch {
@@ -1119,7 +1201,7 @@ impl VideoFeed<'_> {
             match self.target.send.try_send(frame) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
-                    devlog!("monitor", "video pressure: video queue full source_t_us={}", metadata.source_t_us.0);
+                    self.pressure.queue_full.note(|| format!("source_t_us={}", metadata.source_t_us.0));
                     counters.video_pressure = counters.video_pressure.saturating_add(1);
                     if let Some(timeline) = timeline {
                         self.target.evidence.queue_pressure(timeline.containing(metadata.source_t_us)?);
@@ -1131,7 +1213,7 @@ impl VideoFeed<'_> {
             }
         } else if approved {
             // The converted picture could not be read back as encoder input.
-            devlog!("monitor", "video pressure: no encoder input for converted frame source_t_us={}", metadata.source_t_us.0);
+            self.pressure.no_input.note(|| format!("source_t_us={}", metadata.source_t_us.0));
             counters.video_pressure = counters.video_pressure.saturating_add(1);
             if let Some(timeline) = timeline {
                 self.target.evidence.capture_pressure(timeline.containing(metadata.source_t_us)?);
@@ -1177,7 +1259,7 @@ impl VideoFeed<'_> {
 fn convert(
     target: &VideoTarget, converter: &mut gpu::Converter, pending: &mut Option<PendingConversion>,
     converted_slot: &mut Option<u64>, owned: &Texture, metadata: &FrameMetadata,
-    timeline: slots::Timeline, size: SizeInt32, now: Instant, counters: &mut CaptureCounters,
+    timeline: slots::Timeline, size: SizeInt32, now: Instant, counters: &mut CaptureCounters, busy: &mut RunLog,
 ) -> Result<(), ProbeError> {
     let slot = timeline.containing(metadata.source_t_us)?;
     // The software path converts and reads back one frame per video slot,
@@ -1192,8 +1274,8 @@ fn convert(
         *pending = Some(PendingConversion { sample, metadata: metadata.clone(), deadline: now + CONVERSION_DEADLINE });
         *converted_slot = Some(slot);
     } else {
-        devlog!("monitor", "video pressure: conversion busy source_t_us={} pending_age_ms={:?}", metadata.source_t_us.0,
-            pending.as_ref().map(|pending| (now + CONVERSION_DEADLINE).saturating_duration_since(pending.deadline).as_millis()));
+        busy.note(|| format!("source_t_us={} pending_age_ms={:?}", metadata.source_t_us.0,
+            pending.as_ref().map(|pending| (now + CONVERSION_DEADLINE).saturating_duration_since(pending.deadline).as_millis())));
         counters.video_pressure = counters.video_pressure.saturating_add(1);
         target.evidence.capture_pressure(slot);
     }

@@ -1033,3 +1033,102 @@ fn same_order_class(a: Action, b: Action) -> bool {
         (Action::Key(_), Action::Key(_))
         | (Action::Button { .. } | Action::Wheel { .. }, Action::Button { .. } | Action::Wheel { .. }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{super::test_support::{collected, hook_key, raw_key, time}, *};
+
+    /// The A key: VK 0x41, scan 0x1e.
+    const A: u16 = 0x41;
+
+    fn push(matcher: &mut InputMatcher, sample: InputSample, at: i64) -> Vec<ProvisionalInputChange> {
+        let mut changes = Vec::new();
+        matcher.push(
+            collected(sample, at, None), AdmissionEpoch(1), time(at), None, |_| None,
+            |_| Evidence::Unavailable(UnavailableReason::NotObserved), Evidence::Unavailable(UnavailableReason::NotObserved),
+            |change| changes.push(change),
+        ).expect("an id");
+        changes
+    }
+
+    fn raw(at: i64) -> (InputSample, i64) { (raw_key(A, 0x1e, 0), at) }
+    fn hook(at: i64) -> (InputSample, i64) { (hook_key(u32::from(A), 0x1e, 0), at) }
+
+    fn matcher(records: impl IntoIterator<Item = (InputSample, i64)>) -> InputMatcher {
+        let mut matcher = InputMatcher::new();
+        for (sample, at) in records {
+            push(&mut matcher, sample, at);
+        }
+        matcher
+    }
+
+    fn progress(matcher: &mut InputMatcher, before: i64) {
+        for producer in Producer::ALL {
+            matcher.progress(producer, SessionTimeUs(before));
+        }
+    }
+
+    fn steps(matcher: &mut InputMatcher, through: i64) -> Vec<InputStep> {
+        progress(matcher, through);
+        std::iter::from_fn(|| matcher.ready(SessionTimeUs(through))).collect()
+    }
+
+    /// The correlation and record count of each row, `None` for other steps.
+    fn rows(steps: &[InputStep]) -> Vec<Option<(Correlation, usize)>> {
+        steps.iter().map(|step| match step {
+            InputStep::Record(row) => Some((row.correlation, row.slots().count())),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn matcher_scenarios() {
+        // A raw/hook pair matches within 20 ms inclusive, not one microsecond later.
+        assert_eq!(rows(&steps(&mut matcher([raw(1_000), hook(21_000)]), 1_000_000)), [Some((Correlation::Matched, 2))]);
+        assert_eq!(rows(&steps(&mut matcher([raw(1_000), hook(21_001)]), 1_000_000)),
+            [Some((Correlation::Unmatched, 1)), Some((Correlation::Unmatched, 1))]);
+        // A raw record without a scan code still matches, with lesser confidence.
+        assert_eq!(rows(&steps(&mut matcher([(raw_key(A, 0, 0), 1_000), hook(2_000)]), 1_000_000)),
+            [Some((Correlation::MissingScan, 2))]);
+
+        // A lone record is decided only once every receipt within its window is known.
+        let mut lone = matcher([raw(1_000)]);
+        assert!(steps(&mut lone, 21_000).is_empty());
+        assert_eq!(rows(&steps(&mut lone, 21_001)), [Some((Correlation::Unmatched, 1))]);
+
+        // Two raw records and three hooks: one ambiguous row per raw record; only
+        // the first carries the excess hook and absorbs the hooks.
+        let ambiguous = steps(&mut matcher([raw(1_000), raw(2_000), hook(3_000), hook(4_000), hook(5_000)]), 1_000_000);
+        let clusters: Vec<_> = ambiguous.iter().map(|step| match step {
+            InputStep::Record(row) => (row.correlation, row.cluster.map(|cluster| (cluster.raw, cluster.hooks, cluster.excess_hooks)), row.absorbed.len()),
+            _ => panic!("not a row"),
+        }).collect();
+        assert_eq!(clusters, [
+            (Correlation::Ambiguous, Some((2, 3, 1)), 3),
+            (Correlation::Ambiguous, Some((2, 3, 0)), 0),
+        ]);
+
+        // A gap between the two receipts separates them; both windows cross it.
+        let mut gapped = matcher([raw(1_000), hook(5_000)]);
+        gapped.gap(InputGap::logical(Producer::KeyboardHook, LossReason::NativeQueueOverflow, SessionTimeUs(3_000)));
+        let gapped = steps(&mut gapped, 1_000_000);
+        assert_eq!(rows(&gapped), [Some((Correlation::Discontinuous, 1)), None, Some((Correlation::Discontinuous, 1))]);
+        assert!(matches!(gapped[1], InputStep::Gap(gap) if gap.reason == LossReason::NativeQueueOverflow));
+
+        // Without producer progress a closing boundary cannot decide: undecidable once.
+        let mut stalled = matcher([raw(1_000)]);
+        assert!(matches!(stalled.finish(SessionTimeUs(1_000)),
+            Some(InputStep::Undecidable { records, since }) if records.len() == 1 && since == SessionTimeUs(1_000)));
+        assert!(stalled.finish(SessionTimeUs(1_000)).is_none());
+
+        // At capacity a record is opened and dropped, and becomes a matcher-capacity gap.
+        let mut full = matcher((0..MAX_PENDING as i64).map(raw));
+        let changes = push(&mut full, raw_key(A, 0x1e, 0), MAX_PENDING as i64);
+        assert!(matches!(changes.as_slice(),
+            [ProvisionalInputChange::Opened(opened), ProvisionalInputChange::Dropped(dropped)] if opened.id == *dropped));
+        let discarded = full.discard();
+        assert_eq!(discarded.pending.len(), MAX_PENDING);
+        assert!(matches!(discarded.gaps.as_slice(), [gap] if gap.reason == LossReason::MatcherCapacity
+            && gap.count == LossCount::Known(std::num::NonZeroU64::MIN) && gap.first() == SessionTimeUs(MAX_PENDING as i64)));
+    }
+}

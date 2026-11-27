@@ -161,6 +161,11 @@ impl CaptureError {
         self.cause.failure.operation()
     }
 
+    /// The secondary causes retained for diagnostics.
+    pub(crate) fn additional_failures(&self) -> &[Failure] {
+        self.context.as_ref().map_or(&self.additional_failures, |context| &context.additional_failures)
+    }
+
     pub(crate) fn with_context(mut self, mut context: DiagnosticContext) -> Self {
         if self.context.is_none() {
             context.additional_failures.append(&mut self.additional_failures);

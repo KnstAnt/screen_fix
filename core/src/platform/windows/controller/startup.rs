@@ -4,6 +4,7 @@ use std::{sync::PoisonError, time::Duration};
 
 use crate::{
     CaptureError,
+    devlog::devlog,
     package::diagnostics::FailureComponent,
     platform::windows::preflight::ForegroundApproval,
     protocol::SourceFailureReason,
@@ -19,6 +20,15 @@ use super::{
 };
 
 const COUNTDOWN_SECONDS: u8 = 3;
+
+/// Why the countdown last waited, so that each wait is logged once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CountdownWait {
+    /// A lock, secure desktop or suspend holds the countdown.
+    Held,
+    /// The countdown ended but a pause reason blocks Start.
+    Paused,
+}
 
 /// The result of one attempt to start after the countdown.
 enum StartStep {
@@ -60,16 +70,20 @@ impl Controller<'_> {
         let Some(begin) = self.countdown else {
             return Ok(Some(CONTROL_WAIT));
         };
-        let (held, low_disk, paused) = {
+        let (held, low_disk, paused, reasons) = {
             let facts = self.lifecycle.lock();
             let reasons = &facts.pause.reasons;
             (reasons.iter().any(|reason| matches!(reason,
                 PauseReason::LockScreen | PauseReason::SecureDesktop | PauseReason::Sleep)),
-                reasons.contains(&PauseReason::LowDisk), !reasons.is_empty())
+                reasons.contains(&PauseReason::LowDisk), !reasons.is_empty(),
+                crate::devlog::ENABLED.then(|| format!("{reasons:?}")))
         };
         // A lock, secure desktop or suspend holds the countdown at its full
         // length: the approved application must be in front when it ends.
         if held {
+            if self.countdown_wait.replace(CountdownWait::Held) != Some(CountdownWait::Held) {
+                devlog!("session", "countdown held reasons={}", reasons.unwrap_or_default());
+            }
             self.countdown = Some(controller_qpc()?);
             self.lifecycle.lock().status.countdown_seconds = None;
             return Ok(Some(CONTROL_WAIT));
@@ -87,8 +101,14 @@ impl Controller<'_> {
             return Err(startup_disk_error());
         }
         if paused {
+            if self.countdown_wait.replace(CountdownWait::Paused) != Some(CountdownWait::Paused) {
+                devlog!("session", "start blocked by a pause reasons={}", reasons.unwrap_or_default());
+            }
             self.lifecycle.lock().status.countdown_seconds = None;
             return Ok(Some(CONTROL_WAIT));
+        }
+        if self.countdown_wait.take().is_some() {
+            devlog!("session", "countdown continues");
         }
         Ok(match self.start_when_admitted()? {
             StartStep::Revisit => None,
@@ -126,6 +146,12 @@ impl Controller<'_> {
         let lifecycle = self.lifecycle;
         if lifecycle.stop_requested() {
             return Ok(StartStep::Revisit);
+        }
+        match &checked {
+            Ok(approved) => devlog!("session", "startup admission approved elevated_target={}", approved.elevated().is_some()),
+            Err(error) => devlog!("session", "startup admission refused component={} operation={:?} native_code={} message={:?} source_failure={:?}",
+                error.failure().component().label(), error.operation(), crate::devlog::native_code(error.failure().native_code()), error.to_string(),
+                error.source_failure()),
         }
         let approved = match checked {
             Ok(approved) => approved,

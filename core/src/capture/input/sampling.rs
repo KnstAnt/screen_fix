@@ -194,3 +194,66 @@ fn hover(report: &HidReport) -> Option<(Lane, u16)> {
 fn sample_window(t: SessionTimeUs) -> i128 {
     (i128::from(t.0) * 60).div_euclid(1_000_000)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{super::{PhysicalHeld, test_support::{hook_pointer, observe}}, *};
+
+    /// `WM_MOUSEMOVE` and `WM_LBUTTONDOWN` of the pointer hook.
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Outcome {
+        Retained(i64),
+        Thinned(i64),
+    }
+
+    fn outcome(sampled: Sampled) -> Outcome {
+        match sampled {
+            Sampled::Retained(input) => Outcome::Retained(input.receipt().0),
+            Sampled::Thinned(input) => Outcome::Thinned(input.receipt().0),
+            Sampled::Dropped(_) => panic!("dropped"),
+        }
+    }
+
+    /// Pushes hook records `(message, at)` and returns what each push resolved.
+    fn sample(records: &[(u32, i64)]) -> (MotionSampler, Vec<Vec<Outcome>>) {
+        let (mut sampler, mut held) = (MotionSampler::default(), PhysicalHeld::default());
+        let resolved = records.iter().map(|&(message, at)| {
+            let mut out = Vec::new();
+            sampler.push(observe(&mut held, hook_pointer(message, 0), at, None), |sampled| out.push(outcome(sampled)));
+            out
+        }).collect();
+        (sampler, resolved)
+    }
+
+    fn advance(sampler: &mut MotionSampler, bound: i64) -> Vec<Outcome> {
+        let mut out = Vec::new();
+        sampler.advance(SessionTimeUs(bound), |sampled| out.push(outcome(sampled)));
+        out
+    }
+
+    #[test]
+    fn motion_thinning() {
+        use Outcome::{Retained, Thinned};
+        // The first sample goes at once; the latest of each 1/60 s window is kept.
+        // Window 0 ends at 16 666 µs.
+        let moves = [(WM_MOUSEMOVE, 0), (WM_MOUSEMOVE, 1_000), (WM_MOUSEMOVE, 16_666), (WM_MOUSEMOVE, 16_667)];
+        let (mut sampler, resolved) = sample(&moves);
+        assert_eq!(resolved, [vec![Retained(0)], vec![], vec![Thinned(1_000)], vec![Retained(16_666)]]);
+        // The pending sample closes after 16 667 µs idle, not before.
+        assert!(advance(&mut sampler, 16_667 + 16_666).is_empty());
+        assert_eq!(advance(&mut sampler, 16_667 + 16_667), [Retained(16_667)]);
+
+        // Windows floor below zero: -16 666 and -1 share one, 0 starts the next.
+        let moves = [(WM_MOUSEMOVE, -20_000), (WM_MOUSEMOVE, -16_666), (WM_MOUSEMOVE, -1), (WM_MOUSEMOVE, 0)];
+        let (_, resolved) = sample(&moves);
+        assert_eq!(resolved, [vec![Retained(-20_000)], vec![], vec![Thinned(-16_666)], vec![Retained(-1)]]);
+
+        // Motion while a button is held is never thinned or withheld.
+        let moves = [(WM_LBUTTONDOWN, 0), (WM_MOUSEMOVE, 1_000), (WM_MOUSEMOVE, 2_000), (WM_MOUSEMOVE, 3_000)];
+        let (_, resolved) = sample(&moves);
+        assert_eq!(resolved, [vec![Retained(0)], vec![Retained(1_000)], vec![Retained(2_000)], vec![Retained(3_000)]]);
+    }
+}

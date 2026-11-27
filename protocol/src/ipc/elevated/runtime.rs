@@ -546,3 +546,118 @@ pub fn decode<T: Record>(
     }
     Ok(scoped.record)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use crate::{FocusGeneration, QpcFrequency, WindowId};
+    use crate::ipc::ProcessInstance;
+
+    use super::*;
+
+    const SEQUENCE: u64 = 2;
+
+    fn scope(attempt: &str, session: &str) -> Scope {
+        Scope {
+            attempt: AttemptId::new(attempt).expect("an attempt id"),
+            session: SessionId::new(session).expect("a session id"),
+            release: [1; 16],
+            qpc_frequency: QpcFrequency(NonZeroU64::new(10_000_000).expect("a frequency")),
+        }
+    }
+
+    fn connection(byte: u8) -> ConnectionId {
+        ConnectionId::new([byte; 16]).expect("a nonzero connection")
+    }
+
+    fn frame() -> Vec<u8> {
+        let mut output = vec![0; MAX_FRAME_BYTES];
+        let length = encode(&Control::SealConfiguration, &scope("a", "s"), connection(1), SEQUENCE, &mut output)
+            .expect("an encoded frame");
+        output.truncate(length);
+        output
+    }
+
+    fn decoded(frame: &[u8]) -> Result<Control, PacketError> {
+        decode::<Control>(frame, &scope("a", "s"), connection(1), SEQUENCE)
+    }
+
+    fn with_payload_len(mut frame: Vec<u8>, length: usize) -> Vec<u8> {
+        frame[12..16].copy_from_slice(&(length as u32).to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn frame_round_trip() {
+        let frame = frame();
+        assert_eq!(decoded(&frame), Ok(Control::SealConfiguration));
+        assert_eq!(payload_len::<Control>(&frame[..HEADER_BYTES], connection(1), SEQUENCE), Ok(frame.len() - HEADER_BYTES));
+    }
+
+    #[test]
+    fn frame_rejections() {
+        let frame = frame();
+        let foreign = PacketError::InvalidRecord("The record scope or kind contradicts its frame");
+        assert_eq!(decode::<Control>(&frame, &scope("b", "s"), connection(1), SEQUENCE), Err(foreign));
+        assert_eq!(decode::<Control>(&frame, &scope("a", "t"), connection(1), SEQUENCE), Err(foreign));
+        // Kind 16 is a valid Control kind, but the payload is SealConfiguration (18).
+        let mut kind = frame.clone();
+        kind[7] = 16;
+        assert_eq!(decoded(&kind), Err(foreign));
+        let mut trailing = frame.clone();
+        trailing.push(b' ');
+        assert_eq!(decoded(&trailing), Err(PacketError::InvalidLength));
+        let length = trailing.len() - HEADER_BYTES;
+        assert_eq!(decoded(&with_payload_len(trailing, length)), Err(PacketError::InvalidPayload));
+        assert_eq!(decoded(&with_payload_len(frame[..HEADER_BYTES].to_vec(), 0)), Err(PacketError::InvalidLength));
+        for index in 9..12 {
+            let mut reserved = frame.clone();
+            reserved[index] = 1;
+            assert_eq!(decoded(&reserved), Err(PacketError::ReservedHeaderByte));
+        }
+        assert_eq!(decode::<Control>(&frame, &scope("a", "s"), connection(2), SEQUENCE), Err(PacketError::InvalidPayload));
+        assert_eq!(decode::<Control>(&frame, &scope("a", "s"), connection(1), SEQUENCE + 1), Err(PacketError::InvalidPayload));
+        // A Status frame on the same lane has the other direction.
+        assert_eq!(decode::<Status>(&frame, &scope("a", "s"), connection(1), SEQUENCE), Err(PacketError::WrongDirection));
+        let mut output = vec![0; MAX_FRAME_BYTES];
+        for sequence in [Control::FIRST_SEQUENCE - 1, u64::MAX] {
+            let result = encode(&Control::SealConfiguration, &scope("a", "s"), connection(1), sequence, &mut output);
+            assert_eq!(result, Err(PacketError::InvalidPayload));
+        }
+        let mut maximal = frame;
+        maximal[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(decode::<Control>(&maximal, &scope("a", "s"), connection(1), u64::MAX), Err(PacketError::InvalidPayload));
+    }
+
+    #[test]
+    fn context_gap_count() {
+        let window = WindowInstance {
+            window: WindowId(1),
+            process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 },
+            thread: NonZeroU32::MIN,
+        };
+        let visit = VisitBinding {
+            epoch: AdmissionEpoch(1),
+            source_generation: NonZeroU64::MIN,
+            grant: NonZeroU64::MIN,
+            witness_revision: 1,
+            foreground: window,
+            focus_generation: FocusGeneration(1),
+            focus_revision: 1,
+            resync_revision: NonZeroU64::MIN,
+        };
+        let gap = |first: u64, last: u64| ContextGap {
+            visit,
+            producer: ContextProducer::TextEdit,
+            cause: ContextGapCause::Overflow,
+            first_position: NonZeroU64::new(first).expect("a position"),
+            last_position: NonZeroU64::new(last).expect("a position"),
+            first_qpc: QpcTick(1),
+            last_qpc: QpcTick(1),
+        };
+        assert_eq!(gap(7, 7).count(), 1);
+        assert_eq!(gap(1, 5).count(), 5);
+        assert_eq!(gap(1, u64::MAX).count(), u64::MAX);
+    }
+}
