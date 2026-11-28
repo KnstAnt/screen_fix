@@ -222,7 +222,7 @@ pub(super) fn record_attempt(worker: &WorkerSession) -> Result<SessionResult, Ca
         return cancelled();
     }
     worker.startup_step(StartupStep::ApprovedApplication);
-    preflight::validate_processes(worker.config())?;
+    preflight::validate_approved_list(worker.config())?;
     worker.window_coverage(preflight::window_coverage(worker.config()));
     if worker.stop_requested() {
         return cancelled();
@@ -654,17 +654,19 @@ fn record(
                 }
                 worker.ready().map_err(controller)?;
                 let mut waiting = false;
+                let mut launchers = preflight::LauncherCache::default();
                 worker.verify_startup(|| {
                     let config = worker.config();
                     // While the start waits for the approved foreground, a
                     // retry first re-reads only the foreground (A7.5 cadence).
-                    if std::mem::replace(&mut waiting, true) && preflight::validate_foreground(config)?.is_none() {
-                        return Ok(None);
+                    if std::mem::replace(&mut waiting, true)
+                        && let not_approved @ preflight::ForegroundCheck::NotApproved(..) = preflight::validate_foreground(config, &mut launchers)?
+                    {
+                        return Ok(not_approved);
                     }
                     worker.window_coverage(preflight::window_coverage(config));
-                    preflight::validate_processes(config)?;
-                    // Deliberately classified again after coverage and processes: a fresh proof.
-                    preflight::validate_foreground(config)
+                    // Deliberately classified again after the coverage scan: a fresh proof.
+                    preflight::validate_foreground(config, &mut launchers)
                 });
                 worker.wait_for_stop().map_err(controller)
             }).map_err(|error| error.owned_by(FailureComponent::Receiver)))

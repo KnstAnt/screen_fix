@@ -6,6 +6,7 @@ use std::{
 // The UIA boundary: callers pass and receive `windows` window handles.
 use windows::Win32::Foundation::HWND;
 use windows_sys::Win32::{
+    Foundation::GetLastError,
     System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
@@ -23,21 +24,55 @@ pub struct WindowProcess {
     pub thread: NonZeroU32,
 }
 
+/// The step at which a window's owning process could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// `GetForegroundWindow` returned no window.
+    NoForegroundWindow,
+    /// The window's owning thread and process could not be read.
+    WindowOwnerUnreadable,
+    /// `OpenProcess` failed with this `GetLastError` code.
+    ProcessOpenFailed(u32),
+    /// The process creation time could not be read.
+    ProcessInstanceFailed,
+    /// The window's owner or the foreground window changed during the read.
+    ForegroundChangedDuringRead,
+}
+
 impl WindowProcess {
     pub fn read(window: HWND) -> Option<Self> {
-        let owner = window_owner(window.0)?;
+        Self::read_detailed(window).ok()
+    }
+
+    /// `read`, reporting the step that failed.
+    pub fn read_detailed(window: HWND) -> Result<Self, ReadFailure> {
+        let owner = window_owner(window.0).ok_or(ReadFailure::WindowOwnerUnreadable)?;
         // The open handle keeps the PID from reuse until the owner is read again.
-        let handle = ProcessHandle::open(owner.pid)?;
-        let process = handle.instance(owner.pid)?;
-        (window_owner(window.0) == Some(owner)).then_some(Self {
-            window: WindowId(window.0 as usize as u64), process, thread: owner.thread,
-        })
+        let handle = ProcessHandle::open(owner.pid)
+            // Read at once: no other call runs after the failed OpenProcess.
+            .ok_or_else(|| ReadFailure::ProcessOpenFailed(unsafe { GetLastError() }))?;
+        let process = handle.instance(owner.pid).ok_or(ReadFailure::ProcessInstanceFailed)?;
+        if window_owner(window.0) != Some(owner) {
+            return Err(ReadFailure::ForegroundChangedDuringRead);
+        }
+        Ok(Self { window: WindowId(window.0 as usize as u64), process, thread: owner.thread })
     }
 
     pub fn foreground() -> Option<Self> {
+        Self::foreground_detailed().ok()
+    }
+
+    /// `foreground`, reporting the step that failed.
+    pub fn foreground_detailed() -> Result<Self, ReadFailure> {
         let window = unsafe { GetForegroundWindow() };
-        let proof = Self::read(HWND(window))?;
-        (unsafe { GetForegroundWindow() } == window).then_some(proof)
+        if window.is_null() {
+            return Err(ReadFailure::NoForegroundWindow);
+        }
+        let proof = Self::read_detailed(HWND(window))?;
+        if unsafe { GetForegroundWindow() } != window {
+            return Err(ReadFailure::ForegroundChangedDuringRead);
+        }
+        Ok(proof)
     }
 
     pub fn hwnd(self) -> HWND {

@@ -11,7 +11,7 @@ use crate::{
     package::{
         diagnostics::Failure, journal::HealthRecord, metadata::{ClockAnchor, SourceEvidence}, outcome::HealthKind,
     },
-    platform::windows::{ProbeError, clock, preflight::ForegroundApproval, unavailable},
+    platform::windows::{ProbeError, clock, preflight::{ForegroundApproval, ForegroundCheck}, unavailable},
     protocol::{AdmissionEpoch, ClockOrigin, MessageTickAnchor, MonitorId, QpcTick, SessionTimeUs},
     session::{
         AdmissionBoundary, PauseReason, SessionPhase, SessionStatus,
@@ -192,8 +192,7 @@ pub(super) enum AdmissionCheck {
     Idle,
     Requested,
     Running,
-    /// `Ok(None)`: a window other than the approved application is in front.
-    Finished(Result<Option<ForegroundApproval>, CaptureError>),
+    Finished(Result<ForegroundCheck, CaptureError>),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

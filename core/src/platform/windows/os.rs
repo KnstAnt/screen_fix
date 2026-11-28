@@ -28,15 +28,23 @@ pub(super) enum InventoryFailure {
     FirstProcess,
 }
 
+/// One process of a Toolhelp snapshot.
+pub(super) struct ProcessImage {
+    pub pid: u32,
+    /// The PID of the process that created it; that PID may since be reused.
+    pub parent: u32,
+    /// The image file name, decoded lossily.
+    pub name: String,
+}
+
 /// The processes of one Toolhelp snapshot, in snapshot order.
 pub(super) struct ProcessImages {
-    /// Each process's PID and image file name, decoded lossily.
-    pub images: Vec<(u32, String)>,
+    pub images: Vec<ProcessImage>,
     /// The walk reached the end of the snapshot rather than another failure.
     pub complete: bool,
 }
 
-/// The PID and image file name of each process in a new Toolhelp snapshot.
+/// The PID, parent PID and image file name of each process in a new Toolhelp snapshot.
 /// With `limit`, the walk stops after `limit + 1` entries, so a caller sees
 /// that the snapshot holds more than `limit`; `complete` is then false.
 pub(super) fn process_image_names(limit: Option<usize>) -> Result<ProcessImages, InventoryFailure> {
@@ -53,7 +61,11 @@ pub(super) fn process_image_names(limit: Option<usize>) -> Result<ProcessImages,
     let mut images = Vec::new();
     loop {
         let end = entry.szExeFile.iter().position(|unit| *unit == 0).unwrap_or(entry.szExeFile.len());
-        images.push((entry.th32ProcessID, String::from_utf16_lossy(&entry.szExeFile[..end])));
+        images.push(ProcessImage {
+            pid: entry.th32ProcessID,
+            parent: entry.th32ParentProcessID,
+            name: String::from_utf16_lossy(&entry.szExeFile[..end]),
+        });
         if limit.is_some_and(|limit| images.len() > limit) {
             return Ok(ProcessImages { images, complete: false });
         }

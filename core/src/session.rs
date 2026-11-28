@@ -198,6 +198,9 @@ pub struct SessionStatus {
     pub input_ready: Option<crate::protocol::ipc::InputRegistration>,
     pub windows: Option<crate::platform::WindowsEvidence>,
     pub window_coverage: Option<WindowCoverage>,
+    /// While Start waits with an unapproved foreground: the foreground's
+    /// launcher child relation, for the Recorder only. Never logged (A7.5).
+    pub launcher_child: Option<crate::platform::LauncherChild>,
     pub disk_available_bytes: Option<u64>,
     /// The active pause reasons, in `PauseReason` order.
     pub pause_reasons: Vec<PauseReason>,

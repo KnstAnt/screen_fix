@@ -6,7 +6,7 @@ use crate::{
     CaptureError,
     devlog::devlog,
     package::diagnostics::FailureComponent,
-    platform::windows::preflight::ForegroundApproval,
+    platform::windows::preflight::{ForegroundApproval, ForegroundCheck, NotApproved},
     protocol::SourceFailureReason,
     session::{PauseReason, SessionPhase, SourceFailure, SourceStage, StartupStep},
 };
@@ -29,8 +29,9 @@ pub(super) enum CountdownWait {
     /// The countdown ended but a pause reason blocks Start.
     Paused,
     /// The countdown ended with a window other than the approved application
-    /// in front; Start waits until the approved application is in front.
-    Foreground,
+    /// in front, for the last logged reason; Start waits until the approved
+    /// application is in front.
+    Foreground(NotApproved),
 }
 
 /// The result of one attempt to start after the countdown.
@@ -45,9 +46,9 @@ enum StartStep {
 
 impl WorkerSession {
     /// Run the startup admission check on each request of the controller. An
-    /// unapproved foreground (`Ok(None)`) leaves the check open for a retry.
+    /// unapproved foreground leaves the check open for a retry.
     pub(in crate::platform::windows) fn verify_startup(
-        &self, mut check: impl FnMut() -> Result<Option<ForegroundApproval>, CaptureError>,
+        &self, mut check: impl FnMut() -> Result<ForegroundCheck, CaptureError>,
     ) {
         loop {
             let mut facts = self.lifecycle.lock();
@@ -69,7 +70,7 @@ impl WorkerSession {
                 // A lock or pause discarded this request: the result never admits.
                 continue;
             }
-            let retry = matches!(result, Ok(None));
+            let retry = matches!(result, Ok(ForegroundCheck::NotApproved(..)));
             facts.admission_check = AdmissionCheck::Finished(result);
             drop(facts);
             self.wake();
@@ -162,22 +163,36 @@ impl Controller<'_> {
     /// elevated target first prepares its source.
     /// An unapproved foreground holds Start until a retry finds the approved
     /// application in front; that retry then starts at once.
-    fn start_checked(&mut self, checked: Result<Option<ForegroundApproval>, CaptureError>) -> Result<StartStep, CaptureError> {
+    fn start_checked(&mut self, checked: Result<ForegroundCheck, CaptureError>) -> Result<StartStep, CaptureError> {
         let lifecycle = self.lifecycle;
         if lifecycle.stop_requested() {
             return Ok(StartStep::Revisit);
         }
         let checked = match checked {
-            Ok(None) => {
-                if self.begin_wait(CountdownWait::Foreground) {
-                    devlog!("session", "start waiting for the approved application in front");
+            Ok(ForegroundCheck::NotApproved(reason, launcher_child)) => {
+                let previous = self.countdown_wait;
+                if self.begin_wait(CountdownWait::Foreground(reason)) {
+                    devlog!("session", "start waiting for the approved application in front reason={reason}");
                     lifecycle.lock().status.startup = StartupStep::AwaitingApprovedApplication;
+                } else if previous != Some(CountdownWait::Foreground(reason)) {
+                    // Logged on a change of reason or hints, not on every retry.
+                    devlog!("session", "approved application still not in front reason={reason}");
+                }
+                // The child's path reaches only the Recorder's status (A7.5).
+                // Clicking the Recorder's own "Stop and also approve" button brings
+                // the Recorder to the front; keep the offer while it is there,
+                // or the button would vanish before the click completes.
+                let own_window = matches!(reason, crate::platform::windows::preflight::NotApproved::OwnWindow);
+                let mut facts = lifecycle.lock();
+                if !own_window && facts.status.launcher_child != launcher_child {
+                    facts.status.launcher_child = launcher_child;
                 }
                 return Ok(StartStep::Pending);
             }
-            Ok(Some(approved)) => {
-                if self.countdown_wait.take() == Some(CountdownWait::Foreground) {
+            Ok(ForegroundCheck::Approved(approved)) => {
+                if matches!(self.countdown_wait.take(), Some(CountdownWait::Foreground(_))) {
                     devlog!("session", "approved application wait ended outcome=approved");
+                    lifecycle.lock().status.launcher_child = None;
                 }
                 Ok(approved)
             }
@@ -229,7 +244,8 @@ impl Controller<'_> {
     /// lock or pause that interrupts the foreground wait ends it.
     fn begin_wait(&mut self, wait: CountdownWait) -> bool {
         let previous = self.countdown_wait.replace(wait);
-        if previous == Some(CountdownWait::Foreground) && wait != CountdownWait::Foreground {
+        let waiting = |wait: Option<CountdownWait>| matches!(wait, Some(CountdownWait::Foreground(_)));
+        if waiting(previous) && !waiting(Some(wait)) {
             devlog!("session", "approved application wait ended outcome=interrupted");
             // Discard a pending or finished retry: the countdown restarts and
             // the next check runs afresh after it.
@@ -237,13 +253,14 @@ impl Controller<'_> {
             facts.admission_generation = facts.admission_generation.wrapping_add(1);
             facts.admission_check = AdmissionCheck::Idle;
             facts.status.startup = StartupStep::VerifyingAdmission;
+            facts.status.launcher_child = None;
         }
-        previous != Some(wait)
+        previous.as_ref().map(std::mem::discriminant) != Some(std::mem::discriminant(&wait))
     }
 
     /// Log the end of a foreground wait that Stop or the worker's exit ends.
     pub(super) fn end_wait(&mut self, stop_requested: bool) {
-        if self.countdown_wait.take() == Some(CountdownWait::Foreground) {
+        if matches!(self.countdown_wait.take(), Some(CountdownWait::Foreground(_))) {
             devlog!("session", "approved application wait ended outcome={}",
                 if stop_requested { "cancelled" } else { "stopped" });
         }
@@ -273,7 +290,7 @@ impl Controller<'_> {
 }
 
 /// Request the startup admission check, and take its result when it has finished.
-fn poll_admission_check(lifecycle: &Lifecycle, facts: &mut Facts) -> Option<Result<Option<ForegroundApproval>, CaptureError>> {
+fn poll_admission_check(lifecycle: &Lifecycle, facts: &mut Facts) -> Option<Result<ForegroundCheck, CaptureError>> {
     match std::mem::take(&mut facts.admission_check) {
         AdmissionCheck::Idle => {
             facts.admission_check = AdmissionCheck::Requested;
