@@ -21,6 +21,7 @@ use crate::{
     CaptureError,
     capture::save::{FixtureSave, FixtureSaveResult},
     config::ResolvedCaptureConfig,
+    devlog::devlog,
     package::{
         diagnostics::{Failure, FailureComponent, ReportOutcome},
         journal::HealthRecord,
@@ -327,6 +328,18 @@ impl WorkerSession {
 
     pub(in crate::platform::windows) fn window_coverage(&self, coverage: WindowCoverage) {
         self.lifecycle.lock().status.window_coverage = Some(coverage);
+    }
+
+    /// The focused approved window moved onto only unselected displays
+    /// (`true`) or onto a selected one (`false`) during Recording; the
+    /// admission coverage's unselected count follows it.
+    pub(in crate::platform::windows) fn focused_window_unselected(&self, unselected: bool) {
+        let mut facts = self.lifecycle.lock();
+        let coverage = facts.status.window_coverage
+            .get_or_insert(WindowCoverage { unselected: 0, incomplete: false });
+        let count = if unselected { coverage.unselected.max(1) } else { 0 };
+        if std::mem::replace(&mut coverage.unselected, count) == count { return; }
+        devlog!("session", "window coverage: unselected={} incomplete={}", coverage.unselected, coverage.incomplete);
     }
 
     pub(in crate::platform::windows) fn startup_step(&self, step: StartupStep) {

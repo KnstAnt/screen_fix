@@ -1185,6 +1185,11 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// See `DisplayRoutes::take_unselected_change`.
+    pub fn take_unselected_change(&mut self) -> Option<bool> {
+        self.routes.take_unselected_change()
+    }
+
     pub fn pointer_geometry_at(&self, point: PhysicalPoint, at: QpcTick) -> Evidence<GeometryId> {
         self.routes.pointer_geometry_at(point, at)
     }

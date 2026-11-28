@@ -797,6 +797,7 @@ fn status_panel(ui: &mut egui::Ui, status: &SessionStatus, stopping: bool) {
                     StartupStep::InputHelper => "Waiting for the input helper and its keyboard and mouse hooks…",
                     StartupStep::Ready => "Ready. Preparing the countdown…",
                     StartupStep::VerifyingAdmission => "Keep the approved application in front. Verifying readiness…",
+                    StartupStep::AwaitingApprovedApplication => "Waiting for the approved application. Bring it to the foreground.",
                 });
             }
         }

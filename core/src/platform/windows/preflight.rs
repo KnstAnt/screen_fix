@@ -18,8 +18,13 @@ use crate::{
 use super::{context::identity::{ProcessHandle, WindowProcess, approved_image_index, approved_index, canonical_executable, image_name}, display, os::{self, InventoryFailure}};
 
 pub(crate) fn approved_windows(approved: &ExecutableIdentity) -> Result<ApprovedWindows, CaptureError> {
+    scan_windows(std::slice::from_ref(approved))
+}
+
+/// One display enumeration, process snapshot and `EnumWindows` pass for the
+/// windows of every `approved` identity.
+fn scan_windows(approved: &[ExecutableIdentity]) -> Result<ApprovedWindows, CaptureError> {
     let displays = display::enumerate().map_err(|error| error.to_error(crate::package::diagnostics::FailureComponent::Capture))?;
-    let approved = std::slice::from_ref(approved);
     let mut scan = WindowScan { approved, candidates: process_candidates(approved)?, bounds: Vec::new(), incomplete: false };
     // EnumWindows calls back synchronously on this thread and does not retain the pointer.
     if unsafe { EnumWindows(Some(read_window), (&mut scan as *mut WindowScan<'_>) as LPARAM) } == 0 {
@@ -164,12 +169,11 @@ impl Foreground {
     }
 }
 
-pub(super) fn validate_foreground(config: &ResolvedCaptureConfig) -> Result<ForegroundApproval, CaptureError> {
-    match classify_expected_foreground(config, None) {
-        Foreground::Approved(approval) => Ok(approval),
-        Foreground::Unapproved => Err(error("Bring the approved application to the foreground during the countdown, then retry.")),
-        Foreground::Unknown(failure) => Err(failure),
-    }
+/// The approved foreground, `None` while another window or no window is in
+/// front, or the failure to verify the foreground. A missing foreground window
+/// (a desktop switch) is not approved yet; the next check sees the hold or a window.
+pub(super) fn validate_foreground(config: &ResolvedCaptureConfig) -> Result<Option<ForegroundApproval>, CaptureError> {
+    WindowProcess::foreground().map_or(Ok(None), |proof| foreground_of(config, None, proof))
 }
 
 pub(super) fn classify_expected_foreground(config: &ResolvedCaptureConfig, expected: Option<WindowProcess>) -> Foreground {
@@ -183,6 +187,12 @@ pub(super) fn classify_expected_foreground(config: &ResolvedCaptureConfig, expec
 fn foreground(config: &ResolvedCaptureConfig, expected: Option<WindowProcess>) -> Result<Option<ForegroundApproval>, CaptureError> {
     let proof = WindowProcess::foreground()
         .ok_or_else(|| error("The foreground window could not be verified. Bring the approved application forward and retry."))?;
+    foreground_of(config, expected, proof)
+}
+
+fn foreground_of(
+    config: &ResolvedCaptureConfig, expected: Option<WindowProcess>, proof: WindowProcess,
+) -> Result<Option<ForegroundApproval>, CaptureError> {
     if expected.is_some_and(|expected| expected != proof) || proof.process.pid.get() == std::process::id() {
         return Ok(None);
     }
@@ -242,20 +252,19 @@ pub(crate) fn resolve_executable(path: &Path) -> Result<ExecutableIdentity, Capt
 }
 
 pub(super) fn window_coverage(config: &ResolvedCaptureConfig) -> crate::session::WindowCoverage {
-    let mut incomplete = false;
-    let mut unselected = BTreeSet::new();
-    for approved in config.profile().approved_identities() {
-        match approved_windows(approved) {
-            Ok(windows) => {
-                incomplete |= windows.evidence_incomplete;
-                unselected.extend(windows.monitors.into_iter()
-                    .filter(|key| !config.monitors().iter().any(|entry| entry.key == *key))
-                    .map(|key| key.as_str().to_owned()));
-            }
-            Err(_) => incomplete = true,
-        }
+    let approved = config.profile().approved_identities();
+    if approved.is_empty() {
+        return crate::session::WindowCoverage { unselected: 0, incomplete: false };
     }
-    crate::session::WindowCoverage { unselected: unselected.len(), incomplete }
+    match scan_windows(approved) {
+        Ok(windows) => crate::session::WindowCoverage {
+            unselected: windows.monitors.iter()
+                .filter(|key| !config.monitors().iter().any(|entry| entry.key == **key))
+                .count(),
+            incomplete: windows.evidence_incomplete,
+        },
+        Err(_) => crate::session::WindowCoverage { unselected: 0, incomplete: true },
+    }
 }
 
 fn error(message: &'static str) -> CaptureError {

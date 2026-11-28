@@ -75,6 +75,9 @@ pub(super) struct Facts {
     pub(super) source: SourceFacts,
     pub(super) reports: Reports,
     pub(super) admission_check: AdmissionCheck,
+    /// Advanced when a lock or pause discards the admission check; a result
+    /// of an earlier generation is dropped.
+    pub(super) admission_generation: u64,
     /// The suspend sequence read at the previous hotkey drain.
     pub(super) hotkey_suspends: u64,
     pub(super) hotkeys: ControlPrefix,
@@ -189,7 +192,8 @@ pub(super) enum AdmissionCheck {
     Idle,
     Requested,
     Running,
-    Finished(Result<ForegroundApproval, CaptureError>),
+    /// `Ok(None)`: a window other than the approved application is in front.
+    Finished(Result<Option<ForegroundApproval>, CaptureError>),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

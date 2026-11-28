@@ -174,6 +174,8 @@ pub(in crate::platform::windows) enum DropReason {
     StopBeforeSelection,
     StopBeforeStartFrame,
     StopDrainDeadline,
+    /// The trigger lies only on known displays that are not selected (VID-2).
+    UnselectedMonitor,
     /// The PNG worker did not save the image.
     #[serde(untagged)]
     Png(still_png::Dropped),
@@ -616,6 +618,7 @@ pub(super) mod tests {
             (DropReason::PointerRestHandoffUnavailable, "pointer_rest_handoff_unavailable"),
             (DropReason::ProvisionalRetentionUnavailable, "provisional_retention_unavailable"),
             (DropReason::MonitorRoutingUnknown, "monitor_routing_unknown"),
+            (DropReason::UnselectedMonitor, "unselected_monitor"),
             (DropReason::StillOrderedDeadline, "still_ordered_deadline"),
         ];
         for (reason, name) in names {

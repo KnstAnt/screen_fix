@@ -653,10 +653,17 @@ fn record(
                     return Ok(cutoff);
                 }
                 worker.ready().map_err(controller)?;
+                let mut waiting = false;
                 worker.verify_startup(|| {
                     let config = worker.config();
+                    // While the start waits for the approved foreground, a
+                    // retry first re-reads only the foreground (A7.5 cadence).
+                    if std::mem::replace(&mut waiting, true) && preflight::validate_foreground(config)?.is_none() {
+                        return Ok(None);
+                    }
                     worker.window_coverage(preflight::window_coverage(config));
                     preflight::validate_processes(config)?;
+                    // Deliberately classified again after coverage and processes: a fresh proof.
                     preflight::validate_foreground(config)
                 });
                 worker.wait_for_stop().map_err(controller)

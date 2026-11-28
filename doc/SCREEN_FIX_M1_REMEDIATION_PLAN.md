@@ -1426,7 +1426,7 @@ Stages that are not blocked can run in parallel within these dependencies. A sug
 **Changes.**
 - **Admitted non-elevated failures.** These show the retained failed package when its manifest publication was confirmed, keep `close_after_recording`, and are distinct from preflight errors (M1-01).
 - **Indicator diagnostic.** It is taken on both the Ok and Err branches.
-- **Countdown blocked by lock or secure desktop.** The UI shows the blocking reason. The countdown restarts from its configured length when the reasons clear, because the PDF requires the approved app in front at countdown end.
+- **Countdown blocked by lock or secure desktop.** The UI shows the blocking reason. The countdown restarts from its configured length when the reasons clear, because the PDF requires the approved app in front at countdown end. A non-approved foreground at countdown end holds the start until the approved app is in front, then starts at once (amended 2026-11-28, ALG §12 countdown).
 - **Manifest deadline.** `check_deadline` is not evaluated after a successful authorized `MoveFileExW`. The Windows result is final (C6).
 - **Still failures.** PNG write failures and other still losses produce the final message "Recording complete with recorded losses (N stills not saved)" instead of an unqualified "Recording complete" (C6).
 - **Blind labels.** Blind intervals during an elevated-epoch pause are labelled with the actual pause reasons. `elevation_transition` is used only for the transition latch itself.

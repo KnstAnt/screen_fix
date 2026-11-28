@@ -10,6 +10,9 @@ pub enum UnavailableReason {
     Ambiguous,
     Blind,
     Expired,
+    /// The point or window lies only on known displays that are not selected
+    /// (VID-2); nothing on them is captured.
+    UnselectedMonitor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

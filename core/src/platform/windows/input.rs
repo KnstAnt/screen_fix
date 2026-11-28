@@ -473,6 +473,10 @@ impl Pump<'_> {
                 self.context.event(event, timing)?;
             }
         }
+        // The focused window's placement, from this poll's or an elevated read's bounds.
+        if let Some(unselected) = self.native_context.take_unselected_change() {
+            session.focused_window_unselected(unselected);
+        }
         for notice in session.take_fixture_saves() {
             if lane == Lane::Elevated {
                 self.elevated_saves.fixture(notice);

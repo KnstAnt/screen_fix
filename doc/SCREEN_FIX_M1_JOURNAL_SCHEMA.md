@@ -13,7 +13,7 @@ Marks:
 
 Shapes used below:
 - Times ending in `_t_us`, `_us` or `recv_t_us` are integer microseconds on the session clock. A conversion from QPC or WGC time floors toward negative infinity, also before the clock origin. `_qpc` values are raw QPC ticks. `tick_ms` is the raw `GetTickCount` tick.
-- **Evidence** is `{"status":"observed","detail":v}`, `{"status":"uncertain","detail":{"value":v,"reason":r}}` or `{"status":"unavailable","detail":r}`, with `r` one of `no_device`, `unsupported`, `not_observed`, `missing_calibration`, `ambiguous`, `blind`, `expired`.
+- **Evidence** is `{"status":"observed","detail":v}`, `{"status":"uncertain","detail":{"value":v,"reason":r}}` or `{"status":"unavailable","detail":r}`, with `r` one of `no_device`, `unsupported`, `not_observed`, `missing_calibration`, `ambiguous`, `blind`, `expired`, `unselected_monitor`. `unselected_monitor` (amended 2026-11-28) marks a point or window that lies only on known displays the user did not select, so it is not confused with an unknown monitor (VID-2).
 - A point is `{"x","y"}` and a rectangle `{"left","top","right","bottom"}` in physical desktop pixels, right and bottom exclusive. A geometry id is `{"monitor","epoch"}`; a frame id is `{"monitor","epoch","sequence"}`; an event reference is `{"stream","seq"}`.
 - "true or null" fields are always written and are `null` when the condition does not hold. Fields described as "absent" are omitted.
 - Paths: a still `file` is relative to `raw/`, where `stills.jsonl` lives. Manifest `images[].file`, `cursors[].file` and a cursor asset's `image.png` are attempt-relative (`raw/...`).
@@ -304,7 +304,7 @@ One row per trigger. `recv_t_us` is the trigger receipt. A pre-motion or pre-act
 | `seen_obs_id` | PDF | `pre_motion` and `pre_action` rows; may be `null`. |
 | `seen_file` | PDF | Only when the seen image differs from `file`. |
 | `role` | ext | `before`, `image` or `final_save_settled`. |
-| `trigger_t_us`, `reason`, `geometry`, `admission_epoch`, `scroll_device`, `settled_confirmed_t_us`, `adjustment`, `element` | ext | `reason` explains a `still_dropped` row. |
+| `trigger_t_us`, `reason`, `geometry`, `admission_epoch`, `scroll_device`, `settled_confirmed_t_us`, `adjustment`, `element` | ext | `reason` explains a `still_dropped` row. For input-trigger routing it is `unselected_monitor` when the trigger lies only on non-selected displays and `monitor_routing_unknown` otherwise (a window spanning monitors, unknown geometry). |
 | `frame` | ext | `{id, source_t_us, recv_t_us, approval_generation, width, height, color, source_uncertainty_us}`. `approval_generation` identifies the frame approval in force. An ordinary approval is per approved process instance: the generation changes when the approved process or the admission epoch changes, when an interruption occurs (lost notice, desktop switch, a foreground notice for another process, an unreadable window or a Ghost window), on a stale observation, or after the approval was cleared. Another window of the same process keeps it. An elevated approval has its own generation per visit (ALG §13.14). |
 | `outcome` | ext | `{kind: saved, image, deduplicated}`, `{kind: dropped, reason}`, `{kind: failed, operation, native_code}` or `{kind: unavailable, reason}`. |
 | `save` | ext | `{id, kind, routing_basis}` for save-linked stills. |

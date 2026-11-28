@@ -163,6 +163,9 @@ pub enum StartupStep {
     InputHelper,
     Ready,
     VerifyingAdmission,
+    /// The countdown ended with another window in front; Start waits for the
+    /// approved application.
+    AwaitingApprovedApplication,
 }
 
 #[derive(Debug, Clone, Copy)]

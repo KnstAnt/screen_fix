@@ -260,6 +260,7 @@ impl Controller<'_> {
             }
             self.route_hotkeys()?;
             if lifecycle.stop_requested() || worker.finished() {
+                self.end_wait(lifecycle.stop_requested());
                 devlog!("session", "stopping: stop_requested={}", lifecycle.stop_requested());
                 transitions::stop(lifecycle)?;
                 if let Some(failure) = lifecycle.lock().status.source.failure() {
