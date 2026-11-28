@@ -15,7 +15,7 @@
 //! Each line is `<unix secs>.<micros> t_us=<session µs> [thread] tag: msg`;
 //! `t_us` is `-` until `set_origin` at Start and is on the journals' clock.
 
-use std::{fmt::Arguments, path::Path};
+use std::{borrow::Cow, fmt::Arguments, path::Path, time::{Duration, Instant}};
 
 use crate::{config::ResolvedCaptureConfig, protocol::{QpcFrequency, QpcTick}};
 
@@ -165,6 +165,66 @@ pub(crate) fn close() {
         if let Some(mut file) = file {
             let _ = std::io::Write::flush(&mut file);
         }
+    }
+}
+
+/// Development log of one frequent condition (A7.5): the first of a run in
+/// full, then the count of the further ones once per second while the run
+/// lasts. A note at least `WINDOW` after the previous one first prints the
+/// pending count of the last run, then starts a new run with a full line.
+/// The pending count is also printed on drop. Inert without `dev-log`.
+pub(crate) struct RunLog {
+    tag: &'static str,
+    what: Cow<'static, str>,
+    count: u64,
+    window_start: Option<Instant>,
+    previous: Option<Instant>,
+}
+
+impl RunLog {
+    pub(crate) const WINDOW: Duration = Duration::from_secs(1);
+
+    pub(crate) const fn new(tag: &'static str, what: &'static str) -> Self {
+        Self { tag, what: Cow::Borrowed(what), count: 0, window_start: None, previous: None }
+    }
+
+    /// A condition whose name is built at run time, such as one per reason.
+    pub(crate) fn named(tag: &'static str, what: String) -> Self {
+        Self { tag, what: Cow::Owned(what), count: 0, window_start: None, previous: None }
+    }
+
+    /// One occurrence; `detail` is formatted only for the first of a run.
+    pub(crate) fn note(&mut self, detail: impl FnOnce() -> String) {
+        if !ENABLED {
+            return;
+        }
+        let now = Instant::now();
+        let quiet = self.previous.replace(now).is_none_or(|previous| now.duration_since(previous) >= Self::WINDOW);
+        if quiet {
+            self.summarize();
+            self.window_start = Some(now);
+            write(self.tag, format_args!("{}: {}", self.what, detail()));
+            return;
+        }
+        self.count += 1;
+        if self.window_start.is_some_and(|start| now.duration_since(start) >= Self::WINDOW) {
+            self.summarize();
+            self.window_start = Some(now);
+        }
+    }
+
+    /// Print the count of the further occurrences since the last line.
+    pub(crate) fn summarize(&mut self) {
+        let count = std::mem::take(&mut self.count);
+        if ENABLED && count != 0 {
+            write(self.tag, format_args!("{} since last summary: {count}", self.what));
+        }
+    }
+}
+
+impl Drop for RunLog {
+    fn drop(&mut self) {
+        self.summarize();
     }
 }
 

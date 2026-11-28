@@ -17,7 +17,7 @@ use windows::{
 };
 
 use crate::{
-    devlog::devlog,
+    devlog::{RunLog, devlog},
     capture::frame::{CaptureColor, FrameExtent, FrameMetadata, MonitorGeometry},
     package::{diagnostics::{Failure, FailureComponent}, metadata::{CaptureCounters, MonitorCapture}, outcome::HealthKind},
     protocol::{AdmissionEpoch, CaptureEpoch, FrameId, FrameSequence, GeometryEpoch, GeometryId, MonitorId, QpcTick, SessionTimeUs},
@@ -233,58 +233,6 @@ impl Drop for AdmissionLog {
     }
 }
 
-/// Development log of one frequent condition: the first of a run in full,
-/// then the count of the further ones once per second while the run lasts.
-/// A note at least `WINDOW` after the previous one first prints the pending
-/// count of the last run, then starts a new run with a full line. Inert
-/// without `dev-log`.
-struct RunLog {
-    what: &'static str,
-    count: u64,
-    window_start: Option<Instant>,
-    previous: Option<Instant>,
-}
-
-impl RunLog {
-    const fn new(what: &'static str) -> Self {
-        Self { what, count: 0, window_start: None, previous: None }
-    }
-
-    fn note(&mut self, detail: impl FnOnce() -> String) {
-        if !crate::devlog::ENABLED {
-            return;
-        }
-        let now = Instant::now();
-        let quiet = self.previous.replace(now).is_none_or(|previous| now.duration_since(previous) >= AdmissionLog::WINDOW);
-        if quiet {
-            self.summarize();
-            self.window_start = Some(now);
-            devlog!("monitor", "{}: {}", self.what, detail());
-            return;
-        }
-        self.count += 1;
-        if self.window_start.is_some_and(|start| now.duration_since(start) >= AdmissionLog::WINDOW) {
-            self.summarize();
-            self.window_start = Some(now);
-        }
-    }
-
-    fn summarize(&mut self) {
-        let count = std::mem::take(&mut self.count);
-        if count != 0 {
-            devlog!("monitor", "{} since last summary: {count}", self.what);
-        }
-    }
-}
-
-impl Drop for RunLog {
-    fn drop(&mut self) {
-        if crate::devlog::ENABLED {
-            self.summarize();
-        }
-    }
-}
-
 /// The three video pressure conditions of a capture owner (`dev-log` only).
 struct PressureLog {
     queue_full: RunLog,
@@ -295,9 +243,9 @@ struct PressureLog {
 impl Default for PressureLog {
     fn default() -> Self {
         Self {
-            queue_full: RunLog::new("video pressure: video queue full"),
-            no_input: RunLog::new("video pressure: no encoder input for converted frame"),
-            busy: RunLog::new("video pressure: conversion busy"),
+            queue_full: RunLog::new("monitor", "video pressure: video queue full"),
+            no_input: RunLog::new("monitor", "video pressure: no encoder input for converted frame"),
+            busy: RunLog::new("monitor", "video pressure: conversion busy"),
         }
     }
 }

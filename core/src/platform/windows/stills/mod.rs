@@ -42,7 +42,7 @@ pub(super) use slot::tests::saved_row;
 use private::{Opening, Private, PrivateSelection};
 use scroll::{MAX_SCROLLS, Scroll};
 use settle::Quiet;
-use slot::{Public, Selected, SlotOutcome, State};
+use slot::{DropLog, Public, Selected, SlotOutcome, State};
 
 const PRIVATE_SLOTS: usize = 128;
 const CHANNEL: usize = 64;
@@ -184,6 +184,8 @@ pub(super) struct Stills {
     public: VecDeque<Public>,
     start: Option<Public>,
     quiet: Quiet,
+    /// Development log of dropped slots (`dev-log` only).
+    drop_log: DropLog,
 }
 
 impl Stills {
@@ -196,7 +198,7 @@ impl Stills {
          Self { input, rows, receipt: SessionTimeUs(0), saves, deferred: None, deferred_save: None, signals,
              seen_action: SessionTimeUs(0), observer, scrolls: Vec::with_capacity(MAX_SCROLLS), holds: Holds::new(budget),
              pending: VecDeque::with_capacity(PRIVATE_SLOTS), public: VecDeque::with_capacity(PUBLIC_SLOTS), start: None,
-             quiet: Quiet::default() })
+             quiet: Quiet::default(), drop_log: DropLog::default() })
     }
 
     pub fn arm_start(&mut self, boundary: AdmissionBoundary, geometry: GeometryId) {
@@ -352,7 +354,7 @@ impl Stills {
             let outcome = SlotOutcome::dropped(changed.unwrap_or(DropReason::FrameNotApproved));
             let slot = Public::new(Trigger::PointerRest, Role::Image, rest.at, rest.geometry, rest.admission,
                 State::Done(outcome.clone()));
-            rest.reservation.finish(slot.row(&outcome));
+            rest.reservation.finish(slot.row(&outcome, &mut self.drop_log));
             return;
         };
         let interval = Interval::approved(rest.geometry, step.mode.capture_epoch, admission, &approval);
@@ -491,12 +493,12 @@ impl Stills {
                 .min_by_key(|(index, old)| (old.priority(), std::cmp::Reverse(*index)))
                 .map(|(index, _)| index);
             if let Some(mut evicted) = lowest.and_then(|index| self.public.remove(index)) {
-                let row = evicted.row(&SlotOutcome::dropped(DropReason::LowerPriority));
+                let row = evicted.row(&SlotOutcome::dropped(DropReason::LowerPriority), &mut self.drop_log);
                 if let Some(ticket) = evicted.reservation.take() {
                     ticket.finish(row);
                 }
             } else {
-                reservation.finish(slot.row(&SlotOutcome::dropped(DropReason::StillJobCapacity)));
+                reservation.finish(slot.row(&SlotOutcome::dropped(DropReason::StillJobCapacity), &mut self.drop_log));
                 return;
             }
         }

@@ -570,6 +570,7 @@ impl Gate {
                 Slot::Boundary { at, kind, selection } => {
                     if is_closing(kind) {
                         self.suppression_log.end(at);
+                        self.suppression_log.flush();
                         self.finish_redaction(Some(at));
                         self.flush_redactions(at, receipt, output)?;
                     }
@@ -1267,6 +1268,8 @@ impl Gate {
         data[0] = match input.sample.producer() {
             Producer::RawInput => 1,
             Producer::PointerHook => 2,
+            // Touchpad and multi-axis reports have their own sequence space.
+            Producer::OptionalHid => 3,
             _ => return None,
         };
         data[1..].copy_from_slice(&input.receipt.sequence.0.to_le_bytes());
@@ -1464,18 +1467,24 @@ fn hook_approval(visit: Visit, qpc: QpcTick, context: &mut Context<'_>) -> Appro
     context.approve_receipt(proof, qpc, qpc).map(|focus| (proof, focus)).ok_or(SuppressionClass::ApprovalUnknown)
 }
 
+/// A record received on the Raw Input thread, which stamps it with the
+/// receipt-time foreground proof: Raw Input and the optional HID
+/// collections (touchpad, multi-axis; `Producer::raw_input`).
+fn receipt_proven(slot: &PendingInput) -> bool {
+    slot.packet.sample.producer().raw_input()
+}
+
 /// Publication depends on approval and privacy only; correlation quality is
 /// row metadata. A record with raw evidence uses its raw foreground proof.
 fn approved_receipt(input: &HeldInput, context: &mut Context<'_>) -> Approval {
     let unknown = SuppressionClass::ApprovalUnknown;
     let input = &input.normalized.correlated;
     let slots = || input.slots();
-    let producer = Producer::RawInput;
-    let first_raw = slots().find(|slot| slot.packet.sample.producer() == producer);
+    let first_raw = slots().find(|slot| receipt_proven(slot));
     let promotion_pen = input.promotion.as_ref().map(|link| link.pen.as_ref());
     let proof = first_raw.map(|slot| slot.packet.as_ref()).or(promotion_pen)
         .and_then(|packet| packet.foreground_at_receipt).ok_or(unknown)?;
-    if !slots().filter(|slot| slot.packet.sample.producer() == producer)
+    if !slots().filter(|slot| receipt_proven(slot))
         .all(|slot| slot.packet.foreground_at_receipt == Some(proof))
     {
         return Err(unknown);
@@ -1491,7 +1500,7 @@ fn approved_receipt(input: &HeldInput, context: &mut Context<'_>) -> Approval {
     // focus is an ended visit of the receipt's own proof that covered the
     // whole record; a pointer row writes only `proof.window`, and its element
     // query requires the current visit.
-    let uses_hook = slots().any(|slot| slot.packet.sample.producer() != producer);
+    let uses_hook = slots().any(|slot| !receipt_proven(slot));
     let key = matches!(input.first.action, Action::Key(_) | Action::AltGrCompanion)
         || slots().any(|slot| is_key(&slot.packet.sample));
     if key && uses_hook && matches!(focus, ReceiptFocus::Unknown | ReceiptFocus::Historical(_)) {
@@ -1505,12 +1514,11 @@ fn approved_receipt(input: &HeldInput, context: &mut Context<'_>) -> Approval {
 /// past them only the hook focus check of a key returns that class.
 fn raw_unknown_cause(input: &HeldInput) -> UnknownCause {
     let input = &input.normalized.correlated;
-    let producer = Producer::RawInput;
-    let first_raw = input.slots().find(|slot| slot.packet.sample.producer() == producer);
+    let first_raw = input.slots().find(|slot| receipt_proven(slot));
     let promotion_pen = input.promotion.as_ref().map(|link| link.pen.as_ref());
     let Some(proof) = first_raw.map(|slot| slot.packet.as_ref()).or(promotion_pen).and_then(|packet| packet.foreground_at_receipt)
     else { return UnknownCause::NoForegroundProof };
-    if !input.slots().filter(|slot| slot.packet.sample.producer() == producer)
+    if !input.slots().filter(|slot| receipt_proven(slot))
         .all(|slot| slot.packet.foreground_at_receipt == Some(proof))
     {
         return UnknownCause::MixedForeground;
@@ -1615,32 +1623,122 @@ fn format_causes(counts: &CauseCounts) -> String {
 /// A run of suppressed input slots, ended by a published input or a closing boundary.
 struct SuppressedRun {
     start: SessionTimeUs,
+    /// The class and cause of the first slot.
+    class: SuppressionClass,
+    cause: Option<UnknownCause>,
+    /// Whether the started line was written: a run longer than `LONG_US`.
+    announced: bool,
     classes: BTreeMap<SuppressionClass, u64>,
     causes: CauseCounts,
 }
 
+impl SuppressedRun {
+    fn announce(&mut self) {
+        self.announced = true;
+        devlog!("gate", "suppressed interval started at_us={} class={:?} cause={:?}", self.start.0, self.class, self.cause);
+    }
+
+    fn slots(&self) -> u64 {
+        self.classes.values().sum()
+    }
+}
+
+/// The short runs of one class and first cause since the last summary.
+struct ShortRuns {
+    class: SuppressionClass,
+    cause: Option<UnknownCause>,
+    count: u64,
+    slots: u64,
+    total_us: i64,
+    max_us: i64,
+}
+
+/// Short suppressed runs (A7.5): the first of a sequence in full, then one
+/// summary line per second with per class and cause counts and durations.
+#[derive(Default)]
+struct ShortRunLog {
+    groups: Vec<ShortRuns>,
+    /// The start of the first and the end of the last summarized run.
+    from: Option<SessionTimeUs>,
+    to: Option<SessionTimeUs>,
+    window_start: Option<SessionTimeUs>,
+    previous: Option<SessionTimeUs>,
+}
+
+impl ShortRunLog {
+    /// A short run that ended at `end`. False when it starts a new sequence,
+    /// so the caller writes it in full.
+    fn note(&mut self, run: &SuppressedRun, end: SessionTimeUs) -> bool {
+        let window = SuppressionLog::SUMMARY_US;
+        let quiet = self.previous.replace(end).is_none_or(|previous| end.0.saturating_sub(previous.0) >= window);
+        if quiet {
+            self.flush();
+            self.window_start = Some(end);
+            return false;
+        }
+        let duration = end.0.saturating_sub(run.start.0);
+        let key = (run.class, run.cause.map(|cause| cause as usize));
+        let index = self.groups.iter().position(|group| (group.class, group.cause.map(|cause| cause as usize)) == key)
+            .unwrap_or_else(|| {
+                self.groups.push(ShortRuns { class: run.class, cause: run.cause, count: 0, slots: 0, total_us: 0, max_us: 0 });
+                self.groups.len() - 1
+            });
+        let group = &mut self.groups[index];
+        group.count += 1;
+        group.slots = group.slots.saturating_add(run.slots());
+        group.total_us = group.total_us.saturating_add(duration);
+        group.max_us = group.max_us.max(duration);
+        self.from.get_or_insert(run.start);
+        self.to = Some(end);
+        if self.window_start.is_some_and(|start| end.0.saturating_sub(start.0) >= window) {
+            self.flush();
+            self.window_start = Some(end);
+        }
+        true
+    }
+
+    fn flush(&mut self) {
+        if self.groups.is_empty() {
+            return;
+        }
+        let groups = self.groups.drain(..).map(|group| format!("{:?}/{:?} count={} slots={} total_us={} max_us={}",
+            group.class, group.cause, group.count, group.slots, group.total_us, group.max_us)).collect::<Vec<_>>();
+        devlog!("gate", "short suppressed intervals since last summary: from_us={} to_us={} {}",
+            self.from.take().map_or(0, |at| at.0), self.to.take().map_or(0, |at| at.0), groups.join(", "));
+    }
+}
+
 /// Development log of input suppression: per-cause `ApprovalUnknown`
-/// counts in at most one summary line per second, and a line at the start
-/// and the end of each suppressed run. It never changes a decision.
+/// counts in at most one summary line per second; a started and an ended
+/// line for each suppressed run longer than `LONG_US`, and for the first
+/// short run of a sequence; the other short runs in a per-second summary
+/// (A7.5). It never changes a decision.
 #[derive(Default)]
 struct SuppressionLog {
     /// Counts since the last summary line.
     pending: CauseCounts,
     summarized: Option<SessionTimeUs>,
     run: Option<SuppressedRun>,
+    short: ShortRunLog,
 }
 
 impl SuppressionLog {
     const SUMMARY_US: i64 = 1_000_000;
+    /// A run longer than this is always logged in full.
+    const LONG_US: i64 = 1_000_000;
 
     fn suppress(&mut self, class: SuppressionClass, cause: Option<UnknownCause>, at: SessionTimeUs) {
         if !crate::devlog::ENABLED {
             return;
         }
-        let run = self.run.get_or_insert_with(|| {
-            devlog!("gate", "suppressed interval started at_us={} class={class:?} cause={cause:?}", at.0);
-            SuppressedRun { start: at, classes: BTreeMap::new(), causes: CauseCounts::default() }
+        let run = self.run.get_or_insert_with(|| SuppressedRun {
+            start: at, class, cause, announced: false, classes: BTreeMap::new(), causes: CauseCounts::default(),
         });
+        if !run.announced && at.0.saturating_sub(run.start.0) > Self::LONG_US {
+            // Earlier summaries first, so the lines stay in time order.
+            self.short.flush();
+            run.announce();
+        }
         *run.classes.entry(class).or_default() += 1;
         let Some(cause) = cause else { return };
         run.causes[cause as usize] += 1;
@@ -1653,9 +1751,74 @@ impl SuppressionLog {
     }
 
     fn end(&mut self, at: SessionTimeUs) {
-        if let Some(run) = self.run.take() {
-            devlog!("gate", "suppressed interval ended at_us={} duration_us={} classes={:?} approval_unknown=[{}]",
-                at.0, at.0.saturating_sub(run.start.0), run.classes, format_causes(&run.causes));
+        if !crate::devlog::ENABLED {
+            return;
         }
+        let Some(mut run) = self.run.take() else { return };
+        let duration = at.0.saturating_sub(run.start.0);
+        if !run.announced {
+            if duration <= Self::LONG_US && self.short.note(&run, at) {
+                return;
+            }
+            if duration > Self::LONG_US {
+                self.short.flush();
+            }
+            run.announce();
+        }
+        devlog!("gate", "suppressed interval ended at_us={} duration_us={} classes={:?} approval_unknown=[{}]",
+            at.0, duration, run.classes, format_causes(&run.causes));
+    }
+
+    /// Write the pending short-run summary, at a closing boundary.
+    fn flush(&mut self) {
+        if crate::devlog::ENABLED {
+            self.short.flush();
+        }
+    }
+}
+
+impl Drop for SuppressionLog {
+    fn drop(&mut self) {
+        if !crate::devlog::ENABLED {
+            return;
+        }
+        self.short.flush();
+        if let Some(run) = &mut self.run && !run.announced {
+            run.announce();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use super::*;
+    use crate::{
+        capture::input::{PhysicalHeld, test_support::{collected, observe_packet}},
+        protocol::{WindowId, ipc::{HidReport, HidReportResult, ProcessInstance}},
+    };
+
+    /// A precision touchpad report (optional HID producer) with or without
+    /// its receipt-time foreground proof.
+    fn touchpad_report(proof: bool) -> HeldInput {
+        let report = HidReport {
+            device: DeviceId(2), usage_page: Some(0x0D), usage: Some(5), sub_index: 0, report_id: None,
+            result: HidReportResult::NoRelevantFields,
+        };
+        let mut packet = collected(InputSample::Hid(report), 100, None);
+        assert_eq!(packet.sample.producer(), Producer::OptionalHid);
+        packet.foreground_at_receipt = proof.then_some(ForegroundAtReceipt {
+            window: WindowId(1), process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 }, focus: None,
+        });
+        observe_packet(&mut PhysicalHeld::default(), packet)
+    }
+
+    /// An optional HID record supplies the proof like Raw Input; without one
+    /// it stays `NoForegroundProof`.
+    #[test]
+    fn optional_hid_receipt_proof() {
+        assert!(matches!(raw_unknown_cause(&touchpad_report(true)), UnknownCause::HookWithUncertainFocus));
+        assert!(matches!(raw_unknown_cause(&touchpad_report(false)), UnknownCause::NoForegroundProof));
     }
 }

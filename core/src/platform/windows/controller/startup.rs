@@ -179,13 +179,16 @@ impl Controller<'_> {
                     devlog!("session", "approved application still not in front reason={reason}");
                 }
                 // The child's path reaches only the Recorder's status (A7.5).
-                // Clicking the Recorder's own "Stop and also approve" button brings
-                // the Recorder to the front; keep the offer while it is there,
-                // or the button would vanish before the click completes.
-                let own_window = matches!(reason, crate::platform::windows::preflight::NotApproved::OwnWindow);
-                let mut facts = lifecycle.lock();
-                if !own_window && facts.status.launcher_child != launcher_child {
-                    facts.status.launcher_child = launcher_child;
+                // The offer stays for the rest of the wait once a launcher child
+                // was seen: reaching the Recorder's own "Stop and also approve"
+                // button passes through other windows (taskbar, Alt+Tab, the
+                // Recorder itself), which must not withdraw it. A newer child
+                // replaces it; the wait's end clears it.
+                if let Some(child) = launcher_child {
+                    let mut facts = lifecycle.lock();
+                    if facts.status.launcher_child.as_ref() != Some(&child) {
+                        facts.status.launcher_child = Some(child);
+                    }
                 }
                 return Ok(StartStep::Pending);
             }

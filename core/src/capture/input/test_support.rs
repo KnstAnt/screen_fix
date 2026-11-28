@@ -33,7 +33,7 @@ pub(super) fn hook_pointer(message: u32, mouse_data: u32) -> InputSample {
 }
 
 /// A record received at `at_us` (also its QPC) with an optional message tick.
-pub(super) fn collected(sample: InputSample, at_us: i64, tick: Option<u32>) -> CollectedInput {
+pub(crate) fn collected(sample: InputSample, at_us: i64, tick: Option<u32>) -> CollectedInput {
     CollectedInput {
         receipt: Receipt { sequence: SourceSequence(0), qpc: QpcTick(at_us), message_tick_ms: tick.map(MessageTickMs) },
         foreground_at_receipt: None, position_at_receipt: None, swapped_buttons: None, absolute_desktop: None, sample,
@@ -56,8 +56,13 @@ pub(super) fn pending(packet: CollectedInput) -> PendingInput {
 
 /// One unmatched single-record row of `sample` at `at_us`, through `held`.
 pub(super) fn observe(held: &mut PhysicalHeld, sample: InputSample, at_us: i64, tick: Option<u32>) -> HeldInput {
+    observe_packet(held, collected(sample, at_us, tick))
+}
+
+/// One unmatched single-record row of `packet`, through `held`.
+pub(crate) fn observe_packet(held: &mut PhysicalHeld, packet: CollectedInput) -> HeldInput {
     let correlated = CorrelatedInput {
-        first: pending(collected(sample, at_us, tick)), partners: Vec::new(), correlation: Correlation::Unmatched,
+        first: pending(packet), partners: Vec::new(), correlation: Correlation::Unmatched,
         promotion: None, cluster: None, absorbed: Vec::new(),
     };
     held.observe(NormalizedInput::new(correlated, false, |_, _| None))

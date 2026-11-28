@@ -1,7 +1,7 @@
 //! The context owner publishes only a bounded foreground admission interval.
 //! Capture and video take nonblocking copies without querying a window.
 
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, Weak};
 
 use crate::{
     capture::frame::{ApprovalGeneration, FrameCoverage, FrameMetadata},
@@ -10,13 +10,27 @@ use crate::{
 use crate::session::AdmissionBoundary;
 
 use super::identity::WindowProcess;
-use crate::devlog::devlog;
+use crate::devlog::{RunLog, devlog};
 
 const MAX_AGE_US: i64 = 50_000;
 pub(in crate::platform::windows) const ELEVATED_FRAME_WAIT_US: i64 = 250_000;
 
 #[derive(Default)]
-pub(in crate::platform::windows) struct FramePolicy(RwLock<State>);
+pub(in crate::platform::windows) struct FramePolicy {
+    state: RwLock<State>,
+    /// Development log of receipt reads without a current approval (`dev-log` only).
+    no_approval: NoApprovalLog,
+}
+
+/// The first receipt read of a run without a current approval in full, then
+/// a per-second count (A7.5). Locked only with `dev-log`.
+struct NoApprovalLog(Mutex<RunLog>);
+
+impl Default for NoApprovalLog {
+    fn default() -> Self {
+        Self(Mutex::new(RunLog::new("approval", "receipt approval none: no current approval")))
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -48,12 +62,12 @@ pub(in crate::platform::windows) struct FrameApproval {
 impl FramePolicy {
     /// A writer recovers a poisoned lock: every update leaves a valid state.
     fn write(&self) -> RwLockWriteGuard<'_, State> {
-        self.0.write().unwrap_or_else(PoisonError::into_inner)
+        self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A nonblocking read: `None` when a writer panicked.
     fn read(&self) -> Result<Option<RwLockReadGuard<'_, State>>, ApprovalReadError> {
-        match self.0.try_read() {
+        match self.state.try_read() {
             Ok(state) => Ok(Some(state)),
             Err(TryLockError::WouldBlock) => Err(ApprovalReadError::Contended),
             Err(TryLockError::Poisoned(_)) => Ok(None),
@@ -154,7 +168,10 @@ impl FramePolicy {
     ) -> Result<Option<FrameApproval>, ApprovalReadError> {
         let Some(state) = self.read()? else { return Ok(None) };
         let Some((window, approval)) = &state.approval else {
-            devlog!("approval", "receipt approval none: no current approval at_us={} now_us={}", at.0, now.0);
+            if crate::devlog::ENABLED {
+                self.no_approval.0.lock().unwrap_or_else(PoisonError::into_inner)
+                    .note(|| format!("at_us={} now_us={}", at.0, now.0));
+            }
             return Ok(None);
         };
         // An ordinary approval spans every window of its process; an elevated
