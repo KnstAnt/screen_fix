@@ -113,9 +113,9 @@ impl LossCounter {
         // that observes this count therefore observes these bounds, unless an
         // earlier drain that raced this note already took them.
         // Zero is the missing bound, so the minimum ignores it.
-        let _ = self.first.fetch_update(Relaxed, Relaxed, |first| (first == 0 || span.first.0 < first).then_some(span.first.0));
+        let _ = self.first.try_update(Relaxed, Relaxed, |first| (first == 0 || span.first.0 < first).then_some(span.first.0));
         self.last.fetch_max(span.last.0, Relaxed);
-        let _ = self.count.fetch_update(Release, Relaxed, |value| Some(value.saturating_add(span.count)));
+        let _ = self.count.try_update(Release, Relaxed, |value| Some(value.saturating_add(span.count)));
     }
 
     /// The count and receipt bounds since the last drain. The bounds are

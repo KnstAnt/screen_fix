@@ -207,7 +207,7 @@ impl Rows {
         if at.0 < producer.progress.before.load(Ordering::Relaxed) {
             return Err(LossReason::LateRow);
         }
-        producer.budget.slots.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        producer.budget.slots.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             (count < SLOTS).then_some(count + 1)
         }).map_err(|_| LossReason::StagingPressure)?;
         let charge = Charge(Arc::clone(&producer.budget));

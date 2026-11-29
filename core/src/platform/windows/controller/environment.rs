@@ -280,7 +280,7 @@ struct Signals {
 impl Signals {
     fn reason(&self, bit: u32, active: bool) {
         let changed = if active {
-            self.reasons.fetch_update(AcqRel, Acquire, |before| {
+            self.reasons.try_update(AcqRel, Acquire, |before| {
                 (before & bit == 0).then_some(before | bit | (bit << EDGE_SHIFT))
             }).is_ok()
         } else {

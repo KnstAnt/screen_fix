@@ -152,7 +152,7 @@ impl Evidence {
     fn mark(&self, slot: u64, tag: u64) {
         let Some(sequence) = slot.checked_add(1).filter(|&slot| slot <= (u64::MAX >> TAG_BITS)) else { return };
         let cell = self.cell(slot);
-        let _ = cell.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        let _ = cell.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
             let previous = old >> TAG_BITS;
             if previous > sequence {
                 None

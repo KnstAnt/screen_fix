@@ -392,7 +392,7 @@ impl JournalIngress {
     }
 
     fn offer_entry(&self, entry: Entry) -> Result<(), TrySendError<QueuedEntry>> {
-        let Ok(previous) = self.normal_entries.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        let Ok(previous) = self.normal_entries.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             (count < self.row_limit).then_some(count + 1)
         }) else {
             return Err(TrySendError::Full(QueuedEntry::priority(entry)));
@@ -524,7 +524,7 @@ impl JournalIngress {
     }
 
     fn reserve(&self, bytes: usize) -> bool {
-        let Ok(previous) = self.bytes_held.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        let Ok(previous) = self.bytes_held.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             let updated = current.checked_add(bytes)?;
             (updated <= self.byte_limit).then_some(updated)
         }) else {
