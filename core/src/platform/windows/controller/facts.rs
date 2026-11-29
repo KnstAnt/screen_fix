@@ -11,7 +11,7 @@ use crate::{
     package::{
         diagnostics::Failure, journal::HealthRecord, metadata::{ClockAnchor, SourceEvidence}, outcome::HealthKind,
     },
-    platform::windows::{ProbeError, clock, preflight::ForegroundApproval, unavailable},
+    platform::windows::{ProbeError, clock, preflight::{ForegroundApproval, ForegroundCheck}, unavailable},
     protocol::{AdmissionEpoch, ClockOrigin, MessageTickAnchor, MonitorId, QpcTick, SessionTimeUs},
     session::{
         AdmissionBoundary, PauseReason, SessionPhase, SessionStatus,
@@ -75,6 +75,9 @@ pub(super) struct Facts {
     pub(super) source: SourceFacts,
     pub(super) reports: Reports,
     pub(super) admission_check: AdmissionCheck,
+    /// Advanced when a lock or pause discards the admission check; a result
+    /// of an earlier generation is dropped.
+    pub(super) admission_generation: u64,
     /// The suspend sequence read at the previous hotkey drain.
     pub(super) hotkey_suspends: u64,
     pub(super) hotkeys: ControlPrefix,
@@ -189,7 +192,7 @@ pub(super) enum AdmissionCheck {
     Idle,
     Requested,
     Running,
-    Finished(Result<ForegroundApproval, CaptureError>),
+    Finished(Result<ForegroundCheck, CaptureError>),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -274,9 +277,15 @@ impl Facts {
     /// A capture or video health condition for the context stream; dropped
     /// before the session clock exists, counted beyond the bound.
     pub(super) fn push_health(&mut self, kind: HealthKind, failure: Failure, monitor: Option<MonitorId>, ongoing: bool) {
-        let Some(at) = self.now() else { return };
+        let Some(at) = self.now() else {
+            crate::devlog::devlog!("health", "dropped before the session clock {kind:?} component={} operation={:?} native_code={} monitor={:?} ongoing={ongoing}", failure.component().label(), failure.operation(),
+                crate::devlog::native_code(failure.native_code()), monitor.map(|monitor| monitor.0));
+            return;
+        };
         let health = HealthRecord { kind, failure, detected: at, first_affected: Some(at), ongoing, monitor, count: None };
         if !push_bounded(&mut self.reports.health, health, MAX_HEALTH_REPORTS) {
+            crate::devlog::devlog!("health", "omitted beyond the controller bound {kind:?} monitor={:?} detected_us={}",
+                monitor.map(|monitor| monitor.0), at.0);
             self.reports.omitted_health = self.reports.omitted_health.saturating_add(1);
         }
     }

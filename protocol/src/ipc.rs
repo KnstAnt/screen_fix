@@ -52,6 +52,8 @@ impl EnvironmentChange {
         }
     }
 
+    pub const ALL: [Self; 4] = [Self::Display, Self::Session, Self::Settings, Self::SessionEnding];
+
     pub const ALL_BITS: u32 = Self::Display.bit() | Self::Session.bit()
         | Self::Settings.bit() | Self::SessionEnding.bit();
 }
@@ -723,3 +725,133 @@ fn decode<T: DeserializeOwned>(packet: &[u8], direction: u8) -> Result<T, Packet
 }
 
 pub mod elevated;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn progress() -> HelperToCore {
+        HelperToCore::Progress(ProducerProgress { producer: Producer::RawInput, before_qpc: QpcTick(5) })
+    }
+
+    fn packet() -> Vec<u8> {
+        let mut output = [0; MAX_PACKET_BYTES];
+        let length = progress().encode(&mut output).expect("an encoded packet");
+        output[..length].to_vec()
+    }
+
+    fn with(mut packet: Vec<u8>, index: usize, byte: u8) -> Vec<u8> {
+        packet[index] = byte;
+        packet
+    }
+
+    fn with_length(mut packet: Vec<u8>, length: u32) -> Vec<u8> {
+        packet[8..12].copy_from_slice(&length.to_le_bytes());
+        packet
+    }
+
+    fn input(sample: InputSample, tick: Option<MessageTickMs>, foreground: bool) -> HelperToCore {
+        let window = WindowId(1);
+        let process = ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 };
+        HelperToCore::Input(CollectedInput {
+            receipt: Receipt { sequence: SourceSequence(1), qpc: QpcTick(1), message_tick_ms: tick },
+            foreground_at_receipt: foreground.then_some(ForegroundAtReceipt { window, process, focus: None }),
+            position_at_receipt: None,
+            swapped_buttons: None,
+            absolute_desktop: None,
+            sample,
+        })
+    }
+
+    #[test]
+    fn packet_header_rejections() {
+        let packet = packet();
+        assert_eq!(HelperToCore::decode(&packet), Ok(progress()));
+        assert_eq!(HelperToCore::decode(&packet[..HEADER_BYTES - 1]), Err(PacketError::HeaderTooShort));
+        assert_eq!(HelperToCore::decode(&with(packet.clone(), 0, b'X')), Err(PacketError::InvalidMagic));
+        let version = SCHEMA_VERSION + 1;
+        let mut wrong_version = packet.clone();
+        wrong_version[4..6].copy_from_slice(&version.to_le_bytes());
+        assert_eq!(HelperToCore::decode(&wrong_version), Err(PacketError::UnsupportedVersion(version)));
+        assert_eq!(HelperToCore::decode(&with(packet.clone(), 6, TO_HELPER)), Err(PacketError::WrongDirection));
+        assert_eq!(CoreToHelper::decode(&packet), Err(PacketError::WrongDirection));
+        assert_eq!(HelperToCore::decode(&with(packet.clone(), 7, 1)), Err(PacketError::ReservedHeaderByte));
+        assert_eq!(HelperToCore::decode(&with_length(packet[..HEADER_BYTES].to_vec(), 0)), Err(PacketError::InvalidLength));
+        let payload = (packet.len() - HEADER_BYTES) as u32;
+        assert_eq!(HelperToCore::decode(&with_length(packet.clone(), payload - 1)), Err(PacketError::InvalidLength));
+        let mut trailing = packet.clone();
+        trailing.push(b' ');
+        assert_eq!(HelperToCore::decode(&trailing), Err(PacketError::InvalidLength));
+        let mut oversized = packet;
+        oversized.resize(MAX_PACKET_BYTES + 1, b' ');
+        assert_eq!(HelperToCore::decode(&oversized), Err(PacketError::PacketTooLarge));
+    }
+
+    #[test]
+    fn encode_capacity_errors() {
+        let length = packet().len();
+        assert_eq!(progress().encode(&mut [0; HEADER_BYTES - 1]), Err(PacketError::OutputTooSmall));
+        // A buffer short of the maximum reports its own size, not the packet limit.
+        assert_eq!(progress().encode(&mut vec![0; length - 1]), Err(PacketError::OutputTooSmall));
+        assert_eq!(progress().encode(&mut vec![0; length]), Ok(length));
+        // The largest bounded descriptor exceeds one packet.
+        let descriptor = DeviceDescriptor {
+            id: DeviceId(1),
+            kind: DeviceKind::Unknown,
+            path_hash: Some(BoundedText::new(&"a".repeat(DEVICE_PATH_HASH_BYTES)).expect("a bounded hash")),
+            vendor_id: None,
+            product_id: None,
+            version: None,
+            preparsed_data_available: false,
+            driver_version: Some(BoundedText::new(&"b".repeat(64)).expect("a bounded version")),
+            hid: Some(HidCollectionEvidence {
+                profile: HidProfile::SpaceMouse,
+                fields: BoundedList::new(vec![HidFieldDeclaration {
+                    report_id: 1,
+                    link_collection: u16::MAX,
+                    usage: HidUsage::SecondaryBarrel,
+                    numerical_range: Some(HidValueSpec {
+                        logical: [i64::MIN, i64::MAX], physical: [i64::MIN, i64::MAX],
+                        bits: 64, unit: u32::MAX, exponent: -8,
+                    }),
+                }; MAX_HID_FIELDS]).expect("bounded fields"),
+                fields_truncated: true,
+                missing_fields: BoundedList::new(vec![HidUsage::SecondaryBarrel; MAX_HID_FIELDS]).expect("bounded usages"),
+                touchpad_capabilities: None,
+            }),
+        };
+        let large = HelperToCore::DeviceArrived {
+            receipt: Receipt { sequence: SourceSequence(1), qpc: QpcTick(1), message_tick_ms: None },
+            descriptor,
+        };
+        assert!(serde_json::to_vec(&large).expect("json").len() > MAX_PACKET_BYTES - HEADER_BYTES);
+        assert_eq!(large.encode(&mut vec![0; MAX_PACKET_BYTES + 1]), Err(PacketError::PacketTooLarge));
+        assert_eq!(large.encode(&mut vec![0; MAX_PACKET_BYTES - 1]), Err(PacketError::OutputTooSmall));
+    }
+
+    #[test]
+    fn validate_input_rules() {
+        let hook = InputSample::HookKey(HookKey { virtual_key: 0x41, scan_code: 0x1E, flags: 0, message: 0x100, extra_information: 0 });
+        let mut output = [0; MAX_PACKET_BYTES];
+        assert!(input(hook.clone(), Some(MessageTickMs(7)), false).encode(&mut output).is_ok());
+        for (tick, foreground) in [(None, false), (Some(MessageTickMs(7)), true)] {
+            assert!(matches!(input(hook.clone(), tick, foreground).encode(&mut output), Err(PacketError::InvalidRecord(_))));
+        }
+        let hid = |fields| InputSample::Hid(HidReport {
+            device: DeviceId(1),
+            usage_page: Some(0x0D),
+            usage: Some(1),
+            sub_index: 0,
+            report_id: Some(1),
+            result: HidReportResult::Report(DecodedHidReport { id: 1, fields }),
+        });
+        let empty = input(hid(BoundedList::new(Vec::new()).expect("empty fields")), None, true);
+        assert!(matches!(empty.encode(&mut output), Err(PacketError::InvalidRecord(_))));
+        // The receiver applies the same check to a packet it did not encode.
+        let length = encode(&empty, TO_CORE, &mut output).expect("an unchecked packet");
+        assert!(matches!(HelperToCore::decode(&output[..length]), Err(PacketError::InvalidRecord(_))));
+        let field = HidField { link: 0, usage: HidUsage::Tip, value: HidValue::Switch(true) };
+        let report = input(hid(BoundedList::new(vec![field]).expect("one field")), None, true);
+        assert!(report.encode(&mut output).is_ok());
+    }
+}

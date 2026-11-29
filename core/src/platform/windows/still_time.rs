@@ -112,3 +112,39 @@ pub(super) fn next(
 pub(super) fn latest(images: &NativeImages, interval: Interval, cutoff: SessionTimeUs) -> Option<&NativeFrame> {
     images.history().iter().rev().find(|frame| interval.contains(&frame.metadata) && frame.metadata.source_t_us < cutoff)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use crate::protocol::{DeviceId, UncertaintyUs, UnavailableReason};
+
+    use super::*;
+
+    fn calibration(delay: u64) -> Option<DeviceCalibration> {
+        Some(DeviceCalibration {
+            device: DeviceId(1), receipt_delay_p999_us: UncertaintyUs(delay), calibration_revision: NonZeroU16::new(3).expect("nonzero"),
+        })
+    }
+
+    #[test]
+    fn adjustment_boundaries() {
+        let adjusted = Adjustment::from_receipt(SessionTimeUs(10_000), calibration(2_500)).expect("an adjustment");
+        assert_eq!(adjusted.boundary, SessionTimeUs(7_500));
+        assert_eq!((adjusted.measured_delay_us, adjusted.calibration_revision), (Some(2_500), Some(3)));
+        assert!(adjusted.uncertainty.is_none());
+        let uncalibrated = Adjustment::from_receipt(SessionTimeUs(10_000), None).expect("an adjustment");
+        assert_eq!(uncalibrated.boundary, SessionTimeUs(10_000));
+        assert!(matches!(uncalibrated.uncertainty, Some(UnavailableReason::MissingCalibration)));
+        assert!(matches!(Adjustment::from_receipt(SessionTimeUs(i64::MIN), calibration(1)), Err(Missing::OutsideTimeline)));
+
+        // 1001/60000 s is 16 683.3 µs; the period rounds up.
+        let seen = Adjustment::from_receipt(SessionTimeUs(100_000), None).expect("an adjustment");
+        assert_eq!(seen.seen_boundary((60_000, 1_001)).ok(), Some(SessionTimeUs(100_000 - 16_684)));
+        assert_eq!(seen.seen_boundary((60, 1)).ok(), Some(SessionTimeUs(100_000 - 16_667)));
+        assert!(matches!(seen.seen_boundary((0, 1)), Err(Missing::UnknownRefresh)));
+        assert!(matches!(seen.seen_boundary((60, 0)), Err(Missing::UnknownRefresh)));
+        let early = Adjustment::from_receipt(SessionTimeUs(i64::MIN + 100), None).expect("an adjustment");
+        assert!(matches!(early.seen_boundary((60, 1)), Err(Missing::OutsideTimeline)));
+    }
+}

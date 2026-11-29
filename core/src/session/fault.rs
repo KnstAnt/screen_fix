@@ -105,9 +105,9 @@ impl FaultLog {
     /// Record a report in arrival order. A newly lost activity is returned for the status.
     pub(crate) fn record(&mut self, mut report: FaultReport, now: Option<SessionTimeUs>) -> Option<DegradedActivity> {
         report.detected = report.detected.or(now);
-        crate::devlog::devlog!("fault", "{:?} component={} operation={:?} message={:?} native_code={:?} monitor={:?} detected_us={:?}",
+        crate::devlog::devlog!("fault", "{:?} component={} operation={:?} message={:?} native_code={} monitor={:?} detected_us={:?}",
             report.class, report.failure().component().label(), report.failure().operation(), report.cause.message,
-            report.failure().native_code().map(|code| format!("{:#010x}", code as u32)),
+            crate::devlog::native_code(report.failure().native_code()),
             report.monitor.map(|monitor| monitor.0), report.detected.map(|time| time.0));
         match report.class {
             FaultClass::Attempt => {
@@ -173,5 +173,56 @@ impl FaultLog {
             error: selected.map(|index| self.reports[index].error()),
             additional, omitted: self.omitted, activity_losses,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::package::diagnostics::FailureComponent;
+
+    use super::*;
+
+    fn attempt(code: i32) -> FaultReport {
+        FaultReport::attempt(&CaptureError::owned(FailureComponent::Video, "Encode a frame", Some(code), "failed".to_owned()))
+    }
+
+    fn code(error: Option<CaptureError>) -> Option<i32> {
+        error.and_then(|error| error.failure().native_code())
+    }
+
+    #[test]
+    fn fault_log_bounds() {
+        let mut log = FaultLog::default();
+        assert!(log.record(attempt(1), None).is_none());
+        log.record(attempt(1), None);
+        for cause in 2..=MAX_ATTEMPT_REPORTS as i32 {
+            log.record(attempt(cause), None);
+        }
+        assert_eq!(log.outcome().additional.len(), MAX_ATTEMPT_REPORTS - 1, "a repeated cause is retained once");
+        assert_eq!(log.outcome().omitted, 0);
+        log.record(attempt(1_000), None);
+        assert_eq!(log.outcome().omitted, 1);
+        log.record(attempt(1_000), None);
+        log.record(attempt(1), None);
+        let outcome = log.outcome();
+        assert_eq!((outcome.omitted, outcome.additional.len()), (1, MAX_ATTEMPT_REPORTS - 1));
+        assert_eq!(code(outcome.error), Some(1));
+    }
+
+    #[test]
+    fn primary_outcome_is_the_first_report() {
+        let mut log = FaultLog::default();
+        assert!(log.primary_outcome().error.is_none() && log.outcome().error.is_none());
+        let stills = Failure::new(FailureComponent::Stills, "Write a still", Some(7));
+        let degraded = log.record(FaultReport::activity(LostActivity::Auxiliary, stills, None, None), Some(SessionTimeUs(40)));
+        assert!(degraded.is_some_and(|degraded| degraded.component == FailureComponent::Stills && !degraded.required));
+        log.record(attempt(2), Some(SessionTimeUs(50)));
+
+        let primary = log.primary_outcome();
+        assert_eq!(code(primary.error), Some(7));
+        assert_eq!(primary.additional.iter().map(Failure::native_code).collect::<Vec<_>>(), [Some(2)]);
+        let outcome = log.outcome();
+        assert_eq!(code(outcome.error), Some(2));
+        assert!(matches!(outcome.activity_losses.as_slice(), [loss] if loss.first_t_us == Some(SessionTimeUs(40))));
     }
 }

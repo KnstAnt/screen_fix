@@ -12,7 +12,7 @@ use crate::{
     platform::windows::controller::Receipt,
     protocol::{
         AdmissionEpoch, DeviceId, EventRef, Evidence, FocusGeneration, GeometryId, MonitorId, ObservationId, PhysicalPoint,
-        QpcTick, SessionTimeUs, ipc::{ForegroundAtReceipt, elevated::VisitBinding},
+        QpcTick, SessionTimeUs, UnavailableReason, ipc::{ForegroundAtReceipt, elevated::VisitBinding},
     },
     util::raise,
 };
@@ -182,10 +182,10 @@ impl ProvisionalRequests {
             }
             _ => None,
         };
-        let reason = if routable.is_some() {
-            stills::DropReason::ProvisionalRetentionUnavailable
-        } else {
-            stills::DropReason::MonitorRoutingUnknown
+        let reason = match geometry {
+            _ if routable.is_some() => stills::DropReason::ProvisionalRetentionUnavailable,
+            Evidence::Unavailable(UnavailableReason::UnselectedMonitor) => stills::DropReason::UnselectedMonitor,
+            _ => stills::DropReason::MonitorRoutingUnknown,
         };
         rows.approve(kind, event, geometry, admission, at, reason);
         if let Some((decision, geometry)) = entry.decision.zip(routable) {

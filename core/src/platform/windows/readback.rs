@@ -122,7 +122,7 @@ impl Reservation {
 }
 
 fn charge(counter: &AtomicUsize, amount: usize, limit: usize) -> Result<(), Rejected> {
-    counter.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
+    counter.try_update(Ordering::AcqRel, Ordering::Relaxed, |count| {
         count.checked_add(amount).filter(|value| *value <= limit)
     }).map(|_| ()).map_err(|_| Rejected::Pressure)
 }

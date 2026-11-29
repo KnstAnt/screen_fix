@@ -128,7 +128,7 @@ pub(super) fn run(
     let evidence = Arc::new(slots::Evidence::new(capacity_for(encoder::max_effective_fps(requested_fps)).staged_slots));
     let video_input = monitor::VideoTarget {
         send, device, adapter: luid.into(), source_bounds: display.bounds, encoding: encoder.encoding(),
-        unavailable: Arc::clone(&video_unavailable), evidence: Arc::clone(&evidence), reconfigure, probes,
+        rejected: encoder.rejected.len(), unavailable: Arc::clone(&video_unavailable), evidence: Arc::clone(&evidence), reconfigure, probes,
         pacing: Arc::clone(&pacing),
     };
     let (parts, segments) = mpsc::sync_channel(VERIFIER_QUEUE);
@@ -319,8 +319,8 @@ impl VideoLoss<'_> {
         summary.unavailable = true;
         self.unavailable.store(true, Ordering::Release);
         let code = error.source.as_ref().map(|source| source.code().0);
-        devlog!("video", "lost m{} stage={:?} kind={:?} error={:?} hresult={:?}", self.id.0, error.stage, error.kind, error.to_string(),
-            code.map(|code| format!("{:#010x}", code as u32)));
+        devlog!("video", "lost m{} stage={:?} kind={:?} error={:?} hresult={}", self.id.0, error.stage, error.kind, error.to_string(),
+            crate::devlog::native_code(code));
         if let Some(failure) = self.worker.video_failed(self.id, Failure::new(FailureComponent::Video, error.stage, code))
             && self.reports.is_none_or(|reports| reports.try_send(RecordingReport::Video(failure)).is_err())
         {
@@ -681,7 +681,7 @@ impl FormatOwner<'_> {
         let encoding = activated.encoding();
         summary.fps = encoding.format.fps;
         summary.degraded |= encoding.software;
-        monitor::report_video_ready(worker, id, encoding);
+        monitor::report_video_ready(worker, id, encoding, activated.rejected.len());
         *encoder = Some(activated);
         Ok((FormatReply::Ready { device, encoding: Some(encoding), output }, Some(video_geometry(next_geometry, encoding.format))))
     }

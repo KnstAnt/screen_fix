@@ -120,7 +120,7 @@ impl Lifetime {
     pub(super) fn begin_cleanup(&self, now: QpcTick, limit: Option<QpcTick>) -> Result<()> {
         let deadline = self.after(now, crate::deadline::CLEANUP)?;
         let deadline = limit.map_or(deadline, |limit| limit.min(deadline)).0;
-        self.cleanup.fetch_update(AcqRel, Acquire, |active| Some(if active == 0 { deadline } else { active.min(deadline) }))
+        self.cleanup.try_update(AcqRel, Acquire, |active| Some(if active == 0 { deadline } else { active.min(deadline) }))
             .map_err(|_| Failure::Supervisor)?;
         Ok(())
     }

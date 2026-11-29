@@ -442,7 +442,7 @@ impl Grant {
     pub(super) fn scope_serial(&self) -> u64 { self.scope_serial.load(Acquire) }
 
     fn bump_scope(&self) -> Result<()> {
-        self.scope_serial.fetch_update(AcqRel, Acquire, |serial| serial.checked_add(1))
+        self.scope_serial.try_update(AcqRel, Acquire, |serial| serial.checked_add(1))
             .map(|_| ()).map_err(|_| Failure::Supervisor)
     }
 

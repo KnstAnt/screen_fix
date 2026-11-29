@@ -174,6 +174,8 @@ pub(in crate::platform::windows) enum DropReason {
     StopBeforeSelection,
     StopBeforeStartFrame,
     StopDrainDeadline,
+    /// The trigger lies only on known displays that are not selected (VID-2).
+    UnselectedMonitor,
     /// The PNG worker did not save the image.
     #[serde(untagged)]
     Png(still_png::Dropped),
@@ -290,10 +292,18 @@ impl Public {
 
     /// The row of this slot. A seen slot is the second half of its trigger's
     /// row, which `still_rows` joins to the before half (IMG-2).
-    pub(super) fn row(&self, outcome: &SlotOutcome) -> StillRow {
-        crate::devlog::devlog!("stills", "slot m{} trigger={} role={} trigger_t_us={} outcome={} reason={}",
-            self.geometry.monitor.0, json_text(&self.trigger), json_text(&self.role), self.at.0, json_text(outcome),
-            json_text(&outcome.reason()));
+    pub(super) fn row(&self, outcome: &SlotOutcome, log: &mut DropLog) -> StillRow {
+        // A saved image is in the stills journal; dev.log names the others,
+        // a dropped slot once per run of its reason (A7.5).
+        if crate::devlog::ENABLED {
+            let detail = || format!("m{} trigger={} role={} trigger_t_us={} outcome={}",
+                self.geometry.monitor.0, json_text(&self.trigger), json_text(&self.role), self.at.0, json_text(outcome));
+            match outcome {
+                SlotOutcome::Saved { .. } => {}
+                SlotOutcome::Dropped { reason } => log.note(*reason, detail),
+                _ => crate::devlog::devlog!("stills", "slot {} reason={}", detail(), json_text(&outcome.reason())),
+            }
+        }
         self.row_value(outcome)
     }
 
@@ -322,6 +332,27 @@ impl Public {
     /// The approved fallback row of this slot's reservation (schema §6).
     pub(super) fn fallback(&self, reason: DropReason) -> StillRow {
         self.row_value(&SlotOutcome::dropped(reason)).fallback(Evidence::Observed(self.geometry))
+    }
+}
+
+/// Development log of dropped slots (A7.5): per drop reason, the first slot
+/// of a run in full, then a per-second count. Inert without `dev-log`.
+#[derive(Default)]
+pub(super) struct DropLog(Vec<(String, crate::devlog::RunLog)>);
+
+impl DropLog {
+    fn note(&mut self, reason: DropReason, detail: impl FnOnce() -> String) {
+        if !crate::devlog::ENABLED {
+            return;
+        }
+        // The serialized name: a PNG drop carries its own reason.
+        let key = json_text(&reason);
+        let index = self.0.iter().position(|(known, _)| *known == key).unwrap_or_else(|| {
+            let what = format!("slot dropped reason={key}");
+            self.0.push((key, crate::devlog::RunLog::named("stills", what)));
+            self.0.len() - 1
+        });
+        self.0[index].1.note(detail);
     }
 }
 
@@ -613,6 +644,7 @@ pub(super) mod tests {
             (DropReason::PointerRestHandoffUnavailable, "pointer_rest_handoff_unavailable"),
             (DropReason::ProvisionalRetentionUnavailable, "provisional_retention_unavailable"),
             (DropReason::MonitorRoutingUnknown, "monitor_routing_unknown"),
+            (DropReason::UnselectedMonitor, "unselected_monitor"),
             (DropReason::StillOrderedDeadline, "still_ordered_deadline"),
         ];
         for (reason, name) in names {

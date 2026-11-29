@@ -40,13 +40,50 @@ pub fn displays() -> Result<Vec<Display>, CaptureError> {
 pub struct ApprovedWindows {
     pub monitors: Vec<DisplayKey>,
     pub evidence_incomplete: bool,
+    /// Launcher children with a visible window, for approved executables
+    /// that have none.
+    pub launcher_children: Vec<LauncherChild>,
+}
+
+/// A process that an approved executable started from its own directory
+/// tree. It is never approved by this relation; the Recorder only offers to
+/// approve `child` in place of `launcher`. Neither path may be logged (A7.5).
+#[derive(Clone, PartialEq, Eq)]
+pub struct LauncherChild {
+    /// The approved executable that started the child.
+    pub launcher: crate::config::ExecutableIdentity,
+    /// The child's canonical executable identity.
+    pub child: crate::config::ExecutableIdentity,
+}
+
+impl LauncherChild {
+    /// The child's executable file name, for the Recorder's wording.
+    pub fn child_name(&self) -> &str {
+        file_name(&self.child)
+    }
+
+    /// The launcher's executable file name, for the Recorder's wording.
+    pub fn launcher_name(&self) -> &str {
+        file_name(&self.launcher)
+    }
+}
+
+fn file_name(identity: &crate::config::ExecutableIdentity) -> &str {
+    Path::new(identity.executable()).file_name().and_then(|name| name.to_str()).unwrap_or(identity.executable())
+}
+
+impl std::fmt::Debug for LauncherChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Paths stay out of any formatted status (A7.5).
+        f.write_str("LauncherChild { .. }")
+    }
 }
 
 pub fn resolve_executable(path: &Path) -> Result<crate::config::ExecutableIdentity, CaptureError> {
     windows::preflight::resolve_executable(path)
 }
 
-pub fn approved_windows(approved: &crate::config::ExecutableIdentity) -> Result<ApprovedWindows, CaptureError> {
+pub fn approved_windows(approved: &[crate::config::ExecutableIdentity]) -> Result<ApprovedWindows, CaptureError> {
     windows::preflight::approved_windows(approved)
 }
 

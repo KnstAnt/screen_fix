@@ -23,6 +23,8 @@ mod normalize;
 pub(crate) mod pen;
 pub(crate) mod publication;
 mod sampling;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) use control::{ClassifiedControlInput, ControlChords, ControlDisposition, ControlNotice, modifier_of};
 pub(crate) use evidence::NormalizedInput;
 pub(crate) use held::{

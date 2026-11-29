@@ -241,9 +241,10 @@ impl Stills {
 
     /// Hand each resolved slot's row to its reservation.
     fn finish_rows(&mut self) {
+        let log = &mut self.drop_log;
         self.public.retain_mut(|slot| {
             let State::Done(outcome) = &slot.state else { return true };
-            let row = slot.row(outcome);
+            let row = slot.row(outcome, log);
             if let Some(ticket) = slot.reservation.take() {
                 ticket.finish_frame(row, slot.coverage.take());
             }

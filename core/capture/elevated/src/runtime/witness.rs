@@ -194,7 +194,7 @@ fn record(f: impl FnOnce(&mut Changes)) {
 fn invalidate() {
     let _ = SERIAL.try_with(|slot| {
         if let Some(serial) = slot.borrow().as_ref() {
-            let _ = serial.fetch_update(Release, Acquire, |old| old.checked_add(1));
+            let _ = serial.try_update(Release, Acquire, |old| old.checked_add(1));
         }
     });
 }

@@ -83,6 +83,12 @@ fn synthetic_attempt(root: &Path) -> TestResult {
         input.record_loss(LossEvidence::ordinary(LossReason::MatcherCapacity, None, count, at(130), at(140)), at(150))?;
         let blind = BlindRow::new(InputBlindReason::HookLost, at(200), at(300), &[]).value()?;
         input.submit_boundary(at(250), [blind])?;
+        // A precision touchpad report after the pause (schema §4.4).
+        input.try_submit(at(305), json!({
+            "kind": "touchpad_report", "device": device, "report_id": 1, "sub_index": 0, "usage_page": 13, "usage": 5,
+            "fields": [], "report_reference": "00".repeat(16), "source_clock": null,
+            "contact_frame": { "status": "unavailable_capacity" },
+        }))?;
         input.try_submit(at(400), json!({
             "kind": "suppressed_interval", "start_t_us": 310, "end_t_us": 390, "reason": "not_approved",
         }))?;
@@ -114,8 +120,9 @@ fn journal_bytes() -> TestResult {
         r#"{"seq":2,"device":{"detail":1,"status":"observed"},"kind":"key_up","recv_t_us":120,"source_t_us":null,"vk":65}"#,
         r#"{"seq":3,"count":3,"count_known":true,"first_recv_t_us":130,"kind":"gap","last_recv_t_us":140,"producer":null,"reason":"matcher_capacity","recv_t_us":250,"source_t_us":null}"#,
         r#"{"seq":4,"end_us":300,"kind":"blind","reason":"hook_lost","recv_t_us":250,"source_t_us":null,"start_us":200}"#,
-        r#"{"seq":5,"end_t_us":390,"kind":"suppressed_interval","reason":"not_approved","recv_t_us":400,"source_t_us":null,"start_t_us":310}"#,
-        r#"{"seq":6,"end_us":450,"kind":"blind","reason":"helper_exited","recv_t_us":450,"source_t_us":null,"start_us":400}"#,
+        r#"{"seq":5,"contact_frame":{"status":"unavailable_capacity"},"device":{"detail":1,"status":"observed"},"fields":[],"kind":"touchpad_report","recv_t_us":305,"report_id":1,"report_reference":"00000000000000000000000000000000","source_clock":null,"source_t_us":null,"sub_index":0,"usage":5,"usage_page":13}"#,
+        r#"{"seq":6,"end_t_us":390,"kind":"suppressed_interval","reason":"not_approved","recv_t_us":400,"source_t_us":null,"start_t_us":310}"#,
+        r#"{"seq":7,"end_us":450,"kind":"blind","reason":"helper_exited","recv_t_us":450,"source_t_us":null,"start_us":400}"#,
     ]);
     let context = fs::read_to_string(scratch.0.join(journal_file(StreamId::Context)))?;
     assert_eq!(context.lines().collect::<Vec<_>>(), [
@@ -135,8 +142,8 @@ fn package_gates() -> TestResult {
     synthetic_attempt(&scratch.0)?;
     let reader = PackageReader::open(&scratch.0)?;
     let input = &reader.manifest().streams[&StreamId::Input];
-    assert_eq!((input.rows, input.data_rows, input.gap_rows, input.dropped), (6, 4, 1, 3));
-    assert_eq!((input.blind_rows, input.suppressed_interval_rows, input.suppressed_interval_us, input.offered), (2, 1, 80, 9));
+    assert_eq!((input.rows, input.data_rows, input.gap_rows, input.dropped), (7, 5, 1, 3));
+    assert_eq!((input.blind_rows, input.suppressed_interval_rows, input.suppressed_interval_us, input.offered), (2, 1, 80, 10));
     assert_eq!(reader.manifest().streams[&StreamId::Context].pause_rows, 1);
     reader.validate_gates()?;
 

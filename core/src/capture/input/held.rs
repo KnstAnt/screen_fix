@@ -444,3 +444,53 @@ pub(crate) fn modifiers_in(bits: u8) -> Vec<Modifier> {
 pub(crate) fn buttons_in(bits: u8) -> Vec<Button> {
     Button::ALL.into_iter().filter(|button| bits & button_bit(*button) != 0).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{super::test_support::{hook_key, hook_pointer, observe}, *};
+
+    /// `LLKHF_EXTENDED`, and `WM_LBUTTONDOWN` of the pointer hook.
+    const EXTENDED: u32 = 0x01;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+
+    fn companion(flags: u32) -> InputSample { hook_key(0xa2, 0x21d, flags) }
+    fn right_alt(flags: u32) -> InputSample { hook_key(0xa5, 0x38, EXTENDED | flags) }
+
+    fn alt_gr(first: InputSample, second: InputSample, apart_us: i64) -> bool {
+        let mut held = PhysicalHeld::default();
+        observe(&mut held, first, 0, None);
+        observe(&mut held, second, apart_us, None).held.alt_gr
+    }
+
+    #[test]
+    fn altgr_and_boundaries() {
+        // The companion and the right Alt within 20 000 µs, in either order.
+        assert!(alt_gr(companion(0), right_alt(0), 20_000));
+        assert!(!alt_gr(companion(0), right_alt(0), 20_001));
+        assert!(alt_gr(right_alt(0), companion(0), 20_000));
+        assert!(!alt_gr(right_alt(0), companion(0), 20_001));
+        // Releasing either ends it.
+        for release in [right_alt(LLKHF_UP), companion(LLKHF_UP)] {
+            let mut held = PhysicalHeld::default();
+            observe(&mut held, companion(0), 0, None);
+            assert!(observe(&mut held, right_alt(0), 1_000, None).held.alt_gr);
+            assert!(!observe(&mut held, release, 2_000, None).held.alt_gr);
+        }
+
+        // A pause closes the selected published holdings with synthetic releases at its time.
+        let mut held = PhysicalHeld::default();
+        let shift = observe(&mut held, hook_key(0xa0, 0x2a, 0), 0, None).edge.expect("a shift edge");
+        let button = observe(&mut held, hook_pointer(WM_LBUTTONDOWN, 0), 1_000, None).edge.expect("a button edge");
+        let mut published = PublishedHeld::default();
+        published.published(shift);
+        published.published(button);
+        let at = SessionTimeUs(9_000);
+        let keys = published.close(at, HeldBoundary::Pause, |identity| matches!(identity.holding, Holding::Key { .. }));
+        assert_eq!(keys, [SyntheticHeldEdge {
+            t_us: at, edge: HeldEdge { identity: shift.identity, down: false }, reason: HeldBoundary::Pause,
+        }]);
+        assert_eq!(published.modifiers_and_buttons(), (0, button_bit(Button::Left)));
+        assert_eq!(published.close(at, HeldBoundary::Pause, |_| true).len(), 1);
+        assert!(!published.buttons_down());
+    }
+}

@@ -29,7 +29,7 @@ use crate::{
 };
 
 use super::{ProbeError, RecordingReport, clock, context::{Context, FramePolicy}, display::topology::Topology, elevated::{InputStagingLoss, Selector}, input_helper::{HelperError, InputHelper, READY_WAIT}, io_error, still_rows, stills, unavailable};
-use crate::package::finalize::video_failure_health;
+use crate::{devlog::devlog, package::finalize::video_failure_health};
 use elevated_lane::drain_elevated_prefix;
 use rows::{blind_pause_rows, discontinuity_row, pause_row, paused_slot_ranges, resume_row, staging_loss_row};
 use saves::{ElevatedSaves, route_fixture};
@@ -142,12 +142,17 @@ fn pump(
         pen_hid: session.config().profile().pen_hid(),
     })?;
     session.update_standard_evidence(|evidence| evidence.launched = true);
+    devlog!("input", "standard helper started pen_hid={}", session.config().profile().pen_hid());
+    let launched = Instant::now();
     let Some(registration) = await_registration(&mut helper, session)? else {
+        devlog!("input", "standard helper shut down before readiness: the session closed");
         let _ = ready.try_send(InputStartup::Cancelled);
         return Ok(InputPrefix::cancelled());
     };
     let required_ready = registration.required_ready()
         && (!session.config().profile().pen_hid() || registration.pen_hid);
+    devlog!("input", "standard helper ready wait_ms={} required_ready={required_ready} registration={registration:?}",
+        launched.elapsed().as_millis());
     session.input_ready(registration, required_ready);
     session.update_standard_evidence(|evidence| {
         evidence.registration_reported = true;
@@ -467,6 +472,10 @@ impl Pump<'_> {
             for event in self.native_context.poll(receipt, observed_at, self.env.frame_policy)? {
                 self.context.event(event, timing)?;
             }
+        }
+        // The focused window's placement, from this poll's or an elevated read's bounds.
+        if let Some(unselected) = self.native_context.take_unselected_change() {
+            session.focused_window_unselected(unselected);
         }
         for notice in session.take_fixture_saves() {
             if lane == Lane::Elevated {
@@ -874,6 +883,10 @@ impl Pump<'_> {
                 }
             }));
             accepted?;
+            match &shutdown {
+                Ok(()) => devlog!("input", "standard helper shut down normally"),
+                Err(error) => devlog!("input", "standard helper shutdown failed {}", error.devlog_detail()),
+            }
             if shutdown.is_ok() {
                 session.update_standard_evidence(|evidence| evidence.stopped = true);
                 if ordinary.is_some() {
@@ -1064,6 +1077,8 @@ fn publish_staging_loss(context: &mut ContextWriter, loss: &InputStagingLoss, ti
 fn note_inactive_helper_failure(session: &WorkerSession, error: HelperError, at: SessionTimeUs) {
     // An inactive helper has no admitted interval to mark blind.
     let failure = error.runtime_failure(at, at);
+    devlog!("input", "inactive helper failure {} operation={:?} native_code={:?} reason={:?} at_us={}",
+        error.devlog_detail(), failure.operation, failure.failure.native_code(), failure.reason, at.0);
     session.update_standard_evidence(|evidence| {
         evidence.inactive_transport_failure.get_or_insert(failure.reason);
     });
@@ -1080,7 +1095,10 @@ fn note_helper_failure(
         _ => receiver.earliest_missing(at),
     };
     let failure = error.runtime_failure(at, first_missing);
-    if !session.input_failed(failure) {
+    let first = session.input_failed(failure);
+    devlog!("input", "helper failure {} operation={:?} native_code={:?} reason={:?} at_us={} first_missing_us={} first={first} health={health}",
+        error.devlog_detail(), failure.operation, failure.failure.native_code(), failure.reason, at.0, failure.first_missing.0);
+    if !first {
         return;
     }
     if health {

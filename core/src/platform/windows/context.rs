@@ -614,7 +614,10 @@ impl<'a> Context<'a> {
     /// a window of the approved process, its class. Never titles, text or
     /// paths, and nothing about a window of another process.
     fn log_approval(foreground: &ForegroundRead, transition: Transition, at: SessionTimeUs) {
-        let class = |window: Option<WindowProcess>| window.map_or_else(String::new, |window| {
+        // The class is read for an approved-process window only, and never for
+        // a hung Ghost (A7.5): only without a refusal or on a window mismatch.
+        let readable = matches!(foreground.refusal, None | Some("window_mismatch"));
+        let class = |window: Option<WindowProcess>| window.filter(|_| readable).map_or_else(String::new, |window| {
             let mut class = [0_u16; 64];
             let length = unsafe { GetClassNameW(window.window.0 as usize as _, class.as_mut_ptr(), class.len() as i32) };
             format!(" class={:?}", String::from_utf16_lossy(&class[..usize::try_from(length).unwrap_or(0).min(class.len())]))
@@ -1180,6 +1183,11 @@ impl<'a> Context<'a> {
         if let Some(change) = change {
             self.stage_cursor(change);
         }
+    }
+
+    /// See `DisplayRoutes::take_unselected_change`.
+    pub fn take_unselected_change(&mut self) -> Option<bool> {
+        self.routes.take_unselected_change()
     }
 
     pub fn pointer_geometry_at(&self, point: PhysicalPoint, at: QpcTick) -> Evidence<GeometryId> {

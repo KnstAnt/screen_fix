@@ -206,3 +206,55 @@ pub fn check_header(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope() -> Scope {
+        Scope {
+            attempt: AttemptId::new(&"a".repeat(64)).expect("a maximal attempt id"),
+            session: SessionId::new("s").expect("a session id"),
+            release: [7; 16],
+            qpc_frequency: QpcFrequency(NonZeroU64::new(3_579_545).expect("a frequency")),
+        }
+    }
+
+    #[test]
+    fn scope_codec() {
+        let bytes = scope().encode();
+        assert_eq!(Scope::decode(&bytes), Ok(scope()));
+        assert_eq!(Scope::decode(&bytes[..SCOPE_BYTES - 1]), Err(InvalidAttachment));
+        // The session field holds "s"; a nonzero byte in its padding is rejected.
+        let mut padding = bytes;
+        padding[ID_BYTES + 2] = b's';
+        assert_eq!(Scope::decode(&padding), Err(InvalidAttachment));
+        for length in [0, ID_BYTES as u8] {
+            let mut id = bytes;
+            id[ID_BYTES] = length;
+            assert_eq!(Scope::decode(&id), Err(InvalidAttachment));
+        }
+        let mut release = bytes;
+        release[2 * ID_BYTES..2 * ID_BYTES + 16].fill(0);
+        assert_eq!(Scope::decode(&release), Err(InvalidAttachment));
+        let mut frequency = bytes;
+        frequency[2 * ID_BYTES + 16..].fill(0);
+        assert_eq!(Scope::decode(&frequency), Err(InvalidAttachment));
+    }
+
+    #[test]
+    fn check_header_binds_lane() {
+        let connection = ConnectionId::new([1; 16]).expect("a nonzero connection");
+        let other = ConnectionId::new([2; 16]).expect("a nonzero connection");
+        assert_eq!(ConnectionId::new([0; 16]), Err(InvalidAttachment));
+        let seal = header(Role::Control, Transition::Seal, connection).expect("a control seal");
+        assert_eq!(check_header(&seal, Role::Control, Transition::Seal, connection), Ok(()));
+        assert_eq!(check_header(&seal, Role::Control, Transition::Seal, other), Err(InvalidAttachment));
+        assert_eq!(check_header(&seal, Role::Control, Transition::Authenticated, connection), Err(InvalidAttachment));
+        assert_eq!(check_header(&seal[..HEADER_BYTES - 1], Role::Control, Transition::Seal, connection), Err(InvalidAttachment));
+        // Only the control lane seals.
+        assert_eq!(header(Role::Input, Transition::Seal, connection), Err(InvalidAttachment));
+        let challenge = header(Role::Input, Transition::Challenge, connection).expect("an input challenge");
+        assert_eq!(check_header(&challenge, Role::Context, Transition::Challenge, connection), Err(InvalidAttachment));
+    }
+}

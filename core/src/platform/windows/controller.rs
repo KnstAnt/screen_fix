@@ -111,8 +111,14 @@ pub(crate) fn spawn(
         } else {
             SessionPhase::Failed
         };
-        devlog!("session", "phase -> {:?} outcome={:?} error_operation={:?}", facts.status.phase,
-            facts.status.outcome, result.as_ref().err().map(CaptureError::operation));
+        match &result {
+            Ok(result) => devlog!("session", "phase -> {:?} outcome={:?}", facts.status.phase, result.outcome),
+            Err(error) => devlog!("session", "phase -> {:?} error component={} operation={:?} native_code={} message={:?} additional={:?}",
+                facts.status.phase, error.failure().component().label(), error.operation(),
+                crate::devlog::native_code(error.failure().native_code()), error.to_string(),
+                error.additional_failures().iter()
+                    .map(|failure| (failure.component().label(), failure.operation(), failure.native_code())).collect::<Vec<_>>()),
+        }
         crate::devlog::close();
         drop(facts);
         controller_lifecycle.changed.notify_all();
@@ -145,7 +151,7 @@ fn run(
     let mut worker = RecordingWorker::spawn(endpoint, record, lease)?;
     let result = Controller {
         lifecycle, session: &session, hotkeys: &hotkeys, environment: &environment, notifications_ready, frequency,
-        countdown: None, pause_finished: None, disk_resume: None, subscribed: false,
+        countdown: None, countdown_wait: None, pause_finished: None, disk_resume: None, subscribed: false,
     }.coordinate(&inbox, &mut worker);
     if let Err(error) = &result {
         devlog!("session", "controller failed: operation={:?} message={:?}", error.operation(), error.to_string());
@@ -207,7 +213,9 @@ fn run(
     if let Some(cutoff) = facts.bounds.closed
         && acknowledged != Some(cutoff) && facts.completed_prefix != Some(cutoff)
     {
-        return Err(failure("Finish recording", "The recording worker did not finish the admitted producer prefixes."));
+        let unfinished = failure("Finish recording", "The recording worker did not finish the admitted producer prefixes.");
+        facts.record_fault(FaultReport::attempt(&unfinished));
+        return Err(unfinished);
     }
     Ok(message)
 }
@@ -230,6 +238,8 @@ struct Controller<'a> {
     frequency: QpcFrequency,
     /// The countdown start, from readiness until Start.
     countdown: Option<QpcTick>,
+    /// The countdown's last logged wait (`dev-log`).
+    countdown_wait: Option<startup::CountdownWait>,
     /// The cutoff of a pause whose producers have all finished their prefix.
     pause_finished: Option<AdmissionBoundary>,
     /// When the user asked to resume a low-disk pause; the next disk sample
@@ -250,6 +260,7 @@ impl Controller<'_> {
             }
             self.route_hotkeys()?;
             if lifecycle.stop_requested() || worker.finished() {
+                self.end_wait(lifecycle.stop_requested());
                 devlog!("session", "stopping: stop_requested={}", lifecycle.stop_requested());
                 transitions::stop(lifecycle)?;
                 if let Some(failure) = lifecycle.lock().status.source.failure() {

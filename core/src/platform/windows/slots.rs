@@ -152,7 +152,7 @@ impl Evidence {
     fn mark(&self, slot: u64, tag: u64) {
         let Some(sequence) = slot.checked_add(1).filter(|&slot| slot <= (u64::MAX >> TAG_BITS)) else { return };
         let cell = self.cell(slot);
-        let _ = cell.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        let _ = cell.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
             let previous = old >> TAG_BITS;
             if previous > sequence {
                 None
@@ -293,4 +293,80 @@ impl Row {
 
 fn range() -> ProbeError {
     unavailable("The video slot is outside the recording time range")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 30 fps from 1 000 µs: boundaries 1 000, 34 333, 67 666, 101 000.
+    fn timeline() -> Timeline {
+        Timeline::new(SessionTimeUs(1_000), 30).ok().expect("a valid timeline")
+    }
+
+    fn prefix(timeline: Timeline, cutoff: i64) -> Option<u64> {
+        timeline.closed_prefix(SessionTimeUs(cutoff)).ok()
+    }
+
+    fn containing(timeline: Timeline, time: i64) -> Option<u64> {
+        timeline.containing(SessionTimeUs(time)).ok()
+    }
+
+    #[test]
+    fn closed_prefix_boundaries() {
+        let timeline = timeline();
+        assert_eq!(prefix(timeline, 34_333), Some(1));
+        assert_eq!(prefix(timeline, 34_334), Some(2));
+        assert_eq!(prefix(timeline, 101_000), Some(3));
+        assert_eq!(prefix(timeline, 101_001), Some(4));
+        assert_eq!(prefix(timeline, 1_000), Some(0));
+        assert_eq!(prefix(timeline, i64::MIN), Some(0));
+        assert_eq!(containing(timeline, 34_332), Some(0));
+        assert_eq!(containing(timeline, 34_333), Some(1));
+        assert_eq!(containing(timeline, 1_000), Some(0));
+        assert_eq!(containing(timeline, -5), Some(0));
+
+        let later = timeline.with_first(10);
+        assert_eq!(later.first(), 10);
+        assert_eq!(prefix(later, 1_000), Some(10));
+        assert_eq!(prefix(later, 34_333), Some(11));
+        assert_eq!(containing(later, -5), Some(10));
+        assert_eq!(containing(later, 34_333), Some(11));
+        assert_eq!(later.slot(11).ok().map(|slot| (slot.start, slot.end)), Some((SessionTimeUs(34_333), SessionTimeUs(67_666))));
+        assert!(later.slot(9).is_err());
+        assert!(timeline.slot(u64::MAX).is_err());
+        assert!(Timeline::new(SessionTimeUs(0), 0).is_err());
+
+        let slot = timeline.slot(0).ok().expect("slot 0");
+        assert_eq!(slot.duration(None).ok(), Some(333_330));
+        assert_eq!(slot.duration(Some(SessionTimeUs(1_001))).ok(), Some(10));
+        assert_eq!(slot.duration(Some(SessionTimeUs(200_000))).ok(), Some(333_330));
+        assert!(slot.duration(Some(SessionTimeUs(1_000))).is_err());
+        assert!(slot.duration(Some(SessionTimeUs(500))).is_err());
+    }
+
+    #[test]
+    fn evidence_ring_tags() {
+        let evidence = Evidence::new(4);
+        evidence.capture_pressure(1);
+        evidence.timeline_pending(1);
+        assert_eq!(evidence.pressure(1), Some(Missing::ConversionPressure));
+        evidence.queue_pressure(1);
+        assert_eq!(evidence.pressure(1), Some(Missing::QueuePressure));
+        evidence.timeline_pending(2);
+        assert_eq!(evidence.pressure(2), Some(Missing::TimelinePending));
+        evidence.changed_late(3);
+        assert_eq!(evidence.pressure(3), None);
+        assert!(evidence.late(3) && !evidence.late(2));
+
+        // Slot 5 shares slot 1's cell: the stale tags read as none.
+        evidence.changed_late(5);
+        assert_eq!(evidence.pressure(1), None);
+        assert!(evidence.late(5) && !evidence.late(1));
+        // An older slot never overwrites a newer one.
+        evidence.queue_pressure(1);
+        assert_eq!(evidence.pressure(1), None);
+        assert_eq!(evidence.pressure(5), None);
+        assert!(evidence.late(5));
+    }
 }

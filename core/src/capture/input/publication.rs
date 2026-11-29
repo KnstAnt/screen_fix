@@ -142,3 +142,38 @@ pub(crate) fn per_second(class: SuppressionClass) -> bool {
     matches!(class, SuppressionClass::RecorderControl | SuppressionClass::UnconfirmedSynchronization
         | SuppressionClass::NotPublishable)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{super::{PhysicalHeld, normalize::LLKHF_UP, test_support::{hook_key, observe}}, *};
+
+    /// A left-Shift edge whose held state and repeat evidence are as given.
+    fn shift(knowledge: ModifierKnowledge, down: bool, known: u8, held: u8, repeat: Evidence<bool>) -> ModifierKnowledge {
+        let mut input = observe(&mut PhysicalHeld::default(), hook_key(0xa0, 0x2a, if down { 0 } else { LLKHF_UP }), 0, None);
+        (input.held.modifiers_known, input.held.modifiers, input.repeat) = (known, held, repeat);
+        let Action::Key(key) = input.first().action else { panic!("not a key") };
+        knowledge.after(&input, key)
+    }
+
+    #[test]
+    fn modifier_knowledge() {
+        let bit = modifier_bit(Modifier::LeftShift);
+        let start = ModifierKnowledge::from_released(bit);
+        // An ambiguous or unknown repeat, or an unknown side, hides the bit.
+        for (known, repeat) in [
+            (bit, Evidence::Unavailable(UnavailableReason::Ambiguous)),
+            (bit, Evidence::Unavailable(UnavailableReason::Blind)),
+            (0, Evidence::Observed(false)),
+        ] {
+            let hidden = shift(start, true, known, bit, repeat);
+            assert_eq!((hidden.known & bit, hidden.possibly_hidden & bit), (0, bit));
+        }
+        // A known release while possibly hidden by another device stays unknown...
+        let hidden = ModifierKnowledge { known: bit, possibly_hidden: bit, awaiting_confirmation: 0 };
+        let released = shift(hidden, false, bit, bit, Evidence::Unavailable(UnavailableReason::Unsupported));
+        assert_eq!((released.known & bit, released.possibly_hidden & bit), (0, bit));
+        // ...until a release that leaves the side up clears `possibly_hidden`.
+        let released = shift(hidden, false, bit, 0, Evidence::Unavailable(UnavailableReason::Unsupported));
+        assert_eq!((released.known & bit, released.possibly_hidden & bit), (bit, 0));
+    }
+}

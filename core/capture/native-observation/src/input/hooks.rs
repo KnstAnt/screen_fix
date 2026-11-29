@@ -502,3 +502,51 @@ impl Entry {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(entry: Entry, producer: Producer) -> (HelperToCore, Option<HookForeground>) {
+        Entry::decode(entry.encode()).record(producer)
+    }
+
+    fn input(sequence: u64, qpc: i64, tick: u32, sample: InputSample) -> HelperToCore {
+        HelperToCore::Input(CollectedInput {
+            receipt: Receipt { sequence: SourceSequence(sequence), qpc: QpcTick(qpc), message_tick_ms: Some(MessageTickMs(tick)) },
+            foreground_at_receipt: None,
+            position_at_receipt: None,
+            swapped_buttons: None,
+            absolute_desktop: None,
+            sample,
+        })
+    }
+
+    #[test]
+    fn entry_round_trip() {
+        let pointer = HookPointer {
+            point: PhysicalPoint { x: -5, y: -1 }, mouse_data: u32::MAX, flags: 1, message: 0x200, extra_information: u64::MAX,
+        };
+        let proof = HookForeground { window: WindowId(u64::MAX), thread: u32::MAX, pid: u32::MAX, serial: 9 };
+        let event = Entry::Event { sequence: 3, qpc: i64::MAX, tick: u32::MAX, sample: Sample::Pointer(pointer), proof: Some(proof) };
+        let (record, decoded) = round_trip(event, Producer::PointerHook);
+        assert_eq!(record, input(3, i64::MAX, u32::MAX, InputSample::HookPointer(pointer)));
+        assert!(decoded == Some(proof));
+
+        let key = HookKey { virtual_key: u32::MAX, scan_code: 0x1E, flags: 0x80, message: 0x101, extra_information: 1 };
+        let event = Entry::Event { sequence: 1, qpc: 0, tick: 0, sample: Sample::Key(key), proof: None };
+        let (record, decoded) = round_trip(event, Producer::KeyboardHook);
+        assert_eq!(record, input(1, 0, 0, InputSample::HookKey(key)));
+        assert!(decoded.is_none());
+
+        let gap = Entry::Gap { first_sequence: 4, first_qpc: -7, last_sequence: 9, last_qpc: -2 };
+        assert_eq!(round_trip(gap, Producer::KeyboardHook).0, HelperToCore::Gap(ProducerGap {
+            producer: Producer::KeyboardHook, cause: GapCause::Overflow,
+            first_sequence: SourceSequence(4), last_sequence: SourceSequence(9),
+            first_qpc: QpcTick(-7), last_qpc: QpcTick(-2),
+        }));
+        let (record, decoded) = round_trip(Entry::Progress(-1), Producer::PointerHook);
+        assert_eq!(record, HelperToCore::Progress(ProducerProgress { producer: Producer::PointerHook, before_qpc: QpcTick(-1) }));
+        assert!(decoded.is_none());
+    }
+}

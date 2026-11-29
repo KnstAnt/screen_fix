@@ -125,7 +125,7 @@ impl Stills {
             let reason = DropReason::ScrollBurstCapacity;
             for slot in burst.dropped_observations(reason) {
                 if let Some(reservation) = self.rows.reserve_public(self.receipt, slot.fallback(reason)) {
-                    reservation.finish(slot.row(&SlotOutcome::dropped(reason)));
+                    reservation.finish(slot.row(&SlotOutcome::dropped(reason), &mut self.drop_log));
                 }
             }
         }

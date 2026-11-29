@@ -17,6 +17,7 @@ use screen_fix_protocol::{
 
 use crate::{
     config::ResolvedCaptureConfig,
+    devlog::devlog,
     package::metadata::{SourceBlindInterval, SourceBlindReason},
     platform::windows::controller::{SourcePreparation, WorkerSession},
     session::{AdmissionBoundary, SourceStage, SourceStatus},
@@ -625,12 +626,23 @@ impl<'a> Selector<'a> {
     }
 
     fn poll_launch(&mut self) -> Result<()> {
+        let result = self.poll_launch_once();
+        if let Err(failure) = &result {
+            devlog!("elevated", "launch failed stage={:?} failure={failure:?}", self.stage);
+        }
+        result
+    }
+
+    fn poll_launch_once(&mut self) -> Result<()> {
         let session = self.session_status;
         let Some(ticket) = self.ticket.as_mut() else { return Ok(()); };
         let epoch = self.pending.as_ref().ok_or(Failure::Protocol)?.epoch;
         match ticket.poll() {
             LaunchStatus::AwaitingConsent => {}
             LaunchStatus::Authenticating => {
+                if self.stage != SourceStage::Readiness {
+                    devlog!("elevated", "consent returned epoch={}: authenticating the collector", epoch.0);
+                }
                 self.stage = SourceStage::Readiness;
                 session.source_pending(epoch, SourceStatus::AwaitingReadiness);
             }
@@ -639,6 +651,8 @@ impl<'a> Selector<'a> {
                     self.stage = SourceStage::Readiness;
                 }
                 let dispatched = ticket.was_dispatched();
+                devlog!("elevated", "launch complete epoch={} authenticating={authenticating} dispatched={dispatched} result={:?}",
+                    epoch.0, result.as_ref().map(|_| "authenticated"));
                 self.ticket.take();
                 // The shell call returned when binding began or consent failed (E4).
                 let returned = authenticating || matches!(&result, Err(Failure::ConsentDenied | Failure::ConsentLaunch));
@@ -660,6 +674,7 @@ impl<'a> Selector<'a> {
                 self.host = Some(Host::new(Peer::start(authenticated, &self.attempt, &self.session, self.frequency,
                     session.config().profile(), until)?, self.frequency)?);
                 self.mark_live();
+                devlog!("elevated", "collector ready epoch={}", epoch.0);
                 session.source_pending(epoch, SourceStatus::AwaitingReadiness);
             }
         }
@@ -715,6 +730,9 @@ impl<'a> Selector<'a> {
     /// Apply the grant change of one collector status, applied at `now`.
     fn apply_change(&mut self, change: Change, active: Option<AdmissionBoundary>, now: QpcTick) -> Result<()> {
         let session = self.session_status;
+        if crate::devlog::ENABLED {
+            log_change(&change);
+        }
         match change {
             Change::None => {}
             Change::Configured => session.update_elevated_evidence(|evidence| evidence.configured = true),
@@ -1072,5 +1090,30 @@ impl Classifier {
             self.checked_at = Some(Instant::now());
         }
         Ok(self.current.as_ref().map(|(_, value)| value))
+    }
+}
+
+/// One dev.log line for a visit lifecycle change, with the visit's grant,
+/// source generation and epoch and the session time of its QPC bound.
+fn log_change(change: &Change) {
+    let visit = |binding: &VisitBinding| format!("epoch={} generation={} grant={}",
+        binding.epoch.0, binding.source_generation, binding.grant);
+    let at = |qpc: QpcTick| crate::devlog::session_us(qpc);
+    match change {
+        Change::Configured => devlog!("elevated", "collector configured"),
+        Change::Registered { binding, at: registered, registration, held } => devlog!("elevated",
+            "visit registered {} at_us={:?} held={held:?} registration={registration:?}", visit(binding), at(*registered)),
+        Change::InputOpened { binding, completed, coverage, .. } => devlog!("elevated",
+            "visit input opened {} at_us={:?} coverage={:?} coverage_before_us={:?}", visit(binding), at(*completed),
+            coverage.reason, at(coverage.before_qpc)),
+        Change::InputClosed { binding, before, loss } => devlog!("elevated", "visit input closed {} before_us={:?} cause={:?} gap={:?}",
+            visit(binding), at(*before), loss.as_ref().map(|(cause, _)| *cause),
+            loss.as_ref().and_then(|(_, gap)| gap.as_ref()).map(|gap| (gap.producer, gap.cause))),
+        Change::Invalidated { binding, before, reason } => devlog!("elevated", "visit invalidated {} before_us={:?} revocation={reason:?}",
+            visit(binding), at(*before)),
+        Change::Closed { binding, before } => devlog!("elevated", "visit closed {} before_us={:?}", visit(binding), at(*before)),
+        Change::PrepareRejected { binding } => devlog!("elevated", "prepare rejected: the target changed {}", visit(binding)),
+        Change::Stopped => devlog!("elevated", "collector stopped"),
+        Change::None | Change::ReadRejected { .. } => {}
     }
 }

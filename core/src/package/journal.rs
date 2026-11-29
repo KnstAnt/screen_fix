@@ -190,6 +190,14 @@ pub(crate) struct HealthRecord {
 }
 
 impl HealthRecord {
+    /// One `health` dev.log line; `disposition` says what became of the row.
+    pub(crate) fn devlog(&self, disposition: &str) {
+        crate::devlog::devlog!("health", "{disposition} {:?} component={} operation={:?} native_code={} monitor={:?} detected_us={} first_affected_us={:?} ongoing={} count={:?}",
+            self.kind, self.failure.component().label(), self.failure.operation(),
+            crate::devlog::native_code(self.failure.native_code()), self.monitor.map(|monitor| monitor.0),
+            self.detected.0, self.first_affected.map(|time| time.0), self.ongoing, self.count);
+    }
+
     fn row(&self, stream: StreamId) -> Value {
         let failure = self.failure.without_report_detail();
         serde_json::json!({
@@ -384,7 +392,7 @@ impl JournalIngress {
     }
 
     fn offer_entry(&self, entry: Entry) -> Result<(), TrySendError<QueuedEntry>> {
-        let Ok(previous) = self.normal_entries.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        let Ok(previous) = self.normal_entries.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             (count < self.row_limit).then_some(count + 1)
         }) else {
             return Err(TrySendError::Full(QueuedEntry::priority(entry)));
@@ -424,6 +432,7 @@ impl JournalIngress {
     /// paused (PRIV-2). The receipt is the detection receipt, raised to the
     /// stream's last receipt so journal order is preserved.
     pub(crate) fn submit_health(&mut self, health: HealthRecord) -> Result<(), JournalError> {
+        health.devlog(if self.paused.is_some() { "counted while paused" } else { "submitted" });
         if let Some(paused) = &mut self.paused {
             add_count(paused, health.kind, 1);
             return Ok(());
@@ -515,7 +524,7 @@ impl JournalIngress {
     }
 
     fn reserve(&self, bytes: usize) -> bool {
-        let Ok(previous) = self.bytes_held.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        let Ok(previous) = self.bytes_held.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             let updated = current.checked_add(bytes)?;
             (updated <= self.byte_limit).then_some(updated)
         }) else {
@@ -960,5 +969,76 @@ impl JournalFile {
 
     fn error(&self, step: JournalStep, source: Option<io::Error>) -> JournalError {
         JournalError { stream: self.stream, step, source }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{error::Error, fs, num::NonZeroU64};
+
+    use super::*;
+    use super::super::{journal_file, outcome::GapRecord};
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    /// A scratch directory, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> io::Result<Self> {
+            let root = std::env::temp_dir().join(format!("screen-fix-test-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root)?;
+            Ok(Self(root))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn at(us: i64) -> SessionTimeUs {
+        SessionTimeUs(us)
+    }
+
+    fn ordinary(count: u64, first: i64, last: i64) -> LossEvidence {
+        let count = NonZeroU64::new(count).expect("a nonzero count");
+        LossEvidence::ordinary(LossReason::QueueOverflow, Some(LossProducer::KeyboardHook), count, at(first), at(last))
+    }
+
+    #[test]
+    fn sensitive_loss_never_gap_row() -> TestResult {
+        let scratch = Scratch::new("journal-sensitive-loss")?;
+        let path = scratch.0.join(journal_file(StreamId::Input));
+        fs::create_dir_all(path.parent().expect("a journal directory"))?;
+        let (mut ingress, owner) = JournalOwner::spawn(StreamId::Input, path.clone(), JournalLimits::for_stream(StreamId::Input), |_| {})?;
+        let key_count = NonZeroU64::new(2).expect("a nonzero count");
+        ingress.record_loss(LossEvidence::sensitive(LossReason::QueueOverflow, Some(LossProducer::KeyboardHook), key_count), at(10))?;
+        ingress.record_loss(ordinary(3, 5, 10), at(10))?;
+        // The same reason and producer merge into one pending gap.
+        ingress.record_loss(ordinary(1, 12, 15), at(20))?;
+        // A lower admission and a reversed range are order errors.
+        assert_eq!(ingress.record_loss(ordinary(1, 1, 1), at(19)).map_err(|error| error.step).err(), Some(JournalStep::Order));
+        assert_eq!(ingress.record_loss(ordinary(1, 30, 25), at(40)).map_err(|error| error.step).err(), Some(JournalStep::Order));
+        drop(ingress);
+        let summary = owner.finish()?;
+
+        let journal = fs::read_to_string(path)?;
+        let rows: Vec<&str> = journal.lines().collect();
+        assert_eq!(rows.len(), 1);
+        let row: Value = serde_json::from_str(rows[0])?;
+        assert_eq!((row["kind"].as_str(), row["recv_t_us"].as_i64()), (Some("gap"), Some(20)));
+        assert_eq!(serde_json::from_value::<GapRecord>(row)?, GapRecord {
+            reason: LossReason::QueueOverflow, producer: Some(LossProducer::KeyboardHook), count: Some(4), count_known: true,
+            first_recv_t_us: at(5), last_recv_t_us: at(15),
+            first_source_seq: None, last_source_seq: None, first_qpc: None, last_qpc: None,
+        });
+        assert_eq!((summary.gap_rows, summary.dropped), (1, 4));
+        assert_eq!(summary.dropped_by_reason.get(&LossReason::QueueOverflow), Some(&DroppedTotal {
+            gap_items: 4, unknown_gaps: 0, sensitive_items: 2, sensitive_unknown: 0,
+        }));
+        Ok(())
     }
 }

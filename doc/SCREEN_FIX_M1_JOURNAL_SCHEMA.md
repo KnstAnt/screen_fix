@@ -13,7 +13,7 @@ Marks:
 
 Shapes used below:
 - Times ending in `_t_us`, `_us` or `recv_t_us` are integer microseconds on the session clock. A conversion from QPC or WGC time floors toward negative infinity, also before the clock origin. `_qpc` values are raw QPC ticks. `tick_ms` is the raw `GetTickCount` tick.
-- **Evidence** is `{"status":"observed","detail":v}`, `{"status":"uncertain","detail":{"value":v,"reason":r}}` or `{"status":"unavailable","detail":r}`, with `r` one of `no_device`, `unsupported`, `not_observed`, `missing_calibration`, `ambiguous`, `blind`, `expired`.
+- **Evidence** is `{"status":"observed","detail":v}`, `{"status":"uncertain","detail":{"value":v,"reason":r}}` or `{"status":"unavailable","detail":r}`, with `r` one of `no_device`, `unsupported`, `not_observed`, `missing_calibration`, `ambiguous`, `blind`, `expired`, `unselected_monitor`. `unselected_monitor` (amended 2026-11-28) marks a point or window that lies only on known displays the user did not select, so it is not confused with an unknown monitor (VID-2).
 - A point is `{"x","y"}` and a rectangle `{"left","top","right","bottom"}` in physical desktop pixels, right and bottom exclusive. A geometry id is `{"monitor","epoch"}`; a frame id is `{"monitor","epoch","sequence"}`; an event reference is `{"stream","seq"}`.
 - "true or null" fields are always written and are `null` when the condition does not hold. Fields described as "absent" are omitted.
 - Paths: a still `file` is relative to `raw/`, where `stills.jsonl` lives. Manifest `images[].file`, `cursors[].file` and a cursor asset's `image.png` are attempt-relative (`raw/...`).
@@ -112,7 +112,7 @@ The input stream holds at most 32 pending health conditions. Beyond that, a cond
 | `os` | PDF | Windows evidence. |
 | `streams` | PDF | `{stream: StreamSummary}` (§3.1). The PDF's per-stream count is `rows`. |
 | `health` | PDF | Health summary (§3.2). |
-| `profile`, `monitor_capture`, `monitor_epochs`, `failed_step`, `monitor_video`, `input_capture`, `input_registration`, `source_evidence`, `png`, `images`, `cursors`, `disk_preflight` | ext | Inventories and producer counters. `input_capture.pen.pen_pressure` is PDF. `images` and `cursors` list `{file, bytes, width, height}` sorted by `file`. |
+| `profile`, `monitor_capture`, `monitor_epochs`, `failed_step`, `monitor_video`, `input_capture`, `input_registration`, `source_evidence`, `png`, `images`, `cursors`, `disk_preflight` | ext | Inventories and producer counters. `input_capture.pen.pen_pressure` is PDF (`captured`, `unavailable_wintab`, `unavailable_no_hid_collection`, `unavailable_vm_or_remote`, `unavailable_unknown`); M1 never writes `unavailable_wintab`, and `driver_mode` is always `unknown` (SPEC_ADDENDUM A7.10). `images` and `cursors` list `{file, bytes, width, height}` sorted by `file`. |
 
 ### 3.1 StreamSummary
 
@@ -225,7 +225,7 @@ Synthetic edges close or reopen held state at a boundary. They carry `synthetic:
 
 | Kind | Mark | Fields |
 | --- | --- | --- |
-| `text_commit` | PDF | `text`, `status` (`inferred`, `confirmed`, `injected`, `invalid`, `unknown`; PDF); `provenance` (`layout_inferred`, `injected_unicode`, `text_edit_composition_finalized`), `focus_generation`, `admission_epoch`, `text_edit_receipt_t_us` (ext). |
+| `text_commit` | PDF | `text`, `status` (`inferred`, `confirmed`, `injected`, `invalid`, `unknown`; PDF); `provenance` (`layout_inferred`, `injected_unicode`, `text_edit_composition_finalized`), `focus_generation`, `admission_epoch`, `text_edit_receipt_t_us` (ext). Under IME, one `unknown` with `text:null` is written per composition run without an observed commit, timed at its last composing key (ALG §7.2). |
 | `redacted` | ext | `field_start_t_us`, `field_end_t_us`, `key_count`, `admission_epoch`: one row per password or possibly sensitive field visit. |
 | `suppressed_interval` | ext | `reason` (`ineligible_token`, `elevated_source_unavailable`, `non_approved_app`, `unknown_foreground`), `start_t_us`, `end_t_us`, `input_suppressed` (count), `admission_epoch` (C5, D-3 A). |
 | `blind` | PDF | `reason`, `start_us`, `end_us` (PDF); `producers` (ext, present only when the interval covers some producers). `reason` is an input blind reason (`helper_exited`, `registration_lost`, `hook_lost`, `helper_communication_failed`, `helper_cleanup_failed`, `producer_stall`, `resync_unavailable`, `elevated_window`, `foreground_inaccessible`, `device_removed`) or, for a pause interval, `secure_desktop`, `elevation_transition`, `user`, `sleep` or `low_disk`. |
@@ -304,7 +304,7 @@ One row per trigger. `recv_t_us` is the trigger receipt. A pre-motion or pre-act
 | `seen_obs_id` | PDF | `pre_motion` and `pre_action` rows; may be `null`. |
 | `seen_file` | PDF | Only when the seen image differs from `file`. |
 | `role` | ext | `before`, `image` or `final_save_settled`. |
-| `trigger_t_us`, `reason`, `geometry`, `admission_epoch`, `scroll_device`, `settled_confirmed_t_us`, `adjustment`, `element` | ext | `reason` explains a `still_dropped` row. |
+| `trigger_t_us`, `reason`, `geometry`, `admission_epoch`, `scroll_device`, `settled_confirmed_t_us`, `adjustment`, `element` | ext | `reason` explains a `still_dropped` row. For input-trigger routing it is `unselected_monitor` when the trigger lies only on non-selected displays and `monitor_routing_unknown` otherwise (a window spanning monitors, unknown geometry). |
 | `frame` | ext | `{id, source_t_us, recv_t_us, approval_generation, width, height, color, source_uncertainty_us}`. `approval_generation` identifies the frame approval in force. An ordinary approval is per approved process instance: the generation changes when the approved process or the admission epoch changes, when an interruption occurs (lost notice, desktop switch, a foreground notice for another process, an unreadable window or a Ghost window), on a stale observation, or after the approval was cleared. Another window of the same process keeps it. An elevated approval has its own generation per visit (ALG §13.14). |
 | `outcome` | ext | `{kind: saved, image, deduplicated}`, `{kind: dropped, reason}`, `{kind: failed, operation, native_code}` or `{kind: unavailable, reason}`. |
 | `save` | ext | `{id, kind, routing_basis}` for save-linked stills. |

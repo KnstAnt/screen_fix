@@ -47,6 +47,7 @@ impl Controller<'_> {
         if !changed {
             return Ok(());
         }
+        devlog!("session", "pause reason={reason:?} active={active} phase={:?} reasons={:?}", facts.status.phase, facts.pause.reasons);
         if active && reason != PauseReason::ElevationTransition {
             facts.source.cancel_preparation();
             if facts.status.phase != SessionPhase::Recording { clear_source_status(&mut facts); }
@@ -162,6 +163,7 @@ impl Controller<'_> {
         facts.clock.tick_anchor = Some(tick_anchor);
         facts.clock.utc_anchors.push(ClockAnchor { admission_epoch: boundary.epoch, sample: anchor });
         facts.bounds.origin = Some(origin);
+        crate::devlog::set_origin(origin.origin_qpc, origin.qpc_frequency);
         facts.bounds.opened = Some(boundary);
         select_source(&mut facts, epoch, selected);
         facts.status.phase = SessionPhase::Recording;

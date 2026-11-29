@@ -10,8 +10,8 @@ use screen_fix_core::{
         ResolvedCaptureConfig, ResolvedProfile, SelectedMonitor,
     },
     package::diagnostics::{DiagnosticSnapshot, Failure, FailureComponent, ReportOutcome},
-    platform,
-    protocol::MonitorId,
+    platform::{self, LauncherChild},
+    protocol::{MonitorId, ipc::elevated::runtime::MAX_APPROVED_EXECUTABLES},
     session::{
         CommandError, PauseReason, RecordingSource, SessionCommand, SessionHandle, SessionOutcome, SessionPhase,
         SessionResult, SessionStatus, SourceWait, StartupStep, StatusSummary,
@@ -61,9 +61,11 @@ impl Indicator {
 struct Setup {
     record_clipboard: bool,
     record_pen: bool,
-    approved_executable: Option<ExecutableIdentity>,
+    approved_executables: Vec<ExecutableIdentity>,
     approved_windows: Option<Result<platform::ApprovedWindows, String>>,
     probe: Option<Receiver<SetupInventory>>,
+    /// A refresh was requested while a probe ran; it runs when that one ends.
+    refresh_queued: bool,
     display_error: Option<String>,
     manual_monitors: bool,
     displays: Vec<platform::Display>,
@@ -77,6 +79,16 @@ impl Setup {
     /// `snapshot` with the chosen output folder.
     fn snapshot(&self, snapshot: DiagnosticSnapshot) -> DiagnosticSnapshot {
         snapshot.with_output_root(self.folder.clone())
+    }
+
+    /// Approve `found.child` next to its launcher, which stays approved: a
+    /// launcher may start several programs of its own.
+    fn approve_child(&mut self, found: &LauncherChild) {
+        self.approved_windows = None;
+        let entries = &mut self.approved_executables;
+        if !entries.contains(&found.child) && entries.len() < MAX_APPROVED_EXECUTABLES {
+            entries.push(found.child.clone());
+        }
     }
 
     /// A selected display is no longer connected.
@@ -383,30 +395,40 @@ impl ScreenFix {
         });
         ui.checkbox(&mut self.setup.record_clipboard, "Log clipboard changes");
         ui.checkbox(&mut self.setup.record_pen, "Record pen input");
-        ui.horizontal(|ui| {
-            if ui.add_enabled(self.setup.probe.is_none(), egui::Button::new("Approve an executable…")).clicked() {
-                let chosen = rfd::FileDialog::new()
-                    .set_title("Choose the application whose input may be recorded")
-                    .set_parent(frame)
-                    .add_filter("Executables", &["exe"])
-                    .pick_file();
-                if let Some(chosen) = chosen {
-                    self.start_inventory(ctx, Some(chosen));
-                }
+        let idle = self.setup.probe.is_none();
+        let addable = self.setup.approved_executables.len() < MAX_APPROVED_EXECUTABLES;
+        if ui.add_enabled(idle && addable, egui::Button::new("Add executable…")).clicked() {
+            let chosen = rfd::FileDialog::new()
+                .set_title("Choose the application whose input may be recorded")
+                .set_parent(frame)
+                .add_filter("Executables", &["exe"])
+                .pick_file();
+            if let Some(chosen) = chosen {
+                self.start_inventory(ctx, Some(chosen));
             }
-            if self.setup.approved_executable.is_some()
-                && ui.add_enabled(self.setup.probe.is_none(), egui::Button::new("Clear approval")).clicked()
-            {
-                self.setup.approved_executable = None;
-                self.setup.approved_windows = None;
-                if !self.setup.manual_monitors {
-                    self.setup.selected.clear();
+        }
+        if self.setup.approved_executables.is_empty() {
+            ui.label("Video and input recording require an approved executable in the foreground.");
+        }
+        let mut removed = None;
+        for (index, entry) in self.setup.approved_executables.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(idle, egui::Button::new("Remove")).clicked() {
+                    removed = Some(index);
                 }
+                ui.label(entry.executable());
+            });
+        }
+        if let Some(index) = removed {
+            self.setup.approved_executables.remove(index);
+            self.setup.approved_windows = None;
+            if !self.setup.approved_executables.is_empty() {
+                self.refresh_inventory(ctx);
+            } else if !self.setup.manual_monitors {
+                self.setup.selected.clear();
             }
-        });
-        ui.label(self.setup.approved_executable.as_ref().map_or(
-            "Video and input recording require an approved executable in the foreground.", |entry| entry.executable(),
-        ));
+        }
+        let mut approve = None;
         match &self.setup.approved_windows {
             Some(Ok(windows)) => {
                 let unselected = windows.monitors.iter()
@@ -415,11 +437,22 @@ impl ScreenFix {
                 if windows.monitors.is_empty() {
                     ui.label("No visible approved window was found on a connected monitor.");
                 }
+                for found in &windows.launcher_children {
+                    let name = found.child_name();
+                    ui.label(format!("{name} was started by {}.", found.launcher_name()));
+                    if ui.add_enabled(idle, egui::Button::new(format!("Also approve {name}"))).clicked() {
+                        approve = Some(found.clone());
+                    }
+                }
             }
             Some(Err(error)) => { ui.label(format!("Approved window locations unknown. {error}")); }
             None => {}
         }
-        if self.setup.approved_executable.is_some() && self.setup.manual_monitors
+        if let Some(found) = approve {
+            self.setup.approve_child(&found);
+            self.refresh_inventory(ctx);
+        }
+        if !self.setup.approved_executables.is_empty() && self.setup.manual_monitors
             && ui.add_enabled(self.setup.probe.is_none(), egui::Button::new("Use displays with approved windows")).clicked()
         {
             self.setup.manual_monitors = false;
@@ -462,7 +495,7 @@ impl ScreenFix {
                 });
                 fixture.reply = None;
             }
-            if !stopping && status.phase == SessionPhase::Recording && let Some(executable) = &self.setup.approved_executable {
+            if !stopping && status.phase == SessionPhase::Recording && let Some(executable) = self.setup.approved_executables.first() {
                 for (label, kind) in [("Confirm fixture save", SaveKind::Checkpoint), ("Confirm final fixture save", SaveKind::Final)] {
                     if ui.add_enabled(fixture.reply.is_none(), egui::Button::new(label)).clicked() {
                         let confirmation = FixtureSave { kind, executable: executable.clone(), affected_monitors: None };
@@ -495,6 +528,17 @@ impl ScreenFix {
             self.command_error = session.submit(SessionCommand::Stop).err();
             *stop_requested |= self.command_error.is_none();
         }
+        // Stop cancels the wait; the user starts again with the child approved.
+        let mut approve = None;
+        if !stopping && status.phase == SessionPhase::Starting
+            && matches!(status.startup, StartupStep::AwaitingApprovedApplication)
+            && let Some(found) = &status.launcher_child
+            && ui.button(format!("Stop and also approve {}", found.child_name())).clicked()
+        {
+            self.command_error = session.submit(SessionCommand::Stop).err();
+            *stop_requested |= self.command_error.is_none();
+            approve = self.command_error.is_none().then(|| found.clone());
+        }
         if let Some(error) = self.command_error {
             ui.label(match error {
                 CommandError::Busy => "The controller is busy. Try the command again.",
@@ -507,6 +551,10 @@ impl ScreenFix {
             self.command_error = session.submit(SessionCommand::Stop).err();
             *stop_requested |= self.command_error.is_none();
             self.close_after_recording = *stop_requested;
+        }
+        if let Some(found) = approve {
+            self.setup.approve_child(&found);
+            self.refresh_inventory(ui.ctx());
         }
     }
 
@@ -548,7 +596,7 @@ impl ScreenFix {
             return Some("Acknowledge the incomplete recording result below before starting again.");
         }
         let setup = &self.setup;
-        if setup.approved_executable.is_none() {
+        if setup.approved_executables.is_empty() {
             return Some("Approve an executable before starting.");
         }
         if setup.probe.is_some() {
@@ -573,6 +621,7 @@ impl ScreenFix {
     }
 
     fn refresh_inventory(&mut self, ctx: &egui::Context) {
+        self.setup.refresh_queued = self.setup.probe.is_some();
         self.start_inventory(ctx, None);
     }
 
@@ -580,16 +629,17 @@ impl ScreenFix {
         if self.setup.probe.is_some() {
             return;
         }
-        let approved = self.setup.approved_executable.clone();
+        let mut approved = self.setup.approved_executables.clone();
         let (send, receive) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
         match thread::Builder::new().name("setup-inventory".into()).spawn(move || {
             let resolved_executable = chosen.map(|path| platform::resolve_executable(&path));
-            let approved = resolved_executable.as_ref().and_then(|result| result.as_ref().ok()).cloned().or(approved);
+            if let Some(Ok(identity)) = &resolved_executable && !approved.contains(identity) {
+                approved.push(identity.clone());
+            }
             let displays = platform::displays().map_err(|error| error.to_string());
-            let approved_windows = approved.as_ref().map(|identity| {
-                platform::approved_windows(identity).map_err(|error| error.to_string())
-            });
+            let approved_windows = (!approved.is_empty())
+                .then(|| platform::approved_windows(&approved).map_err(|error| error.to_string()));
             let _ = send.try_send(SetupInventory { displays, approved_windows, resolved_executable });
             ctx.request_repaint();
         }) {
@@ -604,7 +654,7 @@ impl ScreenFix {
             Ok(inventory) => inventory,
             Err(TryRecvError::Disconnected) => SetupInventory {
                 displays: Err("The display and window inventory worker exited.".into()),
-                approved_windows: self.setup.approved_executable.as_ref().map(|_| Err("The window inventory worker exited.".into())),
+                approved_windows: (!self.setup.approved_executables.is_empty()).then(|| Err("The window inventory worker exited.".into())),
                 resolved_executable: None,
             },
             Err(TryRecvError::Empty) => {
@@ -614,7 +664,11 @@ impl ScreenFix {
         };
         if let Some(resolved) = inventory.resolved_executable {
             match resolved {
-                Ok(executable) => self.setup.approved_executable = Some(executable),
+                Ok(executable) => if !self.setup.approved_executables.contains(&executable)
+                    && self.setup.approved_executables.len() < MAX_APPROVED_EXECUTABLES
+                {
+                    self.setup.approved_executables.push(executable);
+                },
                 Err(error) => {
                     let remedy = error.remedy();
                     self.state = recording_error(error.to_string(), self.setup.snapshot(error.into_diagnostic()), remedy, ctx);
@@ -647,6 +701,9 @@ impl ScreenFix {
         }
         setup.approved_windows = inventory.approved_windows;
         setup.probe = None;
+        if std::mem::take(&mut setup.refresh_queued) {
+            self.refresh_inventory(ctx);
+        }
     }
 
     fn register_hotkeys(&mut self, ctx: &egui::Context) {
@@ -734,7 +791,7 @@ impl ScreenFix {
         self.command_error = None;
         let setup = &self.setup;
         let clipboard = if setup.record_clipboard { ClipboardMode::OptIn } else { ClipboardMode::Disabled };
-        let approved = setup.approved_executable.iter().cloned().collect();
+        let approved = setup.approved_executables.clone();
         let config = ResolvedProfile::m1_stub(NonZeroU16::MIN, approved, clipboard, setup.pace)
             .and_then(|profile| ResolvedCaptureConfig::new(
                 setup.folder.clone(),
@@ -787,6 +844,11 @@ fn status_panel(ui: &mut egui::Ui, status: &SessionStatus, stopping: bool) {
                 } else {
                     ui.label(format!("Switch to the approved application. Recording starts in {seconds}…"));
                 }
+            } else if wait.is_none() && matches!(status.startup, StartupStep::AwaitingApprovedApplication)
+                && let Some(found) = &status.launcher_child
+            {
+                ui.label(format!("The window in front belongs to {}, started by {}. Stop and also approve it, then start again.",
+                    found.child_name(), found.launcher_name()));
             } else if wait.is_none() {
                 ui.label(match status.startup {
                     StartupStep::Windows => "Checking Windows compatibility…",
@@ -797,6 +859,7 @@ fn status_panel(ui: &mut egui::Ui, status: &SessionStatus, stopping: bool) {
                     StartupStep::InputHelper => "Waiting for the input helper and its keyboard and mouse hooks…",
                     StartupStep::Ready => "Ready. Preparing the countdown…",
                     StartupStep::VerifyingAdmission => "Keep the approved application in front. Verifying readiness…",
+                    StartupStep::AwaitingApprovedApplication => "Waiting for the approved application. Bring it to the foreground.",
                 });
             }
         }
