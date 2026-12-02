@@ -303,7 +303,7 @@ fn capture(
         return Err(unavailable("The primary display geometry or adapter changed during startup"));
     }
     let device = video.device.clone();
-    let (capture, color, fallback) = wgc::start_monitor(item, &device, size, display.hdr, display.sdr_white.is_some(), borderless)?;
+    let (capture, color, fallback) = wgc::start_monitor(item, &device, size, display.hdr, display.sdr_white.is_some(), borderless, selected.id, 1, worker.pipeline_notify(), Some(worker))?;
     report_conversion(worker, selected.id, color, display.sdr_white);
     let painter = pixels::Painter::new(&device)?;
     let still_budget = Arc::new(readback::Budget::default());
@@ -317,6 +317,7 @@ fn capture(
     let converter = gpu::Converter::new(&device, video.encoding)?;
     let readbacks = readback::Readbacks::new(Arc::clone(&still_budget));
     let (stills, observations) = stills::Stills::new(rows, still_budget);
+    stills.connect_notifications(worker.pipeline_notify());
     report_video_ready(worker, selected.id, video.encoding, video.rejected);
     ready.try_send(Ready { capture: mode.clone(), stills })
         .map_err(|_| unavailable("The capture coordinator is unavailable"))?;
@@ -431,10 +432,12 @@ struct Admitted {
 
 impl CaptureOwner<'_> {
     fn run(&mut self) -> Result<Option<AdmissionBoundary>, ProbeError> {
+        let pipeline = self.worker.pipeline_owner(self.selected.id)?;
         let Some(start) = self.worker.wait_for_start()? else { return Ok(None) };
         self.observations.arm_start(start.boundary, self.mode.geometry.id);
         let mut intake = Intake::new(self.worker);
         loop {
+            if let Some(pipeline) = &pipeline { pipeline.service(); }
             let open = match self.worker.admit()? {
                 Admission::Closed(Some(cutoff)) if self.worker.pause_pending(cutoff) => {
                     if !self.on_pause(cutoff)? {
@@ -521,9 +524,11 @@ impl CaptureOwner<'_> {
                 IDLE_POLL
             };
             if now < intake.scheduled {
+                if let Some(pipeline) = &pipeline { pipeline.deadline(Some(intake.scheduled)); }
                 timed_video!(self.video.diagnostics, CapturePark, thread::park_timeout(intake.scheduled.duration_since(now).min(sleep)));
                 continue;
             }
+            if let Some(pipeline) = &pipeline { pipeline.deadline(None); }
             // Free one of the four existing sources before taking another WGC frame.
             if !timed_video!(self.video.diagnostics, CapturePrepare,
                 self.observations.prepare_capture(&self.device, &mut self.images.native,
@@ -541,12 +546,12 @@ impl CaptureOwner<'_> {
             self.counters.frames_dequeued = self.counters.frames_dequeued.saturating_add(1);
             let Ok(frame) = self.admit_frame(&borrowed, &open, &mut intake)? else {
                 self.counters.rejected_time_or_epoch = self.counters.rejected_time_or_epoch.saturating_add(1);
-                borrowed.close()?;
+                borrowed.return_ready();
                 continue;
             };
             let Some(approval) = timed_video!(self.video.diagnostics, CaptureApproval, self.await_approval(&frame, &mut intake.log))? else {
                 self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
-                borrowed.close()?;
+                borrowed.return_ready();
                 intake.scheduled = now + intake.interval;
                 continue;
             };
@@ -585,6 +590,7 @@ impl CaptureOwner<'_> {
     /// A pause boundary: drop the video work, drain the boundary's stills and
     /// wait for the reopening. Returns false when the recording stopped instead.
     fn on_pause(&mut self, cutoff: AdmissionBoundary) -> Result<bool, ProbeError> {
+        if let Some(capture) = &self.native_capture { capture.cancel(); }
         self.frozen_final = Some((cutoff, self.native_capture.as_ref().is_some_and(|capture| !capture.item_closed())
             && !self.reconfiguring));
         self.video.discard(self.counters);
@@ -720,7 +726,7 @@ impl CaptureOwner<'_> {
         } else {
             let item: GraphicsCaptureItem = stage(unsafe { self.interop.CreateForMonitor(actual.handle) },
                 "Create the returned monitor capture item")?;
-            wgc::start_monitor(item, &self.device, size, actual.hdr, actual.sdr_white.is_some(), self.borderless)?
+            wgc::start_monitor(item, &self.device, size, actual.hdr, actual.sdr_white.is_some(), self.borderless, self.selected.id, u64::from(epoch.0), self.worker.pipeline_notify(), Some(self.worker))?
         };
         self.mode = metadata(&actual, self.selected, next, epoch, &capture, color, fallback, encoding.is_some());
         report_conversion(self.worker, self.selected.id, color, actual.sdr_white);
@@ -863,7 +869,7 @@ impl CaptureOwner<'_> {
     fn admit_frame(
         &self, borrowed: &wgc::BorrowedFrame, open: &Receipt, intake: &mut Intake,
     ) -> Result<Result<Admitted, Reject>, ProbeError> {
-        let received = borrowed.received;
+        let received = borrowed.received();
         let receipt = match self.worker.admit()? {
             Admission::Open(receipt) if receipt.boundary == open.boundary => receipt,
             Admission::Closed(_) => {
@@ -957,7 +963,7 @@ impl CaptureOwner<'_> {
         timeline: Option<slots::Timeline>, size: SizeInt32, now: Instant, intake: &mut Intake,
     ) -> Result<(), ProbeError> {
         if approval.elevated_visit().is_some() && self.images.native.staging_full() {
-            borrowed.close()?;
+            borrowed.return_ready();
             intake.scheduled = now + intake.interval;
             self.counters.native_pressure = self.counters.native_pressure.saturating_add(1);
             if let Some(timeline) = timeline {
@@ -969,9 +975,9 @@ impl CaptureOwner<'_> {
         let copied = timed_video!(self.video.diagnostics, CaptureCopy,
             borrowed.with_texture(size, images.format,
                 |source| images.native.copy(source, images.tone_map.as_ref())));
-        let closed = borrowed.close();
+        borrowed.return_ready();
         intake.scheduled = now + intake.interval;
-        let owned = match copied.and_then(|copied| closed.map(|()| copied))? {
+        let owned = match copied? {
             Some(Some(owned)) => owned,
             Some(None) => {
                 self.counters.native_pressure = self.counters.native_pressure.saturating_add(1);

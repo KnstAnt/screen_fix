@@ -70,6 +70,8 @@ impl Controller<'_> {
             devlog!("session", "phase Recording -> Paused closed={closed:?} reasons={:?}", facts.pause.reasons);
             lifecycle.changed.notify_all();
         }
+        drop(facts);
+        lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
         Ok(())
     }
 
@@ -176,6 +178,8 @@ impl Controller<'_> {
         facts.status.countdown_seconds = None;
         devlog!("session", "phase Starting -> Recording opened={boundary:?} qpc_frequency={}", self.frequency.0);
         lifecycle.changed.notify_all();
+        drop(facts);
+        lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
         Ok(())
     }
 
@@ -219,6 +223,8 @@ impl Controller<'_> {
         facts.clock.tick_anchor = Some(tick_anchor);
         devlog!("session", "phase Paused -> Recording finished={finished:?} opened={reopened:?}");
         lifecycle.changed.notify_all();
+        drop(facts);
+        lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
         Ok(())
     }
 }
@@ -265,6 +271,8 @@ pub(super) fn stop(lifecycle: &Lifecycle) -> Result<(), CaptureError> {
     devlog!("session", "phase -> Stopping was_recording={was_recording} stop={:?} closed={:?} sampled={}",
         facts.bounds.stop, facts.bounds.closed, sampled.is_ok());
     lifecycle.changed.notify_all();
+    drop(facts);
+    lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
     sampled
 }
 

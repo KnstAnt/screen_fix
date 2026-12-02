@@ -13,6 +13,7 @@ mod still_rows;
 mod stills;
 mod wgc;
 mod gpu;
+mod pipeline;
 #[cfg(test)]
 mod event_api_tests;
 #[cfg(feature = "dev-log")]
@@ -634,8 +635,8 @@ fn record(
     if worker.stop_requested() {
         return cancelled();
     }
-    let frame_policy = &context::FramePolicy::default();
-    let topology = &display::topology::Topology::default();
+    let frame_policy = &context::FramePolicy::with_notifications(worker.pipeline_notify());
+    let topology = &display::topology::Topology::with_notifications(worker.pipeline_notify());
     let topology_stop = &AtomicBool::new(false);
     let recorded = thread::scope(|scope| {
         topology.spawn(scope, worker, topology_stop).map_err(|error| error.owned_by(FailureComponent::Capture))?;

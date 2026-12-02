@@ -1,7 +1,10 @@
 # M1 event-driven capture pipeline: design and implementation plan
 
 Date: 2026-12-02 (Europe/Moscow).
-Status: design; implementation not started. No runtime validation claimed.
+Revision: 2 — clarified staging, exceptional ownership and validation.
+Status: E1 probes and corrected E2 tests passed on the user Windows machine.
+E3 implemented and independently accepted statically; Windows validation pending; E4–E5 pending.
+No assistant-run build or runtime validation is claimed.
 Authority: the user's accepted event-dispatcher/worker design; existing M1
 specification, algorithms and GPU4/shared-RAM20 amendment retain authority over
 selection, evidence, privacy, output and resource limits. Original PDF unchanged.
@@ -139,6 +142,39 @@ A return queue Full is a violated accounting invariant because capacity was
 reserved by the lease permit. Preserve the affected lease, report a terminal fault
 and stop new acquisition; never silently enlarge a queue.
 
+### Exceptional ownership (implement and test in E3)
+
+The return executor is the cleanup owner for every acquired WGC lease. Keep its
+bounded mailbox and active lease in an outer ownership shell, outside a fallible
+per-job handler. A frame permit reserves a terminal return slot from acquisition;
+normal return and exceptional return use the same slot, never an extra image queue.
+The shell retains the raw frame until Close has returned and the interface has
+been released; a handler must not consume the only ownership record before this.
+
+| Failure | Ownership and cleanup |
+| --- | --- |
+| Intake/GPU handler unwinds | Scope guards end source aliases; the owned lease is returned to its pre-reserved cleanup slot. Queued, unprocessed leases are drained to the same return owner. |
+| Frame work send fails | The producer keeps the payload returned by TrySendError/SendError and transfers it to its cleanup slot; dispatcher receives only fault metadata. |
+| Return handler unwinds | The outer shell catches unwinding, stops ordinary work/admission, retains the active lease and drains queued leases in terminal cleanup mode on the SAME return thread. No worker restart is introduced. |
+| Close returns an HRESULT error | Record error, release interface on return thread, retire its permit and fault the generation; continue terminal ownership cleanup for remaining leases. |
+| Return queue reports Full | Treat as a violated permit invariant, not ordinary scheduling. Keep the affected payload in its existing ownership slot, stop admission and let the cleanup owner drain; never allocate another queue. |
+| Control/data sender disconnects | The cleanup mailbox stays owned by the outer shell until all producers have stopped and their lease ownership is accounted for. Disconnection is a wake/fault, never permission to destroy frame-bearing messages on the dispatcher. |
+
+Retain source-access and Close-entered state in the outer ownership record.
+An unwind before Close permits the cleanup shell to invoke it; after Close was
+entered do not blindly retry it. Fault/retire the lease and release the remaining
+interface on the return thread. Destructors and fault reporting in this terminal
+shell must not panic or perform blocking channel sends. Test injected panics at
+both boundaries. The same-thread catch_unwind shell covers Rust unwinding, not
+process termination, foreign exceptions, double panic or a native call that has
+not returned. No in-process protocol promises recovery from those conditions.
+
+The return mailbox cannot disappear while a lease exists: retain shared ownership
+of its storage until outstanding ownership is zero. Thread completion and queue
+destruction occur after producer shutdown and drain acknowledgement. The dispatcher
+never owns a frame-bearing receiver whose destruction would close its queued frames.
+Implementation must demonstrate this invariant before E3 is accepted.
+
 Keep raw buffers within the existing owners; do not send mapped staging pointers
 or the Rc/RefCell FrameWork graph to CPU workers. Send only completed, owned RAM
 storage under existing ownership rules. The controller's Stop/revocation path
@@ -149,8 +185,28 @@ must remain responsive independently of image queues.
 Use one shared dispatcher wake event with bounded mailboxes/revisions. Native GPU
 fence events are forwarded by registered Windows wait callbacks; those callbacks
 only publish readiness and signal wake. Registrations are bounded by active GPU
-operations, are generation-tagged, and are cancelled/drained before their handles
-or state are destroyed. A duplicate notification is harmless. No thread per frame.
+operations and are generation-tagged. A duplicate notification is harmless.
+No thread per frame. Two different lifetimes must be resolved separately:
+
+1. Windows wait/callback: disarm the wait, drain in-flight callbacks on an executor,
+   then release callback context and the wait object. Never block the dispatcher
+   waiting for callbacks, or wait for a callback from inside that same callback.
+2. D3D fence event registration: disarming the Windows wait does NOT cancel the
+   GPU's obligation to signal the HANDLE. Keep that HANDLE alive independently
+   until the registration has resolved. A timeout or stale generation is not proof
+   of resolution and does not permit early CloseHandle or reuse for a new job.
+
+E4 starts by specifying and reviewing the exact notification-owner state machine:
+preparation, successful GPU Signal, registration, observation, consumer completion,
+retirement and destruction. Register after successful Signal; an already-completed
+fence must still be handled without a lost wake. Cover registration failure,
+timeout and device removal explicitly. Validate the selected API's registration
+retirement rules from primary documentation and a narrow probe before replacing
+polling. Do not copy the manual probe's process-abort guard into production.
+If registration fails, terminate the affected path under existing fault policy;
+never install silent periodic polling. The error path must own and retire any
+already successful registrations. This is destination-work lifetime, not a new
+prerequisite for returning WGC source frames.
 
 Readiness sources that must be wired before removing polling:
 
@@ -166,6 +222,25 @@ Readiness sources that must be wired before removing polling:
 - video timeline/format replies and downstream readiness;
 - stop/pause/resume, suspend/resume, topology/geometry and device faults;
 - one-shot algorithm deadlines.
+
+### Notification coverage ledger
+
+Maintain this ledger against actual code paths. E2 defines the full inventory,
+but only claims wiring that exists; E3/E4 complete their respective producers.
+For each implemented row record the publisher location, authoritative state,
+consumer, wake-after-publication order and race test. A pending row keeps its
+existing wait until the replacement is tested in the same delta.
+
+| Dependency | Publisher | Consumer | Connection stage |
+| --- | --- | --- | --- |
+| Stop/pause/resume, suspend and generation controls | Existing controller/lifecycle | Dispatcher and affected owners | E2 |
+| Approval/revocation, transaction release, input evidence | Existing context/input owners | GPU owner via dispatcher | E2 publication hooks; E4 pending-state consumption |
+| Topology/format/video replies | Existing topology/video owners | GPU/intake owners via dispatcher | E2 hooks; E3/E4 final routing |
+| Frame arrival and item closure | wgc::intake::Signals, callback revision/closed flag | Intake and Wgc dispatcher reason | E3 implemented; hardware rerun pending |
+| Lease return and native capacity | wgc::returns::Mailbox::release after final interface release | Intake direct wake and Wgc router reason | E3 source permits implemented; E4 destination capacity pending |
+| Conversion, thumbnail and still destination readiness | GPU notification owner | GPU executor | E4 |
+| PNG job/policy/cancel/publication and released RAM | Existing PNG/row/approval owners | PNG/GPU owners | E4 |
+| Pacing, settling, silence and absolute deadlines | Authoritative owner publishes next deadline | Dispatcher one-shot wake to owner | E2 mechanism; E3/E4 per-path wiring |
 
 Existing video fence may be reused only where it actually covers the operation.
 Thumbnail/still destination readiness must also work when video is disabled
@@ -248,8 +323,10 @@ The assistant performs static work only; Windows builds/tests are user-run.
 2026-12-02: E1 design/audit and test preparation complete; see
 [SCREEN_FIX_M1_EVENT_PIPELINE_E1.md](SCREEN_FIX_M1_EVENT_PIPELINE_E1.md).
 The unnecessary source-completion gate is removed with primary-source evidence.
-Independent static review accepted the corrected boundary. Windows builds/manual
-probes remain pending and must pass before integrating/shipping E3. E2 may proceed.
+Independent static review accepted the corrected boundary. User-supplied Windows
+results on 2026-12-02 passed both GPU and WGC probes (16 returned, two generations,
+max outstanding three). Explicit resize assertions remain the E3 entry-test
+strengthening below. No broader driver coverage is inferred.
 
 Files: wgc.rs, monitor.rs, native.rs, readback.rs, gpu.rs, video.rs; current spec,
 algorithm and architecture addenda. Inventory all existing closes, D3D calls,
@@ -268,33 +345,59 @@ that the full architecture has been hardware-validated before those results exis
 
 ### E2 — Event dispatcher and complete notification wiring
 
+2026-12-02: implemented and independently accepted by static review. See
+[SCREEN_FIX_M1_EVENT_PIPELINE_E2.md](SCREEN_FIX_M1_EVENT_PIPELINE_E2.md) for connected
+hooks, remaining producers, diagnostics and seven tests. The initial Windows run
+failed two before-park tests and hung during injected-panic cleanup. The test
+channel wait could consume the dispatcher unpark token. A test-only Condvar
+release gate now preserves that token and the original race boundary. Reruns in
+both feature configurations subsequently passed according to the user (2026-12-02).
+E2 is closed; the corrected gate is retained.
+
 Files: monitor.rs, controller lifecycle/worker, context/frame_policy.rs, input
 publication/receiver, stills/work, readback/still_png, video pacing/format paths.
-Add a focused pipeline event module, not a generic runtime. Register all §5 wake
-sources, finite owner mailboxes, fair scheduling and one-shot deadlines. Retain
-old domain algorithms while routing readiness. Add deterministic event/race tests.
+Add a focused event module, finite owner mailboxes, fair scheduling and one-shot
+deadlines. Inventory every §5 dependency; connect existing control/state producers.
+Keep unconverted GPU/PNG/WGC handling on its existing owner until E3/E4. Do not
+claim all notifications are connected or dispatcher extraction is complete here.
+Implement the first queue/wake timing diagnostics with the infrastructure.
 
-Exit: dispatcher does no heavy work; every blocked state has a wake dependency;
-stop/revocation is independent of data queues; no lost wake or hot reschedule loop.
-Do not remove an existing wait until its replacement wake path is implemented.
+Exit: event routing itself does no heavy work; connected states pass lost-wake,
+coalescing, deadline and fairness tests; stop/revocation has an independent route.
+The ledger identifies each remaining producer and migration stage. Old waits
+remain only on explicitly unconverted paths, never as hidden fallback in a migrated
+path. No wholesale rewrite of monitor.rs.
 
 ### E3 — Move-only WGC leases and dedicated return execution
+
+2026-12-02: implemented; see [E3 implementation and validation](SCREEN_FIX_M1_EVENT_PIPELINE_E3.md).
+Independent critic accepted the final connected slice; Windows runtime validation remains pending.
+Reserved fixed mailbox cells implement the finite return channel without a
+fallible terminal send; request/completion transitions share one mutex.
 
 Files: wgc.rs (reuse capture/pool/metadata operations), monitor.rs, video.rs worker
 construction, native.rs existing immediate-copy interface. Add small focused intake and
 return modules only if needed. Implement permits, state-aware Drop/cleanup,
 reserved return capacity, source-access scope handoff and generation acknowledgements.
 All inline Close paths move, including newest replacement and error paths.
+Implement the §4 ownership shell and its failure protocol, callback/generation
+barriers and WGC notification rows. Add handoff, queue, Close and permit diagnostics
+in this stage, not only at final integration.
 
-Exit: injected slow Close runs only on return worker; dispatcher and GPU tasks
-continue. Each lease closes/releases once; no pixel access after return; no new
-image allocations; resize/stop waits for the correct generation barrier.
+Exit: a deliberately gated Close handler blocks only return execution; dispatcher
+and independent GPU work progress before the test gate is released. This proves
+application-level isolation, not absence of internal driver locks. Each lease has
+one terminal ownership outcome; source aliases end before return; no extra image
+allocations; resize/stop waits for the correct generation barrier. Panic/disconnect
+fixtures verify that cleanup stays on the return owner.
 Depends on E1's lifetime/exception obligations and E2 wake/lifecycle infrastructure.
 
 ### E4 — Event-driven GPU and existing CPU executor integration
 
 Files: monitor.rs, gpu.rs, native.rs, pixels.rs, readback.rs, stills/*,
 still_png.rs/still_rows.rs and related outcome publishers.
+First resolve the §5 notification-registration lifetime with a reviewed state
+machine and API probes. Then complete every remaining notification-ledger row.
 Replace await_approval with bounded pending state; service completed conversions
 before all submission paths. Convert thumbnail/readback polling into notified
 readiness while retaining existing Map/layout/copy code. Replace PNG 5 ms probes
@@ -303,14 +406,24 @@ worker; preserve its digest registry, rate accounting, file publication and jour
 ordering. Do not invent a new CPU task pool if the existing owner already supplies
 this bounded executor behavior.
 
-Exit: no periodic readiness polling in the migrated path; original input/frame
-selection and timestamps, privacy, software pacing and single video conversion
-remain unchanged. Real data processing stays outside the dispatcher.
+Add GPU-notification, ready-to-service, approval and PNG queue/work diagnostics
+as those paths are migrated. Every removed readiness poll has a connected, tested
+publisher; use a final call-site inventory to demonstrate coverage.
+
+Exit: all in-scope notification rows complete; no periodic readiness polling in
+the migrated path and no ready-state hot loop. Original selection, timestamps,
+privacy, software pacing and single video conversion remain unchanged. Real data
+processing stays outside the dispatcher; no external helper/verifier rewrite.
 
 ### E5 — Integrated acceptance, diagnostics and documentation closure
 
-Extend existing burst and stress fixtures rather than replacing them. Run the
-checks below on Windows; resolve static/runtime findings with the critic. Update
+Extend existing burst and stress fixtures rather than replacing them. Audit
+per-stage diagnostics for completeness; E5 does not defer their initial addition.
+Run the checks below on Windows; resolve static/runtime findings with the critic.
+Measure actual Close overlap with continued GPU servicing separately from the
+deterministic application-isolation test. Shared device/MFT/internal driver
+serialization may remain; identify it in the timings rather than promising that
+thread separation removes it. Preserve existing multithread protection. Update
 architecture/algorithm/logging documents to final behavior, mark this plan's steps
 with actual evidence and package only the requested delta, with fresh ZIP times.
 Do not mark completion solely because modules build or a synthetic queue drains.
@@ -331,7 +444,14 @@ Deterministic tests (fake events/clock/driver gates; no sleep-based assertions):
   and dispatcher commands complete BEFORE that gate is released.
 - Resize/stop with work in every stage; stale callbacks/results clean up without
   publishing; no blocked joins inside dispatcher and no early Complete.
-- Resource accounting across channels, active jobs and returns; all permits return.
+- Resource accounting across channels, active jobs and returns: each permit is
+  either returned or explicitly retired after a terminal fault. No orphaned owner;
+  outstanding frame ownership is zero before pool teardown or worker exit.
+- Strengthen the E1 Windows fixture before E3 integration: assert increasing source
+  timestamps/distinct acquired frames and actual changed ContentSize/pool dimensions
+  after resize. Where checking image changes, use controlled window content;
+  digest stability alone is not proof of expected pixels or new content. This test
+  strengthening is an E3 entry check and does not reopen E1's ownership decision.
 
 Retain existing real D3D/PNG fixtures: twenty unique eligible images in one second,
 original times/pixels/file links, the existing selective-event checks, peak runs at
@@ -350,8 +470,8 @@ completion observation; do not promise an unverified video-engine measurement.
 
 Success criteria: no deliberate polling latency in readiness handling; no
 ready_uncollected caused by known submission ordering; original acceptance tests
-pass; artificial Close delay is isolated; resource/temporal/privacy invariants
-hold. Compare actual recordings at matching workloads, without inventing a fixed
+pass; artificial Close delay is isolated at application level; actual driver
+behavior is measured separately; resource/temporal/privacy invariants hold. Compare actual recordings at matching workloads, without inventing a fixed
 speedup target or claiming that thread separation accelerates the GPU/driver.
 
 ## 9. Sources and continuation
@@ -364,6 +484,17 @@ speedup target or claiming that thread separation accelerates the GPU/driver.
 - Rust bounded sender: https://doc.rust-lang.org/stable/std/sync/mpsc/struct.SyncSender.html
 - Tokio blocking guidance: https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html
 
-Resume at E2 using the completed E1 ownership design. Production threading has
-not changed in E1. Run the E1 Windows probes before integrating E3; do not rewrite
-the existing domain algorithms. No user reconfirmation of the design is needed.
+Continuation: validate E3 on Windows with the full suite and strengthened/manual
+WGC fixtures. Then E4 begins with the destination-notification lifetime review
+and API probes required in section 5. WGC intake/Close have dedicated owners;
+GPU approval/readiness and PNG event conversion are still pending.
+Do not rewrite the existing domain algorithms. No user reconfirmation of the design is needed. Revision 2 changes only this plan:
+implementation, test strengthening and runtime checks remain in their stated stages.
+
+## Revision 2 review
+
+Independent critic accepted this revision on 2026-12-02. E2/E4 boundaries,
+exceptional lease ownership, separate wait/GPU-registration lifetimes and
+returned/retired permit accounting were reviewed together. No new contradiction
+or architecture change requiring user reconfirmation was found. Acceptance is
+of the plan only; no implementation, build or runtime validation is implied.

@@ -273,6 +273,7 @@ struct Signals {
     shared: Arc<EnvironmentSignals>,
     complete: AtomicBool,
     wake: SyncSender<()>,
+    pipeline: super::super::pipeline::Notify,
     /// Manual-reset; set once `complete` is, so the owner's wait ends.
     stop: WakeEvent,
 }
@@ -289,17 +290,18 @@ impl Signals {
         if changed {
             self.shared.elevated.fetch_or(EnvironmentChange::Session.bit(), Release);
             let _ = self.wake.try_send(());
+            self.pipeline.publish(super::super::pipeline::Event::Control);
         }
     }
 }
 
 impl Notifications {
     pub(super) fn spawn(
-        shared: Arc<EnvironmentSignals>, wake: SyncSender<()>,
+        shared: Arc<EnvironmentSignals>, wake: SyncSender<()>, pipeline: super::super::pipeline::Notify,
     ) -> Result<(Self, Receiver<Result<(), CaptureError>>), CaptureError> {
         let stop = WakeEvent::new(true)
             .map_err(|error| window_error("Create the Windows notification stop event", error.raw_os_error()))?;
-        let signals = Arc::new(Signals { reasons: AtomicU32::new(0), shared, complete: AtomicBool::new(false), wake, stop });
+        let signals = Arc::new(Signals { reasons: AtomicU32::new(0), shared, complete: AtomicBool::new(false), wake, pipeline, stop });
         let (ready, initialized) = mpsc::sync_channel(1);
         let owned = Arc::clone(&signals);
         let owner = thread::Builder::new().name("recording-windows-notifications".into()).spawn(move || {
@@ -535,6 +537,7 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 let started = *signals.shared.session_end.get_or_init(Instant::now);
                 signals.shared.publish(EnvironmentChange::SessionEnding.bit());
                 let _ = signals.wake.try_send(());
+                signals.pipeline.publish(super::super::pipeline::Event::Control);
                 while !signals.complete.load(Acquire) {
                     let remaining = SESSION_END_BUDGET.saturating_sub(started.elapsed());
                     if remaining.is_zero() { break; }
@@ -551,6 +554,7 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
             signals.shared.display_revision.fetch_add(1, Release);
         }
         signals.shared.publish(bits);
+        signals.pipeline.publish(super::super::pipeline::Event::Control);
     }
     0
 }

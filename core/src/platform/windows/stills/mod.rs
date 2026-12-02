@@ -97,6 +97,7 @@ impl Command {
 /// The input owner's progress, read by the still owner at each step.
 #[derive(Default)]
 struct Signals {
+    notifications: std::sync::OnceLock<super::pipeline::Notify>,
     /// The latest input activity; it postpones the next observe still.
     last_activity: AtomicI64,
     /// The input certification prefix (`Requests::input_progress`).
@@ -114,6 +115,17 @@ pub(super) struct Requests {
 }
 
 impl Requests {
+    pub fn connect_notifications(&self, notifications: super::pipeline::Notify) {
+        let _ = self.signals.notifications.set(notifications);
+    }
+    fn notify(&self) {
+        if let Some(notifications) = self.signals.notifications.get() {
+            notifications.publish(super::pipeline::Event::Input);
+        }
+        // Preserve the direct old wake until pending-state consumers migrate in E4.
+        self.owner.unpark();
+    }
+
     pub fn open(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>) -> Option<SyncSender<Permission>> {
         let (decision, resolved) = sync_channel(1);
         #[cfg(feature = "dev-log")]
@@ -122,34 +134,36 @@ impl Requests {
             #[cfg(feature = "dev-log")]
             dispatched_session_us,
         })).ok()?;
-        self.owner.unpark();
+        self.notify();
         Some(decision)
     }
 
     pub fn input_progress(&self, before: SessionTimeUs) {
         self.signals.input_before.fetch_max(before.0, Ordering::Release);
+        self.notify();
     }
 
     pub fn action(&self, at: SessionTimeUs) {
         self.signals.last_action.fetch_max(at.0, Ordering::Release);
-        self.owner.unpark();
+        self.notify();
     }
 
     pub fn activity(&self, at: SessionTimeUs) {
-        self.signals.last_activity.fetch_max(at.0, Ordering::Relaxed);
+        self.signals.last_activity.fetch_max(at.0, Ordering::Release);
+        self.notify();
     }
 
     pub fn confirmed_save(&self, save: Save) -> bool {
         let queued = self.saves.try_send(save).is_ok();
         if queued {
-            self.owner.unpark();
+            self.notify();
         }
         queued
     }
 
     pub fn pointer_rest(&self, rest: Rest) {
         if self.send.try_send(Command::Rest(rest)).is_ok() {
-            self.owner.unpark();
+            self.notify();
         }
     }
 }

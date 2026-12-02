@@ -22,6 +22,17 @@ The session controller runs on a dedicated thread as required by PDF section 2. 
 
 No build, test, benchmark or source migration has been performed as part of this document.
 
+### Planned event-driven capture follow-up (2026-12-02)
+
+[SCREEN_FIX_M1_EVENT_PIPELINE_PLAN.md](SCREEN_FIX_M1_EVENT_PIPELINE_PLAN.md)
+defines the accepted direction and implementation stages for one lightweight
+pipeline dispatcher, WGC intake/return executors, the existing GPU owner and a
+bounded CPU executor. E2 has passed user-run tests; E3 WGC ownership is implemented
+with static/runtime validation tracked in that plan. E4/E5 remain pending. It preserves current
+selection, evidence, privacy and resource contracts; its API/lifecycle entry gates
+must be closed before dependent source changes. The implementation status elsewhere
+in this architecture is not evidence that these future stages are complete.
+
 ## 2. Target system and stage allocation
 
 The product produces GUI trajectories, native-command data, evaluation/task packs, grading labels and logged video. No single product's missing evidence may silently invalidate unrelated products, and missing evidence must never be invented.
@@ -163,7 +174,10 @@ Use standard Rust threads and bounded channels for these native workloads. No as
 
 - UI thread renders snapshots and sends commands. It performs no capture, database transaction, hashing, PNG encoding, manifest flush or blocking adapter request.
 - Session controller has its own thread. It owns transitions and does not write files directly.
-- Each monitor has a capture thread, as VID-12 requires. All immediate-context operations stay there.
+- Each monitor retains its capture/GPU owner. E3 adds WGC intake and return owners:
+  intake owns the native pool/session, return owns frame Close/final release.
+  This change does not move application immediate-context work or change existing
+  device multithread protection/video-owner interactions.
 - Video/mux work is isolated from capture so synchronous Finalize cannot block frame collection. One worker per monitor initially is sufficient.
 - One PNG worker initially; increase up to the PDF limit only on measured need.
 - Native producers run the required Raw Input and hook loops. Callbacks copy bounded evidence; matching stays on the Recorder Receiver.
@@ -177,7 +191,10 @@ Queue overflow policies are contract-specific: input/context drop-newest with ou
 
 Each admitted request has one terminal outcome or a recorded deadline/failure. Data counters distinguish offered, retained, suppressed, dropped and persisted. Progress/ordering markers are local to the stream, never a global barrier across all capture paths.
 
-A frame is copied from WGC into recorder-owned storage then the borrowed frame is closed as VID-12 requires. Owned surfaces remain alive until consumers release them. Treat encoder sample ownership, staging copies and PNG buffers explicitly; no assumptions that input acceptance means GPU consumption is complete.
+A frame is copied from WGC into recorder-owned storage, source aliases end, then
+its lease is handed to the return owner for Close as VID-12 requires. Three
+pre-reserved return cells bound all outstanding WGC leases; pool teardown waits
+for their drain. A late Close error follows the existing attempt-fault/Stop path. Owned surfaces remain alive until consumers release them. Treat encoder sample ownership, staging copies and PNG buffers explicitly; no assumptions that input acceptance means GPU consumption is complete.
 
 Native resources cross thread boundaries only where their actual API/threading contract permits it. Do not add blanket unsafe Send/Sync implementations to make a planned queue compile. Keep thread-affine COM objects on their owner and use the required native handoff/marshalling or a value-only request; immediate GPU-context work stays on the capture thread.
 

@@ -73,6 +73,17 @@ impl TestWindow {
                     if msg.lParam != 0 {
                         SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 420, 300, SWP_NOMOVE | SWP_NOZORDER);
                     }
+                    // Controlled client pixels, independent of title/DWM animations.
+                    use windows_sys::Win32::Graphics::Gdi::*;
+                    UpdateWindow(hwnd);
+                    let dc = GetDC(hwnd);
+                    let mut client = windows_sys::Win32::Foundation::RECT::default();
+                    GetClientRect(hwnd, &mut client);
+                    let brush = CreateSolidBrush(test_color(msg.wParam));
+                    FillRect(dc, &client, brush);
+                    GdiFlush();
+                    DeleteObject(brush);
+                    ReleaseDC(hwnd, dc);
                     changed.send(()).unwrap();
                 } else if msg.message == WM_APP + 2 {
                     DestroyWindow(hwnd);
@@ -105,14 +116,14 @@ fn e1_wgc_transfer_return_resize() {
     let device = device();
     let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().unwrap();
     let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(window.hwnd as _)).unwrap() };
-    let mut capture = Capture::start(item.clone(), &device, item.Size().unwrap(),
-        DirectXPixelFormat::B8G8R8A8UIntNormalized, false).unwrap_or_else(|e| panic!("{e}"));
+    let mut capture = NativeCapture::start(item.clone(), &device, item.Size().unwrap(),
+        DirectXPixelFormat::B8G8R8A8UIntNormalized, false, intake::Signals::new(super::super::pipeline::Notify::default())).unwrap_or_else(|e| panic!("{e}"));
     let (wake, ready) = mpsc::sync_channel(1);
     let token = capture.pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
         let _ = wake.try_send(());
         Ok(())
     })).unwrap();
-    type Job = (usize, BorrowedFrame, i64, QpcTick);
+    type Job = (usize, ProbeFrame, i64, QpcTick);
     let (send, receive): (SyncSender<Job>, _) = mpsc::sync_channel(3);
     let (done, returned) = mpsc::sync_channel(3);
     let closer = thread::spawn(move || {
@@ -128,6 +139,7 @@ fn e1_wgc_transfer_return_resize() {
     // A failed probe must not unwind a live pool against its return worker.
     let mut guard = ProbeGuard(true);
     let mut total = 0;
+    let mut last_source = None;
     let mut max_outstanding = 0;
     for generation in 0..2 {
         let size = capture.size;
@@ -149,9 +161,12 @@ fn e1_wgc_transfer_return_resize() {
                 }
                 ready.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
             };
+            assert_eq!(frame.ContentSize().unwrap(), size, "actual frame extent after recreation");
             let source = frame.SystemRelativeTime().unwrap().Duration;
+            assert!(last_source.is_none_or(|old| source > old), "source timestamps must increase across generations");
+            last_source = Some(source);
             let receipt = clock::qpc().unwrap_or_else(|e| panic!("{e}"));
-            let frame = BorrowedFrame { frame: Some(frame), received: receipt };
+            let frame = ProbeFrame { frame: Some(frame), received: receipt };
             // Reuse the production copy+Flush and scoped source access. NO fence,
             // query or Map before handing the lease to its return worker.
             let destination = frame.with_texture(size, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -179,7 +194,24 @@ fn e1_wgc_transfer_return_resize() {
         drop(images); // no simultaneous old/new native pools during resize
         if generation == 0 {
             window.change(100, true);
-            capture.reconfigure(item.Size().unwrap(), false, true).unwrap_or_else(|e| panic!("{e}"));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let changed_size = loop {
+                assert!(Instant::now() < deadline, "no changed ContentSize after actual resize");
+                match capture.pool.TryGetNextFrame() {
+                    Ok(frame) => {
+                        let actual = frame.ContentSize().unwrap();
+                        frame.Close().unwrap(); // probe-only, no production ownership here
+                        if actual != size { break actual; }
+                        continue; // drain old-size frames; wait only after actual empty
+                    }
+                    Err(error) if error.code().is_ok() => {},
+                    Err(error) => panic!("resize frame: {error}"),
+                }
+                ready.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+            };
+            assert!(changed_size.Width > size.Width && changed_size.Height > size.Height);
+            capture.reconfigure(changed_size, false, true).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(capture.size, changed_size);
         }
     }
     drop(send);
@@ -190,4 +222,107 @@ fn e1_wgc_transfer_return_resize() {
     assert_eq!(total, 16);
     assert!(max_outstanding <= 3);
     println!("E1 returned={total} generations=2 max_outstanding={max_outstanding}; immediate copy, no source completion wait, destination stable after return");
+}
+
+// Manual E1 baseline intentionally controls the return thread itself. Production
+// uses the reserved return shell; both paths reuse the same scoped texture access.
+struct ProbeFrame { frame: Option<Direct3D11CaptureFrame>, received: QpcTick }
+impl ProbeFrame {
+    fn source_100ns(&self) -> Result<i64, ProbeError> {
+        Ok(stage(self.frame.as_ref().unwrap().SystemRelativeTime(), "E1 source time")?.Duration)
+    }
+    fn with_texture<T>(&self, size: SizeInt32, format: DXGI_FORMAT,
+        copy: impl FnOnce(&ID3D11Texture2D) -> Result<T, ProbeError>) -> Result<Option<T>, ProbeError>
+    { super::with_texture(self.frame.as_ref().unwrap(), size, format, copy) }
+    fn close(mut self) -> Result<(), ProbeError> {
+        stage(self.frame.take().unwrap().Close(), "E1 return")
+    }
+}
+impl Drop for ProbeFrame {
+    fn drop(&mut self) { if let Some(frame) = self.frame.take() { let _ = frame.Close(); } }
+}
+
+fn test_color(sequence: usize) -> u32 {
+    let red = 32 + (sequence as u32 * 11) % 192;
+    let green = 32 + (sequence as u32 * 17) % 192;
+    let blue = 32 + (sequence as u32 * 23) % 192;
+    red | (green << 8) | (blue << 16)
+}
+fn center_color(images: &NativeImages, texture: &ID3D11Texture2D, extent: FrameExtent) -> u32 {
+    let context = images.context();
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    unsafe {
+        context.CopyResource(&images.still_staging, texture);
+        context.Map(&images.still_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+    }
+    let pixel = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>()
+        .add((extent.height.get() / 2) as usize * mapped.RowPitch as usize + (extent.width.get() / 2) as usize * 4), 4) };
+    let color = u32::from(pixel[2]) | (u32::from(pixel[1]) << 8) | (u32::from(pixel[0]) << 16);
+    unsafe { context.Unmap(&images.still_staging, 0); }
+    color
+}
+
+#[test]
+#[ignore = "manual E3 production WGC intake/return/resize; requires interactive desktop"]
+fn e3_wgc_production_handoff_pixels_and_resize() {
+    let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
+    let window = TestWindow::new();
+    let device = device();
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().unwrap();
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(window.hwnd as _)).unwrap() };
+    let initial = item.Size().unwrap();
+    let id = crate::protocol::MonitorId(1);
+    let dispatcher = super::super::pipeline::Dispatcher::start([id].into_iter()).unwrap();
+    let owner = dispatcher.pipeline.register(id).unwrap();
+    let (mut capture, _, _) = start_monitor(item, &device, initial, false, true, false,
+        id, 0, dispatcher.pipeline.notifier(), None).unwrap_or_else(|e| panic!("{e}"));
+    let mut last_source = None;
+    let mut total = 0;
+    for generation in 0..2 {
+        let size = capture.size;
+        let extent = FrameExtent::new(size.Width as u32, size.Height as u32).unwrap();
+        let images = NativeImages::new(&device, extent, &Arc::new(Budget::default())).unwrap_or_else(|e| panic!("{e}"));
+        for number in 0..8 {
+            let sequence = generation * 8 + number;
+            window.change(sequence, false);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                owner.service();
+                assert!(Instant::now() < deadline, "expected generated pixels were not captured");
+                let Some(frame) = capture.newest().unwrap_or_else(|e| panic!("{e}")) else {
+                    thread::park_timeout(deadline.saturating_duration_since(Instant::now())); continue;
+                };
+                let source = frame.source_100ns().unwrap_or_else(|e| panic!("{e}"));
+                assert!(last_source.is_none_or(|old| source > old)); last_source = Some(source);
+                assert_eq!(frame.content_size(), size);
+                let received = frame.received();
+                let destination = frame.with_texture(size, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    |source| images.copy(source, None)).unwrap_or_else(|e| panic!("{e}")).unwrap().unwrap();
+                frame.return_ready(); // no source fence; real production return owner
+                if center_color(&images, &destination, extent) == test_color(sequence) {
+                    println!("E3 generation={generation} image={sequence} source_100ns={source} receipt_qpc={} expected_color={:#x}", received.0, test_color(sequence));
+                    total += 1; break;
+                }
+            }
+        }
+        drop(images);
+        if generation == 0 {
+            window.change(100, true);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let changed = loop {
+                owner.service();
+                assert!(Instant::now() < deadline, "no changed ContentSize after actual resize");
+                if let Some(frame) = capture.newest().unwrap_or_else(|e| panic!("{e}")) {
+                    let size = frame.content_size(); frame.return_ready();
+                    if size != initial { break size; }
+                } else { thread::park_timeout(deadline.saturating_duration_since(Instant::now())); }
+            };
+            assert!(changed.Width > initial.Width && changed.Height > initial.Height);
+            capture.reconfigure(changed, false, true).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(capture.size, changed);
+        }
+    }
+    capture.close().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(total, 16);
+    println!("E3 production handoff: 16 controlled images, two actual sizes, source/receipt preserved, shutdown drained");
 }
