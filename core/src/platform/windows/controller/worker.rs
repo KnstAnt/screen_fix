@@ -136,6 +136,17 @@ pub(in crate::platform::windows) struct FixtureNotice {
 }
 
 impl WorkerSession {
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn still_fixture(root: std::path::PathBuf) -> Self {
+        use crate::config::{CapturePace, ClipboardMode, DisplayKey, ResolvedProfile, SelectedMonitor};
+        let profile = ResolvedProfile::m1_stub(std::num::NonZeroU16::MIN, vec![], ClipboardMode::Disabled, CapturePace::Fps30).unwrap();
+        let config = ResolvedCaptureConfig::new(root, vec![SelectedMonitor {
+            id: MonitorId(1), key: DisplayKey::new("still-burst-fixture").unwrap(),
+        }], profile, vec![]).unwrap();
+        Self { lifecycle: Arc::new(Lifecycle::new([0; 4])), config: Arc::new(config),
+            ready: mpsc::sync_channel(1).0, wake: mpsc::sync_channel(1).0 }
+    }
+
     /// Wake the controller. A full wake slot already guarantees that it wakes up.
     pub(super) fn wake(&self) {
         let _ = self.wake.try_send(());
@@ -177,6 +188,36 @@ impl WorkerSession {
 
     pub(in crate::platform::windows) fn stop_deadline(&self) -> Option<Instant> {
         self.lifecycle.lock().stop_deadline
+    }
+
+    pub(in crate::platform::windows) fn finalization_deadline(&self) -> Option<Instant> {
+        let mut facts = self.lifecycle.lock();
+        self.lifecycle.apply_session_end_deadlines(&mut facts);
+        facts.finalization_deadline()
+    }
+
+    /// Forced shutdown/suspend remains bounded even during healthy still work.
+    pub(in crate::platform::windows) fn still_hard_deadline(&self) -> Option<Instant> {
+        let mut facts = self.lifecycle.lock();
+        self.lifecycle.apply_session_end_deadlines(&mut facts);
+        match (facts.session_end_deadline, facts.pause.suspend.cleanup) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub(in crate::platform::windows) fn still_drain_progress(&self, monitor: MonitorId, until: Instant) {
+        let mut facts = self.lifecycle.lock();
+        facts.still_drains.insert(monitor, until);
+        facts.still_finalization_until = Some(facts.still_finalization_until.map_or(until, |old| old.max(until)));
+    }
+
+    pub(in crate::platform::windows) fn finish_still_drain(&self, monitor: MonitorId) {
+        let mut facts = self.lifecycle.lock();
+        if facts.still_drains.remove(&monitor).is_none() { return; }
+        // Bounded package/journal cleanup after the last healthy still outcome.
+        let until = Instant::now() + Duration::from_secs(10);
+        facts.still_finalization_until = Some(facts.still_finalization_until.map_or(until, |old| old.max(until)));
     }
 
     /// The latest suspend and resume QPC marks, for excluding sleep from QPC intervals.
@@ -416,7 +457,7 @@ impl WorkerSession {
         // this decision can shorten later waits, but cannot revoke authorization.
         let now = Instant::now();
         self.lifecycle.apply_session_end_deadlines(&mut facts);
-        let Some(deadline) = facts.stop_deadline else {
+        let Some(deadline) = facts.finalization_deadline() else {
             return Err(io::Error::other("The recording Stop deadline is missing"));
         };
         if now >= deadline {
@@ -528,6 +569,19 @@ impl WorkerSession {
         &self, kind: HealthKind, failure: Failure, monitor: Option<MonitorId>, ongoing: bool,
     ) {
         self.lifecycle.lock().push_health(kind, failure, monitor, ongoing);
+    }
+
+    pub(in crate::platform::windows) fn report_encoder_attempt(
+        &self, monitor: MonitorId, attempt: crate::package::metadata::EncoderAttempt,
+    ) {
+        devlog!("video", "encoder negotiation m{} name={:?} software={} source={:?} size={:?} fps={} strategy={:?} type_index={:?} qualified={} cause={:?} hresult={:?}",
+            monitor.0, attempt.name, attempt.software, attempt.source, attempt.size, attempt.fps,
+            attempt.strategy, attempt.type_index, attempt.qualified, attempt.cause, attempt.native_code);
+        self.lifecycle.lock().reports.encoder_negotiation.push(monitor, attempt);
+    }
+
+    pub(in crate::platform::windows) fn take_encoder_negotiation(&self) -> crate::package::metadata::EncoderNegotiation {
+        std::mem::take(&mut self.lifecycle.lock().reports.encoder_negotiation)
     }
 
     pub(in crate::platform::windows) fn omitted_health(&self) -> u64 {
@@ -732,5 +786,40 @@ impl RecordingWorker {
         };
         received.filter(|_| exited)
             .ok_or_else(|| failure("Record the display", "The recording worker terminated unexpectedly."))
+    }
+}
+
+
+#[cfg(test)]
+mod still_drain_tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_input_only_finish_does_not_extend_stop() {
+        let worker = WorkerSession::still_fixture(std::env::temp_dir());
+        let stop = Instant::now() + Duration::from_secs(10);
+        worker.lifecycle.lock().stop_deadline = Some(stop);
+        worker.finish_still_drain(MonitorId(1));
+        assert_eq!(worker.finalization_deadline(), Some(stop));
+        assert!(worker.lifecycle.lock().still_finalization_until.is_none());
+    }
+
+    #[test]
+    fn accepted_work_gets_cleanup_but_never_changes_input_video_deadlines() {
+        let worker = WorkerSession::still_fixture(std::env::temp_dir());
+        let stop = Instant::now();
+        {
+            let mut facts = worker.lifecycle.lock();
+            facts.stop_deadline = Some(stop);
+            facts.segment_deadline = Some(stop);
+        }
+        let until = stop + Duration::from_secs(30);
+        worker.still_drain_progress(MonitorId(1), until);
+        assert_eq!(worker.finalization_deadline(), Some(until));
+        worker.finish_still_drain(MonitorId(1));
+        let facts = worker.lifecycle.lock();
+        assert!(facts.still_drains.is_empty());
+        assert_eq!(facts.stop_deadline, Some(stop));
+        assert_eq!(facts.segment_deadline, Some(stop));
     }
 }

@@ -77,6 +77,7 @@ impl Drop for Charge {
 struct SharedSlot {
     fallback: Option<StillRow>,
     expired: bool,
+    active: [Option<Instant>; 2],
 }
 
 #[derive(Clone)]
@@ -113,6 +114,11 @@ pub(super) struct Reservation {
 }
 
 impl Reservation {
+    /// The actual still owner, not the journal, renews an admitted half.
+    pub fn keep_alive(&self) {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).active[usize::from(self.half)] = Some(Instant::now());
+    }
+
     /// Transition a private slot after the causal input has a durable EventRef.
     /// The producer owns the terminal row even if a monitor has stopped.
     pub fn approve(&self, fallback: StillRow) -> bool {
@@ -147,6 +153,13 @@ struct Slot {
 }
 
 impl Slot {
+    fn waiting_for_owner(&self, now: Instant) -> bool {
+        if now < self.deadline { return true; }
+        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.active.iter().enumerate().any(|(half, at)| self.halves[half].is_none()
+            && at.is_some_and(|at| now.saturating_duration_since(at) < WAIT))
+    }
+
     /// The slot's row once every half is in; none when it was suppressed.
     fn row(self) -> Option<StillRow> {
         let [row, seen] = self.halves;
@@ -163,6 +176,7 @@ struct Progress {
     before: AtomicI64,
     closed: AtomicBool,
     excluded: AtomicBool,
+    heartbeat: Mutex<Option<Instant>>,
 }
 
 struct Producer {
@@ -181,6 +195,10 @@ impl Drop for Producer {
 pub(super) struct Rows(Arc<Producer>);
 
 impl Rows {
+    pub fn heartbeat(&self) {
+        *self.0.progress.heartbeat.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
     /// A failed reservation reports why, so a public caller can account it with `note_loss`.
     pub fn reserve(&self, at: SessionTimeUs, fallback: Option<StillRow>) -> Result<Reservation, LossReason> {
         self.reserve_halves(at, fallback, 1)
@@ -212,7 +230,7 @@ impl Rows {
         }).map_err(|_| LossReason::StagingPressure)?;
         let charge = Charge(Arc::clone(&producer.budget));
         let (finish, result) = sync_channel(usize::from(halves));
-        let shared = Arc::new(Mutex::new(SharedSlot { fallback, expired: false }));
+        let shared = Arc::new(Mutex::new(SharedSlot { fallback, expired: false, active: [None, None] }));
         producer.send.try_send(Slot { at, deadline: Instant::now() + WAIT, result,
             shared: Arc::clone(&shared), owed: halves, halves: [None, None], _charge: charge })
             .map_err(|_| LossReason::StagingPressure)?;
@@ -395,7 +413,7 @@ impl Merge {
                         slot.owed -= 1;
                         slot.halves[usize::from(half)] = completed;
                     }
-                    Err(TryRecvError::Empty) if !finishing && now < slot.deadline => break,
+                    Err(TryRecvError::Empty) if !finishing && slot.waiting_for_owner(now) => break,
                     Err(error) => {
                         failed = Some(error);
                         break;
@@ -456,7 +474,9 @@ impl Merge {
         for lane in &mut self.lanes {
             if lane.excluded || lane.progress.closed.load(Ordering::Acquire) { continue; }
             let stamp = SessionTimeUs(lane.progress.before.load(Ordering::Acquire));
-            if stamp != lane.before || idle || lane.changed.is_none() {
+            let alive = lane.progress.heartbeat.lock().unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(|at| at.elapsed() < WAIT);
+            if stamp != lane.before || idle || alive || lane.changed.is_none() {
                 lane.before = stamp;
                 lane.changed = awake.map(Awake::mark);
             } else if let (Some(awake), Some((since, sequence))) = (awake, lane.changed) {
@@ -499,6 +519,25 @@ mod tests {
         let visit = FrameCoverage::new(visit, clock);
         visit.restrict(before);
         StillCoverage { visit: Arc::new(visit), last }
+    }
+
+    #[test]
+    fn selected_half_survives_old_slot_deadline_but_not_owner_stall() {
+        let (rows, mut merge) = Merge::new(1);
+        let [before, seen] = rows[0].reserve_pair(SessionTimeUs(100)).unwrap();
+        let mut slot = merge.receive.try_recv().unwrap();
+        let now = Instant::now();
+        slot.deadline = now - WAIT;
+        assert!(!slot.waiting_for_owner(now));
+        before.keep_alive();
+        assert!(slot.waiting_for_owner(Instant::now()));
+        assert_eq!(slot.at, SessionTimeUs(100));
+        slot.shared.lock().unwrap().active[0] = Some(now - WAIT - WAIT);
+        assert!(!slot.waiting_for_owner(now));
+        seen.keep_alive();
+        assert!(slot.waiting_for_owner(Instant::now()));
+        before.suppress();
+        seen.suppress();
     }
 
     /// A still past its elevated visit's certified bound becomes a dropped row.

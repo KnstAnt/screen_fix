@@ -107,7 +107,8 @@ pub(super) fn run(
     // The capture owner starts after selection, so the startup self-check
     // pictures are converted here, while this thread alone holds the device.
     let encoder = encoder::select(&display.adapter, luid, source, requested_fps,
-        &mut |encoding| encoder::probe_input(&device, encoding))
+        &mut |encoding| encoder::probe_input(&device, encoding),
+        &mut |attempt| worker.report_encoder_attempt(monitor.id, attempt))
         .map_err(|failure| {
             report_rejected(worker, monitor.id, &failure.rejected);
             failure.last
@@ -663,7 +664,8 @@ impl FormatOwner<'_> {
         let requested_fps = worker.config().profile().capture_pace().frames_per_second();
         // The matching output carries the adapter LUID read from `actual`.
         let selected = encoder::select(&actual.adapter, output.adapter.into(), source, requested_fps,
-            &mut |encoding| capture_probe(self.probe, worker, self.opening, encoding));
+            &mut |encoding| capture_probe(self.probe, worker, self.opening, encoding),
+            &mut |attempt| worker.report_encoder_attempt(id, attempt));
         let activated = match selected {
             Ok(activated) => activated,
             Err(failure) if failure.last.kind() == ProbeKind::ProbeInterrupted => {
@@ -847,6 +849,7 @@ impl encode::EncodeOwner for Video<'_> {
         if let Some(media) = media {
             if picture.idr {
                 let sequence = self.headers.segment_header(&picture)?;
+                encoder::signal_color(&media)?;
                 // Keep ownership of the boundary sample and its actual parameter
                 // sets while the prior muxer finishes synchronously on this worker.
                 // Capture keeps only its bounded queue until we resume consumption.

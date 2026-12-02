@@ -2,7 +2,6 @@
 //! its action is approved or abandoned.
 
 use std::{
-    rc::Rc,
     sync::mpsc::{Receiver, TryRecvError},
 };
 
@@ -18,7 +17,7 @@ use crate::{
 
 use super::super::{
     context::FrameApproval,
-    native::{HeldFrame, NativeFrame, NativeImages, PRIVATE_HOLDS},
+    native::{NativeFrame, NativeImages},
     still_png, still_rows,
     still_time::{self, Adjustment, Interval, Missing},
 };
@@ -135,6 +134,9 @@ pub(super) struct Opening {
     pub(super) request: ProvisionalInputObservation,
     pub(super) visit: Option<VisitBinding>,
     pub(super) decision: Receiver<Permission>,
+    pub(super) dispatched: std::time::Instant,
+    #[cfg(feature = "dev-log")]
+    pub(super) dispatched_session_us: Option<i128>,
 }
 
 pub(super) enum PrivateSelection {
@@ -154,16 +156,6 @@ pub(super) struct Private {
 }
 
 impl Private {
-    /// The frames this pending entry holds.
-    fn held(&self) -> impl Iterator<Item = &Rc<HeldFrame>> {
-        let selection = match &self.selection {
-            PrivateSelection::Preceding { before, seen, .. } => [Some(before), Some(seen)],
-            PrivateSelection::Next(selected) => [Some(selected), None],
-            PrivateSelection::Unavailable(_) => [None, None],
-        };
-        selection.into_iter().flatten().chain([&self.scroll_next]).filter_map(Selected::retained)
-    }
-
     /// The receipt of this entry's opening.
     pub(super) fn received(&self) -> SessionTimeUs {
         self.opening.request.time.recv_t_us
@@ -337,20 +329,12 @@ impl Stills {
         }
     }
 
-    /// A private selection takes a new hold only while the pending private
-    /// entries hold fewer than `PRIVATE_HOLDS` distinct frames, so one extra
-    /// hold stays available to public requests. `extra` is a selection of the
-    /// entry being built, which is not pending yet.
+    /// Private and public selectors share the same work; physical RAM admission
+    /// happens at transfer and counts every category against the same pool.
     fn retain_private(&mut self, frame: Result<&NativeFrame, Missing>, priority: still_png::Priority,
-        extra: Option<&Selected>,
+        _extra: Option<&Selected>,
     ) -> Selected {
-        let frame = match frame { Ok(frame) => frame, Err(reason) => return Selected::Missing(reason) };
-        while !self.holds.holds(frame.metadata.id) && self.private_holds(extra) >= PRIVATE_HOLDS {
-            if !self.reclaim(priority, true) {
-                return Selected::Capacity;
-            }
-        }
-        self.retain(Ok(frame), priority)
+        self.retain(frame, priority)
     }
 
     fn private_next(&mut self, images: &NativeImages, interval: Interval, end: SessionTimeUs) -> Selected {
@@ -361,15 +345,7 @@ impl Stills {
         }
     }
 
-    fn private_holds(&self, extra: Option<&Selected>) -> usize {
-        let mut frames: Vec<*const HeldFrame> = Vec::new();
-        for frame in self.pending.iter().flat_map(Private::held).chain(extra.and_then(Selected::retained)) {
-            if !frames.contains(&Rc::as_ptr(frame)) {
-                frames.push(Rc::as_ptr(frame));
-            }
-        }
-        frames.len()
-    }
+
 }
 
 /// The receipt-delay calibration of an ordinary input device. Input of an

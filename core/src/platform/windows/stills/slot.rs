@@ -1,6 +1,6 @@
 //! Public still slots and the still journal row each one writes (schema §6).
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 
 use crate::{
     capture::{
@@ -18,7 +18,6 @@ use super::super::{
     context::PointerLink, native::HeldFrame, readback, still_png, still_rows,
     still_time::{Adjustment, Interval, Missing},
 };
-use super::work::FrameWork;
 
 pub(super) enum Selected {
     Retained(Rc<HeldFrame>),
@@ -237,7 +236,7 @@ pub(super) struct FrameEvidence {
 pub(super) enum State {
     Settling,
     Selected(Selected),
-    Work(Rc<RefCell<FrameWork>>),
+    Work(Rc<HeldFrame>),
     Done(SlotOutcome),
 }
 

@@ -164,7 +164,7 @@ fn run(
         let (remaining, release_session_end_wait) = {
             let mut facts = lifecycle.lock();
             lifecycle.apply_session_end_deadlines(&mut facts);
-            let deadline = facts.stop_deadline.unwrap_or_else(Instant::now);
+            let deadline = facts.finalization_deadline().unwrap_or_else(Instant::now);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() && facts.complete_publication != CompletePublication::Authorized {
                 if worker.finished() {
@@ -201,7 +201,7 @@ fn run(
         // holds this controller failure, so its first attempt failure is retained.
         Err(error) => return Err(worker_result.err().unwrap_or(error)),
     };
-    if facts.stop_deadline.is_some_and(|deadline| completed >= deadline) {
+    if facts.finalization_deadline().is_some_and(|deadline| completed >= deadline) {
         let late = failure("Finish recording", "The recording owners finished after the finalization deadline.");
         facts.record_fault(FaultReport::attempt(&late));
         return Err(match worker_result {

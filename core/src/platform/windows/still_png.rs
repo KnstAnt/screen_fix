@@ -7,7 +7,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Condvar, Mutex, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
     },
@@ -30,8 +30,9 @@ use crate::{
 
 use super::{ProbeError, clock, readback::Pixels, still_rows::{Rows, StillCoverage, StillJournal}};
 
-const JOBS: usize = 12;
+
 const MAX_NEW_IMAGES: usize = 6;
+pub(super) const PROGRESS_WAIT: Duration = Duration::from_secs(15);
 const WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -68,24 +69,44 @@ pub(super) enum Outcome {
 struct Job {
     offered_at: Instant,
     pixels: Pixels,
-    coverage: Option<StillCoverage>,
-    priority: Priority,
-    exempt: bool,
+    policy: Arc<Mutex<Policy>>,
+    not_before: Instant,
+    digest: Option<ImageDigest>,
     reply: SyncSender<Outcome>,
     /// Set when the requesting slot gave up the job; checked before the image
     /// is written and before it is published.
     cancelled: Arc<AtomicBool>,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct Policy {
+    coverage: Option<StillCoverage>,
+    priority: Priority,
+    exempt: bool,
+}
+
 struct Queue {
     jobs: Mutex<VecDeque<Job>>,
+    capacity: usize,
+    progressed: Mutex<Instant>,
     wake: Condvar,
     senders: AtomicUsize,
     offered: AtomicU64,
     rejected: AtomicU64,
     evicted: AtomicU64,
     peak: AtomicUsize,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self { jobs: Mutex::new(VecDeque::new()), capacity: 0, progressed: Mutex::new(Instant::now()),
+            wake: Condvar::new(), senders: AtomicUsize::new(0), offered: AtomicU64::new(0),
+            rejected: AtomicU64::new(0), evicted: AtomicU64::new(0), peak: AtomicUsize::new(0) }
+    }
+}
+
+impl Queue {
+    fn progressed(&self) { *self.progressed.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now(); }
 }
 
 pub(super) struct Inbox(Arc<Queue>);
@@ -105,6 +126,13 @@ impl Drop for Inbox {
 }
 
 impl Inbox {
+    /// Real readback/job transitions, never a polling heartbeat.
+    pub fn progressed(&self) { self.0.progressed(); }
+
+    pub fn progress_deadline(&self) -> Instant {
+        *self.0.progressed.lock().unwrap_or_else(PoisonError::into_inner) + PROGRESS_WAIT
+    }
+
     pub fn request(&self, pixels: Pixels, priority: Priority, exempt: bool, coverage: Option<StillCoverage>) -> Result<Ticket, Dropped> {
         let offered_at = Instant::now();
         self.0.offered.fetch_add(1, Ordering::Relaxed);
@@ -112,23 +140,26 @@ impl Inbox {
         let cancelled = Arc::new(AtomicBool::new(false));
         // The worker holds the lock only to pop a job, so this wait is short.
         let mut jobs = self.0.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        if jobs.len() >= JOBS {
-            let lowest = jobs.iter().map(|job| job.priority).min().expect("the PNG queue is full");
+        if jobs.len() >= self.0.capacity {
+            let lowest = jobs.iter().map(|job| job.policy.lock().unwrap_or_else(PoisonError::into_inner).priority).min().expect("the PNG queue is full");
             if lowest >= priority {
                 self.0.rejected.fetch_add(1, Ordering::Relaxed);
                 return Err(Dropped::Capacity);
             }
-            let index = jobs.iter().rposition(|job| job.priority == lowest).expect("lowest priority exists");
+            let index = jobs.iter().rposition(|job| job.policy.lock().unwrap_or_else(PoisonError::into_inner).priority == lowest).expect("lowest priority exists");
             if let Some(evicted) = jobs.remove(index) {
                 self.0.evicted.fetch_add(1, Ordering::Relaxed);
                 let _ = evicted.reply.try_send(Outcome::Dropped(Dropped::LowerPriority));
             }
         }
-        jobs.push_back(Job { offered_at, pixels, coverage, priority, exempt, reply, cancelled: Arc::clone(&cancelled) });
+        let policy = Arc::new(Mutex::new(Policy { coverage, priority, exempt }));
+        jobs.push_back(Job { offered_at, pixels, policy: Arc::clone(&policy), not_before: offered_at,
+            digest: None, reply, cancelled: Arc::clone(&cancelled) });
         self.0.peak.fetch_max(jobs.len(), Ordering::Relaxed);
         drop(jobs);
+        self.0.progressed();
         self.0.wake.notify_one();
-        Ok(Ticket { result, cancelled })
+        Ok(Ticket { result, cancelled, policy, queue: Arc::downgrade(&self.0) })
     }
 }
 
@@ -136,9 +167,22 @@ impl Inbox {
 pub(super) struct Ticket {
     result: Receiver<Outcome>,
     cancelled: Arc<AtomicBool>,
+    policy: Arc<Mutex<Policy>>,
+    queue: Weak<Queue>,
 }
 
 impl Ticket {
+    pub fn cancel(&self) { self.cancelled.store(true, Ordering::Release); }
+
+    pub fn promote(&self, priority: Priority, exempt: bool, coverage: Option<StillCoverage>) {
+        let queue = self.queue.upgrade();
+        let _jobs = queue.as_ref().map(|queue| queue.jobs.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut policy = self.policy.lock().unwrap_or_else(PoisonError::into_inner);
+        policy.priority = policy.priority.max(priority);
+        policy.exempt |= exempt;
+        policy.coverage = coverage;
+    }
+
     pub fn poll(&self) -> Option<Outcome> {
         match self.result.try_recv() {
             Ok(outcome) => Some(outcome),
@@ -193,7 +237,9 @@ pub(super) struct Worker {
 
 impl Worker {
     pub fn new(lanes: usize) -> (Inbox, Vec<Rows>, Self) {
-        let input = Arc::new(Queue::default());
+        // Each monitor owns at most CPU_IMAGES readback/PNG buffers. The
+        // current encode owns one of those buffers too.
+        let input = Arc::new(Queue { capacity: lanes.saturating_mul(super::readback::CPU_IMAGES), ..Queue::default() });
         input.senders.store(1, Ordering::Relaxed);
         let (rows, journal) = StillJournal::new(lanes);
         (Inbox(Arc::clone(&input)), rows, Self {
@@ -212,7 +258,25 @@ impl Worker {
         counters.jobs_rejected = self.input.rejected.load(Ordering::Relaxed);
         counters.jobs_evicted = self.input.evicted.load(Ordering::Relaxed);
         counters.queue_peak = self.input.peak.load(Ordering::Relaxed);
+        counters.jobs_accepted = counters.jobs_offered.saturating_sub(counters.jobs_rejected);
+        counters.pending_at_exit = self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner).len();
         (counters, self.images, result)
+    }
+
+    /// One real queue/encode/publication step for capture integration fixtures.
+    /// No rate window, hashing, cancellation or file operation is replaced.
+    #[cfg(test)]
+    pub(super) fn fixture_step(&mut self, layout: &AttemptLayout, session: &WorkerSession,
+        counters: &mut PngCounters,
+    ) {
+        if let Some(mut job) = self.take_job() {
+            if let Some(outcome) = self.process(layout, &mut job, session, counters) {
+                self.input.progressed();
+                let _ = job.reply.try_send(outcome);
+            } else {
+                self.input.jobs.lock().unwrap().push_back(job);
+            }
+        }
     }
 
     fn drain(&mut self, layout: &AttemptLayout, mut journal: JournalIngress, session: &WorkerSession,
@@ -226,8 +290,15 @@ impl Worker {
                 let outcome = self.process(layout, &mut job, session, counters);
                 // A slot that gave up the job after its image was published
                 // leaves the file without a row; it is kept and counted at the end.
-                let _ = job.reply.try_send(outcome);
-            } else if self.input.senders.load(Ordering::Acquire) == 0 {
+                if let Some(outcome) = outcome {
+                    self.input.progressed();
+                    let _ = job.reply.try_send(outcome);
+                } else {
+                    self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner).push_back(job);
+                }
+            } else if self.input.senders.load(Ordering::Acquire) == 0
+                && self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+            {
                 break;
             }
         }
@@ -237,12 +308,25 @@ impl Worker {
     /// Encode one job and count its wait, its processing time and its
     /// outcome. The first failure of each failure episode is reported once.
     fn process(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession, counters: &mut PngCounters)
-        -> Outcome
+        -> Option<Outcome>
     {
         let started = Instant::now();
         let waited = u64::try_from(started.duration_since(job.offered_at).as_micros()).unwrap_or(u64::MAX);
         counters.queue_wait_max_us = counters.queue_wait_max_us.max(waited);
-        let outcome = self.encode(layout, job, session);
+        let outcome = self.encode(layout, job, session)?;
+        if let Outcome::Saved { reused, .. } = &outcome
+            && let Some(delay) = session.session_time().and_then(|now| now.0.checked_sub(job.pixels.metadata.source_t_us.0))
+                .and_then(|delay| u64::try_from(delay).ok())
+        {
+            if *reused {
+                counters.publication_delay_reused_max_us = counters.publication_delay_reused_max_us.max(delay);
+            } else {
+                counters.publication_delay_new_max_us = counters.publication_delay_new_max_us.max(delay);
+                const BOUNDS: [u64; 9] = [100_000, 250_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 30_000_000, 60_000_000];
+                let bucket = BOUNDS.iter().position(|bound| delay <= *bound).unwrap_or(BOUNDS.len());
+                counters.publication_delay_new_histogram[bucket] += 1;
+            }
+        }
         let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         counters.processing_max_us = counters.processing_max_us.max(elapsed);
         match &outcome {
@@ -262,7 +346,7 @@ impl Worker {
             }
             _ => {}
         }
-        outcome
+        Some(outcome)
     }
 
     /// Image files that no journaled row names: published images whose slot
@@ -286,8 +370,17 @@ impl Worker {
             jobs = queue.wake.wait_timeout(jobs, Duration::from_millis(5))
                 .unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
-        let highest = jobs.iter().map(|job| job.priority).max()?;
-        let index = jobs.iter().position(|job| job.priority == highest)?;
+        let now = Instant::now();
+        let index = jobs.iter().enumerate().filter_map(|(index, job)| {
+            let policy = job.policy.lock().unwrap_or_else(PoisonError::into_inner);
+            (job.cancelled.load(Ordering::Acquire) || policy.exempt || now >= job.not_before)
+                .then_some((index, policy.priority))
+        }).max_by_key(|(index, priority)| (*priority, std::cmp::Reverse(*index))).map(|(index, _)| index);
+        let Some(index) = index else {
+            let _ = queue.wake.wait_timeout(jobs, Duration::from_millis(5))
+                .unwrap_or_else(PoisonError::into_inner);
+            return None;
+        };
         jobs.remove(index)
     }
 
@@ -295,7 +388,7 @@ impl Worker {
     /// activity loss (§6.2 row 16): it is reported once, this and every later
     /// job resolves as `png_worker_unavailable`, and the still journal and the
     /// recording continue. Journal failures stay attempt failures (row 1).
-    fn encode(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession) -> Outcome {
+    fn encode(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession) -> Option<Outcome> {
         if !self.encoder_lost {
             match catch_unwind(AssertUnwindSafe(|| self.save(layout, job, session))) {
                 Ok(outcome) => return outcome,
@@ -307,19 +400,20 @@ impl Worker {
                 }
             }
         }
-        Outcome::Dropped(Dropped::PngWorkerUnavailable)
+        Some(Outcome::Dropped(Dropped::PngWorkerUnavailable))
     }
 
-    fn save(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession) -> Outcome {
+    fn save(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession) -> Option<Outcome> {
         let cancelled = Arc::clone(&job.cancelled);
         let expired = || cancelled.load(Ordering::Acquire)
-            || session.stop_deadline().is_some_and(|deadline| Instant::now() >= deadline);
-        if expired() { return Outcome::Dropped(Dropped::Deadline); }
+            || session.finalization_deadline().is_some_and(|deadline| Instant::now() >= deadline);
+        if expired() { return Some(Outcome::Dropped(Dropped::Deadline)); }
         let metadata = job.pixels.metadata.clone();
-        let coverage = &job.coverage;
+        let policy = job.policy.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let coverage = &policy.coverage;
         let authorized = || metadata.covered() && coverage.as_ref().is_none_or(StillCoverage::allows);
-        if !authorized() { return Outcome::Dropped(Dropped::ApprovalSuppressed); }
-        let digest = digest(&job.pixels);
+        if !authorized() { return Some(Outcome::Dropped(Dropped::ApprovalSuppressed)); }
+        let digest = *job.digest.get_or_insert_with(|| digest(&job.pixels));
         let kind = ArtifactKind::StillImage(digest);
         let image = layout.path(kind);
         let reference = ArtifactRef { attempt: layout.id().clone(), kind };
@@ -329,32 +423,34 @@ impl Worker {
             match fs::remove_file(&image) {
                 Ok(()) => { self.revoked.remove(&digest); }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => { self.revoked.remove(&digest); }
-                Err(error) => return failed("remove_revoked_image", error),
+                Err(error) => return Some(failed("remove_revoked_image", error)),
             }
         }
         // The filesystem of this unique attempt is the successful-image index.
         // Temporary images have a disjoint name and cannot produce a hit.
         match image.metadata() {
             Ok(meta) if !meta.is_file() || meta.len() == 0 => {
-                return failed("check_image_path", io::Error::from(io::ErrorKind::InvalidData));
+                return Some(failed("check_image_path", io::Error::from(io::ErrorKind::InvalidData)));
             }
-            Ok(_) if !authorized() => return Outcome::Dropped(Dropped::ApprovalSuppressed),
-            Ok(_) if expired() => return Outcome::Dropped(Dropped::Deadline),
-            Ok(_) => return Outcome::Saved { reference, reused: true },
+            Ok(_) if !authorized() => return Some(Outcome::Dropped(Dropped::ApprovalSuppressed)),
+            Ok(_) if expired() => return Some(Outcome::Dropped(Dropped::Deadline)),
+            Ok(_) => return Some(Outcome::Saved { reference, reused: true }),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return failed("check_image_path", error),
+            Err(error) => return Some(failed("check_image_path", error)),
         }
         let admitted = self.rate.admits(metadata.id.monitor);
-        if !job.exempt && !admitted {
-            return Outcome::Dropped(Dropped::RateLimit);
+        if !policy.exempt && !admitted {
+            // Return to the queue: the journal and exempt jobs keep running.
+            job.not_before = Instant::now() + Duration::from_millis(5);
+            return None;
         }
 
         let temporary = image.with_extension("png.pending");
         let file = match OpenOptions::new().create_new(true).write(true).open(&temporary) {
             Ok(file) => file,
-            Err(error) => return failed("create_temporary_image", error),
+            Err(error) => return Some(failed("create_temporary_image", error)),
         };
-        let result = write_png(file, &mut job.pixels).and_then(|bytes| {
+        let result = write_png(file, &mut job.pixels, &self.input).and_then(|bytes| {
             if expired() { return Err(Outcome::Dropped(Dropped::Deadline)); }
             if !authorized() { return Err(Outcome::Dropped(Dropped::ApprovalSuppressed)); }
             move_new(&temporary, &image).map_err(|error| failed("publish_image", error))?;
@@ -371,15 +467,15 @@ impl Worker {
             Ok(bytes) => bytes,
             Err(outcome) => {
                 let _ = fs::remove_file(&temporary);
-                return outcome;
+                return Some(outcome);
             }
         };
-        if !job.exempt {
+        if !policy.exempt {
             self.rate.record(metadata.id.monitor);
         }
         self.images.push(ImageFile { file: reference.relative_uri(), bytes,
             width: metadata.extent.width.get(), height: metadata.extent.height.get() });
-        Outcome::Saved { reference, reused: false }
+        Some(Outcome::Saved { reference, reused: false })
     }
 }
 
@@ -402,12 +498,12 @@ fn digest(pixels: &Pixels) -> ImageDigest {
 /// Encode `pixels` as an RGBA PNG into the new temporary `file`, sync it and
 /// return its size. The pixels are converted to RGBA in place; the file is
 /// closed on return.
-fn write_png(mut file: File, pixels: &mut Pixels) -> Result<u64, Outcome> {
+fn write_png(mut file: File, pixels: &mut Pixels, progress: &Queue) -> Result<u64, Outcome> {
     let (width, height) = (pixels.metadata.extent.width.get(), pixels.metadata.extent.height.get());
     for pixel in pixels.bgra_mut().chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    let mut encoder = png::Encoder::new(&mut file, width, height);
+    let mut encoder = png::Encoder::new(ProgressWriter { file: &mut file, progress }, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);
@@ -416,6 +512,17 @@ fn write_png(mut file: File, pixels: &mut Pixels) -> Result<u64, Outcome> {
     writer.finish().map_err(|_| png_failure())?;
     file.sync_all().map_err(|error| failed("flush_image", error))?;
     file.metadata().map(|meta| meta.len()).map_err(|error| failed("inspect_image", error))
+}
+
+/// Successful output writes are useful progress even during a slow encode.
+struct ProgressWriter<'a> { file: &'a mut File, progress: &'a Queue }
+impl io::Write for ProgressWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = io::Write::write(self.file, bytes)?;
+        if written != 0 { self.progress.progressed(); }
+        Ok(written)
+    }
+    fn flush(&mut self) -> io::Result<()> { io::Write::flush(self.file) }
 }
 
 fn png_failure() -> Outcome {
@@ -429,4 +536,88 @@ fn failed(operation: &'static str, error: io::Error) -> Outcome {
 fn move_new(source: &Path, destination: &Path) -> io::Result<()> {
     // Same-directory move without REPLACE_EXISTING preserves immutability.
     super::move_file(source, destination, false)
+}
+
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+    use super::super::readback::{BURST_IMAGES, fixture_pixels};
+
+    /// Production queue, pacing, hashing, PNG encoding, sync and publication.
+    /// GPU capture and real event admission are covered by the Windows T22 run.
+    #[test]
+    fn isolated_twenty_image_burst_drains_without_rate_loss() {
+        let root = std::env::temp_dir().join(format!("screen-fix-burst-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(root.join("raw/images")).unwrap();
+        let layout = AttemptLayout::still_fixture(root.clone());
+        let session = WorkerSession::still_fixture(root.clone());
+        let (inbox, _rows, mut worker) = Worker::new(1);
+        let mut counters = PngCounters::default();
+        let tickets: Vec<_> = (0..BURST_IMAGES).map(|index| {
+            inbox.request(fixture_pixels(index as u64), Priority::Next, false, None).unwrap()
+        }).collect();
+        assert_eq!(inbox.0.rejected.load(Ordering::Relaxed), 0);
+        let limit = Instant::now() + Duration::from_secs(30);
+        let mut completed = 0;
+        while completed < BURST_IMAGES {
+            assert!(Instant::now() < limit, "burst did not drain");
+            if let Some(mut job) = worker.take_job() {
+                let original = job.pixels.metadata.clone();
+                if let Some(outcome) = worker.process(&layout, &mut job, &session, &mut counters) {
+                    assert!(matches!(outcome, Outcome::Saved { reused: false, .. }));
+                    assert_eq!(job.pixels.metadata.id, original.id);
+                    assert_eq!(job.pixels.metadata.source_t_us, original.source_t_us);
+                    job.reply.try_send(outcome).unwrap();
+                    completed += 1;
+                } else {
+                    worker.input.jobs.lock().unwrap().push_back(job);
+                }
+            }
+        }
+        for ticket in tickets { assert!(matches!(ticket.poll(), Some(Outcome::Saved { reused: false, .. }))); }
+        assert_eq!(counters.new_images, BURST_IMAGES as u64);
+        assert_eq!(counters.dropped_at_processing, 0);
+        assert_eq!(worker.images.len(), BURST_IMAGES);
+        assert!(worker.input.jobs.lock().unwrap().is_empty());
+        for image in &worker.images {
+            let file = root.join(&image.file);
+            let mut reader = png::Decoder::new(std::io::BufReader::new(File::open(file).unwrap())).read_info().unwrap();
+            let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut decoded).unwrap();
+            assert_eq!((info.width, info.height), (8, 6));
+            assert_eq!(&decoded[..2], &[93, 17]);
+        }
+        for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1)); }
+        let reuse = inbox.request(fixture_pixels(0), Priority::Next, false, None).unwrap();
+        let mut job = worker.take_job().unwrap();
+        let outcome = worker.process(&layout, &mut job, &session, &mut counters).unwrap();
+        assert!(matches!(outcome, Outcome::Saved { reused: true, .. }));
+        job.reply.try_send(outcome).unwrap();
+        assert!(matches!(reuse.poll(), Some(Outcome::Saved { reused: true, .. })));
+        assert_eq!(counters.deduplicated_jobs, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_before_promotes_waiting_shared_job_and_bypasses_pacing() {
+        let (inbox, _rows, worker) = Worker::new(1);
+        let ticket = inbox.request(fixture_pixels(1), Priority::Next, false, None).unwrap();
+        inbox.0.jobs.lock().unwrap().front_mut().unwrap().not_before = Instant::now() + WINDOW;
+        ticket.promote(Priority::BeforeSeen, true, None);
+        let job = worker.take_job().expect("before must not wait for the pacing window");
+        let policy = job.policy.lock().unwrap();
+        assert_eq!(policy.priority, Priority::BeforeSeen);
+        assert!(policy.exempt);
+    }
+
+    #[test]
+    fn monitor_rate_windows_are_independent() {
+        let mut rate = RateWindow::default();
+        for _ in 0..MAX_NEW_IMAGES { rate.record(MonitorId(1)); }
+        assert!(!rate.admits(MonitorId(1)));
+        assert!(rate.admits(MonitorId(2)));
+        assert_eq!(rate.0[&MonitorId(1)].len(), MAX_NEW_IMAGES);
+    }
 }

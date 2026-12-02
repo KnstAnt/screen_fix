@@ -28,6 +28,22 @@ pub(super) struct Scroll {
 }
 
 impl Scroll {
+    pub(super) fn protects(&self, frame: &super::super::native::HeldFrame) -> bool {
+        self.next.retained().is_some_and(|next| next.metadata.id == frame.metadata.id)
+            && self.interval.contains(&frame.metadata)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(frame: std::rc::Rc<super::super::native::HeldFrame>) -> Self {
+        let meta = &frame.metadata;
+        Self { device: None, axis: WheelAxis::Vertical,
+            interval: Interval { geometry: meta.geometry.id, capture: meta.id.epoch, admission: meta.admission,
+                approval: meta.approval_generation, elevated_visit: meta.elevated_visit() },
+            end: SessionTimeUs(meta.source_t_us.0 - 1),
+            event: EventRef { stream: crate::protocol::StreamId::Input, seq: crate::protocol::StreamSequence(1) },
+            next: Selected::Retained(frame) }
+    }
+
     /// The next and settled slots of this burst, in `states` order.
     fn observations(&self, states: [State; 2]) -> [Public; 2] {
         let device = Evidence::from_option(self.device, crate::protocol::UnavailableReason::Ambiguous);

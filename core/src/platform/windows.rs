@@ -81,6 +81,10 @@ pub(crate) enum ProbeKind {
     ProbeInterrupted,
     /// The startup encoder probe found a B-frame.
     BFrameFound,
+    /// A probe could not release its transform; another activation is unsafe.
+    EncoderReleaseFailed,
+    /// Enumeration cannot supply another output type for this configuration.
+    EncoderTypesUnavailable,
     /// The elevated video prefix was revoked before publication.
     Revoked,
     /// The MP4 publication deadline expired.
@@ -317,9 +321,10 @@ fn record_with_disk(worker: &WorkerSession, preflight: DiskPreflight, disk: disk
     metadata.set_monitor_capture(monitor_capture, monitor_epochs);
     metadata.set_clock(worker.attempt_clock());
     metadata.set_png(png);
+    metadata.set_encoder_negotiation(worker.take_encoder_negotiation());
     let publication = metadata.finish_recording(
         AttemptFaults { failed_step, activity_losses: faults.activity_losses, omitted_health, undelivered_frames }, streams, video,
-        || worker.stop_deadline(), || worker.authorize_complete_publication(),
+        || worker.finalization_deadline(), || worker.authorize_complete_publication(),
     ).map_err(package_error);
     if let Some(mut error) = failure {
         let saved = matches!(&publication, Ok(CaptureDisposition::Failed));

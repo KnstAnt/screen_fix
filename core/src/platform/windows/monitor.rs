@@ -294,14 +294,15 @@ fn capture(
     let (capture, color, fallback) = wgc::start_monitor(item, &device, size, display.hdr, display.sdr_white.is_some(), borderless)?;
     report_conversion(worker, selected.id, color, display.sdr_white);
     let painter = pixels::Painter::new(&device)?;
-    let images = Resources::new(&device, &painter, size, color, display.sdr_white)?;
+    let still_budget = Arc::new(readback::Budget::default());
+    let images = Resources::new(&device, &painter, size, color, display.sdr_white, &still_budget)?;
     counters.native_texture_bytes_peak = images.native.allocation_bytes();
+    counters.still_cpu_bytes_reserved_peak = images.native.cpu_allocation_bytes();
     let mode = metadata(&display, selected, GeometryEpoch(1), CaptureEpoch(1), &capture, color, fallback, true);
     let output = Output::from_native(&display)?;
     epochs.push(mode.clone());
     topology.capture(mode.clone());
     let converter = gpu::Converter::new(&device, video.encoding)?;
-    let still_budget = Arc::new(readback::Budget::default());
     let readbacks = readback::Readbacks::new(Arc::clone(&still_budget));
     let (stills, observations) = stills::Stills::new(rows, still_budget);
     report_video_ready(worker, selected.id, video.encoding, video.rejected);
@@ -369,6 +370,7 @@ struct FormatState {
 
 /// A request awaiting the video owner's reply.
 struct PendingFormat {
+    retired_raw_since: Option<Instant>,
     reply: Receiver<FormatReply>,
     /// The device its self-check pictures use; none for a missing monitor.
     probe_device: Option<ID3D11Device>,
@@ -500,6 +502,13 @@ impl CaptureOwner<'_> {
                 thread::park_timeout(intake.scheduled.duration_since(now).min(sleep));
                 continue;
             }
+            // Free one of the four existing sources before taking another WGC frame.
+            if !self.observations.prepare_capture(&self.device, &mut self.images.native,
+                &mut self.readbacks, self.png, now)?
+            {
+                thread::park_timeout(BUSY_POLL);
+                continue;
+            }
             let Some(capture) = &self.native_capture else { continue };
             let Some(borrowed) = capture.newest()? else {
                 thread::park_timeout(sleep);
@@ -538,6 +547,13 @@ impl CaptureOwner<'_> {
             }
             Ok(exit)
         });
+        (self.counters.still_readbacks_completed, self.counters.still_readback_max_us, self.counters.still_map_copy_max_us) = self.readbacks.budget().statistics();
+        self.observations.sample_occupancy(&self.images.native);
+        self.observations.flush_diagnostics();
+        self.images.native.flush_diagnostics();
+        self.counters.still_buffer = self.observations.counters.clone();
+        devlog!("still_buffer", "final monitor={} counters={:?} readbacks={} readback_max_us={}",
+            self.selected.id.0, self.counters.still_buffer, self.counters.still_readbacks_completed, self.counters.still_readback_max_us);
         self.readbacks.close(if result.is_ok() { readback::Rejected::Closed } else { readback::Rejected::CaptureFailed });
         let close = self.native_capture.take().map_or(Ok(()), wgc::Capture::close);
         result.and_then(|result| close.map(|()| result))
@@ -552,6 +568,10 @@ impl CaptureOwner<'_> {
         self.images.native.clear_staged();
         finish_stills(self.worker, cutoff, cutoff, false, false, &self.mode, &self.device, &self.images.native,
             &mut self.observations, &mut self.readbacks, self.png)?;
+        self.observations.flush_diagnostics();
+        self.readbacks.flush_diagnostics();
+        self.images.native.flush_diagnostics();
+        devlog!("still_buffer", "pause monitor={} counters={:?}", self.selected.id.0, self.observations.counters);
         self.worker.finish_pause(cutoff, PauseProducer::Capture(self.selected.id));
         let Some(opened) = self.worker.wait_for_reopen(cutoff)? else {
             return Ok(false);
@@ -593,7 +613,22 @@ impl CaptureOwner<'_> {
     fn on_format_reply(
         &mut self, snapshot: Option<&Snapshot>, latest: Option<&Option<Output>>, intake: &mut Intake,
     ) -> Result<Option<QpcTick>, ProbeError> {
-        let Some(pending) = &self.format.pending else { return Ok(None) };
+        let Some(pending) = &mut self.format.pending else { return Ok(None) };
+        // Keep the old device/pools until their admitted still work finishes.
+        if !self.observations.epoch_drained() || self.readbacks.has_pending() { return Ok(None); }
+        // Old unconfirmed history is no longer selectable in the new epoch.
+        // Wait for cancelled PNG owners as well before admitting a second pool.
+        self.observations.sample_occupancy(&self.images.native);
+        self.images.native.clear_history();
+        if self.images.native.cpu.used() != 0 {
+            #[cfg(feature = "dev-log")]
+            self.observations.retired_owner_wait(self.images.native.cpu.used());
+            let since = pending.retired_raw_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= still_png::PROGRESS_WAIT {
+                return Err(unavailable("The retired still buffer owner did not release its pixels for 15 seconds"));
+            }
+            return Ok(None);
+        }
         let reply = match pending.reply.try_recv() {
             Ok(reply) => reply,
             Err(TryRecvError::Empty) => return Ok(None),
@@ -670,7 +705,13 @@ impl CaptureOwner<'_> {
             self.observations.expire_native_epoch();
             self.readbacks.cancel_epoch(readback::Rejected::EpochMismatch);
         }
-        self.images = Resources::new(&self.device, &self.painter, size, color, actual.sdr_white)?;
+        let images = Resources::new(&self.device, &self.painter, size, color, actual.sdr_white, self.readbacks.budget())?;
+        // Both preallocated pools coexist until the successful replacement.
+        self.counters.native_texture_bytes_peak = self.counters.native_texture_bytes_peak.max(
+            self.images.native.allocation_bytes().saturating_add(images.native.allocation_bytes()));
+        self.counters.still_cpu_bytes_reserved_peak = self.counters.still_cpu_bytes_reserved_peak.max(
+            self.images.native.cpu_allocation_bytes().saturating_add(images.native.cpu_allocation_bytes()));
+        self.images = images;
         self.video.converter = encoding.map(|encoding| gpu::Converter::new(&self.device, encoding)).transpose()?;
         self.native_capture = Some(capture);
         self.output = target;
@@ -682,6 +723,7 @@ impl CaptureOwner<'_> {
         self.epochs.push(self.mode.clone());
         self.topology.capture(self.mode.clone());
         self.counters.native_texture_bytes_peak = self.counters.native_texture_bytes_peak.max(self.images.native.allocation_bytes());
+        self.counters.still_cpu_bytes_reserved_peak = self.counters.still_cpu_bytes_reserved_peak.max(self.images.native.cpu_allocation_bytes());
         self.reconfiguring = false;
         self.reopen_after = None;
         Ok(Some(changed))
@@ -714,7 +756,7 @@ impl CaptureOwner<'_> {
         match sent {
             None => self.format.rejected_snapshot = received,
             Some(Ok(())) => {
-                self.format.pending = Some(PendingFormat { reply: result, probe_device: request_device.flatten() });
+                self.format.pending = Some(PendingFormat { retired_raw_since: None, reply: result, probe_device: request_device.flatten() });
                 if !needs_missing && !self.reconfiguring {
                     self.topology.reconfiguring(self.mode.geometry.id);
                     self.reconfiguring = true;
@@ -738,6 +780,7 @@ impl CaptureOwner<'_> {
                 let _ = probe.reply.try_send(encoder::probe_input(probe_device, probe.encoding));
             }
         }
+        self.observations.prepare_epoch_end(&self.images.native, self.worker.config(), now_session);
         self.readbacks.poll(&self.images.native, now)?;
         self.observations.work(&self.device, &self.images.native, &mut self.readbacks, self.png, now_session, now)?;
         self.observations.advance_idle(now_session);
@@ -947,28 +990,38 @@ fn finish_stills(
 ) -> Result<(), ProbeError> {
     observations.finish_boundary(prefix, cutoff, images, mode, stopping, capture_available);
     let deadline = Instant::now() + STILL_DRAIN_WAIT;
+    let initial_progress = Instant::now() + still_png::PROGRESS_WAIT;
     let budget = if stopping { Budget::Stop } else { Budget::Segment };
     loop {
         let now = Instant::now();
-        let expired = now >= worker.bounded(deadline, budget);
+        let input_expired = now >= worker.bounded(deadline, budget);
+        let forced = worker.still_hard_deadline().is_some_and(|bound| now >= bound);
         let certified = worker.input_prefix_closed(prefix);
-        observations.finish_private_prefix(prefix, images, worker.config(), certified || expired);
-        if certified && observations.drained() { break; }
-        if expired {
+        observations.finish_private_prefix(prefix, images, worker.config(), certified || input_expired || forced);
+        if (certified || input_expired) && observations.drained() { break; }
+        if forced {
             observations.expire_drain(stopping);
             observations.work(device, images, readbacks, png, cutoff.time, now)?;
             break;
         }
+        let progress_deadline = initial_progress.max(png.progress_deadline());
+        if now >= progress_deadline {
+            return Err(unavailable("The still pipeline made no readback or PNG write progress for 15 seconds"));
+        }
+        if observations.has_selected_work() {
+            worker.still_drain_progress(mode.geometry.id.monitor, progress_deadline);
+        }
         readbacks.poll(images, now)?;
         observations.work(device, images, readbacks, png, cutoff.time, now)?;
-        // Readbacks and encodes are polled every BUSY_POLL; the certificate
-        // also ends the wait as soon as the input prefix closes.
-        if certified {
+        // Input-prefix certification retains its original bound. Healthy still
+        // draining has its own useful-progress bound, independent of video.
+        if certified || input_expired {
             thread::park_timeout(BUSY_POLL);
         } else {
             worker.wait_input_prefix(prefix, deadline, budget, BUSY_POLL);
         }
     }
+    worker.finish_still_drain(mode.geometry.id.monitor);
     if !stopping && worker.pause_pending(cutoff) {
         observations.advance_boundary(cutoff.time);
     }
@@ -1039,7 +1092,7 @@ impl Resources {
 
     fn new(
         device: &ID3D11Device, painter: &pixels::Painter, size: SizeInt32,
-        color: CaptureColor, white: Option<std::num::NonZeroU32>,
+        color: CaptureColor, white: Option<std::num::NonZeroU32>, budget: &Arc<readback::Budget>,
     ) -> Result<Self, ProbeError> {
         let extent = FrameExtent::new(size.Width as u32, size.Height as u32)
             .ok_or_else(|| unavailable("The WGC source size is invalid"))?;
@@ -1051,7 +1104,7 @@ impl Resources {
         };
         let format = if tone_map.is_some() { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
         Ok(Self {
-            native: native::NativeImages::new(device, extent)?,
+            native: native::NativeImages::new(device, extent, budget)?,
             thumbnails: pixels::Thumbnails::new(device, painter)?,
             tone_map, extent, format,
         })

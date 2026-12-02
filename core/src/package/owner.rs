@@ -31,6 +31,11 @@ pub(crate) struct AttemptLayout {
 }
 
 impl AttemptLayout {
+    #[cfg(test)]
+    pub(crate) fn still_fixture(root: PathBuf) -> Self {
+        Self::new(AttemptId::new("still-burst-fixture").expect("valid fixture id"), root)
+    }
+
     pub(super) fn new(id: AttemptId, root: PathBuf) -> Self {
         Self { id, root }
     }
@@ -94,6 +99,7 @@ impl MetadataOwner {
         ))?;
         let owner = Self {
             manifest: AttemptManifest {
+                encoder_negotiation: None,
                 version: MANIFEST_VERSION, attempt_id: layout.id.clone(),
                 state: PackageState::Incomplete, capture: CaptureDisposition::Pending,
                 selected_displays: config.monitors().iter().map(|selected| selected.id).collect(),
@@ -125,6 +131,10 @@ impl MetadataOwner {
 
     pub(crate) fn layout(&self) -> &AttemptLayout {
         &self.layout
+    }
+
+    pub(crate) fn set_encoder_negotiation(&mut self, history: super::manifest::EncoderNegotiation) {
+        self.manifest.encoder_negotiation = Some(history);
     }
 
     pub(crate) fn set_clock(&mut self, clock: Option<AttemptClock>) {

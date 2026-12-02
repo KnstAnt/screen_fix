@@ -114,6 +114,8 @@ The input stream holds at most 32 pending health conditions. Beyond that, a cond
 | `health` | PDF | Health summary (§3.2). |
 | `profile`, `monitor_capture`, `monitor_epochs`, `failed_step`, `monitor_video`, `input_capture`, `input_registration`, `source_evidence`, `png`, `images`, `cursors`, `disk_preflight` | ext | Inventories and producer counters. `input_capture.pen.pen_pressure` is PDF (`captured`, `unavailable_wintab`, `unavailable_no_hid_collection`, `unavailable_vm_or_remote`, `unavailable_unknown`); M1 never writes `unavailable_wintab`, and `driver_mode` is always `unknown` (SPEC_ADDENDUM A7.10). `images` and `cursors` list `{file, bytes, width, height}` sorted by `file`. |
 
+`encoder_negotiation` is an optional v6 diagnostic extension (A7.11), absent in older packages. It contains `attempts` (at most 4096, in report order across monitors) and `omitted` (count beyond that bound). Each attempt contains `monitor`, `name` (hardware friendly name or null), `software`, `source` and `size` ([width,height]), `fps`, `strategy` (`full`, `types_first`, `minimal_output`, `encoder_type`), `type_index` (advertised output index or null), `qualified`, `cause` (failed operation or null), and `native_code` (signed HRESULT or null). `qualified` means the capability probe passed, not that this size was finally selected: the size search can test larger shapes afterwards. Segment encoding describes the actual selected format. Failed probes are diagnostics, not gaps, activity losses or a reason by themselves to mark the recording incomplete. History is finalized even when selection fails before a segment exists; an unfinalized pending manifest may lack it.
+
 ### 3.1 StreamSummary
 
 | Field | Content |
@@ -360,3 +362,73 @@ A repeated row keeps the `obs_id`, `source_t_us`, `frame_id` and `capture_recv_t
 | stills | A non-null `event_ref` names an input action row within the input stream (gate 2). A `still` row has a `geometry` and `frame.id` on the same selected monitor, and its `raw/` + `file` is an inventoried PNG whose header, size and dimensions match `images` and the row's `width` and `height`. A `seen_file` differs from `file` and is a valid inventoried PNG. Gate 4: no `still` or `still_dropped` row whose `trigger_t_us` lies inside a pause interval. |
 
 The decode comparison of gate 2 is not part of `validate_gates`: the per-monitor segment verifier decodes each finalized segment before publishing it, and `package::verify_attempt` (the `verify_attempt` example) decodes it again on a closed package.
+
+
+### Still burst diagnostics (2026-12-02)
+
+Additive manifest diagnostics; old packages default missing counters to zero.
+`png.jobs_accepted = jobs_offered - jobs_rejected` counts PNG admissions, including
+later evictions. `pending_at_exit` counts unfinished queued PNG jobs on worker exit;
+normal completion requires zero. These count physical jobs, not logical rows.
+Existing new_images, deduplicated_jobs, jobs_evicted, dropped_at_processing and
+failed_jobs retain their meanings. Generated/eligible logical observations and
+explicit losses are checked from the existing input/still journals in T22.
+
+`publication_delay_new_max_us` and `publication_delay_reused_max_us` measure original
+selected `source_t_us` to the PNG worker's successful result on the session clock,
+separately for newly published and reused files. Negative/unknown intervals are not
+sampled. `publication_delay_new_histogram` has ten non-cumulative buckets with
+inclusive upper bounds 100000, 250000, 500000, 1000000, 2000000, 5000000, 10000000,
+30000000, 60000000 microseconds, then overflow. It reports a p95 bucket bound,
+not an exact percentile or a replacement for source/trigger timestamps.
+
+Per-monitor capture diagnostics add `still_cpu_bytes_reserved_peak` (preallocated
+raw RAM buffers, including old/new pool coexistence at a successful size change), `still_readbacks_completed` and `still_readback_max_us` (submission
+to completed packed RAM copy, including GPU readiness wait). Readbacks include
+private candidates without individual event disclosure; they are not saved-image
+counts. `native_texture_bytes_peak` still counts only the native texture pool;
+staging, video and encoder allocations are additional.
+
+
+### GPU4/shared RAM20 aggregate diagnostics (2026-12-02)
+
+`capture.counters.still_buffer` is an additive defaultable object. All values are
+nonnegative per-monitor aggregate counts, never private event rows: `ram_peak`,
+`selected_peak`, `unconfirmed_peak` count physical images (reserved readbacks,
+ready bytes and active/queued PNG); `spilled`, `promoted`, `unconfirmed_evicted`,
+`selected_evicted`, `unconfirmed_rejected`, `selected_rejected` count image
+transitions; `opening_queue_max_us` measures monotonic enqueue-to-handle delay,
+`receipt_to_handle_max_us` measures original receipt-to-capture handling on the
+session clock. Existing `still_readback_max_us` measures submit-to-RAM completion.
+Independent peaks are not summed. Allocation peaks include transient old/new
+epoch coexistence; buffer capacity remains twenty active raw owners per monitor.
+
+
+### Still diagnostic completion (2026-12-02)
+
+`still_buffer.retention_to_readback_max_us` is the maximum monotonic interval
+from creation of shared retained work to successful submission of its staging
+copy; failed preparation does not sample it. It is not the event receipt time.
+`still_buffer.receipt_to_dispatch_max_us` is optional (null without a valid sample):
+original request receipt to early dispatch on the session QPC origin. This extra
+clock sample is compiled only with `dev-log`; it includes helper delivery and
+pre-dispatch work together, not a separate measurement of each helper stage.
+`opening_queue_max_us` continues dispatch-to-handler measurement. The existing
+`receipt_to_handle_max_us` uses the capture pass's sampled clock and is not an
+exact per-request handler timestamp. Do not add independent maxima as though
+they belonged to the same event.
+
+`capture.counters.still_map_copy_max_us` measures a successful nonblocking Map,
+packed row copy and Unmap call. `still_readback_max_us` starts before submission
+and includes GPU readiness wait plus row copying. Both are aggregate microseconds.
+
+RAM/category peaks are now recorded by the physical CPU pool on allocation and
+batched category changes, under its ownership lock; release cannot hide a brief
+allocation. Tokens follow actual readback/PNG owners, not metadata reference
+counts. Category updates are applied as one owner snapshot to avoid mixing old
+and new categories into a fictitious peak. A freed token cannot reclassify a reused
+slot. Epoch peaks are folded into per-monitor maxima before replacement/finish.
+Mandatory manifest counters remain available without `dev-log`.
+
+`dev.log` is separately opt-in and does not change the package schema or privacy
+rules. See SCREEN_FIX_M1_LOGGING.md for the closed message vocabulary and tests.

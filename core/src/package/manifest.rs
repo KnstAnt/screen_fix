@@ -109,6 +109,53 @@ pub struct RejectedEncoder {
     pub native_code: Option<i32>,
 }
 
+/// Ordered capability negotiation strategies, not runtime recovery modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderStrategy { Full, TypesFirst, MinimalOutput, EncoderType }
+
+/// One configured/self-checked format, including failures before any segment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncoderAttempt {
+    pub name: Option<String>,
+    pub software: bool,
+    pub source: [u32; 2],
+    pub size: [u32; 2],
+    pub fps: u32,
+    pub strategy: EncoderStrategy,
+    pub type_index: Option<u32>,
+    pub qualified: bool,
+    pub cause: Option<std::borrow::Cow<'static, str>>,
+    pub native_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorEncoderAttempt {
+    pub monitor: MonitorId,
+    #[serde(flatten)]
+    pub attempt: EncoderAttempt,
+}
+
+/// Bounded diagnostic history across monitors and format selections.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EncoderNegotiation {
+    pub attempts: Vec<MonitorEncoderAttempt>,
+    pub omitted: u64,
+}
+
+impl EncoderNegotiation {
+    pub(crate) fn push(&mut self, monitor: MonitorId, attempt: EncoderAttempt) {
+        // Independent of the health queue: failed capability probes are not
+        // losses. Keep manifest size bounded on repeated topology changes.
+        const MAX_ATTEMPTS: usize = 4096;
+        if self.attempts.len() < MAX_ATTEMPTS {
+            self.attempts.push(MonitorEncoderAttempt { monitor, attempt });
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
+        }
+    }
+}
+
 /// A display property that could not be read for one monitor (VID-9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,6 +287,16 @@ impl MonitorVideo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PngCounters {
+    #[serde(default)]
+    pub jobs_accepted: u64,
+    #[serde(default)]
+    pub pending_at_exit: usize,
+    #[serde(default)]
+    pub publication_delay_new_max_us: u64,
+    #[serde(default)]
+    pub publication_delay_reused_max_us: u64,
+    #[serde(default)]
+    pub publication_delay_new_histogram: [u64; 10],
     pub jobs_offered: u64,
     pub jobs_rejected: u64,
     pub jobs_evicted: u64,
@@ -269,6 +326,16 @@ pub struct ImageFile {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CaptureCounters {
+    #[serde(default)]
+    pub still_buffer: StillBufferCounters,
+    #[serde(default)]
+    pub still_cpu_bytes_reserved_peak: u64,
+    #[serde(default)]
+    pub still_readbacks_completed: u64,
+    #[serde(default)]
+    pub still_readback_max_us: u64,
+    #[serde(default)]
+    pub still_map_copy_max_us: u64,
     pub captured: u64,
     #[serde(default)]
     pub frames_dequeued: u64,
@@ -294,6 +361,25 @@ pub struct CaptureCounters {
     /// slot already had a converted frame: conversion runs at encoding pace.
     #[serde(default)]
     pub video_software_paced: u64,
+}
+
+/// Bounded aggregate diagnostics; no private event identifiers or timestamps.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StillBufferCounters {
+    pub ram_peak: u64,
+    pub selected_peak: u64,
+    pub unconfirmed_peak: u64,
+    pub spilled: u64,
+    pub promoted: u64,
+    pub unconfirmed_evicted: u64,
+    pub selected_evicted: u64,
+    pub unconfirmed_rejected: u64,
+    pub selected_rejected: u64,
+    pub retention_to_readback_max_us: u64,
+    pub receipt_to_dispatch_max_us: Option<u64>,
+    pub opening_queue_max_us: u64,
+    pub receipt_to_handle_max_us: u64,
 }
 
 /// Actual mode reported by one selected monitor's capture owner.
@@ -693,6 +779,9 @@ impl From<&ResolvedCaptureConfig> for ProfileInventory {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AttemptManifest {
+    /// Optional v6 diagnostic extension; absent in earlier recordings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_negotiation: Option<EncoderNegotiation>,
     pub version: u16,
     pub attempt_id: AttemptId,
     pub state: PackageState,

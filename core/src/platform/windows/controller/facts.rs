@@ -85,6 +85,10 @@ pub(super) struct Facts {
     pub(super) next_save: u64,
     pub(super) disk: Option<disk::Sample>,
     pub(super) stop_deadline: Option<Instant>,
+    /// Useful-progress bounds for selected still work; separate from video/input.
+    pub(super) still_drains: BTreeMap<MonitorId, Instant>,
+    pub(super) still_finalization_until: Option<Instant>,
+    pub(super) session_end_deadline: Option<Instant>,
     pub(super) complete_publication: CompletePublication,
     pub(super) completed_prefix: Option<AdmissionBoundary>,
     /// The Stop and session-end bound on segment finalization and
@@ -176,6 +180,7 @@ impl SourceFacts {
 /// Failures and health conditions for the attempt's report.
 #[derive(Default)]
 pub(super) struct Reports {
+    pub(super) encoder_negotiation: crate::package::metadata::EncoderNegotiation,
     pub(super) video_failures: Vec<VideoFailure>,
     /// Capture and video health conditions for the context stream, in report order.
     pub(super) health: Vec<HealthRecord>,
@@ -242,6 +247,13 @@ impl ControlPrefix {
 }
 
 impl Facts {
+    pub(super) fn finalization_deadline(&self) -> Option<Instant> {
+        self.stop_deadline.map(|stop| {
+            let normal = self.still_finalization_until.map_or(stop, |until| stop.max(until));
+            self.session_end_deadline.map_or(normal, |hard| normal.min(hard))
+        })
+    }
+
     /// The session time now; none before the clock exists or when a sample fails.
     pub(super) fn now(&self) -> Option<SessionTimeUs> {
         self.bounds.origin.and_then(|origin| origin.time(clock::qpc().ok()?).ok())
@@ -288,5 +300,26 @@ impl Facts {
                 monitor.map(|monitor| monitor.0), at.0);
             self.reports.omitted_health = self.reports.omitted_health.saturating_add(1);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod still_burst_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn still_progress_extends_only_publication_and_never_shutdown() {
+        let stop = Instant::now();
+        let mut facts = Facts::default();
+        facts.stop_deadline = Some(stop);
+        facts.segment_deadline = Some(stop);
+        facts.still_finalization_until = Some(stop + Duration::from_secs(30));
+        assert_eq!(facts.finalization_deadline(), facts.still_finalization_until);
+        assert_eq!(facts.stop_deadline, Some(stop));
+        assert_eq!(facts.segment_deadline, Some(stop));
+        facts.session_end_deadline = Some(stop + Duration::from_secs(2));
+        assert_eq!(facts.finalization_deadline(), facts.session_end_deadline);
     }
 }

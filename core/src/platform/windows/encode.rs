@@ -70,12 +70,19 @@ pub(super) fn codec_value(codec: &ICodecAPI, key: &GUID, value: u32, operation: 
     stage(result.ok(), operation)
 }
 
-pub(super) fn set_properties(encoder: &IMFTransform, fps: u32, cap: u32) -> Result<(), ProbeError> {
+/// VID-5 requires this control before SetOutputType, even when other codec
+/// properties are applied after media-type negotiation.
+pub(super) fn disable_b_frames(encoder: &IMFTransform) -> Result<(), ProbeError> {
     let codec: ICodecAPI = stage(encoder.cast(), "Get the H.264 encoder controls")?;
     let supported = unsafe { (codec.vtable().IsSupported)(codec.as_raw(), &CODECAPI_AVEncMPVDefaultBPictureCount) };
     if supported == windows::Win32::Foundation::S_OK {
         codec_value(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0, "Disable H.264 B-frames")?;
     }
+    Ok(())
+}
+
+pub(super) fn set_properties(encoder: &IMFTransform, fps: u32, cap: u32) -> Result<(), ProbeError> {
+    let codec: ICodecAPI = stage(encoder.cast(), "Get the H.264 encoder controls")?;
     let latency = unsafe { (codec.vtable().IsSupported)(codec.as_raw(), &CODECAPI_AVLowLatencyMode) };
     if latency == windows::Win32::Foundation::S_OK {
         // This property expects VT_BOOL, unlike the bitrate and GOP controls.

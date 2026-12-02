@@ -97,6 +97,7 @@ fn synthetic_attempt(root: &Path) -> TestResult {
     }, finals)?;
     let streams: BTreeMap<_, _> = [(StreamId::Context, context), (StreamId::Input, input)].into();
     let manifest = AttemptManifest {
+        encoder_negotiation: None,
         version: MANIFEST_VERSION, attempt_id: AttemptId::new("synthetic")?, state: PackageState::Incomplete,
         capture: CaptureDisposition::StoppedBeforeFirstFrame, selected_displays: vec![MonitorId(1)], profile: None,
         clock: None, os: None, monitor_capture: Vec::new(), monitor_epochs: Vec::new(), failed_step: None,
@@ -273,6 +274,7 @@ fn complete_attempt(root: &Path) -> TestResult {
     let streams: BTreeMap<_, _> =
         [(StreamId::Context, context), (StreamId::Input, input), (StreamId::Frames, frames), (StreamId::Stills, stills)].into();
     let manifest = AttemptManifest {
+        encoder_negotiation: None,
         version: MANIFEST_VERSION, attempt_id: AttemptId::new("complete")?, state: PackageState::Complete,
         capture: CaptureDisposition::Recorded, selected_displays: vec![MonitorId(1)],
         profile: Some(parse(json!({
@@ -395,5 +397,48 @@ fn gate_4_pause() -> TestResult {
     assert!(matches!(error, PackageError::GateViolation {
         gate: 4, stream: StreamId::Frames, row: 4, reason: "a frames row for a paused slot",
     }), "{error}");
+    Ok(())
+}
+
+/// Capability-probe failures are diagnostic metadata, including on a package
+/// without video. They round-trip without changing its gate/disposition result.
+#[test]
+fn encoder_negotiation_history() -> TestResult {
+    use super::manifest::{EncoderAttempt, EncoderNegotiation, EncoderStrategy};
+    let scratch = Scratch::new("encoder-negotiation")?;
+    synthetic_attempt(&scratch.0)?;
+    PackageReader::open(&scratch.0)?.validate_gates()?;
+    let path = scratch.0.join("manifest.json");
+    let mut manifest: AttemptManifest = serde_json::from_slice(&fs::read(&path)?)?;
+    // Older v6 manifests have no negotiation block.
+    assert!(manifest.encoder_negotiation.is_none());
+    let mut history = EncoderNegotiation::default();
+    let failure = EncoderAttempt {
+        name: Some("Hardware H.264".into()), software: false,
+        source: [3200, 2000], size: [3200, 2000], fps: 30,
+        strategy: EncoderStrategy::Full, type_index: None, qualified: false,
+        cause: Some("Negotiate H.264 output".into()), native_code: Some(0xC00D36B4_u32 as i32),
+    };
+    history.push(MonitorId(1), failure.clone());
+    history.push(MonitorId(1), EncoderAttempt {
+        strategy: EncoderStrategy::EncoderType, type_index: Some(2),
+        qualified: true, cause: None, native_code: None, ..failure.clone()
+    });
+    manifest.encoder_negotiation = Some(history);
+    fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
+    PackageReader::open(&scratch.0)?.validate_gates()?;
+    let decoded: AttemptManifest = serde_json::from_slice(&fs::read(&path)?)?;
+    let history = decoded.encoder_negotiation.as_ref().unwrap();
+    assert_eq!(history.attempts[0].attempt.native_code, Some(0xC00D36B4_u32 as i32));
+    assert_eq!(history.attempts[1].attempt.strategy, EncoderStrategy::EncoderType);
+    assert_eq!(history.attempts[1].attempt.type_index, Some(2));
+    assert!(history.attempts[1].attempt.qualified);
+    assert_eq!(decoded.capture, manifest.capture);
+    let mut history = decoded.encoder_negotiation.unwrap();
+    // Repeated topology selections cannot grow diagnostic memory indefinitely.
+    for _ in 0..4095 { history.push(MonitorId(1), failure.clone()); }
+    assert_eq!(history.attempts.len(), 4096);
+    assert_eq!(history.omitted, 1);
+    assert!(history.attempts[1].attempt.qualified);
     Ok(())
 }

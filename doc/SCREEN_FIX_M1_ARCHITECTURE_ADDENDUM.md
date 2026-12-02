@@ -99,7 +99,7 @@ Current module layout of the core crate (`core/src/`):
 
 In `screen-fix-native-observation`, `owner` holds the owner-thread start handshake, `wake` the `WakeEvent`, `com` the `ComApartment` guard and `channel` the unnamed input channel between the Recorder and a helper.
 
-The workspace builds only for Windows: each crate except the platform-independent `screen-fix-protocol` fails on another target with `compile_error!`, and there are no non-Windows stubs (SPEC addendum A7.4). The desktop crate's default `dev-log` feature writes a development `dev.log` into each attempt directory. It is for manual testing only; a release build uses `--no-default-features`, and `elevated-release` together with `dev-log` is a compile error (A7.5).
+The workspace builds only for Windows: each crate except the platform-independent `screen-fix-protocol` fails on another target with `compile_error!`, and there are no non-Windows stubs (SPEC addendum A7.4). The desktop crate's opt-in `dev-log` feature writes a development `dev.log` into each attempt directory. It is off by default and enabled with `--features dev-log` for manual testing; a release build uses `--no-default-features`, and `elevated-release` together with `dev-log` is a compile error (A7.5).
 
 The PDF core/capture/screen, input, context, files; privacy; hub; package; packs; pipeline; tools remain logical locations. Cargo manifests and source paths can reflect them without one package per directory. Existing source files should be moved only when the ownership/dependency split needs it.
 

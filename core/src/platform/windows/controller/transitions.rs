@@ -112,6 +112,12 @@ impl Controller<'_> {
     pub(super) fn pause_overdue(&self) -> Result<bool, CaptureError> {
         let facts = self.lifecycle.lock();
         let now = controller_qpc()?;
+        let finished = &facts.pause.prefix.finished;
+        let unrelated_finished = finished.contains(&PauseProducer::Input)
+            && self.session.config().monitors().iter().all(|monitor| finished.contains(&PauseProducer::Video(monitor.id))
+                && (finished.contains(&PauseProducer::Capture(monitor.id))
+                    || facts.still_drains.get(&monitor.id).is_some_and(|until| Instant::now() < *until)));
+        if unrelated_finished && facts.still_drains.values().any(|until| Instant::now() < *until) { return Ok(false); }
         Ok(facts.pause.prefix.started.is_some_and(|started| matches!(
             self.session.suspend_marks().since(started, now, self.frequency),
             AwakeElapsed::Known(elapsed) if elapsed >= STOP_BUDGET)))

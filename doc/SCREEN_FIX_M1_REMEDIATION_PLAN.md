@@ -1954,3 +1954,19 @@ Results go to a separate evidence file. A source review or a successful build is
 - Whether an ordinary Stop produces a non-empty `uncertified_closing_tail` today. Under §6.3, a non-empty Stop tail remains an input-certification shortfall (`input_unavailable`, as in the current code and C6). Stage I1 removes the horizon and extends the Stop wait so that ordinary Stops produce no tail. T4 should confirm the disposition of a normal Stop.
 - Whether `Instant`-based deadlines advance through sleep on the target systems. V5 and S1 switch to suspend-excluded QPC intervals regardless.
 - Whether a runtime Raw Input registration mismatch for the optional collections actually occurs (I5 removes its fatality regardless).
+
+
+## Scoped T22 still-burst follow-up — revised 2026-12-02
+
+Authority: latest §7 of `SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md`.
+The delivered GPU3-extra/RAM20 implementation is a baseline. The current target
+is four retained GPU history frames and one shared twenty-image RAM buffer with
+unconfirmed-first eviction and late-event selection across GPU/RAM. No separate
+RAM history reserve is authorized.
+
+Execute B1–B6 in `SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md`: early-event dependency/
+latency analysis; shared ownership and admission; safe spill and unified temporal
+selection; prompt dispatch; lifecycle/evidence integration; independent review and
+Windows acceptance. B1–B5 code and B6 fixtures are implemented; independent static
+review accepted the code and Windows execution remains pending. See the scoped
+plan status table and amendment §9. Unrelated work and the original PDF are unchanged.
