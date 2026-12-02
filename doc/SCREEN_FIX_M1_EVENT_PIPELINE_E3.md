@@ -1,6 +1,6 @@
 # E3 — dedicated WGC intake and return owners
 
-Date: 2026-12-02. Implementation accepted by independent static review; Windows validation pending.
+Date: 2026-12-02. Implementation accepted by independent static review; user Windows validation passed (details below).
 E2: the user confirmed the full library suite green with and without dev-log,
 following the seven passing event-router tests. No assistant compilation or run.
 
@@ -87,3 +87,12 @@ No confirmed remaining blocking type/ownership/lifecycle or scope findings.
 The static verdict is not a Windows build, hardware run or E4/E5 completion.
 The next user-run validation supplies the E3 stage-exit evidence before E4's
 notification-lifetime work is integrated.
+
+## User Windows validation received after full E3 archive
+
+The user supplied successful results on 2026-12-02: 115 passed / 7 ignored
+without dev-log; 120 passed / 8 ignored with dev-log. Both ignored WGC probes
+passed (E1 transfer/resize and E3 real intake/return/router). The production E3
+fixture checked 16 controlled frame colours, two sizes and drained shutdown.
+E3 runtime acceptance for these cases is closed. No speedup or cross-driver
+coverage is inferred. Continue with the E4 entry lifetime/API gate.

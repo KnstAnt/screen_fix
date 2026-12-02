@@ -33,7 +33,7 @@ impl Pending {
         let stamp = (self.origin.elapsed().as_micros().min((u64::MAX >> REASON_BITS) as u128) as u64) << REASON_BITS;
         #[cfg(not(feature = "dev-log"))]
         let stamp = 0;
-        let _ = self.word.fetch_update(Ordering::Release, Ordering::Relaxed, |old|
+        let _ = self.word.try_update(Ordering::Release, Ordering::Relaxed, |old|
             Some(if old & REASON_MASK == 0 { stamp | u64::from(bits) } else { old | u64::from(bits) }));
     }
     fn bits(&self) -> u32 { (self.word.load(Ordering::Acquire) & REASON_MASK) as u32 }
@@ -146,6 +146,11 @@ impl Owner {
         self.pipeline.slots[self.index].mailbox.lock().unwrap_or_else(PoisonError::into_inner).bits
     }
     pub fn service(&self) {
+        let _ = self.consume();
+    }
+    // Read and clear are one transaction; observing then clearing separately
+    // could erase a reason published between those operations.
+    fn consume(&self) -> u32 {
         let mut mailbox = self.pipeline.slots[self.index].mailbox.lock().unwrap_or_else(PoisonError::into_inner);
         let _reasons = std::mem::take(&mut mailbox.bits);
         #[cfg(feature = "dev-log")]
@@ -162,6 +167,30 @@ impl Owner {
             }
         }
         // Existing owner rereads authoritative state after consuming readiness.
+        _reasons
+    }
+    #[cfg(test)]
+    pub fn wait_reasons(&self, required: u32, deadline: Instant) -> Result<u32, ()> {
+        self.wait_reasons_with(required, deadline, Instant::now, thread::park_timeout)
+    }
+    #[cfg(test)]
+    fn wait_reasons_with(
+        &self, required: u32, deadline: Instant,
+        mut now: impl FnMut() -> Instant, mut park: impl FnMut(std::time::Duration),
+    ) -> Result<u32, ()> {
+        let mut seen = 0;
+        loop {
+            // Check before accepting readiness, including after a timed-out park.
+            if now() >= deadline { return Err(()); }
+            seen |= self.consume();
+            if now() >= deadline { return Err(()); }
+            if seen & required == required { return Ok(seen); }
+            let left = deadline.saturating_duration_since(now());
+            if left.is_zero() { return Err(()); }
+            // Every reason was consumed. A later offer either leaves an unpark
+            // token before this park, or wakes it; unrelated bits cannot mask it.
+            park(left);
+        }
     }
     pub fn deadline(&self, at: Option<Instant>) {
         let mut deadline = self.pipeline.slots[self.index].deadline.lock().unwrap_or_else(PoisonError::into_inner);
@@ -318,6 +347,59 @@ mod tests {
         assert!(pipeline.register(MonitorId(1)).is_ok());
         assert!(pipeline.register(MonitorId(99)).is_err());
     }
+    #[test]
+    fn event_router_wait_consumes_control_before_later_video() {
+        let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
+        let owner = pipeline.register(MonitorId(1)).unwrap();
+        pipeline.dispatch(Instant::now(), &mut 0); // Control already occupies mailbox.
+        let now = Instant::now();
+        let mut parks = 0;
+        let seen = owner.wait_reasons_with(Event::Video as u32, now + Duration::from_secs(1), || now, |_| {
+            parks += 1;
+            assert_eq!(parks, 1, "Video required a second wait");
+            assert_eq!(owner.ready_bits(), 0, "Control was left in mailbox before parking");
+            // Exact consume-to-park boundary, no scheduler timing assumptions.
+            pipeline.notifier().publish(Event::Video);
+            pipeline.dispatch(now, &mut 0);
+        }).unwrap();
+        assert_eq!(parks, 1);
+        assert_eq!(seen, Event::Control as u32 | Event::Video as u32);
+        assert_eq!(owner.ready_bits(), 0);
+    }
+
+    #[test]
+    fn event_router_wait_keeps_coalesced_reasons_without_parking() {
+        let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
+        let owner = pipeline.register(MonitorId(1)).unwrap();
+        pipeline.notifier().publish(Event::Video);
+        let now = Instant::now();
+        pipeline.dispatch(now, &mut 0);
+        let seen = owner.wait_reasons_with(Event::Video as u32, now + Duration::from_secs(1), || now,
+            |_| panic!("already coalesced Video must not park")).unwrap();
+        assert_eq!(seen, Event::Control as u32 | Event::Video as u32);
+        assert_eq!(owner.ready_bits(), 0);
+    }
+
+    #[test]
+    fn event_router_wait_rejects_ready_bits_at_timeout() {
+        let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
+        let owner = pipeline.register(MonitorId(1)).unwrap();
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(1);
+        let clock = std::cell::Cell::new(start);
+        pipeline.dispatch(start, &mut 0);
+        let result = owner.wait_reasons_with(Event::Video as u32, deadline, || clock.get(), |_| {
+            // Reproduce the old false green: Video exists when timeout returns.
+            pipeline.notifier().publish(Event::Video);
+            pipeline.dispatch(start, &mut 0);
+            clock.set(deadline);
+        });
+        assert!(result.is_err(), "late Video hid the expired deadline");
+        assert_eq!(owner.ready_bits(), Event::Video as u32);
+        assert!(owner.wait_reasons_with(Event::Video as u32, deadline, || deadline,
+            |_| panic!("expired wait must not park")).is_err());
+    }
+
     struct ReleaseGate(Arc<TestResume>);
     impl Drop for ReleaseGate {
         fn drop(&mut self) {
@@ -330,16 +412,11 @@ mod tests {
         let resume = Arc::new(TestResume::default());
         (TestGate { arrived, resume: resume.clone() }, wait, resume)
     }
-    fn await_bits(owner: &Owner, required: u32) {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let bits = owner.pipeline.slots[owner.index].mailbox.lock().unwrap().bits;
-            if bits & required == required { break; }
-            assert!(Instant::now() < deadline, "dispatcher did not route readiness");
-            // Wait for notification or one absolute test-failure deadline; no interval polling.
-            thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
-        }
+    fn await_bits(owner: &Owner, required: u32) -> u32 {
+        owner.wait_reasons(required, Instant::now() + Duration::from_secs(3))
+            .expect("dispatcher did not route readiness before the deadline")
     }
+
     #[test]
     fn event_router_real_publish_between_drain_and_park() {
         let (hook, arrived, resume) = gate();
@@ -382,8 +459,8 @@ mod tests {
         let owner = dispatcher.pipeline.register(MonitorId(1)).unwrap();
         dispatcher.pipeline.notifier().publish(Event::Input);
         resume.0.release();
-        await_bits(&owner, Event::Control as u32 | Event::Input as u32);
-        assert_eq!(dispatcher.pipeline.slots[0].mailbox.lock().unwrap().bits & DEADLINE, 0);
+        let seen = await_bits(&owner, Event::Control as u32 | Event::Input as u32);
+        assert_eq!(seen & DEADLINE, 0, "stale deadline was delivered to the new registration");
         drop(owner); drop(dispatcher);
     }
 

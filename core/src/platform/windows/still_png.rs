@@ -51,7 +51,6 @@ pub(super) enum Priority {
 pub(super) enum Dropped {
     Capacity,
     LowerPriority,
-    RateLimit,
     WorkerClosed,
     Deadline,
     ApprovalSuppressed,

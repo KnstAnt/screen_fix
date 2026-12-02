@@ -12,9 +12,9 @@ pub(super) enum Stage {
     SubmitCall, FencePollGap, FenceNotReadyUntil, FenceReadyObserved,
     ReadyToDeliver, EncoderInput, SendInput, ApprovalDeferred,
     BusyGpuPending, BusyReadyUncollected, BusyProbeError, SoftwareInputLimit, Nv12TextureLimit,
-    CapturePark, CaptureCopy, CapturePublicationApproval, CapturePublish, NoOutputResource,
+    CapturePark, CaptureCopy, CapturePublicationApproval, CapturePublish, NoOutputResource, CaptureApprovalWait,
 }
-const N: usize = Stage::NoOutputResource as usize + 1;
+const N: usize = Stage::CaptureApprovalWait as usize + 1;
 const NAMES: [&str; N] = [
     "capture_stills", "capture_readbacks", "capture_thumbnails", "capture_deliver",
     "capture_staged", "capture_prepare", "capture_dequeue", "capture_approval", "capture_take",
@@ -22,7 +22,7 @@ const NAMES: [&str; N] = [
     "submit_call", "fence_poll_gap", "fence_not_ready_until", "fence_ready_observed",
     "ready_to_deliver", "encoder_input", "send_input", "approval_deferred",
     "busy_gpu_pending", "busy_ready_uncollected", "busy_probe_error", "software_input_limit", "nv12_texture_limit",
-    "capture_park", "capture_copy", "capture_publication_approval", "capture_publish", "no_output_resource",
+    "capture_park", "capture_copy", "capture_publication_approval", "capture_publish", "no_output_resource", "capture_approval_wait",
 ];
 #[derive(Clone, Copy, Default)]
 struct Metric { count: u64, total_us: u128, max_us: u128 }

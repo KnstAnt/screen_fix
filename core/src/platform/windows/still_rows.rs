@@ -523,7 +523,7 @@ mod tests {
 
     #[test]
     fn selected_half_survives_old_slot_deadline_but_not_owner_stall() {
-        let (rows, mut merge) = Merge::new(1);
+        let (rows, merge) = Merge::new(1);
         let [before, seen] = rows[0].reserve_pair(SessionTimeUs(100)).unwrap();
         let mut slot = merge.receive.try_recv().unwrap();
         let now = Instant::now();

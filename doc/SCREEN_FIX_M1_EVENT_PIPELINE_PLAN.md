@@ -3,7 +3,9 @@
 Date: 2026-12-02 (Europe/Moscow).
 Revision: 2 — clarified staging, exceptional ownership and validation.
 Status: E1 probes and corrected E2 tests passed on the user Windows machine.
-E3 implemented and independently accepted statically; Windows validation pending; E4–E5 pending.
+E3 implemented and independently accepted; user Windows validation passed.
+E4 entry API gate passed; approval/completion scheduling block implemented.
+Remaining E4 GPU/PNG event integration and E5 pending.
 No assistant-run build or runtime validation is claimed.
 Authority: the user's accepted event-dispatcher/worker design; existing M1
 specification, algorithms and GPU4/shared-RAM20 amendment retain authority over
@@ -236,7 +238,7 @@ existing wait until the replacement is tested in the same delta.
 | Stop/pause/resume, suspend and generation controls | Existing controller/lifecycle | Dispatcher and affected owners | E2 |
 | Approval/revocation, transaction release, input evidence | Existing context/input owners | GPU owner via dispatcher | E2 publication hooks; E4 pending-state consumption |
 | Topology/format/video replies | Existing topology/video owners | GPU/intake owners via dispatcher | E2 hooks; E3/E4 final routing |
-| Frame arrival and item closure | wgc::intake::Signals, callback revision/closed flag | Intake and Wgc dispatcher reason | E3 implemented; hardware rerun pending |
+| Frame arrival and item closure | wgc::intake::Signals, callback revision/closed flag | Intake and Wgc dispatcher reason | E3 implemented; user hardware rerun passed |
 | Lease return and native capacity | wgc::returns::Mailbox::release after final interface release | Intake direct wake and Wgc router reason | E3 source permits implemented; E4 destination capacity pending |
 | Conversion, thumbnail and still destination readiness | GPU notification owner | GPU executor | E4 |
 | PNG job/policy/cancel/publication and released RAM | Existing PNG/row/approval owners | PNG/GPU owners | E4 |
@@ -371,7 +373,11 @@ path. No wholesale rewrite of monitor.rs.
 ### E3 — Move-only WGC leases and dedicated return execution
 
 2026-12-02: implemented; see [E3 implementation and validation](SCREEN_FIX_M1_EVENT_PIPELINE_E3.md).
-Independent critic accepted the final connected slice; Windows runtime validation remains pending.
+Independent critic accepted the final connected slice. User Windows validation
+passed: 115 ordinary tests without dev-log (7 ignored), 120 with dev-log
+(8 ignored), and both manual WGC tests. The E3 production intake/return/router
+fixture verified 16 controlled images, two actual sizes and drained shutdown.
+This validates the exercised paths; it is not a measured driver speedup.
 Reserved fixed mailbox cells implement the finite return channel without a
 fallible terminal send; request/completion transitions share one mutex.
 
@@ -393,6 +399,16 @@ fixtures verify that cleanup stays on the return owner.
 Depends on E1's lifetime/exception obligations and E2 wake/lifecycle infrastructure.
 
 ### E4 — Event-driven GPU and existing CPU executor integration
+
+2026-12-03: entry notification-lifetime design and ignored API probe prepared;
+see [E4 entry gate](SCREEN_FIX_M1_EVENT_PIPELINE_E4.md). Production polling is
+unchanged until the mandatory Windows probe is accepted. The first run passed
+GPU/pixel checks but exposed a five-second false-green router wait in the test.
+The corrected router suite passed all 11 tests on the user Windows machine.
+The corrected manual GPU probe passed (route wait 0–6 us, exact pixels).
+The bounded pending-approval/completion-order block is implemented and statically
+reviewed, with four regression tests. GPU retirement/notifications and PNG waits
+are still pending; see the E4 entry note. E4 remains open.
 
 Files: monitor.rs, gpu.rs, native.rs, pixels.rs, readback.rs, stills/*,
 still_png.rs/still_rows.rs and related outcome publishers.
@@ -484,9 +500,10 @@ speedup target or claiming that thread separation accelerates the GPU/driver.
 - Rust bounded sender: https://doc.rust-lang.org/stable/std/sync/mpsc/struct.SyncSender.html
 - Tokio blocking guidance: https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html
 
-Continuation: validate E3 on Windows with the full suite and strengthened/manual
-WGC fixtures. Then E4 begins with the destination-notification lifetime review
-and API probes required in section 5. WGC intake/Close have dedicated owners;
+Continuation: E3 and the E4 entry API checks passed on Windows. The scheduling
+block now has pending approval and completion service before submission; validate
+its regression tests and continue GPU-notification retirement and PNG event waits
+under the reviewed section 5 lifetime design. WGC intake/Close have dedicated owners;
 GPU approval/readiness and PNG event conversion are still pending.
 Do not rewrite the existing domain algorithms. No user reconfirmation of the design is needed. Revision 2 changes only this plan:
 implementation, test strengthening and runtime checks remain in their stated stages.

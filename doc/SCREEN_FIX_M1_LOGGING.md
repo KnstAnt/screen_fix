@@ -106,3 +106,12 @@ none of the WGC CPU timings claims actual GPU completion. Callback and dispatche
 code do not log. Fixed metadata samples contain no pixels, window title or input
 payload. No per-frame log stream is added. Clock/aggregate/sample fields and
 measurement work compile out without dev-log; ownership ids/permits remain functional.
+
+### E4 approval residence
+
+With dev-log, video_capture_timing stage=capture_approval_wait measures the
+wall-clock residence of the single pending WGC approval lease until its decision
+or cancellation, excluding take_frame processing. capture_approval measures the
+nonblocking policy lookup; capture_take retains copy/publication processing time.
+These are CPU/owner intervals, not GPU execution timings. Existing bounded
+count/total/max aggregation and compile-time exclusion apply.
