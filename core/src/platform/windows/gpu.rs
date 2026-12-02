@@ -73,6 +73,8 @@ pub(super) struct Encoding {
 }
 
 pub(super) struct Converter {
+    #[cfg(feature = "dev-log")]
+    pub diagnostics: std::rc::Rc<super::video_diagnostics::Timings>,
     device: ID3D11Device,
     video: ID3D11VideoDevice,
     context: ID3D11DeviceContext,
@@ -147,6 +149,8 @@ impl Converter {
             None
         };
         Ok(Self {
+            #[cfg(feature = "dev-log")]
+            diagnostics: super::video_diagnostics::Timings::new("video_gpu_timing"),
             device: device.clone(), video, context, video_context, fence_context, fence, next_fence: 0, textures: Vec::new(),
             enumerator, processor, format, staging, memory: Vec::new(),
         })
@@ -158,18 +162,33 @@ impl Converter {
         width: i32,
         height: i32,
     ) -> Result<Option<PendingSample>, ProbeError> {
+        #[cfg(feature = "dev-log")]
+        let _submit = self.diagnostics.span(super::video_diagnostics::Stage::SubmitCall);
         if [width as u32, height as u32] != self.format.source {
             return Err(unavailable("The WGC frame size changed during recording"));
         }
         self.memory.retain(|entry| entry.strong_count() != 0);
         if self.memory.len() >= VIDEO_INPUTS {
+            #[cfg(feature = "dev-log")]
+            self.diagnostics.record(super::video_diagnostics::Stage::SoftwareInputLimit, std::time::Duration::ZERO);
             return Ok(None);
         }
         let fence_value = self.next_fence.checked_add(1)
             .filter(|value| *value < u64::MAX)
             .ok_or_else(|| unavailable("The GPU fence counter overflowed"))?;
         self.next_fence = fence_value;
-        let Some(texture) = self.acquire_texture()? else { return Ok(None) };
+        let texture = {
+            #[cfg(feature = "dev-log")]
+            let _span = self.diagnostics.span(super::video_diagnostics::Stage::AcquireOutput);
+            self.acquire_texture()?
+        };
+        let Some(texture) = texture else {
+            #[cfg(feature = "dev-log")]
+            self.diagnostics.record(super::video_diagnostics::Stage::Nv12TextureLimit, std::time::Duration::ZERO);
+            return Ok(None);
+        };
+        #[cfg(feature = "dev-log")]
+        let views_start = std::time::Instant::now();
 
         let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -196,22 +215,49 @@ impl Converter {
             pInputSurface: ManuallyDrop::new(Some(input_view)),
             ..Default::default()
         };
+        #[cfg(feature = "dev-log")]
+        self.diagnostics.record(super::video_diagnostics::Stage::CreateViews, views_start.elapsed());
         // Both views were created above on this device, and `stream` owns the
         // input view, which is released once after the call. The caller keeps
         // `source` alive across the call; the GPU orders later writes to it
         // behind this blit on the same immediate context.
+        #[cfg(feature = "dev-log")]
+        let blit_start = std::time::Instant::now();
         let blit = unsafe {
+            #[cfg(feature = "dev-log")]
+            let _gpu = super::gpu_diagnostics::Scope::new(&self.context, "video_bgra_nv12");
             let result = self.video_context.VideoProcessorBlt(&self.processor, &output_view, 0, std::slice::from_ref(&stream));
             ManuallyDrop::drop(&mut stream.pInputSurface);
             result
         };
+        #[cfg(feature = "dev-log")]
+        self.diagnostics.record(super::video_diagnostics::Stage::BlitCall, blit_start.elapsed());
         stage(blit, "Convert BGRA to NV12 on the GPU")?;
+        #[cfg(feature = "dev-log")]
+        let signal_start = std::time::Instant::now();
         if let Some(staging) = &self.staging {
+            #[cfg(feature = "dev-log")]
+            let _gpu = super::gpu_diagnostics::Scope::new(&self.context, "video_nv12_copy");
             unsafe { self.context.CopyResource(staging, texture.as_ref()) };
         }
-        stage(unsafe { self.fence_context.Signal(&self.fence, fence_value) }, "Signal GPU video conversion completion")?;
-        unsafe { self.context.Flush() };
-        Ok(Some(PendingSample { texture, fence_value }))
+        {
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("video_signal");
+            stage(unsafe { self.fence_context.Signal(&self.fence, fence_value) }, "Signal GPU video conversion completion")?;
+        }
+        {
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("video_flush");
+            unsafe { self.context.Flush() };
+        }
+        #[cfg(feature = "dev-log")]
+        let timing = super::video_diagnostics::SampleTiming::new();
+        #[cfg(feature = "dev-log")]
+        self.diagnostics.record(super::video_diagnostics::Stage::SignalFlush, signal_start.elapsed());
+        Ok(Some(PendingSample { texture, fence_value,
+            #[cfg(feature = "dev-log")]
+            timing,
+        }))
     }
 
     /// The software encoder path reads converted frames back to memory.
@@ -224,7 +270,13 @@ impl Converter {
         if value == u64::MAX {
             return Err(unavailable("The GPU device became unavailable after video conversion"));
         }
-        Ok(value >= sample.fence_value)
+        let ready = value >= sample.fence_value;
+        #[cfg(feature = "dev-log")]
+        {
+            sample.timing.observe(ready, std::time::Instant::now(), &self.diagnostics);
+            self.diagnostics.maybe_flush();
+        }
+        Ok(ready)
     }
 
     pub(super) fn input(&mut self, sample: &PendingSample) -> Result<Option<encode::Input>, ProbeError> {
@@ -234,7 +286,8 @@ impl Converter {
         let [width, height] = self.format.encoded.map(|side| side as usize);
         let rows = height + height / 2;
         let mut packed = Vec::with_capacity(width * rows);
-        if !pixels::poll_rows(&self.context, staging, width, rows, |row| packed.extend_from_slice(row))? {
+        if !pixels::poll_rows(&self.context, staging, width, rows, |row| packed.extend_from_slice(row),
+            #[cfg(feature = "dev-log")] ["video_map", "video_rows", "video_unmap"])? {
             return Ok(None);
         }
         let packed: Arc<[u8]> = packed.into();
@@ -256,6 +309,8 @@ impl Converter {
 }
 
 pub(super) struct PendingSample {
+    #[cfg(feature = "dev-log")]
+    pub timing: super::video_diagnostics::SampleTiming,
     texture: Arc<ID3D11Texture2D>,
     fence_value: u64,
 }

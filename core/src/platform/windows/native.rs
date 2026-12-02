@@ -30,10 +30,14 @@ impl NativeFrame {
 
     pub fn copy_into(&self, context: &ID3D11DeviceContext, staging: &ID3D11Texture2D) {
         // Staging owns this copy. Later reuse of native history is ordered behind it.
-        unsafe {
-            context.CopyResource(staging, self.texture.borrow().as_ref().expect("native source owns a texture").as_ref());
-            context.Flush();
+        {
+            #[cfg(feature = "dev-log")]
+            let _gpu = super::gpu_diagnostics::Scope::new(context, "still_raw_copy");
+            unsafe { context.CopyResource(staging, self.texture.borrow().as_ref().expect("native source owns a texture").as_ref()); }
         }
+        #[cfg(feature = "dev-log")]
+        let _cpu = super::gpu_diagnostics::Cpu::new("still_raw_flush");
+        unsafe { context.Flush(); }
     }
 }
 
@@ -104,9 +108,15 @@ impl NativeImages {
         // The source rectangle was checked against the WGC texture bounds. The copy is
         // ordered on the capture context before the frame lease is returned to WGC.
         let destination = tone_map.map_or(texture.as_ref(), |tone_map| &tone_map.scratch);
-        unsafe {
-            self.context.CopySubresourceRegion(destination, 0, 0, 0, 0, source, 0, Some(&region));
-            self.context.Flush();
+        {
+            #[cfg(feature = "dev-log")]
+            let _gpu = super::gpu_diagnostics::Scope::new(&self.context, "native_copy");
+            unsafe { self.context.CopySubresourceRegion(destination, 0, 0, 0, 0, source, 0, Some(&region)); }
+        }
+        {
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("native_flush");
+            unsafe { self.context.Flush(); }
         }
         Ok(Some(Arc::clone(texture)))
     }

@@ -13,6 +13,10 @@ mod still_rows;
 mod stills;
 mod wgc;
 mod gpu;
+#[cfg(feature = "dev-log")]
+mod video_diagnostics;
+#[cfg(feature = "dev-log")]
+mod gpu_diagnostics;
 mod h264;
 mod slots;
 mod video;

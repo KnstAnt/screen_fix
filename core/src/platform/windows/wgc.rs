@@ -148,7 +148,12 @@ impl Capture {
         let mut newest = None;
         // Fixed upper bound even if the producer replenishes while draining.
         for _ in 0..POOL_BUFFERS {
-            let frame = match self.pool.TryGetNextFrame() {
+            let next = {
+                #[cfg(feature = "dev-log")]
+                let _cpu = super::gpu_diagnostics::Cpu::new("wgc_try_next");
+                self.pool.TryGetNextFrame()
+            };
+            let frame = match next {
                 Ok(frame) => frame,
                 // The native empty result is a null interface with a success HRESULT.
                 Err(error) if error.code().is_ok() => break,
@@ -222,6 +227,8 @@ impl BorrowedFrame {
     pub fn with_texture<T>(
         &self, expected: SizeInt32, format: DXGI_FORMAT, copy: impl FnOnce(&ID3D11Texture2D) -> Result<T, ProbeError>,
     ) -> Result<Option<T>, ProbeError> {
+        #[cfg(feature = "dev-log")]
+        let access_timer = super::gpu_diagnostics::Cpu::new("wgc_texture_access");
         let frame = self.frame()?;
         let size = stage(frame.ContentSize(), "Read the WGC frame bounds")?;
         if size != expected {
@@ -240,10 +247,14 @@ impl BorrowedFrame {
         if description.Format != format {
             return Err(unavailable("The WGC surface pixel format differs from the configured pool format"));
         }
+        #[cfg(feature = "dev-log")]
+        drop(access_timer);
         copy(&texture).map(Some)
     }
 
     pub fn close(mut self) -> Result<(), ProbeError> {
+        #[cfg(feature = "dev-log")]
+        let _cpu = super::gpu_diagnostics::Cpu::new("wgc_frame_close");
         self.frame.take().map_or(Ok(()), |frame| stage(frame.Close(), "Return the borrowed frame to WGC"))
     }
 }
@@ -251,6 +262,8 @@ impl BorrowedFrame {
 impl Drop for BorrowedFrame {
     fn drop(&mut self) {
         if let Some(frame) = self.frame.take() {
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("wgc_frame_close_drop");
             let _ = frame.Close();
         }
     }

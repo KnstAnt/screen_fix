@@ -15,7 +15,6 @@ mod work;
 
 use std::{
     collections::VecDeque,
-    rc::Rc,
     sync::{Arc, atomic::{AtomicI64, Ordering}, mpsc::{Receiver, SyncSender, sync_channel}},
     thread::{self, Thread},
 };
@@ -30,7 +29,7 @@ use crate::{
 
 use super::{
     context::{ELEVATED_FRAME_WAIT_US, FrameApproval, FramePolicy, PointerLink},
-    native::{HeldFrame, Holds, NativeFrame, NativeImages},
+    native::{Holds, NativeFrame, NativeImages},
     readback, still_png, still_rows,
     still_time::{self, Interval, Missing},
 };

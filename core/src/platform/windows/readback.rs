@@ -388,7 +388,7 @@ impl Readbacks {
                     buffer.bytes[offset..offset + row.len()].copy_from_slice(row);
                     offset += row.len();
                 }
-            });
+            }, #[cfg(feature = "dev-log")] ["still_map", "still_rows", "still_unmap"]);
         match maps {
             Ok(false) => return Ok(()),
             Err(error) => {
