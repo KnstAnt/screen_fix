@@ -13,6 +13,8 @@ mod still_rows;
 mod stills;
 mod wgc;
 mod gpu;
+#[cfg(test)]
+mod event_api_tests;
 #[cfg(feature = "dev-log")]
 mod video_diagnostics;
 #[cfg(feature = "dev-log")]
@@ -878,7 +880,8 @@ fn capture_device(adapter: &IDXGIAdapter1) -> Result<ID3D11Device, ProbeError> {
     let device = device.ok_or_else(|| unavailable("D3D11 did not return a device"))?;
     let context = stage(unsafe { device.GetImmediateContext() }, "Get the D3D11 context")?;
     let multithread: ID3D11Multithread = stage(context.cast(), "Protect the shared D3D11 context")?;
-    // The video encoder uses its own device. Protect contexts used by a native callback.
+    // Hardware MFTs may share this device through the DXGI device manager.
+    // Retain protection even when application GPU work has a single owner.
     // The return value reports the previous protection state.
     let _ = unsafe { multithread.SetMultithreadProtected(true) };
     Ok(device)

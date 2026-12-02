@@ -291,3 +291,6 @@ pub(super) fn request_borderless() -> bool {
         }
     }
 }
+
+#[cfg(test)]
+mod e1_tests;
