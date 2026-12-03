@@ -1,27 +1,41 @@
 //! E2: bounded readiness routing. Domain owners and their queues remain authoritative.
+<<<<<<< HEAD
 use std::{io, sync::{Arc, Mutex, OnceLock, PoisonError, Weak, atomic::{AtomicBool, AtomicU64, Ordering}},
+=======
+use std::{io, sync::{Arc, Mutex, OnceLock, PoisonError, atomic::{AtomicBool, AtomicU64, Ordering}},
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     thread::{self, JoinHandle, Thread}, time::Instant};
 use crate::protocol::MonitorId;
 
 #[derive(Clone, Copy)]
+<<<<<<< HEAD
 pub(super) enum Event { Control = 1, Policy = 2, Input = 4, Topology = 8, Video = 16, Wgc = 64, Gpu = 128, Png = 256 }
 const DEADLINE: u32 = 32;
 const REASON_BITS: u32 = 9;
+=======
+pub(super) enum Event { Control = 1, Policy = 2, Input = 4, Topology = 8, Video = 16, Wgc = 64 }
+const DEADLINE: u32 = 32;
+const REASON_BITS: u32 = 7;
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 const REASON_MASK: u64 = (1 << REASON_BITS) - 1;
 
 #[derive(Clone, Default)]
 pub(super) struct Notify(Option<Arc<Pipeline>>);
 impl Notify {
+<<<<<<< HEAD
     pub fn connect_png(&self, wake: &Arc<Wake>) {
         if let Some(pipeline) = &self.0 {
             *pipeline.png.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(wake);
         }
         wake.publish();
     }
+=======
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     pub fn publish(&self, event: Event) {
         if let Some(pipeline) = &self.0 {
             pipeline.pending.offer(event as u32);
             pipeline.wake();
+<<<<<<< HEAD
             if matches!(event, Event::Control | Event::Policy | Event::Input) {
                 if let Some(wake) = pipeline.png.lock().unwrap_or_else(PoisonError::into_inner).upgrade() { wake.publish(); }
             }
@@ -45,6 +59,8 @@ impl Wake {
         match deadline {
             Some(deadline) => thread::park_timeout(deadline.saturating_duration_since(Instant::now())),
             None => thread::park(),
+=======
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
         }
     }
 }
@@ -97,13 +113,20 @@ pub(super) struct Pipeline {
     pending: Pending,
     stopping: AtomicBool,
     dispatcher: OnceLock<Thread>,
+<<<<<<< HEAD
     png: Mutex<Weak<Wake>>,
+=======
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 }
 impl Pipeline {
     fn new(ids: impl Iterator<Item = MonitorId>) -> Self {
         Self { slots: ids.map(|id| Slot { id, owner: Mutex::new(None),
             mailbox: Mutex::new(Mailbox::default()), deadline: Mutex::new(None) }).collect(),
+<<<<<<< HEAD
             pending: Pending::new(), stopping: AtomicBool::new(false), dispatcher: OnceLock::new(), png: Mutex::new(Weak::new()) }
+=======
+            pending: Pending::new(), stopping: AtomicBool::new(false), dispatcher: OnceLock::new() }
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     }
     fn wake(&self) {
         // unpark retains a token if publication precedes park. No reset race, no polling.
@@ -175,6 +198,7 @@ impl Owner {
     pub fn ready_bits(&self) -> u32 {
         self.pipeline.slots[self.index].mailbox.lock().unwrap_or_else(PoisonError::into_inner).bits
     }
+<<<<<<< HEAD
     pub fn wait(&self, deadline: Option<Instant>) {
         self.deadline(deadline);
         // A foreign wait may have consumed the park token. Readiness is still
@@ -185,6 +209,8 @@ impl Owner {
             None => thread::park(),
         }
     }
+=======
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     pub fn service(&self) {
         let _ = self.consume();
     }
@@ -518,6 +544,7 @@ mod tests {
     }
 
 }
+<<<<<<< HEAD
 
 #[cfg(test)]
 mod event_wait_tests {
@@ -558,3 +585,5 @@ mod event_wait_tests {
         assert!(!wake.take());
     }
 }
+=======
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c

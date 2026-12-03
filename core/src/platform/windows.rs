@@ -13,7 +13,10 @@ mod still_rows;
 mod stills;
 mod wgc;
 mod gpu;
+<<<<<<< HEAD
 mod gpu_completion;
+=======
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 mod pipeline;
 #[cfg(test)]
 mod event_api_tests;

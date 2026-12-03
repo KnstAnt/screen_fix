@@ -151,7 +151,11 @@ impl Requests {
         self.owner.unpark();
     }
 
+<<<<<<< HEAD
     pub fn open(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>) -> Option<DecisionSender> {
+=======
+    pub fn open(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>) -> Option<SyncSender<Permission>> {
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
         let (decision, resolved) = sync_channel(1);
         #[cfg(feature = "dev-log")]
         let dispatched_session_us = super::clock::qpc().ok().and_then(crate::devlog::session_us);
@@ -160,7 +164,11 @@ impl Requests {
             dispatched_session_us,
         })).ok()?;
         self.notify();
+<<<<<<< HEAD
         Some(DecisionSender { send: Some(decision), signals: self.signals.clone(), owner: self.owner.clone() })
+=======
+        Some(decision)
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     }
 
     pub fn input_progress(&self, before: SessionTimeUs) {

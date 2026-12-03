@@ -115,6 +115,7 @@ or cancellation, excluding take_frame processing. capture_approval measures the
 nonblocking policy lookup; capture_take retains copy/publication processing time.
 These are CPU/owner intervals, not GPU execution timings. Existing bounded
 count/total/max aggregation and compile-time exclusion apply.
+<<<<<<< HEAD
 
 ## Destination event service (2026-12-03)
 
@@ -133,3 +134,5 @@ Signal, event registration, Flush and callback disarm/drain separately. Existing
 Map/row-copy/Unmap, BGRA/NV12, thumbnail, PNG and WGC timing stages remain. Router
 reason bits additionally identify GPU and PNG readiness. No pixel payload, title,
 input text, document path or private candidate identity is added to diagnostics.
+=======
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c

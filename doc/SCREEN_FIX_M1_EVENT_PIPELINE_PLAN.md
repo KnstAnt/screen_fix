@@ -4,8 +4,13 @@ Date: 2026-12-02 (Europe/Moscow).
 Revision: 2 — clarified staging, exceptional ownership and validation.
 Status: E1 probes and corrected E2 tests passed on the user Windows machine.
 E3 implemented and independently accepted; user Windows validation passed.
+<<<<<<< HEAD
 E4 destination/PNG event integration implemented; static review and Windows
 acceptance tracked below. E5 integrated tests supplied; runtime closure pending.
+=======
+E4 entry API gate passed; approval/completion scheduling block implemented.
+Remaining E4 GPU/PNG event integration and E5 pending.
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 No assistant-run build or runtime validation is claimed.
 Authority: the user's accepted event-dispatcher/worker design; existing M1
 specification, algorithms and GPU4/shared-RAM20 amendment retain authority over
@@ -400,6 +405,7 @@ Depends on E1's lifetime/exception obligations and E2 wake/lifecycle infrastruct
 
 ### E4 — Event-driven GPU and existing CPU executor integration
 
+<<<<<<< HEAD
 2026-12-03: the corrected entry API gate passed on Windows (route wait0–6us,
 exact pixels); the preceding scheduling block passed127 ordinary tests,9ignored.
 The remaining destination registration/retirement, PNG/row/capacity publishers,
@@ -409,6 +415,17 @@ are reused. See [E4 ownership and implementation](SCREEN_FIX_M1_EVENT_PIPELINE_E
 and [Windows acceptance](SCREEN_FIX_M1_EVENT_PIPELINE_ACCEPTANCE.md).
 This new code has not been built or executed by the author or critic. E4 runtime
 acceptance remains open until the new Windows runs and lifecycle gate pass.
+=======
+2026-12-03: entry notification-lifetime design and ignored API probe prepared;
+see [E4 entry gate](SCREEN_FIX_M1_EVENT_PIPELINE_E4.md). Production polling is
+unchanged until the mandatory Windows probe is accepted. The first run passed
+GPU/pixel checks but exposed a five-second false-green router wait in the test.
+The corrected router suite passed all 11 tests on the user Windows machine.
+The corrected manual GPU probe passed (route wait 0–6 us, exact pixels).
+The bounded pending-approval/completion-order block is implemented and statically
+reviewed, with four regression tests. GPU retirement/notifications and PNG waits
+are still pending; see the E4 entry note. E4 remains open.
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 
 Files: monitor.rs, gpu.rs, native.rs, pixels.rs, readback.rs, stills/*,
 still_png.rs/still_rows.rs and related outcome publishers.
@@ -433,6 +450,7 @@ processing stays outside the dispatcher; no external helper/verifier rewrite.
 
 ### E5 — Integrated acceptance, diagnostics and documentation closure
 
+<<<<<<< HEAD
 2026-12-03: added real WGC→destination-event resize coverage and a GPU→RAM→
 production PNG worker→journal matrix at three resolutions. The latter verifies20
 frames in1s plus5s drain, decoded pixels and original source/receipt/event times.
@@ -442,6 +460,8 @@ and a complete recorder lifecycle acceptance note accompany the delta. Runtime
 results, actual Close overlap measurement and final E5 acceptance are pending;
 the synthetic admitted-frame fixture is not claimed to exercise CaptureOwner.
 
+=======
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 Extend existing burst and stress fixtures rather than replacing them. Audit
 per-stage diagnostics for completeness; E5 does not defer their initial addition.
 Run the checks below on Windows; resolve static/runtime findings with the critic.
@@ -510,10 +530,19 @@ speedup target or claiming that thread separation accelerates the GPU/driver.
 - Tokio blocking guidance: https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html
 
 Continuation: E3 and the E4 entry API checks passed on Windows. The scheduling
+<<<<<<< HEAD
 block passed127 ordinary tests. Destination GPU/PNG event integration is now
 implemented; its Windows results and the E5 lifecycle/overlap evidence are pending.
 Use the acceptance note and runner supplied with this delta. Do not rewrite the
 existing domain algorithms or request reconfirmation of the accepted design.
+=======
+block now has pending approval and completion service before submission; validate
+its regression tests and continue GPU-notification retirement and PNG event waits
+under the reviewed section 5 lifetime design. WGC intake/Close have dedicated owners;
+GPU approval/readiness and PNG event conversion are still pending.
+Do not rewrite the existing domain algorithms. No user reconfirmation of the design is needed. Revision 2 changes only this plan:
+implementation, test strengthening and runtime checks remain in their stated stages.
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 
 ## Revision 2 review
 
@@ -522,6 +551,7 @@ exceptional lease ownership, separate wait/GPU-registration lifetimes and
 returned/retired permit accounting were reviewed together. No new contradiction
 or architecture change requiring user reconfirmation was found. Acceptance is
 of the plan only; no implementation, build or runtime validation is implied.
+<<<<<<< HEAD
 
 ## Continuation after destination/PNG integration
 
@@ -550,3 +580,5 @@ SCREEN_FIX_SYNTHETIC_COMPLETION_PLAN.md records the corrective plan and the new
 scenario-to-method matrix. Its additional tests and complete native-output runner
 are pending Windows execution. The source change reuses existing algorithms and
 keeps the original PDF, resource limits and publication rules intact.
+=======
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c

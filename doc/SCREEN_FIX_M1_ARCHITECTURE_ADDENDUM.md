@@ -28,11 +28,18 @@ No build, test, benchmark or source migration has been performed as part of this
 defines the accepted direction and implementation stages for one lightweight
 pipeline dispatcher, WGC intake/return executors, the existing GPU owner and a
 bounded CPU executor. E2 has passed user-run tests; E3 WGC ownership is implemented
+<<<<<<< HEAD
 with static/runtime validation tracked in that plan. E4 event integration and E5
 fixtures are implemented; their new Windows/lifecycle acceptance is pending. It preserves current
 selection, evidence, privacy and resource contracts; its API/lifecycle entry gates
 must be closed before dependent source changes. The implementation status elsewhere
 in this architecture is not evidence that these acceptance gates are complete.
+=======
+with static/runtime validation tracked in that plan. E4/E5 remain pending. It preserves current
+selection, evidence, privacy and resource contracts; its API/lifecycle entry gates
+must be closed before dependent source changes. The implementation status elsewhere
+in this architecture is not evidence that these future stages are complete.
+>>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 
 ## 2. Target system and stage allocation
 
