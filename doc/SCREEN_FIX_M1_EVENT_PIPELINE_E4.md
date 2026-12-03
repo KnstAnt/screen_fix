@@ -1,13 +1,8 @@
 # E4: destination GPU notification lifetime
 
-<<<<<<< HEAD
 Status: entry API gate and preceding scheduling tests passed on Windows.
 Destination/PNG integration implemented; new Windows acceptance pending.
 Historical entries below retain the evidence available at their stated step.
-=======
-Status: entry API gate passed; approval/completion scheduling block implemented;
-GPU notification retirement and PNG event migration pending. E4 remains open.
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 Date: 2026-12-03 (Europe/Moscow).
 Authority: event-pipeline plan revision 2, especially sections 5–8. This note
 specifies its first mandatory gate; it does not change capture/output contracts.
@@ -230,7 +225,6 @@ GPU4/RAM20 limits, and no source-completion fence before WGC return.
 Independent critic accepted the final six-file scheduling/test/diagnostic/documentation
 slice statically on 2026-12-03, including both dev-log branches. No acceptance
 of the unimplemented GPU/PNG event migration is implied.
-<<<<<<< HEAD
 
 ## Destination and PNG event integration (2026-12-03)
 
@@ -299,5 +293,3 @@ Independent critic accepted the complete integration/test/documentation slice
 statically on 2026-12-03 after correction and re-review of each reported blocker.
 No author/critic compilation or execution was performed. Windows and complete
 recorder lifecycle acceptance remain explicitly pending.
-=======
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c

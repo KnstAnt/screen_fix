@@ -79,13 +79,10 @@ impl Drop for PolicyWrite<'_> {
 }
 
 impl FramePolicy {
-<<<<<<< HEAD
     #[cfg(test)]
     pub(in crate::platform::windows) fn fixture_with_write(&self, work: impl FnOnce()) {
         let _write = self.write(); work();
     }
-=======
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     pub fn with_notifications(notifications: super::super::pipeline::Notify) -> Self {
         Self { notifications, ..Self::default() }
     }

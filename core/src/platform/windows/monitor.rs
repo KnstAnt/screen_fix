@@ -46,15 +46,6 @@ macro_rules! timed_video {
 /// The bound on one GPU video conversion.
 pub(super) const CONVERSION_DEADLINE: Duration = Duration::from_secs(3);
 const CONVERSION_TIMED_OUT: &str = "GPU video conversion did not complete within 3 seconds";
-<<<<<<< HEAD
-=======
-/// The capture loop's wait while GPU work or readbacks are pending.
-const BUSY_POLL: Duration = Duration::from_millis(1);
-/// The capture loop's longest wait for a frame while idle.
-const IDLE_POLL: Duration = Duration::from_millis(10);
-/// The capture loop's wait while the monitor is missing or reconfiguring.
-const RECONFIGURE_POLL: Duration = Duration::from_millis(5);
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 /// The bound on draining the stills of a pause or Stop boundary.
 const STILL_DRAIN_WAIT: Duration = Duration::from_secs(3);
 /// The interval between device-removal checks of the capture GPU.
@@ -478,16 +469,11 @@ struct Admitted {
 
 impl CaptureOwner<'_> {
     fn run(&mut self) -> Result<Option<AdmissionBoundary>, ProbeError> {
-<<<<<<< HEAD
         self.pipeline = self.worker.pipeline_owner(self.selected.id)?;
-=======
-        let pipeline = self.worker.pipeline_owner(self.selected.id)?;
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
         let Some(start) = self.worker.wait_for_start()? else { return Ok(None) };
         self.observations.arm_start(start.boundary, self.mode.geometry.id);
         let mut intake = Intake::new(self.worker);
         loop {
-<<<<<<< HEAD
             if let Some(pipeline) = &self.pipeline { pipeline.service(); }
             self.completion.service()?;
             self.update_retirement()?;
@@ -496,12 +482,6 @@ impl CaptureOwner<'_> {
             let open = match admission {
                 Admission::Closed(Some(cutoff)) if self.worker.pause_pending(cutoff) => {
                     intake.cancel_approval();
-=======
-            if let Some(pipeline) = &pipeline { pipeline.service(); }
-            let open = match self.worker.admit()? {
-                Admission::Closed(Some(cutoff)) if self.worker.pause_pending(cutoff) => {
-                    intake.approval = None;
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
                     if !self.on_pause(cutoff)? {
                         return Ok(Some(cutoff));
                     }
@@ -512,9 +492,6 @@ impl CaptureOwner<'_> {
                 Admission::Open(receipt) => receipt,
                 Admission::Starting => return Err(unavailable("Capture admission reopened without a boundary")),
             };
-            if intake.approval.as_ref().is_some_and(|pending| pending.frame.receipt.boundary != open.boundary) {
-                intake.approval = None;
-            }
             #[cfg(feature = "dev-log")]
             let _iteration = self.video.diagnostics.span(super::video_diagnostics::Stage::CaptureIteration);
             #[cfg(feature = "dev-log")]
@@ -526,17 +503,10 @@ impl CaptureOwner<'_> {
             let latest = snapshot.as_ref().and_then(|snapshot| snapshot.output(&self.selected.key).map(|output| output.cloned()));
             let item_closed = self.native_capture.as_ref().is_some_and(wgc::Capture::item_closed);
             if item_closed || matches!(latest, Some(None)) && self.native_capture.is_some() {
-<<<<<<< HEAD
                 intake.cancel_approval();
                 self.on_capture_lost(item_closed)?;
             }
             if self.format.pending.is_some() { intake.cancel_approval(); }
-=======
-                intake.approval = None;
-                self.on_capture_lost(item_closed)?;
-            }
-            if self.format.pending.is_some() { intake.approval = None; }
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
             let active_geometry = self.on_format_reply(snapshot.as_deref(), latest.as_ref(), &mut intake)?;
             let latest = if self.format.requested_missing && self.reopen_after.zip(snapshot.as_ref())
                 .is_some_and(|(closed, snapshot)| snapshot.received <= closed)
@@ -548,11 +518,7 @@ impl CaptureOwner<'_> {
                 self.native_capture.is_none() || self.reconfiguring || !same_format(&self.output, target)
             });
             let missing = self.native_capture.is_none();
-<<<<<<< HEAD
             if missing || format_changed { intake.cancel_approval(); }
-=======
-            if missing || format_changed { intake.approval = None; }
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
             self.request_format(snapshot.as_deref(), present, format_changed, now_session)?;
             if missing || format_changed || self.format.pending.is_some() {
                 self.serve_reconfiguring(now, now_session)?;
@@ -561,7 +527,6 @@ impl CaptureOwner<'_> {
             }
             let Some(size) = self.native_capture.as_ref().map(|capture| capture.size) else { continue };
             if active_geometry.is_none() && let Some(current) = present && self.output != *current {
-<<<<<<< HEAD
                 intake.cancel_approval();
                 self.on_geometry_change(current, &mut intake)?;
             }
@@ -597,90 +562,8 @@ impl CaptureOwner<'_> {
             }
             if Instant::now() < intake.scheduled {
                 self.wait_for_work(&intake, &open, true)?;
-=======
-                intake.approval = None;
-                self.on_geometry_change(current, &mut intake)?;
-            }
-            let epoch = open.boundary.epoch;
-            let timeline = self.video.timeline(epoch);
-            if let Some(timeline) = timeline {
-                self.video.release_waiting(timeline, epoch, size, now, self.counters, &open, self.frame_policy, &self.images.native)?;
-            }
-            let elevated = self.worker.elevated_epoch(epoch);
-            if !elevated {
-                timed_video!(self.video.diagnostics, CaptureStills, self.step_stills(epoch, now_session));
-            }
-            timed_video!(self.video.diagnostics, CaptureReadbacks, {
-                self.readbacks.poll(&self.images.native, now)?;
-                self.observations.work(&self.device, &self.images.native, &mut self.readbacks, self.png, now_session, now)?;
-            });
-            timed_video!(self.video.diagnostics, CaptureThumbnails, self.poll_thumbnails(timeline, epoch))?;
-            if self.video.target.unavailable.load(Ordering::Acquire) {
-                self.video.discard(self.counters);
-                self.video.converter = None;
-            }
-            // An approval-deferred video remains pending, but does not prevent
-            // servicing the independent WGC approval/still/thumbnail work.
-            let _ = timed_video!(self.video.diagnostics, CaptureDeliver,
-                self.video.deliver(&open, self.frame_policy, &self.images.native, timeline, Instant::now(), self.counters))?;
-            if let Ok(approval) = self.frame_policy.try_current(epoch, now_session) {
-                timed_video!(self.video.diagnostics, CaptureStaged,
-                    self.images.release_staged(approval.as_ref(), now_session, &self.painter, &mut self.video, timeline,
-                        size, now, self.counters, &open, self.frame_policy))?;
-            }
-            if elevated {
-                timed_video!(self.video.diagnostics, CaptureStills, self.step_stills(epoch, now_session));
-            }
-            if let Some(pending) = intake.approval.take() {
-                // Control/geometry changes above have already cancelled obsolete leases.
-                let available = pending.frame.receipt.clock.time(clock::qpc()?)?;
-                match timed_video!(self.video.diagnostics, CaptureApproval,
-                    approval_decision(self.frame_policy, &pending.frame, pending.until, available, &mut intake.log)) {
-                    ApprovalDecision::Ready(approval) => {
-                        #[cfg(feature = "dev-log")]
-                        drop(pending.wait);
-                        intake.log.approved();
-                        timed_video!(self.video.diagnostics, CaptureTake,
-                            self.take_frame(pending.borrowed, pending.frame, approval, timeline, size,
-                                Instant::now(), &mut intake))?;
-                    }
-                    ApprovalDecision::Rejected => {
-                        #[cfg(feature = "dev-log")]
-                        drop(pending.wait);
-                        self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
-                        pending.borrowed.return_ready();
-                        intake.scheduled = Instant::now() + intake.interval;
-                    }
-                    ApprovalDecision::Waiting => { intake.approval = Some(pending); }
-                }
-                // Revisit control and other completed work before taking another source.
-                if intake.approval.is_none() { continue; }
-            }
-            if let Some(pending) = &intake.approval {
-                // GPU/PNG paths retain their existing probes until their E4 event
-                // publishers are installed. This is not an approval retry loop:
-                // every wake services the whole capture owner first.
-                let available = pending.frame.receipt.clock.time(clock::qpc()?)?;
-                let remaining = pending.until.0.saturating_sub(available.0).max(0) as u64;
-                let deadline = Instant::now() + Duration::from_micros(remaining);
-                if let Some(pipeline) = &pipeline { pipeline.deadline(Some(deadline)); }
-                let gpu_work = self.video.pending.is_some() || self.images.thumbnails.has_pending() || self.readbacks.has_pending();
-                thread::park_timeout(if gpu_work { deadline.saturating_duration_since(Instant::now()).min(BUSY_POLL) }
-                    else { deadline.saturating_duration_since(Instant::now()) });
                 continue;
             }
-            let sleep = if self.video.pending.is_some() || self.images.thumbnails.has_pending() || self.readbacks.has_pending() {
-                BUSY_POLL
-            } else {
-                IDLE_POLL
-            };
-            if now < intake.scheduled {
-                if let Some(pipeline) = &pipeline { pipeline.deadline(Some(intake.scheduled)); }
-                timed_video!(self.video.diagnostics, CapturePark, thread::park_timeout(intake.scheduled.duration_since(now).min(sleep)));
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
-                continue;
-            }
-            if let Some(pipeline) = &pipeline { pipeline.deadline(None); }
             // Free one of the four existing sources before taking another WGC frame.
             if !timed_video!(self.video.diagnostics, CapturePrepare,
                 self.observations.prepare_capture(&self.device, &mut self.images.native,
@@ -1279,15 +1162,12 @@ fn approval_decision(frame_policy: &FramePolicy, frame: &Admitted, until: Sessio
 }
 
 
-<<<<<<< HEAD
 fn wait_pipeline(pipeline: Option<&super::pipeline::Owner>, deadline: Option<Instant>) {
     if let Some(pipeline) = pipeline { pipeline.wait(deadline); }
     else if let Some(at) = deadline { thread::park_timeout(at.saturating_duration_since(Instant::now())); }
     else { thread::park(); }
 }
 
-=======
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 fn finish_stills(
     worker: &WorkerSession, prefix: AdmissionBoundary, cutoff: AdmissionBoundary, stopping: bool,
     capture_available: bool, mode: &MonitorCapture,
@@ -1737,10 +1617,7 @@ fn metadata(
 #[cfg(test)]
 #[path = "monitor/scheduling_tests.rs"]
 mod scheduling_tests;
-<<<<<<< HEAD
 
 #[cfg(test)]
 #[path = "monitor/integration_tests.rs"]
 pub(super) mod integration_tests;
-=======
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c

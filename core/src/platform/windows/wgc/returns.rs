@@ -189,7 +189,6 @@ mod tests {
 
     #[test]
     fn e3_return_close_gate_isolates_dispatch_and_independent_work() {
-<<<<<<< HEAD
         gated_close(|| {
             let (done, progress) = mpsc::sync_channel(1);
             let independent = thread::spawn(move || { done.send(()).unwrap(); });
@@ -203,8 +202,6 @@ mod tests {
         gated_close(super::super::super::gpu_completion::tests::e4_production_completion_slots_and_pixels);
     }
     fn gated_close(independent_work: impl FnOnce()) {
-=======
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
         let dispatcher = pipeline::Dispatcher::start([crate::protocol::MonitorId(1)].into_iter())
             .unwrap_or_else(|e| panic!("{e}"));
         let owner = dispatcher.pipeline.register(crate::protocol::MonitorId(1)).unwrap();
@@ -225,15 +222,8 @@ mod tests {
         let second = executor.mailbox.reserve().unwrap();
         let third = executor.mailbox.reserve().unwrap();
         assert!(executor.mailbox.reserve().is_none(), "active Close still consumes its permit");
-<<<<<<< HEAD
         independent_work();
         assert!(!*gate.open.lock().unwrap(), "GPU work must finish before Close is released");
-=======
-        let (done, progress) = mpsc::sync_channel(1);
-        let independent = thread::spawn(move || { done.send(()).unwrap(); });
-        progress.recv_timeout(Duration::from_secs(3)).unwrap();
-        independent.join().unwrap();
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
         // Router progress is checked while Close is still gated. This is a fake
         // driver isolation test, not a claim about native device serialization.
         dispatcher.pipeline.notifier().publish(pipeline::Event::Policy);

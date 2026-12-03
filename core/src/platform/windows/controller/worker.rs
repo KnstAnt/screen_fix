@@ -147,7 +147,6 @@ impl WorkerSession {
             ready: mpsc::sync_channel(1).0, wake: mpsc::sync_channel(1).0 }
     }
 
-<<<<<<< HEAD
     #[cfg(test)]
     pub(in crate::platform::windows) fn connect_fixture_pipeline(&self, pipeline: Arc<super::super::pipeline::Pipeline>) {
         assert!(self.lifecycle.pipeline.set(pipeline).is_ok());
@@ -189,8 +188,6 @@ impl WorkerSession {
         self.pipeline_notify().publish(super::super::pipeline::Event::Control);
     }
 
-=======
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     pub(in crate::platform::windows) fn pipeline_notify(&self) -> super::super::pipeline::Notify {
         self.lifecycle.pipeline_notify()
     }

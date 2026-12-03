@@ -248,7 +248,6 @@ fn test_color(sequence: usize) -> u32 {
     let blue = 32 + (sequence as u32 * 23) % 192;
     red | (green << 8) | (blue << 16)
 }
-<<<<<<< HEAD
 fn center_color(images: &NativeImages, texture: &ID3D11Texture2D, extent: FrameExtent,
     completion: Option<(&std::rc::Rc<super::super::gpu_completion::Owner>, &super::super::pipeline::Owner, &ID3D11Device)>,
 ) -> u32 {
@@ -301,29 +300,16 @@ fn center_color(images: &NativeImages, texture: &ID3D11Texture2D, extent: FrameE
         break;
     }
     if completion.is_some() { println!("E5 WGC readback: map_retries={map_retries}"); }
-=======
-fn center_color(images: &NativeImages, texture: &ID3D11Texture2D, extent: FrameExtent) -> u32 {
-    let context = images.context();
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe {
-        context.CopyResource(&images.still_staging, texture);
-        context.Map(&images.still_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
-    }
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     let pixel = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>()
         .add((extent.height.get() / 2) as usize * mapped.RowPitch as usize + (extent.width.get() / 2) as usize * 4), 4) };
     let color = u32::from(pixel[2]) | (u32::from(pixel[1]) << 8) | (u32::from(pixel[0]) << 16);
     unsafe { context.Unmap(&images.still_staging, 0); }
-<<<<<<< HEAD
     if completion.is_some() { assert!(Instant::now() < deadline, "WGC destination pixels exceeded the original deadline"); }
-=======
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     color
 }
 
 #[test]
 #[ignore = "manual E3 production WGC intake/return/resize; requires interactive desktop"]
-<<<<<<< HEAD
 fn e3_wgc_production_handoff_pixels_and_resize() { production_handoff(false); }
 
 #[test]
@@ -331,9 +317,6 @@ fn e3_wgc_production_handoff_pixels_and_resize() { production_handoff(false); }
 fn e5_wgc_gpu_events_pixels_and_resize() { production_handoff(true); }
 
 fn production_handoff(events: bool) {
-=======
-fn e3_wgc_production_handoff_pixels_and_resize() {
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
     let window = TestWindow::new();
     let device = device();
@@ -343,10 +326,7 @@ fn e3_wgc_production_handoff_pixels_and_resize() {
     let id = crate::protocol::MonitorId(1);
     let dispatcher = super::super::pipeline::Dispatcher::start([id].into_iter()).unwrap();
     let owner = dispatcher.pipeline.register(id).unwrap();
-<<<<<<< HEAD
     let completion = super::super::gpu_completion::Owner::new(dispatcher.pipeline.notifier());
-=======
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
     let (mut capture, _, _) = start_monitor(item, &device, initial, false, true, false,
         id, 0, dispatcher.pipeline.notifier(), None).unwrap_or_else(|e| panic!("{e}"));
     let mut last_source = None;
@@ -372,11 +352,7 @@ fn e3_wgc_production_handoff_pixels_and_resize() {
                 let destination = frame.with_texture(size, DXGI_FORMAT_B8G8R8A8_UNORM,
                     |source| images.copy(source, None)).unwrap_or_else(|e| panic!("{e}")).unwrap().unwrap();
                 frame.return_ready(); // no source fence; real production return owner
-<<<<<<< HEAD
                 if center_color(&images, &destination, extent, events.then_some((&completion, &owner, &device))) == test_color(sequence) {
-=======
-                if center_color(&images, &destination, extent) == test_color(sequence) {
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
                     println!("E3 generation={generation} image={sequence} source_100ns={source} receipt_qpc={} expected_color={:#x}", received.0, test_color(sequence));
                     total += 1; break;
                 }
@@ -401,7 +377,6 @@ fn e3_wgc_production_handoff_pixels_and_resize() {
     }
     capture.close().unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(total, 16);
-<<<<<<< HEAD
     println!("E3/E5 production handoff: events={events}; 16 controlled images, two actual sizes, source/receipt preserved, shutdown drained");
 }
 
@@ -473,7 +448,4 @@ fn e5_wgc_pending_source_lifecycle() {
         capture.close().unwrap_or_else(|e| panic!("{e}"));
         assert!(Instant::now() < deadline, "pending source survived its lifecycle boundary");
     }
-=======
-    println!("E3 production handoff: 16 controlled images, two actual sizes, source/receipt preserved, shutdown drained");
->>>>>>> 84150ff3ad7a01d23025ad223081ed258697ef4c
 }

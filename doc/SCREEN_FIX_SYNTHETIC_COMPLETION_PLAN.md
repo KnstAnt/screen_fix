@@ -49,3 +49,13 @@ delta to the audited full E4/E5 source plus its Map retry correction, then run:
 
 The original PDF, prompts and existing stress matrix are unchanged. The delta
 contains no source deletion and no buffer-capacity or capture-contract change.
+
+## Runtime evidence update — 2026-12-03
+
+The user subsequently ran the final source revision: ordinary core 132/137,
+recorder release build, E4 3/3, E5 12/12 and selective regression 1/1 passed.
+The complete event-pipeline-20261203-071520.log ends with RESULT PASS. The critic
+accepted synthetic readiness based on this evidence. The following full stress
+matrix also passed, with all nine peaks saving 20/20 and post-feed drain
+2.168–2.540 seconds. These results supersede the earlier pending-runtime status
+in this document. Manual recording/lifecycle validation is the next gate.
