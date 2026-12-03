@@ -631,3 +631,20 @@ Merge (no loss, no blocking between monitors):
 - Row 20 (F): staging that still exceeds its bound after one slot interval of waiting for lane space.
 - Row 21 (F): the merge thread's watchdog reports a worker whose mark does not advance for T = segment duration + IDR allowance + verification allowance + one slot, measured as suspend-excluded elapsed time; an unknown interval restarts the measurement. It applies only while the controller is Recording. It skips a monitor whose full lane still holds rows, because those rows wait for another monitor's mark. It also watches an older epoch's mark that was never closed: at a pause a worker publishes its closing mark only when no staged row remains, so while rows of that epoch still await verification its last mark keeps constraining. On a report the lane is closed at its last mark, later rows of that worker are discarded and the undelivered slot range is recorded in diagnostics and the manifest.
 - Each row also keeps its publication time as `published_t_us`; `recv_t_us` is never taken from publication time.
+
+## Event scheduling clarification — 2026-12-03
+
+E4 changes readiness scheduling, not frame selection or timestamp meaning. GPU
+completion, input permission/disconnection, policy, PNG outcome and buffer release
+publish readiness. The capture owner then rechecks authoritative state. Its next
+wait is bounded by the existing selection, quiet, scroll, Observe, approval,
+readback, conversion and lifecycle deadlines. A batch limited by its service quota
+continues without waiting for a new external event. A missing/reconfiguring monitor
+retains private decision and selected-work bounds but does not schedule an Observe
+operation that cannot run in that state.
+
+The existing PNG rate window schedules its exact next admission. Finalization
+makes deferred jobs eligible for terminal handling immediately. Delayed writes
+preserve source/receipt/event times. Publication still requires current approval;
+a completion notification is never approval. PDF, privacy rules, automatic stills,
+thumbnail change detection, video pacing and buffer limits remain unchanged.

@@ -156,6 +156,7 @@ pub(super) struct Private {
 }
 
 impl Private {
+    pub(super) fn decision_deadline(&self) -> SessionTimeUs { SessionTimeUs(self.received().0.saturating_add(PRIVATE_US)) }
     /// The receipt of this entry's opening.
     pub(super) fn received(&self) -> SessionTimeUs {
         self.opening.request.time.recv_t_us

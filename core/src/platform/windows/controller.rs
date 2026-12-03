@@ -144,11 +144,16 @@ fn run(
     lease: StaticLease,
 ) -> Result<SessionResult, CaptureError> {
     let frequency = clock::frequency().map_err(controller_error)?;
+    // Keep the environment startup order. The hub is installed before either owner starts.
+    let dispatcher = super::pipeline::Dispatcher::start(endpoint.config.monitors().iter().map(|monitor| monitor.id))
+        .map_err(|error| CaptureError::owned(FailureComponent::Controller, "Start pipeline dispatcher", None, error.to_string()))?;
+    if lifecycle.pipeline.set(dispatcher.pipeline.clone()).is_err() {
+        return Err(failure("Start pipeline dispatcher", "Pipeline already started"));
+    }
     let (environment, notifications_ready) =
-        environment::Notifications::spawn(Arc::clone(&lifecycle.environment), endpoint.wake.clone())?;
-    // The controller reads the suspend marks through the same accessor as the owners.
+        environment::Notifications::spawn(Arc::clone(&lifecycle.environment), endpoint.wake.clone(), lifecycle.pipeline_notify())?;
     let session = endpoint.clone();
-    let mut worker = RecordingWorker::spawn(endpoint, record, lease)?;
+    let mut worker = RecordingWorker::spawn(endpoint, record, lease, dispatcher)?;
     let result = Controller {
         lifecycle, session: &session, hotkeys: &hotkeys, environment: &environment, notifications_ready, frequency,
         countdown: None, countdown_wait: None, pause_finished: None, disk_resume: None, subscribed: false,

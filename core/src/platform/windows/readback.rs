@@ -30,6 +30,7 @@ const BYTE_IMAGES: usize = GPU_IMAGES + CPU_IMAGES + 1;
 pub(super) struct CpuBuffers(Arc<Mutex<CpuPool>>);
 
 struct CpuPool {
+    notify: Option<super::pipeline::Notify>,
     free: Vec<Vec<u8>>,
     live: Vec<(u64, bool)>,
     next: u64,
@@ -76,6 +77,11 @@ impl Category {
 }
 
 impl CpuBuffers {
+    #[cfg(test)]
+    pub fn fixture_released(&self) -> Box<dyn Fn() -> bool> {
+        let weak = Arc::downgrade(&self.0); Box::new(move || weak.upgrade().is_none())
+    }
+
     pub fn new(bytes: usize) -> Result<Self, ProbeError> {
         let mut buffers = Vec::with_capacity(CPU_IMAGES);
         for _ in 0..CPU_IMAGES {
@@ -84,7 +90,7 @@ impl CpuBuffers {
             buffer.resize(bytes, 0);
             buffers.push(buffer);
         }
-        Ok(Self(Arc::new(Mutex::new(CpuPool { free: buffers, live: Vec::with_capacity(CPU_IMAGES), next: 0, peaks: (0, 0, 0) }))))
+        Ok(Self(Arc::new(Mutex::new(CpuPool { notify: None, free: buffers, live: Vec::with_capacity(CPU_IMAGES), next: 0, peaks: (0, 0, 0) }))))
     }
 
     fn take(&self, selected: bool) -> Option<CpuBuffer> {
@@ -96,6 +102,8 @@ impl CpuBuffers {
         pool.observe();
         Some(CpuBuffer { bytes, category: Category { pool: Arc::downgrade(&self.0), token } })
     }
+
+    pub fn connect_notifications(&self, notify: super::pipeline::Notify) { self.0.lock().unwrap_or_else(PoisonError::into_inner).notify = Some(notify); }
 
     pub fn peaks(&self) -> (usize, usize, usize) { self.0.lock().unwrap_or_else(PoisonError::into_inner).peaks }
     pub fn used(&self) -> usize { self.0.lock().unwrap_or_else(PoisonError::into_inner).live.len() }
@@ -113,6 +121,9 @@ impl Drop for CpuBuffer {
             let mut pool = pool.lock().unwrap_or_else(PoisonError::into_inner);
             pool.live.retain(|(token, _)| *token != self.category.token);
             pool.free.push(std::mem::take(&mut self.bytes));
+            let notify = pool.notify.clone();
+            drop(pool);
+            if let Some(notify) = notify { notify.publish(super::pipeline::Event::Png); }
         }
     }
 }
@@ -254,6 +265,8 @@ impl Drop for Reservation {
 }
 
 struct Pending {
+    device: ID3D11Device,
+    completion: Option<super::gpu_completion::Ticket>,
     submitted: Instant,
     work: Option<Work>,
     expired: bool,
@@ -264,6 +277,7 @@ struct Pending {
 }
 
 pub(super) struct Readbacks {
+    pub completion: Option<std::rc::Rc<super::gpu_completion::Owner>>,
     #[cfg(feature = "dev-log")]
     completed_log: crate::devlog::RunLog,
     #[cfg(feature = "dev-log")]
@@ -274,7 +288,7 @@ pub(super) struct Readbacks {
 
 impl Readbacks {
     pub fn new(budget: Arc<Budget>) -> Self {
-        Self { budget, pending: None,
+        Self { budget, pending: None, completion: None,
             #[cfg(feature = "dev-log")] completed_log: crate::devlog::RunLog::new("still_readback", "completed"),
             #[cfg(feature = "dev-log")] rejected_log: ["pressure", "epoch_mismatch", "approval_suppressed", "expired", "closed", "capture_failed"]
                 .map(|name| crate::devlog::RunLog::new("still_readback", name)),
@@ -282,6 +296,8 @@ impl Readbacks {
     }
 
     pub fn budget(&self) -> &Arc<Budget> { &self.budget }
+
+    pub fn deadline(&self) -> Option<Instant> { self.pending.as_ref().filter(|p| !p.expired).and_then(|p| p.work.as_ref()).map(|w| w.request.deadline) }
 
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -299,7 +315,7 @@ impl Readbacks {
     pub fn try_retained(
         &mut self, request: Request, frame: &NativeFrame, device: &ID3D11Device, images: &NativeImages, selected: bool,
     ) -> Result<Option<Result<Ticket, Rejected>>, ProbeError> {
-        if self.pending.is_some() || !images.cpu.available() {
+        if self.pending.is_some() || self.completion.as_ref().is_some_and(|owner| !owner.available(super::gpu_completion::Kind::Still)) || !images.cpu.available() {
             return Ok(None);
         }
         if self.budget.closed.load(Ordering::Acquire) {
@@ -357,14 +373,18 @@ impl Readbacks {
         };
         let buffer = images.cpu.take(selected).ok_or_else(|| super::unavailable("The reserved still CPU buffer is unavailable"))?;
         let category = buffer.category.clone();
+        let prepared = self.completion.as_ref().map(|owner| owner.prepare(_device, super::gpu_completion::Kind::Still)).transpose()?.flatten();
+        if self.completion.is_some() && prepared.is_none() { return Err(super::unavailable("The still completion slot is occupied")); }
         let submitted = Instant::now();
         frame.copy_into(images.context(), &images.still_staging);
-        self.pending = Some(Pending { submitted, work: Some(work), expired: false, metadata: frame.metadata.clone(),
+        let completion = prepared.map(|prepared| prepared.submit(images.context())).transpose()?;
+        self.pending = Some(Pending { device: _device.clone(), completion, submitted, work: Some(work), expired: false, metadata: frame.metadata.clone(),
             row_bytes, cpu_bytes: Some(cpu_bytes), buffer: Some(buffer) });
         Ok(Some(category))
     }
 
     pub fn poll(&mut self, images: &NativeImages, now: Instant) -> Result<(), ProbeError> {
+        if let Some(owner) = &self.completion { owner.service()?; }
         let Some(pending) = &mut self.pending else { return Ok(()) };
         if !pending.expired && let Some(work) = &pending.work {
             let rejection = if !pending.metadata.covered() {
@@ -379,6 +399,7 @@ impl Readbacks {
                 pending.expired = true;
             }
         }
+        if pending.completion.as_ref().is_some_and(|ticket| !ticket.ready()) { return Ok(()); }
         let mut offset = 0;
         let map_started = Instant::now();
         let maps = pixels::poll_rows(images.context(), &images.still_staging, pending.row_bytes,
@@ -390,7 +411,14 @@ impl Readbacks {
                 }
             }, #[cfg(feature = "dev-log")] ["still_map", "still_rows", "still_unmap"]);
         match maps {
-            Ok(false) => return Ok(()),
+            Ok(false) => {
+                if let Some(owner) = &self.completion {
+                    let prepared = owner.prepare(&pending.device, super::gpu_completion::Kind::Still)?
+                        .ok_or_else(|| super::unavailable("The still completion slot is occupied"))?;
+                    pending.completion = Some(prepared.submit(images.context())?);
+                }
+                return Ok(());
+            },
             Err(error) => {
                 crate::devlog::devlog!("still_readback", "error component=capture stage=map message={error}");
                 if !pending.expired && let Some(work) = &pending.work {

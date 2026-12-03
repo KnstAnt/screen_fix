@@ -58,6 +58,13 @@ pub(super) struct NativeImages {
 }
 
 impl NativeImages {
+    #[cfg(test)]
+    pub fn fixture_released(&self) -> Box<dyn Fn() -> bool> {
+        let weak: Vec<_> = self.pool.iter().map(Arc::downgrade).collect();
+        let cpu = self.cpu.fixture_released();
+        Box::new(move || cpu() && weak.iter().all(|texture| texture.upgrade().is_none()))
+    }
+
     pub fn new(device: &ID3D11Device, extent: FrameExtent, budget: &Arc<Budget>) -> Result<Self, ProbeError> {
         let frame_bytes = image_bytes(extent).ok_or_else(|| unavailable("The native frame extent overflows retention"))?;
         budget.prepare(extent)?;

@@ -6,6 +6,14 @@ Baseline: delivered `screen_fix_still_burst_ram20_delta_20261202.zip` atop encod
 negotiation changes. Reuse existing capture, readback, shared-work, PNG and journal
 owners. Original PDF is immutable. No unrelated refactoring or functionality removal.
 
+## Follow-up scheduling plan
+
+The accepted event-driven dispatcher/worker follow-up is specified in
+[SCREEN_FIX_M1_EVENT_PIPELINE_PLAN.md](SCREEN_FIX_M1_EVENT_PIPELINE_PLAN.md).
+It is planned, not implemented. Its scheduling/owner changes supersede the earlier
+single-capture-owner execution guidance only where explicitly stated; the GPU4,
+shared RAM20, temporal selection, privacy and publication contracts below remain.
+
 ## Goal and boundaries
 
 Four retained GPU history frames; one shared twenty-image RAM buffer per monitor.

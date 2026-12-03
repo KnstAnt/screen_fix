@@ -12,6 +12,10 @@ mod scroll;
 mod settle;
 mod slot;
 mod work;
+mod deadlines;
+
+#[cfg(test)]
+use std::time::Instant;
 
 use std::{
     collections::VecDeque,
@@ -97,12 +101,34 @@ impl Command {
 /// The input owner's progress, read by the still owner at each step.
 #[derive(Default)]
 struct Signals {
+    notifications: std::sync::OnceLock<super::pipeline::Notify>,
     /// The latest input activity; it postpones the next observe still.
     last_activity: AtomicI64,
     /// The input certification prefix (`Requests::input_progress`).
     input_before: AtomicI64,
     /// The latest approved action; it restarts the quiet run.
     last_action: AtomicI64,
+}
+
+/// Single decision sender; wake follows both publication and disconnection.
+pub(super) struct DecisionSender {
+    send: Option<SyncSender<Permission>>,
+    signals: Arc<Signals>,
+    owner: Thread,
+}
+impl DecisionSender {
+    pub fn try_send(&self, permission: Permission) -> Result<(), std::sync::mpsc::TrySendError<Permission>> {
+        let result = self.send.as_ref().expect("live decision sender").try_send(permission);
+        self.notify();
+        result
+    }
+    fn notify(&self) {
+        if let Some(notify) = self.signals.notifications.get() { notify.publish(super::pipeline::Event::Input); }
+        self.owner.unpark();
+    }
+}
+impl Drop for DecisionSender {
+    fn drop(&mut self) { drop(self.send.take()); self.notify(); }
 }
 
 #[derive(Clone)]
@@ -114,7 +140,18 @@ pub(super) struct Requests {
 }
 
 impl Requests {
-    pub fn open(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>) -> Option<SyncSender<Permission>> {
+    pub fn connect_notifications(&self, notifications: super::pipeline::Notify) {
+        let _ = self.signals.notifications.set(notifications);
+    }
+    fn notify(&self) {
+        if let Some(notifications) = self.signals.notifications.get() {
+            notifications.publish(super::pipeline::Event::Input);
+        }
+        // Preserve the direct old wake until pending-state consumers migrate in E4.
+        self.owner.unpark();
+    }
+
+    pub fn open(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>) -> Option<DecisionSender> {
         let (decision, resolved) = sync_channel(1);
         #[cfg(feature = "dev-log")]
         let dispatched_session_us = super::clock::qpc().ok().and_then(crate::devlog::session_us);
@@ -122,34 +159,36 @@ impl Requests {
             #[cfg(feature = "dev-log")]
             dispatched_session_us,
         })).ok()?;
-        self.owner.unpark();
-        Some(decision)
+        self.notify();
+        Some(DecisionSender { send: Some(decision), signals: self.signals.clone(), owner: self.owner.clone() })
     }
 
     pub fn input_progress(&self, before: SessionTimeUs) {
         self.signals.input_before.fetch_max(before.0, Ordering::Release);
+        self.notify();
     }
 
     pub fn action(&self, at: SessionTimeUs) {
         self.signals.last_action.fetch_max(at.0, Ordering::Release);
-        self.owner.unpark();
+        self.notify();
     }
 
     pub fn activity(&self, at: SessionTimeUs) {
-        self.signals.last_activity.fetch_max(at.0, Ordering::Relaxed);
+        self.signals.last_activity.fetch_max(at.0, Ordering::Release);
+        self.notify();
     }
 
     pub fn confirmed_save(&self, save: Save) -> bool {
         let queued = self.saves.try_send(save).is_ok();
         if queued {
-            self.owner.unpark();
+            self.notify();
         }
         queued
     }
 
     pub fn pointer_rest(&self, rest: Rest) {
         if self.send.try_send(Command::Rest(rest)).is_ok() {
-            self.owner.unpark();
+            self.notify();
         }
     }
 }
@@ -191,6 +230,10 @@ impl Step<'_> {
 }
 
 pub(super) struct Stills {
+    #[cfg(test)]
+    fixture_drain_wait: Option<Box<dyn FnMut(Instant, Instant)>>,
+
+    again: bool,
     input: Receiver<Command>,
     rows: still_rows::Rows,
     receipt: SessionTimeUs,
@@ -220,7 +263,7 @@ impl Stills {
         let signals = Arc::new(Signals::default());
         let observer = Observer { activity: SessionTimeUs(0), at: SessionTimeUs(OBSERVE_US), frame: None, change: None };
         (Requests { send, saves: save_send, signals: Arc::clone(&signals), owner: thread::current() },
-         Self { input, rows, receipt: SessionTimeUs(0), saves, deferred: VecDeque::new(), deferred_save: None, signals,
+         Self { #[cfg(test)] fixture_drain_wait: None, again: false, input, rows, receipt: SessionTimeUs(0), saves, deferred: VecDeque::new(), deferred_save: None, signals,
              seen_action: SessionTimeUs(0), observer, scrolls: Vec::with_capacity(MAX_SCROLLS), holds: Holds::new(budget),
              pending: VecDeque::with_capacity(PRIVATE_SLOTS), public: VecDeque::with_capacity(PUBLIC_SLOTS), start: None,
              quiet: Quiet::default(), drop_log: DropLog::default(), diagnostics: Default::default(), counters: Default::default(), retire_before: None })
@@ -239,6 +282,7 @@ impl Stills {
         &mut self, images: &NativeImages, mode: &MonitorCapture, policy: &FramePolicy,
         config: &ResolvedCaptureConfig, admission: AdmissionEpoch, now: SessionTimeUs,
     ) {
+        self.again = false;
         let step = Step { images, mode, policy, config, admission, now };
         let input_before = SessionTimeUs(self.signals.input_before.load(Ordering::Acquire));
         self.receipt = self.receipt.max(now);
@@ -290,6 +334,9 @@ impl Stills {
             }
             self.save_step(save, step, approval.ok().flatten());
         }
+        if self.deferred_save.is_none() {
+            if let Ok(save) = self.saves.try_recv() { self.deferred_save = Some(save); self.again = true; }
+        }
     }
 
     /// Take the openings and pointer rests received by `now`, while private
@@ -304,6 +351,7 @@ impl Stills {
         let mut serviced = 0;
         while let Some(command) = commands.pop_front() {
             if serviced == 8 {
+                self.again = true;
                 self.deferred.push_back(command);
                 self.deferred.extend(commands);
                 return false;
@@ -352,7 +400,7 @@ impl Stills {
         // Do not certify a prefix across commands left in either bounded inbox.
         // A nonblocking receive distinguishes an empty inbox without losing it.
         if self.deferred.is_empty() {
-            if let Ok(command) = self.input.try_recv() { self.deferred.push_back(command); false } else { true }
+            if let Ok(command) = self.input.try_recv() { self.deferred.push_back(command); self.again = true; false } else { true }
         } else { false }
     }
 
@@ -628,7 +676,7 @@ mod scheduling_tests {
         DeviceId, Evidence, ObservationId, RecordTime, SourceSequence, UnavailableReason, ipc::Producer,
     }};
 
-    fn opening(kind: ProvisionalInputKind, device: u64, at: i64) -> Command {
+    pub(super) fn opening(kind: ProvisionalInputKind, device: u64, at: i64) -> Command {
         let (_, decision) = sync_channel(1);
         Command::Opening(Opening { request: ProvisionalInputObservation {
             id: ObservationId(at as u64), admission: AdmissionEpoch(1),
@@ -650,5 +698,28 @@ mod scheduling_tests {
         assert!(!old.blocks(&opening(Scroll { axis: WheelAxis::Vertical }, 2, 200)));
         assert!(!old.blocks(&opening(Scroll { axis: WheelAxis::Horizontal }, 1, 200)));
         assert!(!old.blocks(&opening(PreAction, 1, 200)));
+    }
+}
+
+#[cfg(test)]
+impl Stills {
+    pub(super) fn fixture_select(&mut self, images: &super::native::NativeImages, metadata: &FrameMetadata) {
+        let interval = super::still_time::Interval { geometry: metadata.geometry.id, capture: metadata.id.epoch,
+            admission: metadata.admission, approval: metadata.approval_generation, elevated_visit: metadata.elevated_visit() };
+        let at = SessionTimeUs(metadata.source_t_us.0 - 1);
+        let selected = self.select_next(images, interval, at);
+        assert!(matches!(selected, slot::Selected::Retained(_)));
+        let mut slot = slot::Public::new(slot::Trigger::Next, slot::Role::Image, at,
+            metadata.geometry.id, metadata.admission, slot::State::Selected(selected));
+        slot.interval = Some(interval);
+        self.public.push_back(slot);
+    }
+}
+
+#[cfg(test)]
+impl Stills {
+    pub(super) fn fixture_drain_hook(&mut self, hook: Box<dyn FnMut(Instant, Instant)>) { self.fixture_drain_wait = Some(hook); }
+    pub(super) fn fixture_before_drain_wait(&mut self, input: Instant, progress: Instant) {
+        if let Some(hook) = &mut self.fixture_drain_wait { hook(input, progress); }
     }
 }

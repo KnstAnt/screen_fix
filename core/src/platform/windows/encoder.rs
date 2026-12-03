@@ -525,6 +525,37 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "manual Windows encoder qualification; automatic selection and forced software H.264"]
+    fn e5_encoder_selected_and_forced_software() {
+        let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
+        let _runtime = mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}"));
+        let device = super::super::event_api_tests::device();
+        let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice = device.cast().unwrap();
+        let adapter: IDXGIAdapter1 = unsafe { dxgi.GetAdapter() }.unwrap().cast().unwrap();
+        let desc = unsafe { adapter.GetDesc1() }.unwrap();
+        let started = Instant::now();
+        let selected = select(&adapter, desc.AdapterLuid, [1920, 1080], 30,
+            &mut |encoding| probe_input(&device, encoding), &mut |_| {})
+            .unwrap_or_else(|error| panic!("{}", error.last));
+        // select already performs the retained 30-picture H.264 self-check:
+        // order/PTS, negotiated shape/rate, no B slices and forced IDR.
+        println!("E5 encoder selected software={} size={:?} fps={} pictures={} selection_ms={}",
+            selected.software(), selected.format.encoded, selected.format.fps,
+            SELF_CHECK_PICTURES, started.elapsed().as_millis());
+        selected.finish().unwrap_or_else(|e| panic!("{e}"));
+
+        let format = gpu::VideoFormat::fit([1920, 1080], 1920, SOFTWARE_FPS).unwrap_or_else(|e| panic!("{e}"));
+        let software = configure(None, format, EncoderStrategy::Full, None).unwrap_or_else(|e| panic!("{e}"));
+        let input = probe_input(&device, software.encoding()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(&input, encode::Input::Memory(_)));
+        let started = Instant::now();
+        self_check(&software, input).unwrap_or_else(|e| panic!("{e}"));
+        println!("E5 encoder forced software size={:?} fps={} pictures={} encode_ms={}",
+            format.encoded, format.fps, SELF_CHECK_PICTURES, started.elapsed().as_millis());
+        software.finish().unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
     fn advertised_type_setup_failure_ends_enumeration() {
         let error = || stage::<()>(Err(core::Error::from_hresult(MF_E_INVALIDMEDIATYPE)),
             "Negotiate H.264 output").unwrap_err();

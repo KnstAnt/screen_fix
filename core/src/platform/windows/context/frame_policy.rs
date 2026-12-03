@@ -18,6 +18,7 @@ pub(in crate::platform::windows) const ELEVATED_FRAME_WAIT_US: i64 = 250_000;
 #[derive(Default)]
 pub(in crate::platform::windows) struct FramePolicy {
     state: RwLock<State>,
+    notifications: super::super::pipeline::Notify,
     /// Development log of receipt reads without a current approval (`dev-log` only).
     no_approval: NoApprovalLog,
 }
@@ -59,10 +60,36 @@ pub(in crate::platform::windows) struct FrameApproval {
     pub coverage: Option<Arc<FrameCoverage>>,
 }
 
+struct PolicyWrite<'a> {
+    state: Option<RwLockWriteGuard<'a, State>>,
+    notifications: &'a super::super::pipeline::Notify,
+}
+impl std::ops::Deref for PolicyWrite<'_> {
+    type Target = State;
+    fn deref(&self) -> &State { self.state.as_ref().expect("policy write guard") }
+}
+impl std::ops::DerefMut for PolicyWrite<'_> {
+    fn deref_mut(&mut self) -> &mut State { self.state.as_mut().expect("policy write guard") }
+}
+impl Drop for PolicyWrite<'_> {
+    fn drop(&mut self) {
+        drop(self.state.take());
+        self.notifications.publish(super::super::pipeline::Event::Policy);
+    }
+}
+
 impl FramePolicy {
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_with_write(&self, work: impl FnOnce()) {
+        let _write = self.write(); work();
+    }
+    pub fn with_notifications(notifications: super::super::pipeline::Notify) -> Self {
+        Self { notifications, ..Self::default() }
+    }
     /// A writer recovers a poisoned lock: every update leaves a valid state.
-    fn write(&self) -> RwLockWriteGuard<'_, State> {
-        self.state.write().unwrap_or_else(PoisonError::into_inner)
+    fn write(&self) -> PolicyWrite<'_> {
+        PolicyWrite { state: Some(self.state.write().unwrap_or_else(PoisonError::into_inner)),
+            notifications: &self.notifications }
     }
 
     /// A nonblocking read: `None` when a writer panicked.

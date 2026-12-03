@@ -14,6 +14,7 @@ use super::{
     slot::{DropReason, Public, Role, Selected, SlotOutcome, State},
 };
 
+#[cfg(feature = "dev-log")]
 use super::diagnostics::Event as LogEvent;
 
 const READBACK_WAIT: Duration = Duration::from_secs(3);

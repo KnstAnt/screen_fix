@@ -160,7 +160,12 @@ impl State {
         self.last_area = Some(area);
         let width = 300.min((area.right - area.left).max(1));
         let height = 30.min((area.bottom - area.top).max(1));
-        let placement = [(area.right - width - 12).max(area.left), (area.top + 12).min(area.bottom - height), width, height];
+        // Reserve the top-right caption controls; scale the inset with the
+        // foreground window's DPI (the label still stays inside the work area).
+        let dpi_window = if foreground.is_null() { self.fallback } else { foreground };
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(windows::Win32::Foundation::HWND(dpi_window)) }.max(96);
+        let right_inset = (160 * dpi / 96) as i32;
+        let placement = [(area.right - width - right_inset).max(area.left), (area.top + 12).min(area.bottom - height), width, height];
         // Reassert topmost without activation even after another topmost window
         // was raised. No capture, file IO or waiting occurs in this callback.
         if unsafe { SetWindowPos(window, HWND_TOPMOST, placement[0], placement[1], width, height,

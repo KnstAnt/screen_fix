@@ -202,10 +202,12 @@ fn luma_shader() -> String {
 }
 
 pub(super) struct Thumbnails {
+    pub completion: Option<std::rc::Rc<super::gpu_completion::Owner>>,
+    device: ID3D11Device,
     shader: ID3D11PixelShader,
     target: ID3D11Texture2D,
     available: Vec<ID3D11Texture2D>,
-    pending: VecDeque<(FrameId, ID3D11Texture2D)>,
+    pending: VecDeque<(FrameId, ID3D11Texture2D, Option<super::gpu_completion::Ticket>)>,
     previous: Option<(FrameId, Vec<u8>)>,
 }
 
@@ -217,13 +219,17 @@ impl Thumbnails {
         for _ in 0..THUMB_SLOTS {
             available.push(texture(device, THUMB_WIDTH, THUMB_HEIGHT, DXGI_FORMAT_R8_UNORM, 0, true)?);
         }
-        Ok(Self { shader, target, available, pending: VecDeque::with_capacity(THUMB_SLOTS), previous: None })
+        Ok(Self { completion: None, device: device.clone(), shader, target, available, pending: VecDeque::with_capacity(THUMB_SLOTS), previous: None })
     }
 
     pub fn submit(
         &mut self, painter: &Painter, context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D, frame: FrameId,
     ) -> Result<bool, ProbeError> {
+        let prepared = if let Some(owner) = &self.completion {
+            let Some(prepared) = owner.prepare(&self.device, super::gpu_completion::Kind::Thumbnail)? else { return Ok(false) };
+            Some(prepared)
+        } else { None };
         let Some(staging) = self.available.pop() else { return Ok(false) };
         {
             painter.draw(context, &self.shader, source, &self.target, THUMB_WIDTH, THUMB_HEIGHT, None,
@@ -239,23 +245,33 @@ impl Thumbnails {
             let _cpu = super::gpu_diagnostics::Cpu::new("thumbnail_flush");
             unsafe { context.Flush(); }
         }
-        self.pending.push_back((frame, staging));
+        let completion = prepared.map(|prepared| prepared.submit(context)).transpose()?;
+        self.pending.push_back((frame, staging, completion));
         Ok(true)
     }
+
+    pub fn cancel(&mut self) { if self.has_pending() { self.pending.clear(); } }
 
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
 
     pub fn poll(&mut self, context: &ID3D11DeviceContext) -> Result<Option<(FrameId, Option<f64>)>, ProbeError> {
-        let Some(&(frame, ref staging)) = self.pending.front() else { return Ok(None) };
+        if let Some(owner) = &self.completion { owner.service()?; }
+        let Some(&(frame, ref staging, ref completion)) = self.pending.front() else { return Ok(None) };
+        if completion.as_ref().is_some_and(|ticket| !ticket.ready()) { return Ok(None); }
         let mut luma = Vec::new();
         if !poll_rows(context, staging, THUMB_WIDTH as usize, THUMB_HEIGHT as usize, |row| {
             luma.extend_from_slice(row);
         }, #[cfg(feature = "dev-log")] ["thumbnail_map", "thumbnail_rows", "thumbnail_unmap"])? {
+            if let Some(owner) = &self.completion {
+                let prepared = owner.prepare(&self.device, super::gpu_completion::Kind::Thumbnail)?
+                    .ok_or_else(|| unavailable("The thumbnail completion slot is occupied"))?;
+                self.pending.front_mut().expect("pending thumbnail").2 = Some(prepared.submit(context)?);
+            }
             return Ok(None);
         }
-        let (_, stage) = self.pending.pop_front().ok_or_else(|| unavailable("The thumbnail staging queue is empty"))?;
+        let (_, stage, _) = self.pending.pop_front().ok_or_else(|| unavailable("The thumbnail staging queue is empty"))?;
         self.available.push(stage);
         #[cfg(feature = "dev-log")]
         let _cpu = super::gpu_diagnostics::Cpu::new("thumbnail_compare");

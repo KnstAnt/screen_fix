@@ -16,6 +16,7 @@ use super::super::slot::{DropLog, Trigger};
 struct Expected { source: i64, receipt: i64, event_time: i64, event: bool, rgba: Vec<u8> }
 
 struct Fixture {
+    route: Option<super::super::super::pipeline::Owner>,
     root: PathBuf,
     device: ID3D11Device,
     source: ID3D11Texture2D,
@@ -61,11 +62,17 @@ impl Fixture {
         let (_, stills) = Stills::new(rows.remove(0), budget.clone());
         let layout = AttemptLayout::still_fixture(root.clone());
         let session = WorkerSession::still_fixture(root.clone());
-        Self { root, device, source, images, readbacks, stills, png, worker, layout, session,
+        Self { route: None, root, device, source, images, readbacks, stills, png, worker, layout, session,
             counters: Default::default(), expected: BTreeMap::new(), audit: BTreeMap::new(), origin: Instant::now(), extent, stress, budget }
     }
 
+    fn wait_until(&self, deadline: Instant) {
+        if let Some(route) = &self.route { route.wait(Some(deadline)); }
+        else { thread::sleep(Duration::from_millis(1)); }
+    }
+
     fn service(&mut self, write: bool) {
+        if let Some(route) = &self.route { route.service(); }
         self.readbacks.poll(&self.images, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
         self.stills.attach_shared_work();
         self.stills.refresh_confirmation();
@@ -89,7 +96,7 @@ impl Fixture {
         {
             assert!(Instant::now() < deadline, "native pool failed to progress");
             self.service(false);
-            thread::sleep(Duration::from_millis(1));
+            self.wait_until(deadline);
         }
         // Independent expected bytes: each image includes its ID and pixel position.
         let (width, height) = (self.extent.width.get(), self.extent.height.get());
@@ -245,3 +252,6 @@ fn high_rate_frames_without_events_lose_before_event_frames() {
 
 #[path = "stress.rs"]
 mod stress;
+
+#[path = "event_acceptance.rs"]
+mod event_acceptance;

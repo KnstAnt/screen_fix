@@ -2,8 +2,25 @@
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(super) enum Event {
-    Spill, Promote, EvictUnconfirmed, EvictSelected, RejectUnconfirmed, RejectSelected,
-    GpuWait, ReadbackWait, ReadbackSubmit, RetiredOwnerWait,
+    Spill,
+    #[cfg(feature = "dev-log")]
+    Promote,
+    #[cfg(feature = "dev-log")]
+    EvictUnconfirmed,
+    #[cfg(feature = "dev-log")]
+    EvictSelected,
+    #[cfg(feature = "dev-log")]
+    RejectUnconfirmed,
+    #[cfg(feature = "dev-log")]
+    RejectSelected,
+    #[cfg(feature = "dev-log")]
+    GpuWait,
+    #[cfg(feature = "dev-log")]
+    ReadbackWait,
+    #[cfg(feature = "dev-log")]
+    ReadbackSubmit,
+    #[cfg(feature = "dev-log")]
+    RetiredOwnerWait,
 }
 #[cfg(any(feature = "dev-log", test))]
 const NAMES: [&str; 10] = ["spill", "promote", "evict_unconfirmed", "evict_selected",

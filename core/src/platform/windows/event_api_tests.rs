@@ -12,7 +12,7 @@ pub(super) struct ProbeGuard(pub bool);
 impl Drop for ProbeGuard {
     fn drop(&mut self) {
         if self.0 {
-            eprintln!("E1 probe unresolved: terminating test process without resource unwinding");
+            eprintln!("GPU API probe unresolved: terminating test process without resource unwinding");
             std::process::abort();
         }
     }
@@ -130,3 +130,6 @@ fn e1_transfer_types_are_send() {
     send::<ID3D11Texture2D>();
     send::<super::wgc::BorrowedFrame>();
 }
+
+#[path = "event_api_tests/e4.rs"]
+mod e4;

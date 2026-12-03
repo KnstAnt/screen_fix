@@ -36,6 +36,7 @@ pub(in crate::platform::windows) type FramesOpening = SyncSender<(AdmissionBound
 #[derive(Default)]
 pub(super) struct Lifecycle {
     pub(super) facts: Mutex<Facts>,
+    pub(super) pipeline: OnceLock<Arc<super::super::pipeline::Pipeline>>,
     pub(super) changed: Condvar,
     stop: AtomicBool,
     pub(super) environment: Arc<EnvironmentSignals>,
@@ -48,6 +49,10 @@ pub(super) struct Lifecycle {
 impl Lifecycle {
     pub(super) fn new(hotkey_keys: [u16; 4]) -> Self {
         Self { hotkey_keys, ..Self::default() }
+    }
+
+    pub(super) fn pipeline_notify(&self) -> super::super::pipeline::Notify {
+        self.pipeline.get().map_or_else(Default::default, |pipeline| pipeline.notifier())
     }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, Facts> {
@@ -74,6 +79,7 @@ impl Lifecycle {
         if first {
             devlog!("session", "stop requested: {reason}");
         }
+        if first { self.pipeline_notify().publish(super::super::pipeline::Event::Control); }
         first
     }
 

@@ -147,6 +147,56 @@ impl WorkerSession {
             ready: mpsc::sync_channel(1).0, wake: mpsc::sync_channel(1).0 }
     }
 
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn connect_fixture_pipeline(&self, pipeline: Arc<super::super::pipeline::Pipeline>) {
+        assert!(self.lifecycle.pipeline.set(pipeline).is_ok());
+    }
+
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_boundary(&self, receipt: Receipt, closed: bool) {
+        let mut facts = self.lifecycle.lock();
+        facts.bounds.origin = Some(receipt.clock);
+        facts.bounds.opened = Some(receipt.boundary);
+        facts.bounds.closed = closed.then_some(receipt.boundary);
+        facts.pause.prefix.input = closed.then_some(receipt.boundary);
+        facts.status.phase = if closed { SessionPhase::Paused } else { SessionPhase::Recording };
+        drop(facts);
+        self.lifecycle.changed.notify_all();
+        self.pipeline_notify().publish(super::super::pipeline::Event::Control);
+    }
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_stop(&self, receipt: Receipt) {
+        let mut facts = self.lifecycle.lock();
+        facts.status.phase = SessionPhase::Stopping;
+        facts.bounds.closed = Some(receipt.boundary); facts.bounds.stop = Some(receipt.boundary);
+        facts.pause.prefix.input = Some(receipt.boundary);
+        drop(facts);
+        self.lifecycle.changed.notify_all();
+        self.pipeline_notify().publish(super::super::pipeline::Event::Control);
+    }
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_control_receiver(&mut self) -> Receiver<()> {
+        let (send, receive) = mpsc::sync_channel(16); self.wake = send; receive
+    }
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_capture_paused(&self, id: MonitorId) -> bool {
+        self.lifecycle.lock().pause.prefix.finished.contains(&PauseProducer::Capture(id))
+    }
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_suspend_resume(&self) {
+        self.lifecycle.environment.power.fixture_suspend_resume();
+        self.pipeline_notify().publish(super::super::pipeline::Event::Control);
+    }
+
+    pub(in crate::platform::windows) fn pipeline_notify(&self) -> super::super::pipeline::Notify {
+        self.lifecycle.pipeline_notify()
+    }
+
+    pub(in crate::platform::windows) fn pipeline_owner(&self, id: MonitorId) -> Result<Option<super::super::pipeline::Owner>, ProbeError> {
+        self.lifecycle.pipeline.get().map(|pipeline| pipeline.register(id)
+            .map_err(super::super::unavailable)).transpose()
+    }
+
     /// Wake the controller. A full wake slot already guarantees that it wakes up.
     pub(super) fn wake(&self) {
         let _ = self.wake.try_send(());
@@ -301,6 +351,8 @@ impl WorkerSession {
         if facts.bounds.closed == Some(cutoff) {
             facts.pause.prefix.input = Some(cutoff);
             self.lifecycle.changed.notify_all();
+            drop(facts);
+            self.pipeline_notify().publish(super::super::pipeline::Event::Control);
         }
     }
 
@@ -329,6 +381,8 @@ impl WorkerSession {
                 facts.pause.prefix.finished.insert(PauseProducer::Video(video.monitor));
             }
             self.lifecycle.changed.notify_all();
+            drop(facts);
+            self.pipeline_notify().publish(super::super::pipeline::Event::Control);
             self.wake();
         }
     }
@@ -749,12 +803,14 @@ impl Drop for WorkerExit {
 impl RecordingWorker {
     pub(super) fn spawn(
         endpoint: WorkerSession, record: fn(&WorkerSession) -> Result<SessionResult, CaptureError>, lease: StaticLease,
+        dispatcher: super::super::pipeline::Dispatcher,
     ) -> Result<Self, CaptureError> {
         let (sender, outcome) = mpsc::sync_channel(1);
         let thread = thread::Builder::new().name("video-recording".into())
             .spawn(move || {
                 // The worker and all nested owners hold the lease until the thread exits.
                 let _lease = lease;
+                let _dispatcher = dispatcher;
                 let exit = WorkerExit { outcome: Some(sender), wake: endpoint.wake.clone() };
                 let result = record(&endpoint);
                 exit.finish((Instant::now(), result));

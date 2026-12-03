@@ -7,7 +7,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
-        Arc, Condvar, Mutex, PoisonError, Weak,
+        Arc, Mutex, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
     },
@@ -51,7 +51,6 @@ pub(super) enum Priority {
 pub(super) enum Dropped {
     Capacity,
     LowerPriority,
-    RateLimit,
     WorkerClosed,
     Deadline,
     ApprovalSuppressed,
@@ -89,7 +88,8 @@ struct Queue {
     jobs: Mutex<VecDeque<Job>>,
     capacity: usize,
     progressed: Mutex<Instant>,
-    wake: Condvar,
+    wake: Arc<super::pipeline::Wake>,
+    notifications: OnceLock<super::pipeline::Notify>,
     senders: AtomicUsize,
     offered: AtomicU64,
     rejected: AtomicU64,
@@ -100,13 +100,19 @@ struct Queue {
 impl Default for Queue {
     fn default() -> Self {
         Self { jobs: Mutex::new(VecDeque::new()), capacity: 0, progressed: Mutex::new(Instant::now()),
-            wake: Condvar::new(), senders: AtomicUsize::new(0), offered: AtomicU64::new(0),
+            wake: Arc::new(super::pipeline::Wake::default()), notifications: OnceLock::new(), senders: AtomicUsize::new(0), offered: AtomicU64::new(0),
             rejected: AtomicU64::new(0), evicted: AtomicU64::new(0), peak: AtomicUsize::new(0) }
     }
 }
 
 impl Queue {
-    fn progressed(&self) { *self.progressed.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now(); }
+    fn progressed(&self) {
+        *self.progressed.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        if let Some(notify) = self.notifications.get() { notify.publish(super::pipeline::Event::Png); }
+    }
+    fn completed(&self) {
+        if let Some(notify) = self.notifications.get() { notify.publish(super::pipeline::Event::Png); }
+    }
 }
 
 pub(super) struct Inbox(Arc<Queue>);
@@ -121,7 +127,7 @@ impl Clone for Inbox {
 impl Drop for Inbox {
     fn drop(&mut self) {
         self.0.senders.fetch_sub(1, Ordering::Release);
-        self.0.wake.notify_one();
+        self.0.wake.publish();
     }
 }
 
@@ -150,6 +156,8 @@ impl Inbox {
             if let Some(evicted) = jobs.remove(index) {
                 self.0.evicted.fetch_add(1, Ordering::Relaxed);
                 let _ = evicted.reply.try_send(Outcome::Dropped(Dropped::LowerPriority));
+                drop(evicted);
+                self.0.completed();
             }
         }
         let policy = Arc::new(Mutex::new(Policy { coverage, priority, exempt }));
@@ -158,7 +166,7 @@ impl Inbox {
         self.0.peak.fetch_max(jobs.len(), Ordering::Relaxed);
         drop(jobs);
         self.0.progressed();
-        self.0.wake.notify_one();
+        self.0.wake.publish();
         Ok(Ticket { result, cancelled, policy, queue: Arc::downgrade(&self.0) })
     }
 }
@@ -172,7 +180,10 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
-    pub fn cancel(&self) { self.cancelled.store(true, Ordering::Release); }
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(queue) = self.queue.upgrade() { queue.wake.publish(); }
+    }
 
     pub fn promote(&self, priority: Priority, exempt: bool, coverage: Option<StillCoverage>) {
         let queue = self.queue.upgrade();
@@ -181,6 +192,9 @@ impl Ticket {
         policy.priority = policy.priority.max(priority);
         policy.exempt |= exempt;
         policy.coverage = coverage;
+        drop(policy);
+        drop(_jobs);
+        if let Some(queue) = queue { queue.wake.publish(); }
     }
 
     pub fn poll(&self) -> Option<Outcome> {
@@ -193,9 +207,7 @@ impl Ticket {
 }
 
 impl Drop for Ticket {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
+    fn drop(&mut self) { self.cancel(); }
 }
 
 /// The new images each monitor published within the last `WINDOW`.
@@ -214,6 +226,10 @@ impl RateWindow {
         rate.len() < MAX_NEW_IMAGES
     }
 
+    fn next_admission(&self, monitor: MonitorId) -> Option<Instant> {
+        self.0.get(&monitor).and_then(|rate| rate.front()).map(|at| *at + WINDOW)
+    }
+
     /// Count a new image of `monitor` published now.
     fn record(&mut self, monitor: MonitorId) {
         self.0.entry(monitor).or_default().push_back(Instant::now());
@@ -221,6 +237,8 @@ impl RateWindow {
 }
 
 pub(super) struct Worker {
+    #[cfg(test)]
+    fixture_gate: Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>, super::pipeline::Notify)>,
     input: Arc<Queue>,
     rows: StillJournal,
     rate: RateWindow,
@@ -245,7 +263,13 @@ impl Worker {
         (Inbox(Arc::clone(&input)), rows, Self {
             input, rows: journal, rate: RateWindow::default(), failing: None, encoder_lost: false, images: Vec::new(),
             revoked: HashSet::new(),
+            #[cfg(test)] fixture_gate: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_gate(&mut self, entered: std::sync::mpsc::SyncSender<()>, release: std::sync::mpsc::Receiver<()>, notify: super::pipeline::Notify) {
+        self.fixture_gate = Some((entered, release, notify));
     }
 
     pub fn run(mut self, layout: &AttemptLayout, journal: JournalIngress, session: &WorkerSession)
@@ -269,10 +293,12 @@ impl Worker {
     pub(super) fn fixture_step(&mut self, layout: &AttemptLayout, session: &WorkerSession,
         counters: &mut PngCounters,
     ) {
-        if let Some(mut job) = self.take_job() {
+        if let Some(mut job) = self.take_job(session.finalization_deadline()) {
             if let Some(outcome) = self.process(layout, &mut job, session, counters) {
                 self.input.progressed();
                 let _ = job.reply.try_send(outcome);
+                drop(job);
+                self.input.completed();
             } else {
                 self.input.jobs.lock().unwrap().push_back(job);
             }
@@ -282,17 +308,25 @@ impl Worker {
     fn drain(&mut self, layout: &AttemptLayout, mut journal: JournalIngress, session: &WorkerSession,
         counters: &mut PngCounters,
     ) -> Result<(), ProbeError> {
+        self.input.wake.bind();
+        self.rows.connect_wake(self.input.wake.clone());
+        let notify = session.pipeline_notify();
+        notify.connect_png(&self.input.wake);
+        let _ = self.input.notifications.set(notify);
         self.rows.open(session);
         let frequency = clock::frequency()?;
         loop {
+            self.input.wake.take();
             self.rows.service(&mut journal, session, frequency)?;
-            if let Some(mut job) = self.take_job() {
+            if let Some(mut job) = self.take_job(session.finalization_deadline()) {
                 let outcome = self.process(layout, &mut job, session, counters);
                 // A slot that gave up the job after its image was published
                 // leaves the file without a row; it is kept and counted at the end.
                 if let Some(outcome) = outcome {
                     self.input.progressed();
                     let _ = job.reply.try_send(outcome);
+                    drop(job);
+                    self.input.completed();
                 } else {
                     self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner).push_back(job);
                 }
@@ -300,6 +334,11 @@ impl Worker {
                 && self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
             {
                 break;
+            } else {
+                let queued = self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+                    .iter().map(|job| job.not_before).min();
+                let deadline = queued.into_iter().chain(self.rows.next_deadline()).chain(session.finalization_deadline().filter(|_| queued.is_some())).min();
+                self.input.wake.wait(deadline);
             }
         }
         self.rows.finish(&mut journal)
@@ -310,6 +349,12 @@ impl Worker {
     fn process(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession, counters: &mut PngCounters)
         -> Option<Outcome>
     {
+        #[cfg(test)]
+        if let Some((entered, release, notify)) = self.fixture_gate.take() {
+            entered.send(()).expect("PNG fixture observer");
+            notify.publish(super::pipeline::Event::Png);
+            release.recv_timeout(Duration::from_secs(8)).expect("PNG fixture release");
+        }
         let started = Instant::now();
         let waited = u64::try_from(started.duration_since(job.offered_at).as_micros()).unwrap_or(u64::MAX);
         counters.queue_wait_max_us = counters.queue_wait_max_us.max(waited);
@@ -363,24 +408,16 @@ impl Worker {
         u64::try_from(published + revoked).unwrap_or(u64::MAX)
     }
 
-    fn take_job(&self) -> Option<Job> {
+    fn take_job(&self, finish: Option<Instant>) -> Option<Job> {
         let queue = &self.input;
         let mut jobs = queue.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if jobs.is_empty() && queue.senders.load(Ordering::Acquire) != 0 {
-            jobs = queue.wake.wait_timeout(jobs, Duration::from_millis(5))
-                .unwrap_or_else(std::sync::PoisonError::into_inner).0;
-        }
         let now = Instant::now();
         let index = jobs.iter().enumerate().filter_map(|(index, job)| {
             let policy = job.policy.lock().unwrap_or_else(PoisonError::into_inner);
-            (job.cancelled.load(Ordering::Acquire) || policy.exempt || now >= job.not_before)
+            (finish.is_some_and(|at| now >= at) || job.cancelled.load(Ordering::Acquire) || policy.exempt || now >= job.not_before)
                 .then_some((index, policy.priority))
         }).max_by_key(|(index, priority)| (*priority, std::cmp::Reverse(*index))).map(|(index, _)| index);
-        let Some(index) = index else {
-            let _ = queue.wake.wait_timeout(jobs, Duration::from_millis(5))
-                .unwrap_or_else(PoisonError::into_inner);
-            return None;
-        };
+        let index = index?;
         jobs.remove(index)
     }
 
@@ -441,7 +478,7 @@ impl Worker {
         let admitted = self.rate.admits(metadata.id.monitor);
         if !policy.exempt && !admitted {
             // Return to the queue: the journal and exempt jobs keep running.
-            job.not_before = Instant::now() + Duration::from_millis(5);
+            job.not_before = self.rate.next_admission(metadata.id.monitor).expect("a full rate window owns timestamps");
             return None;
         }
 
@@ -563,7 +600,7 @@ mod burst_tests {
         let mut completed = 0;
         while completed < BURST_IMAGES {
             assert!(Instant::now() < limit, "burst did not drain");
-            if let Some(mut job) = worker.take_job() {
+            if let Some(mut job) = worker.take_job(None) {
                 let original = job.pixels.metadata.clone();
                 if let Some(outcome) = worker.process(&layout, &mut job, &session, &mut counters) {
                     assert!(matches!(outcome, Outcome::Saved { reused: false, .. }));
@@ -574,6 +611,9 @@ mod burst_tests {
                 } else {
                     worker.input.jobs.lock().unwrap().push_back(job);
                 }
+            } else {
+                let due = worker.input.jobs.lock().unwrap().iter().map(|job| job.not_before).min().unwrap();
+                std::thread::park_timeout(due.saturating_duration_since(Instant::now()));
             }
         }
         for ticket in tickets { assert!(matches!(ticket.poll(), Some(Outcome::Saved { reused: false, .. }))); }
@@ -591,7 +631,7 @@ mod burst_tests {
         }
         for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1)); }
         let reuse = inbox.request(fixture_pixels(0), Priority::Next, false, None).unwrap();
-        let mut job = worker.take_job().unwrap();
+        let mut job = worker.take_job(None).unwrap();
         let outcome = worker.process(&layout, &mut job, &session, &mut counters).unwrap();
         assert!(matches!(outcome, Outcome::Saved { reused: true, .. }));
         job.reply.try_send(outcome).unwrap();
@@ -606,10 +646,36 @@ mod burst_tests {
         let ticket = inbox.request(fixture_pixels(1), Priority::Next, false, None).unwrap();
         inbox.0.jobs.lock().unwrap().front_mut().unwrap().not_before = Instant::now() + WINDOW;
         ticket.promote(Priority::BeforeSeen, true, None);
-        let job = worker.take_job().expect("before must not wait for the pacing window");
+        let job = worker.take_job(None).expect("before must not wait for the pacing window");
         let policy = job.policy.lock().unwrap();
         assert_eq!(policy.priority, Priority::BeforeSeen);
         assert!(policy.exempt);
+    }
+
+    #[test]
+    fn e4_png_events_and_finalization_override_rate_wait() {
+        let (inbox, _rows, worker) = Worker::new(1);
+        let ticket = inbox.request(fixture_pixels(7), Priority::Next, false, None).unwrap();
+        assert!(inbox.0.wake.take());
+        inbox.0.jobs.lock().unwrap().front_mut().unwrap().not_before = Instant::now() + WINDOW;
+        assert!(worker.take_job(None).is_none());
+        ticket.promote(Priority::Next, false, None);
+        assert!(inbox.0.wake.take());
+        assert!(worker.take_job(None).is_none());
+        let job = worker.take_job(Some(Instant::now())).expect("finalization cannot wait for the rate window");
+        assert_eq!(job.pixels.metadata.id.sequence.0, 7);
+        drop(job);
+        ticket.cancel();
+        assert!(inbox.0.wake.take());
+    }
+
+    #[test]
+    fn e4_png_rate_deadline_is_oldest_actual_publication() {
+        let mut rate = RateWindow::default();
+        let at = Instant::now();
+        rate.0.insert(MonitorId(1), [at, at + Duration::from_millis(100)].into_iter().collect());
+        assert_eq!(rate.next_admission(MonitorId(1)), Some(at + WINDOW));
+        assert_eq!(rate.next_admission(MonitorId(2)), None);
     }
 
     #[test]

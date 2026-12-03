@@ -73,6 +73,7 @@ pub(super) struct Encoding {
 }
 
 pub(super) struct Converter {
+    pub completion: Option<std::rc::Rc<super::gpu_completion::Owner>>,
     #[cfg(feature = "dev-log")]
     pub diagnostics: std::rc::Rc<super::video_diagnostics::Timings>,
     device: ID3D11Device,
@@ -149,6 +150,7 @@ impl Converter {
             None
         };
         Ok(Self {
+            completion: None,
             #[cfg(feature = "dev-log")]
             diagnostics: super::video_diagnostics::Timings::new("video_gpu_timing"),
             device: device.clone(), video, context, video_context, fence_context, fence, next_fence: 0, textures: Vec::new(),
@@ -177,6 +179,11 @@ impl Converter {
             .filter(|value| *value < u64::MAX)
             .ok_or_else(|| unavailable("The GPU fence counter overflowed"))?;
         self.next_fence = fence_value;
+        let prepared = if let Some(owner) = &self.completion {
+            let Some(prepared) = owner.prepare_existing(&self.fence, fence_value, super::gpu_completion::Kind::Conversion)? else { return Ok(None) };
+            Some(prepared)
+        } else { None };
+
         let texture = {
             #[cfg(feature = "dev-log")]
             let _span = self.diagnostics.span(super::video_diagnostics::Stage::AcquireOutput);
@@ -240,21 +247,22 @@ impl Converter {
             let _gpu = super::gpu_diagnostics::Scope::new(&self.context, "video_nv12_copy");
             unsafe { self.context.CopyResource(staging, texture.as_ref()) };
         }
-        {
+        if prepared.is_none() {
             #[cfg(feature = "dev-log")]
             let _cpu = super::gpu_diagnostics::Cpu::new("video_signal");
             stage(unsafe { self.fence_context.Signal(&self.fence, fence_value) }, "Signal GPU video conversion completion")?;
         }
-        {
+        if prepared.is_none() {
             #[cfg(feature = "dev-log")]
             let _cpu = super::gpu_diagnostics::Cpu::new("video_flush");
             unsafe { self.context.Flush() };
         }
         #[cfg(feature = "dev-log")]
         let timing = super::video_diagnostics::SampleTiming::new();
+        let completion = prepared.map(|prepared| prepared.submit(&self.context)).transpose()?;
         #[cfg(feature = "dev-log")]
         self.diagnostics.record(super::video_diagnostics::Stage::SignalFlush, signal_start.elapsed());
-        Ok(Some(PendingSample { texture, fence_value,
+        Ok(Some(PendingSample { texture, fence_value, completion: std::cell::RefCell::new(completion),
             #[cfg(feature = "dev-log")]
             timing,
         }))
@@ -266,11 +274,12 @@ impl Converter {
     }
 
     pub fn ready(&self, sample: &PendingSample) -> Result<bool, ProbeError> {
+        if let Some(owner) = &self.completion { owner.service()?; }
         let value = unsafe { self.fence.GetCompletedValue() };
         if value == u64::MAX {
             return Err(unavailable("The GPU device became unavailable after video conversion"));
         }
-        let ready = value >= sample.fence_value;
+        let ready = value >= sample.fence_value && sample.completion.borrow().as_ref().is_none_or(super::gpu_completion::Ticket::ready);
         #[cfg(feature = "dev-log")]
         {
             sample.timing.observe(ready, std::time::Instant::now(), &self.diagnostics);
@@ -288,6 +297,11 @@ impl Converter {
         let mut packed = Vec::with_capacity(width * rows);
         if !pixels::poll_rows(&self.context, staging, width, rows, |row| packed.extend_from_slice(row),
             #[cfg(feature = "dev-log")] ["video_map", "video_rows", "video_unmap"])? {
+            if let Some(owner) = &self.completion {
+                let prepared = owner.prepare(&self.device, super::gpu_completion::Kind::Conversion)?
+                    .ok_or_else(|| unavailable("The conversion completion slot is occupied"))?;
+                *sample.completion.borrow_mut() = Some(prepared.submit(&self.context)?);
+            }
             return Ok(None);
         }
         let packed: Arc<[u8]> = packed.into();
@@ -309,6 +323,7 @@ impl Converter {
 }
 
 pub(super) struct PendingSample {
+    completion: std::cell::RefCell<Option<super::gpu_completion::Ticket>>,
     #[cfg(feature = "dev-log")]
     pub timing: super::video_diagnostics::SampleTiming,
     texture: Arc<ID3D11Texture2D>,

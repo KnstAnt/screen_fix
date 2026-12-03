@@ -459,7 +459,7 @@ fn capture_probe(
     let mut request = encoder::Probe { encoding, reply };
     loop {
         match probe.try_send(request) {
-            Ok(()) => break,
+            Ok(()) => { worker.pipeline_notify().publish(super::pipeline::Event::Video); break; },
             Err(mpsc::TrySendError::Full(returned)) if still_open(worker, opening)? => {
                 request = returned;
                 thread::sleep(VERIFIER_POLL);
@@ -503,6 +503,7 @@ fn record(
         publication.begin_epoch(progress.next, capacity.staged_slots);
         let timeline = slots::Timeline::new(origin, fps)?.with_first(progress.next);
         *pacing.write().unwrap_or_else(PoisonError::into_inner) = Some((start.boundary.epoch, timeline));
+        worker.pipeline_notify().publish(super::pipeline::Event::Video);
         let mut state = Video {
             id, worker, layout, frames, lane, frame_policy, topology, changes: &changes, change: None, change_ready: false,
             evidence, loss, timeline,
@@ -541,6 +542,7 @@ fn record(
         } else {
             if let Some(change) = state.change.take() {
                 let _ = change.reply.try_send(monitor::FormatReply::ChangedAgain);
+                worker.pipeline_notify().publish(super::pipeline::Event::Video);
             }
             None
         };
@@ -629,6 +631,7 @@ impl FormatOwner<'_> {
         let monitor::FormatRequest { output, device, reply, .. } = change;
         let (decided, geometry) = self.decide(output, device, encoder, summary)?;
         let _ = reply.try_send(decided);
+        self.loss.worker.pipeline_notify().publish(super::pipeline::Event::Video);
         Ok(geometry)
     }
 
