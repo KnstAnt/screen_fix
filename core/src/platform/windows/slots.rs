@@ -5,8 +5,9 @@ use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use serde::Serialize;
 
 use crate::{
-    capture::frame::{FrameCoverage, FrameMetadata},
-    protocol::{AdmissionEpoch, FrameId, GeometryEpoch, MonitorId, SegmentId, SessionTimeUs},
+    capture::frame::{ApprovalGeneration, FrameCoverage, FrameMetadata},
+    package::metadata::SelectedSourceKind,
+    protocol::{AdmissionEpoch, FrameId, GeometryEpoch, MonitorId, SegmentId, SessionTimeUs, UncertaintyUs},
 };
 
 use super::{ProbeError, unavailable};
@@ -187,6 +188,8 @@ pub(super) struct Row {
     pub slot: u64,
     pub pts_us: SessionTimeUs,
     pub slot_decided_t_us: SessionTimeUs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_grace_us: Option<u64>,
     /// When the worker published the resolved row to its frames lane.
     pub published_t_us: Option<SessionTimeUs>,
     pub admission_epoch: AdmissionEpoch,
@@ -205,6 +208,13 @@ pub(super) struct Row {
     pub obs_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_id: Option<FrameId>,
+    /// Immutable capture provenance, also kept when a video slot repeats a picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_generation: Option<ApprovalGeneration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_source: Option<SelectedSourceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_uncertainty_us: Option<UncertaintyUs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_t_us: Option<SessionTimeUs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,11 +244,16 @@ impl Row {
         source: Option<Source<'_>>, changed_arrived_late: Option<bool>,
     ) -> Self {
         Self {
-            monitor, slot: slot.index, pts_us: slot.start, slot_decided_t_us: decided, published_t_us: None,
+            monitor, slot: slot.index, pts_us: slot.start, slot_decided_t_us: decided, decision_grace_us: None, published_t_us: None,
             admission_epoch: epoch, encoded: false, reason: None, segment: None,
             frame_in_segment: None, pts_100ns: None, duration_100ns: None,
             obs_id: source.map(|source| source.metadata.id.sequence.0),
             frame_id: source.map(|source| source.metadata.id),
+            approval_generation: source.map(|source| source.metadata.approval_generation),
+            capture_source: source.map(|source| if source.metadata.coverage.is_some() {
+                SelectedSourceKind::Elevated
+            } else { SelectedSourceKind::Ordinary }),
+            source_uncertainty_us: source.and_then(|source| source.metadata.source_uncertainty_us),
             source_t_us: source.map(|source| source.metadata.source_t_us),
             capture_recv_t_us: source.map(|source| source.metadata.recv_t_us),
             geometry_version: source.map(|source| source.metadata.geometry.id.epoch),
@@ -271,6 +286,9 @@ impl Row {
         self.duration_100ns = None;
         self.obs_id = None;
         self.frame_id = None;
+        self.approval_generation = None;
+        self.capture_source = None;
+        self.source_uncertainty_us = None;
         self.source_t_us = None;
         self.capture_recv_t_us = None;
         self.geometry_version = None;
@@ -298,6 +316,40 @@ fn range() -> ProbeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_rows_preserve_capture_provenance_across_repeat_and_withdrawal() {
+        use crate::capture::frame::{CaptureColor, FrameExtent, MonitorGeometry};
+        use crate::protocol::{CaptureEpoch, FrameSequence, GeometryId, PhysicalRect};
+        let metadata = FrameMetadata {
+            id: FrameId { monitor: MonitorId(1), epoch: CaptureEpoch(2), sequence: FrameSequence(3) },
+            geometry: MonitorGeometry { id: GeometryId { monitor: MonitorId(1), epoch: GeometryEpoch(4) },
+                bounds: PhysicalRect::new(0, 0, 8, 6).unwrap(), dpi_x: None, dpi_y: None },
+            admission: AdmissionEpoch(5), approval_generation: ApprovalGeneration(6), coverage: None,
+            source_t_us: SessionTimeUs(75), recv_t_us: SessionTimeUs(90), source_uncertainty_us: Some(UncertaintyUs(2)),
+            color: CaptureColor::Sdr, extent: FrameExtent::new(8, 6).unwrap(),
+        };
+        for (index, repeated) in [(0, false), (1, true)] {
+            let start = SessionTimeUs(100 + index as i64 * 100);
+            let slot = Slot { index, start, end: SessionTimeUs(start.0 + 100) };
+            let mut row = Row::pending(MonitorId(1), metadata.admission, slot, slot.end, slot.end,
+                Some(Source { metadata: &metadata, change: Some(1.0), repeated }), None);
+            row.verified(SegmentId(1), index, start.0 * 10, 1000);
+            let written = serde_json::to_value(&row).unwrap();
+            assert_eq!(written["approval_generation"], 6);
+            assert_eq!(written["capture_source"], "ordinary");
+            assert_eq!(written["source_t_us"], 75);
+            assert_eq!(written["source_uncertainty_us"], 2);
+            assert_eq!(written["capture_recv_t_us"], 90);
+            assert_eq!(written["frame_id"], serde_json::to_value(metadata.id).unwrap());
+            assert_eq!(written["pts_us"], start.0, "display time does not replace capture time");
+            row.withdraw(Missing::ApprovalSuppressed);
+            let withdrawn = serde_json::to_value(&row).unwrap();
+            for field in ["frame_id", "approval_generation", "capture_source", "source_t_us", "source_uncertainty_us", "capture_recv_t_us"] {
+                assert!(withdrawn.get(field).is_none(), "withdrawn source retained {field}");
+            }
+        }
+    }
 
     /// 30 fps from 1 000 µs: boundaries 1 000, 34 333, 67 666, 101 000.
     fn timeline() -> Timeline {

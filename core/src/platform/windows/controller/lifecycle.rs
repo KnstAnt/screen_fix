@@ -84,6 +84,19 @@ impl Lifecycle {
     }
 
     pub(super) fn apply_session_end_deadlines(&self, facts: &mut Facts) {
+        let guards = facts.repair.as_mut().map(|repair| (&mut repair.suspend_sequence, &mut repair.hard_deadline))
+            .into_iter().chain(facts.live_repair.as_mut().map(|repair| (&mut repair.suspend_sequence, &mut repair.hard_deadline)));
+        for (sequence, deadline) in guards {
+            let marks = self.environment.power.snapshot();
+            if marks.sequence != *sequence {
+                *sequence = marks.sequence;
+                let remaining = marks.suspend.zip(clock::qpc().ok()).zip(clock::frequency().ok())
+                    .and_then(|((at, now), frequency)| u64::try_from(now.0.checked_sub(at.0)?).ok()
+                        .map(|ticks| SUSPEND_BUDGET.saturating_sub(frequency.duration(ticks))))
+                    .unwrap_or_default();
+                keep_earlier(deadline, std::time::Instant::now() + remaining);
+            }
+        }
         if let Some(&started) = self.environment.session_end.get() {
             let before = (facts.stop_deadline, facts.segment_deadline);
             keep_earlier(&mut facts.stop_deadline, started + SESSION_END_CONTROLLER_BUDGET);

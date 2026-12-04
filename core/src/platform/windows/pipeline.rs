@@ -18,10 +18,27 @@ impl Notify {
         }
         wake.publish();
     }
+    pub fn connect_repair(&self, wake: &Arc<Wake>) {
+        if let Some(pipeline) = &self.0 {
+            *pipeline.repair.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(wake);
+        }
+        wake.publish();
+    }
+    /// Registry/disk changes concern correction owners, not capture lanes.
+    pub fn correction_changed(&self) {
+        if let Some(pipeline) = &self.0 {
+            for endpoint in [&pipeline.png, &pipeline.repair] {
+                if let Some(wake) = endpoint.lock().unwrap_or_else(PoisonError::into_inner).upgrade() { wake.publish(); }
+            }
+        }
+    }
     pub fn publish(&self, event: Event) {
         if let Some(pipeline) = &self.0 {
             pipeline.pending.offer(event as u32);
             pipeline.wake();
+            if matches!(event, Event::Control | Event::Policy) {
+                if let Some(wake) = pipeline.repair.lock().unwrap_or_else(PoisonError::into_inner).upgrade() { wake.publish(); }
+            }
             if matches!(event, Event::Control | Event::Policy | Event::Input) {
                 if let Some(wake) = pipeline.png.lock().unwrap_or_else(PoisonError::into_inner).upgrade() { wake.publish(); }
             }
@@ -98,12 +115,13 @@ pub(super) struct Pipeline {
     stopping: AtomicBool,
     dispatcher: OnceLock<Thread>,
     png: Mutex<Weak<Wake>>,
+    repair: Mutex<Weak<Wake>>,
 }
 impl Pipeline {
     fn new(ids: impl Iterator<Item = MonitorId>) -> Self {
         Self { slots: ids.map(|id| Slot { id, owner: Mutex::new(None),
             mailbox: Mutex::new(Mailbox::default()), deadline: Mutex::new(None) }).collect(),
-            pending: Pending::new(), stopping: AtomicBool::new(false), dispatcher: OnceLock::new(), png: Mutex::new(Weak::new()) }
+            pending: Pending::new(), stopping: AtomicBool::new(false), dispatcher: OnceLock::new(), png: Mutex::new(Weak::new()), repair: Mutex::new(Weak::new()) }
     }
     fn wake(&self) {
         // unpark retains a token if publication precedes park. No reset race, no polling.
@@ -557,4 +575,29 @@ mod event_wait_tests {
         notify.publish(Event::Gpu);
         assert!(!wake.take());
     }
+    #[test]
+    fn correction_notifications_retain_state_and_do_not_route_input_to_video() {
+        let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
+        let png = Arc::new(Wake::default());
+        let repair = Arc::new(Wake::default());
+        let notify = pipeline.notifier();
+        notify.publish(Event::Policy); // registration itself must prompt a state read
+        notify.connect_png(&png);
+        notify.connect_repair(&repair);
+        assert!(png.take()); assert!(repair.take());
+        for event in [Event::Control, Event::Policy] {
+            notify.publish(event);
+            assert!(png.take()); assert!(repair.take());
+        }
+        notify.publish(Event::Input);
+        assert!(png.take()); assert!(!repair.take());
+        let pending = pipeline.pending.bits();
+        assert!(pipeline.slots.iter().all(|slot| slot.mailbox.lock().unwrap().bits == 0));
+        notify.correction_changed();
+        assert_eq!(pipeline.pending.bits(), pending, "correction-only wake must not enqueue capture work");
+        assert!(pipeline.slots.iter().all(|slot| slot.mailbox.lock().unwrap().bits == 0));
+        assert!(png.take()); assert!(repair.take());
+        assert!(!png.take()); assert!(!repair.take());
+    }
+
 }

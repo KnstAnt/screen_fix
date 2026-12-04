@@ -143,6 +143,7 @@ impl State {
                 RecordingSource::Standard | RecordingSource::Other => "Screen Fix: RECORDING",
             },
             StatusSummary::Paused(None) => "Screen Fix: PAUSED",
+            StatusSummary::Stopping if status.repairing => "Screen Fix: repairing recording",
             StatusSummary::Stopping => "Screen Fix: finishing recording",
             StatusSummary::Failed => "Screen Fix: FAILED - see recorder",
             StatusSummary::Finished { incomplete: true } => "Screen Fix: INCOMPLETE - see recorder",

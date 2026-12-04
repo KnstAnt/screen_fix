@@ -76,7 +76,7 @@ raw/cursors/<digest>.png
 
 Hardware selection tries alternative media-type negotiations before reducing resolution or selecting the existing 15 fps software fallback. Finalized `manifest.encoder_negotiation` and `dev.log` show each probe's strategy, size, FPS and error. A fallback does not by itself prove that the GPU lacks H.264 support. Compatibility on an affected AMD/Intel machine still requires a real recording and `verify_attempt`.
 
-The manifest and journals use package format v6, and the reader opens v6 only. The [M1 journal schema](doc/SCREEN_FIX_M1_JOURNAL_SCHEMA.md) lists every row kind and field per stream, marked as PDF or extension, with the loss and health vocabularies and the validation rules.
+The manifest and journals use package format v7, and the reader also opens legacy v6 scalar mappings. Automatic late-event media repair is implemented; see the [R1–R7 plan](doc/SCREEN_FIX_EVENT_APPROVAL_REVOCATION_PLAN.md) and [pending Windows execution checks](doc/SCREEN_FIX_EVENT_REVOCATION_ACCEPTANCE.md). The [M1 journal schema](doc/SCREEN_FIX_M1_JOURNAL_SCHEMA.md) lists every row kind and field per stream, marked as PDF or extension, with the loss and health vocabularies and the validation rules.
 
 | Evidence | How to join it |
 | --- | --- |

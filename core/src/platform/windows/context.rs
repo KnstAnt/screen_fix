@@ -1,7 +1,10 @@
 mod busy;
+#[cfg(feature = "dev-log")]
+mod refresh_diagnostics;
 mod clipboard_staging;
 mod cursor;
 mod events;
+pub(super) use events::{Foreground, ForegroundInbox};
 mod elevated;
 mod frame_policy;
 pub(super) use frame_policy::{ApprovalReadError, ELEVATED_FRAME_WAIT_US, FrameApproval, FramePolicy, Transition};
@@ -322,18 +325,20 @@ pub(super) struct Context<'a> {
     observed_foreground_window: WindowId,
     observed_foreground: Option<WindowProcess>,
     next_sweep: Instant,
+    #[cfg(feature = "dev-log")]
+    refresh_diagnostics: refresh_diagnostics::History,
     started: bool,
 }
 
 impl<'a> Context<'a> {
     pub fn start(layout: &AttemptLayout, config: &'a ResolvedCaptureConfig, topology: &'a display::topology::Topology,
-        executable_versions: ExecutableVersions) -> Result<Self, ProbeError> {
+        executable_versions: ExecutableVersions, foreground: ForegroundInbox) -> Result<Self, ProbeError> {
         let now = Instant::now();
         let scrubber = MetadataScrubber::new();
         let queries = Queries::start(scrubber.clone())?;
         let clipboard = ClipboardStaging::start(config)?;
         Ok(Self {
-            notifications: Notifications::start()?, losses: Losses::default(), text_losses: Losses::default(),
+            notifications: Notifications::start(foreground)?, losses: Losses::default(), text_losses: Losses::default(),
             health: Vec::new(), uia_lost: false,
             suppressions: Vec::new(), location: LocationLimiter::new(), queries, elevated: elevated::Observations::default(), ime: ime::Reader::spawn()?, last_ime_focus: None,
             future_text: Vec::with_capacity(FUTURE_COMMIT_LIMIT),
@@ -346,6 +351,7 @@ impl<'a> Context<'a> {
             timeline: VisitTimeline::new(),
             hung: hung::Hung::new(now), observed_foreground_window: WindowId(0),
             observed_foreground: None, next_sweep: now,
+            #[cfg(feature = "dev-log")] refresh_diagnostics: Default::default(),
             started: false,
         })
     }
@@ -486,31 +492,76 @@ impl<'a> Context<'a> {
         }
     }
 
-    pub fn poll(&mut self, receipt: Receipt, at: QpcTick, frame_policy: &FramePolicy) -> Result<Vec<Value>, ProbeError> {
+    pub fn poll(&mut self, receipt: Receipt, at: QpcTick, frame_policy: &FramePolicy,
+        source: super::controller::ActiveSourceProof) -> Result<Vec<Value>, ProbeError> {
+        #[cfg(feature = "dev-log")]
+        let mut refresh_trace = self.refresh_diagnostics.begin();
         self.poll_health(at);
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("health");
         let origin = receipt.clock;
         if !self.notifications.running() {
             return Err(unavailable("A context notification owner exited unexpectedly"));
         }
         let (notices, lost) = self.take_notices(receipt.boundary.qpc, at);
+        #[cfg(feature = "dev-log")]
+        let notice_drained_at = notices.iter().any(|n| matches!(n.event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH))
+            .then(|| clock::qpc().ok().and_then(|qpc| origin.time(qpc).ok())).flatten();
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("take_notices");
         let mut output = Vec::new();
+        let approval_revision = frame_policy.event_revision();
+        let read_before = clock::qpc()?;
         let foreground = self.read_foreground();
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("read_foreground");
         // A foreground notice keeps the approval only when it names a window
         // of the approved process instance: a brief visit to another process
         // between two polls must still end it. The notice window is read now,
         // not at notice time: a window that is gone or reused reads as another
         // process or not at all, and so interrupts, the safe direction.
         let interrupted = lost != 0 || notices.iter().any(|notice| match notice.event {
-            EVENT_SYSTEM_DESKTOPSWITCH => true,
-            EVENT_SYSTEM_FOREGROUND => foreground.approved.is_none_or(|approved| read_window(notice.window)
-                .is_none_or(|proof| proof.process != approved.process
-                    || notice.thread != 0 && proof.thread.get() != notice.thread)),
+            EVENT_SYSTEM_DESKTOPSWITCH => {
+                #[cfg(feature = "dev-log")]
+                devlog!("approval_notice", "reason=desktop_switch");
+                true
+            }
+            EVENT_SYSTEM_FOREGROUND => {
+                let reason = match foreground.approved {
+                    None => Some("foreground_not_approved"),
+                    Some(approved) => match read_window(notice.window) {
+                        None => Some("notice_window_unreadable"),
+                        Some(proof) if proof.process != approved.process => Some("notice_other_process"),
+                        Some(proof) if notice.thread != 0 && proof.thread.get() != notice.thread => Some("notice_thread_mismatch"),
+                        Some(_) => None,
+                    },
+                };
+                #[cfg(feature = "dev-log")]
+                if let Some(reason) = reason { devlog!("approval_notice", "reason={reason}"); }
+                reason.is_some()
+            },
             _ => false,
         });
-        let observed_at = origin.time(clock::qpc()?)?;
-        if let Some(transition) = frame_policy.publish(foreground.approved, observed_at, receipt.boundary, interrupted)
-            && crate::devlog::ENABLED
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("validate_notices");
+        let read_after = clock::qpc()?;
+        let observed_at = origin.time(read_after)?;
+        let transition = frame_policy.publish_observed_for_source(foreground.approved,
+            crate::package::revocation::raw::Read { clock: origin, before: read_before, after: read_after },
+            receipt.boundary, interrupted, approval_revision, source);
+        #[cfg(feature = "dev-log")]
         {
+            let policy_return_at = notice_drained_at.and_then(|_| clock::qpc().ok().and_then(|qpc| origin.time(qpc).ok()));
+            refresh_trace.published(notices.len(), lost, interrupted);
+            for (index, notice) in notices.iter().enumerate().filter(|(_, n)| matches!(n.event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH)) {
+                let source = notice_interval(*notice, receipt).and_then(|(lo, hi)|
+                    Some((origin.time(lo).ok()?.0, origin.time(hi).ok()?.0)));
+                refresh_trace.notice_latency(index, if notice.event == EVENT_SYSTEM_FOREGROUND { "foreground" } else { "desktop_switch" },
+                    source, origin.time(notice.receipt).ok().map(|t| t.0), notice_drained_at.map(|t| t.0),
+                    policy_return_at.map(|t| t.0), interrupted, lost);
+            }
+        }
+        if let Some(transition) = transition && crate::devlog::ENABLED {
             Self::log_approval(&foreground, transition, observed_at);
         }
         let now = Instant::now();
@@ -527,7 +578,11 @@ impl<'a> Context<'a> {
         if hung_sampled {
             self.queries.update_hung(&self.hung);
         }
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("scan_and_hung");
         self.routes.refresh(at, &mut output, display_changed);
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("routes");
         if sweep || foreground_changed || hung_sampled {
             let facts = PollFacts { foreground, invalidated, foreground_changed, display_changed };
             let approved = self.sweep_foreground(&facts, now, at, origin, &mut output)?;
@@ -536,22 +591,36 @@ impl<'a> Context<'a> {
                 output.push(row);
             }
         }
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("foreground_sweep");
         let process_hung = self.timeline.current().is_some_and(|visit| self.hung.contains(visit.foreground.process));
         output.extend(self.busy_row(process_hung, &notices, false, at, origin));
         output.extend(self.caret_change(&notices, receipt)?);
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("busy_and_caret");
         let cursor_notified = cursor_notified(&notices);
         self.notice_rows(notices, now, at, receipt, &mut output)?;
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("notice_rows");
         self.trailing_locations(now, at, &mut output)?;
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("trailing_locations");
         if let Some(point) = self.queries.pointer_rest(now) && let Some(geometry) = self.routes.point_geometry(point) {
             self.pointer_query(point, geometry, origin, at, None)?;
         }
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("pointer_query");
         self.sample_cursor(cursor_notified);
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("cursor_sample");
         self.ime.poll();
         let extras = queries::FocusExtras {
             cursor: self.cursor.current_hint(),
             ime: self.timeline.current().and_then(|visit| self.ime.focus_state(visit.generation)),
         };
         self.queries.poll(now, at, origin, Some(&extras), &mut output);
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("ime_and_queries");
         self.cursor_rows(at, origin, &mut output);
         if let Some(visit) = self.timeline.current() && let Some(state) = self.ime.focus_state(visit.generation)
             && self.last_ime_focus != Some((visit.generation, state))
@@ -560,6 +629,8 @@ impl<'a> Context<'a> {
             output.push(json!({ "kind": "ime_state", "generation": visit.generation, "ime": state }));
         }
         self.started = true;
+        #[cfg(feature = "dev-log")]
+        refresh_trace.finish();
         Ok(output)
     }
 

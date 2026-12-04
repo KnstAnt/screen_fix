@@ -56,7 +56,7 @@ const NANOS_PER_SECOND: u64 = 1_000_000_000;
 const MAX_PRESENT_LEAD_US: i64 = 42_000;
 /// How long after a frame's content time an ordinary approval may still be
 /// observed through it: several context polls (2-5 ms each).
-const MAX_APPROVAL_CATCH_UP_US: i64 = 20_000;
+const MAX_POLICY_CONTENTION_US: i64 = 20_000;
 
 /// The capture pacing interval: one frame period at the configured pace.
 pub(super) fn capture_interval(worker: &WorkerSession) -> Duration {
@@ -584,7 +584,7 @@ impl CaptureOwner<'_> {
                 borrowed.return_ready();
                 continue;
             };
-            let until = SessionTimeUs(frame.source_time.min(frame.dequeued_time).0.saturating_add(MAX_APPROVAL_CATCH_UP_US));
+            let until = SessionTimeUs(frame.source_time.min(frame.dequeued_time).0.saturating_add(MAX_POLICY_CONTENTION_US));
             // Ownership moves into one bounded pending cell; the next iteration
             // can service video, thumbnails and readback while policy catches up.
             intake.approval = Some(ApprovalPending { borrowed, frame, until,
@@ -1118,7 +1118,7 @@ impl CaptureOwner<'_> {
         let current = timed_video!(self.video.diagnostics, CapturePublicationApproval,
             self.frame_policy.current(receipt.boundary.epoch, publish_at));
         if !permit_m1_publication(&metadata, self.selected, receipt.boundary)
-            || current.is_none_or(|approval| !approval.owns(&metadata)) || !metadata.covered()
+            || (metadata.elevated_visit().is_some() && current.is_none_or(|approval| !approval.owns(&metadata))) || !metadata.covered()
         {
             self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
             return Ok(());
@@ -1151,8 +1151,6 @@ fn approval_decision(frame_policy: &FramePolicy, frame: &Admitted, until: Sessio
     match current {
         Ok(Some(approval)) if approval.contains_source(content_time) || approval.can_stage(content_time, approval_at) =>
             ApprovalDecision::Ready(approval),
-        Ok(Some(approval)) if approval.awaits_source(content_time) && approval_waiting(approval_at, until) =>
-            ApprovalDecision::Waiting,
         Err(_) if approval_waiting(approval_at, until) => ApprovalDecision::Waiting,
         _ => {
             log.reject_approval(|| format!("content_time_us={} approval_at_us={}", content_time.0, approval_at.0));
@@ -1413,7 +1411,12 @@ impl VideoFeed<'_> {
             self.diagnostics.record(super::video_diagnostics::Stage::ApprovalDeferred, sample.timing.ready_age());
             return Ok(true);
         }
-        let approved = approval.ok().flatten().is_some_and(|approval| approval.matches(metadata));
+        // This ordinary texture was already admitted at capture. An event
+        // cannot permanently revoke its whole generation (delayed A-B-A).
+        // Persist its original provenance; the sealed interval pass decides it.
+        let approved = if metadata.elevated_visit().is_none() {
+            metadata.admission == open.boundary.epoch && metadata.covered()
+        } else { approval.ok().flatten().is_some_and(|approval| approval.matches(metadata)) };
         #[cfg(feature = "dev-log")]
         self.diagnostics.record(super::video_diagnostics::Stage::ReadyToDeliver, sample.timing.ready_age());
         let input = if approved {

@@ -97,7 +97,7 @@ fn synthetic_attempt(root: &Path) -> TestResult {
     }, finals)?;
     let streams: BTreeMap<_, _> = [(StreamId::Context, context), (StreamId::Input, input)].into();
     let manifest = AttemptManifest {
-        encoder_negotiation: None,
+                approval_revision: None,        encoder_negotiation: None,
         version: MANIFEST_VERSION, attempt_id: AttemptId::new("synthetic")?, state: PackageState::Incomplete,
         capture: CaptureDisposition::StoppedBeforeFirstFrame, selected_displays: vec![MonitorId(1)], profile: None,
         clock: None, os: None, monitor_capture: Vec::new(), monitor_epochs: Vec::new(), failed_step: None,
@@ -274,7 +274,7 @@ fn complete_attempt(root: &Path) -> TestResult {
     let streams: BTreeMap<_, _> =
         [(StreamId::Context, context), (StreamId::Input, input), (StreamId::Frames, frames), (StreamId::Stills, stills)].into();
     let manifest = AttemptManifest {
-        encoder_negotiation: None,
+                approval_revision: None,        encoder_negotiation: None,
         version: MANIFEST_VERSION, attempt_id: AttemptId::new("complete")?, state: PackageState::Complete,
         capture: CaptureDisposition::Recorded, selected_displays: vec![MonitorId(1)],
         profile: Some(parse(json!({
@@ -440,5 +440,55 @@ fn encoder_negotiation_history() -> TestResult {
     assert_eq!(history.attempts.len(), 4096);
     assert_eq!(history.omitted, 1);
     assert!(history.attempts[1].attempt.qualified);
+    Ok(())
+}
+
+/// One logical slot can retain two physical samples separated by a forbidden
+/// interval. Legacy readers must not silently interpret only half the mapping.
+#[test]
+fn repaired_fragments_count_physical_samples_separately_and_require_v7() -> TestResult {
+    let scratch = Scratch::new("repair-fragments")?;
+    complete_attempt(&scratch.0)?;
+    let manifest_path = scratch.0.join("manifest.json");
+    let mut manifest: AttemptManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let path = scratch.0.join(journal_file(StreamId::Frames));
+    let mut rows = fs::read_to_string(&path)?.lines().map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = &mut rows[1];
+    for key in ["segment", "frame_in_segment", "pts_100ns", "duration_100ns"] { first.as_object_mut().unwrap().remove(key); }
+    first["media_fragments"] = json!([
+        {"segment":1,"frame_in_segment":0,"pts_100ns":0,"duration_100ns":200},
+        {"segment":1,"frame_in_segment":1,"pts_100ns":300,"duration_100ns":200}
+    ]);
+    rows[2]["frame_in_segment"] = json!(2);
+    fs::write(&path, rows.iter().map(|row| row.to_string()+"\n").collect::<String>())?;
+    manifest.monitor_video[0].segments[0].frame_count = 3;
+    manifest.monitor_video[0].repaired_samples = Some(4);
+    manifest.approval_revision = Some(12);
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    PackageReader::open(&scratch.0)?.validate_gates()?;
+    manifest.version = 6;
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    assert!(PackageReader::open(&scratch.0).is_err());
+    manifest.version = MANIFEST_VERSION;
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    rows[1]["media_fragments"][1]["pts_100ns"] = json!(100);
+    fs::write(&path, rows.iter().map(|row| row.to_string()+"\n").collect::<String>())?;
+    assert!(PackageReader::open(&scratch.0)?.validate_gates().is_err(), "overlapping fragments must fail");
+    Ok(())
+}
+
+#[test]
+fn strict_repair_scan_accepts_a_lawful_zero_slot_monitor() -> TestResult {
+    let scratch = Scratch::new("repair-empty-slots")?;
+    complete_attempt(&scratch.0)?;
+    let mut manifest: AttemptManifest = serde_json::from_slice(&fs::read(scratch.0.join("manifest.json"))?)?;
+    fs::remove_file(scratch.0.join(journal_file(StreamId::Frames)))?;
+    let summary = journal(&scratch.0, StreamId::Frames, |_| Ok(()), Vec::new())?;
+    manifest.streams.insert(StreamId::Frames, summary);
+    let video = &mut manifest.monitor_video[0];
+    video.slots = 0; video.encoded = 0; video.repaired_samples = Some(0);
+    video.segments.clear(); video.counters = Default::default();
+    PackageReader::for_repair(&scratch.0, manifest).validate_gates()?;
     Ok(())
 }

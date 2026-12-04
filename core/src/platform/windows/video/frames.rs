@@ -145,6 +145,13 @@ pub(in crate::platform::windows) struct Frames {
 }
 
 impl Frames {
+    #[cfg(test)]
+    pub(super) fn fixture(monitor: MonitorId) -> (Self, Receiver<slots::Row>) {
+        let (rows, received) = mpsc::sync_channel(16);
+        (Self { lanes: vec![Lane { monitor, rows, mark: Arc::new(Mark::default()) }],
+            signals: Arc::new(MergeSignals::default()), owner: None }, received)
+    }
+
     /// Start the merge owner and register its opening endpoint with the controller.
     pub(in crate::platform::windows) fn spawn(worker: &WorkerSession, ingress: VerifiedIngress) -> Result<Self, ProbeError> {
         let requested_fps = worker.config().profile().capture_pace().frames_per_second();

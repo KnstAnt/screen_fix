@@ -170,6 +170,11 @@ impl Stills {
         let request = opening.request;
         let at = request.time.recv_t_us;
         let mode = step.mode;
+        #[cfg(feature = "dev-log")]
+        if approval.is_none() || request.geometry != Evidence::Observed(mode.geometry.id) || request.admission != step.admission {
+            crate::devlog::devlog!("still_selection", "selector=opening result=no_approved_interval approval_present={} geometry_matches={} admission_matches={}",
+                approval.is_some(), request.geometry == Evidence::Observed(mode.geometry.id), request.admission == step.admission);
+        }
         let interval = approval.filter(|_| request.geometry == Evidence::Observed(mode.geometry.id)
             && request.admission == step.admission).map(|approval| step.interval(&approval));
         // An unread refresh rate selects no seen boundary (`UnknownRefresh`).

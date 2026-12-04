@@ -98,6 +98,40 @@ pub(super) fn copy_completed(
     println!("E1 completion={mode:?} elapsed_us={} query=S_OK/TRUE", start.elapsed().as_micros());
 }
 
+/// Test-only readback: a completion wake permits Map, but a driver may still
+/// return WAS_STILL_DRAWING. Reuse the production one-shot owner and one deadline.
+fn read_completed_pixels(device: &ID3D11Device, context: &ID3D11DeviceContext,
+    target: &ID3D11Texture2D, width: u32, height: u32, deadline: Instant) -> Vec<u8> {
+    let id = crate::protocol::MonitorId(1);
+    let dispatcher = super::pipeline::Dispatcher::start([id].into_iter()).unwrap();
+    let route = dispatcher.pipeline.register(id).unwrap();
+    let owner = super::gpu_completion::Owner::new(dispatcher.pipeline.notifier());
+    let mut actual = Vec::new();
+    let mut guard = ProbeGuard(false);
+    loop {
+        assert!(Instant::now() < deadline, "pixel readback exceeded its original deadline");
+        if super::pixels::poll_rows(context, target, width as usize * 4, height as usize,
+            |row| actual.extend_from_slice(row),
+            #[cfg(feature = "dev-log")] ["probe_map", "probe_rows", "probe_unmap"])
+            .unwrap_or_else(|e| panic!("{e}")) { break; }
+        assert!(actual.is_empty(), "unavailable Map exposed rows");
+        let prepared = owner.prepare(device, super::gpu_completion::Kind::Still)
+            .unwrap_or_else(|e| panic!("{e}")).expect("retired still slot");
+        guard.0 = true;
+        let ticket = prepared.submit(context).unwrap_or_else(|e| panic!("{e}"));
+        while !ticket.ready() {
+            assert!(Instant::now() < deadline, "readback retry notification timed out");
+            route.service();
+            owner.service().unwrap_or_else(|e| panic!("{e}"));
+            if !ticket.ready() { route.wait(Some(deadline)); }
+        }
+        guard.0 = false;
+        assert!(!owner.has_pending());
+    }
+    assert!(Instant::now() < deadline, "pixel readback exceeded its original deadline");
+    actual
+}
+
 #[test]
 #[ignore = "manual E1 Windows D3D11 completion and fallback probe"]
 fn e1_gpu_completion_and_fallback() {
@@ -113,12 +147,9 @@ fn e1_gpu_completion_and_fallback() {
         let expected: Vec<u8> = (0..width as usize * height as usize * 4)
             .map(|i| (i.wrapping_mul(37).wrapping_add(number * 61) % 251) as u8).collect();
         unsafe { context.UpdateSubresource(&source, 0, None, expected.as_ptr().cast(), width * 4, 0); }
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
         copy_completed(&device, &source, &target, mode);
-        let mut actual = Vec::new();
-        assert!(super::pixels::poll_rows(&context, &target, width as usize * 4, height as usize,
-            |row| actual.extend_from_slice(row),
-            #[cfg(feature = "dev-log")] ["e1_map", "e1_rows", "e1_unmap"])
-            .unwrap_or_else(|e| panic!("{e}")), "completed copy is not readable");
+        let actual = read_completed_pixels(&device, &context, &target, width, height, deadline);
         assert_eq!(actual, expected, "wrong pixels in {mode:?}");
     }
 }

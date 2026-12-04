@@ -107,7 +107,11 @@ impl FrameWork {
     }
 
     fn drop_payload(&mut self, reason: DropReason) {
-        if let WorkStage::Native { frame, .. } = &self.stage { frame.release_native(); }
+        if let WorkStage::Native { frame, .. } = &self.stage {
+            #[cfg(feature = "dev-log")]
+            frame.note_release(format!("work_drop:{}", serde_json::to_string(&reason).unwrap_or_else(|_| "unknown".to_owned())));
+            frame.release_native();
+        }
         self.stage = WorkStage::Done { outcome: SlotOutcome::dropped(reason), withdrawn: false };
     }
 
@@ -412,6 +416,8 @@ impl Stills {
             geometry: meta.geometry.id, admission: meta.admission, deadline: ticking + READBACK_WAIT };
         match readbacks.try_retained(request, frame, device, images, work.selected)? {
             Some(Ok(ticket)) => {
+                #[cfg(feature = "dev-log")]
+                frame.note_release("readback_submitted".to_owned());
                 frame.release_native();
                 if ticket.category.is_some() {
                     work.category = ticket.category.clone();

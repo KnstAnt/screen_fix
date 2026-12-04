@@ -156,7 +156,7 @@ These amendments record the decisions taken during the round-2 refactor and the 
 
 **A7.8 Approval is per approved process instance (amends the window binding of ALG §4 and §13.4 and plan §6.4).**
 - An ordinary frame approval belongs to the approved application process instance, not to one window. Another top-level window of the same process continues it: the generation and `since` are kept, video is not cut, and the stills approval interval is kept (`FramePolicy::publish` in `core/src/platform/windows/context/frame_policy.rs`).
-- A foreground notice for another process or an unreadable window, a non-approved foreground, a desktop switch, a lost notice, a new admission epoch or a stale observation starts a new generation or clears the approval. A Ghost window's foreground notice also starts a new generation; a Ghost that verifiably replaced a hung approved window stays approved, an unresolved one does not.
+- A foreground notice for another process or an unreadable window, a non-approved foreground, a desktop switch, a lost notice, a new admission epoch, observer failure or lifecycle invalidation starts a new generation or clears the approval. Ordinary media approval does not expire solely through observation age; already admitted payload remains provisional until final temporal repair (C6.3). A Ghost window's foreground notice also starts a new generation; a Ghost that verifiably replaced a hung approved window stays approved, an unresolved one does not.
 - Elevated approvals stay bound to their visit and window.
 - Pointer and other non-key records need only the approved process in the foreground at receipt, also when they combine raw and hook evidence. A hook-only record still needs one window visit covering its 16 ms uncertainty interval (ALG §13.4). At a seam where the foreground passed between two ordinary visits of the same approved process instance in one sweep, with no other foreground in between, the record is focus-uncertain: a pointer record is attributed to the later visit's window, and a key is suppressed as `focus_uncertain` or joins the adjacent open redaction. The seam never joins an elevated visit. Keys stay strict: a key needs a known classified focus, password and unresolved fields are redacted, a key with an unknown focus is not published, and key privacy follows the actual focused window. Visits and focus generations stay window-level.
 - This matches the PDF's process-level approval (PRIV-1, PRIV-2); it amends only the window-level wording of the project addenda.
@@ -243,11 +243,103 @@ Separate file/package finalization status from data-quality gaps. A correctly fi
 
 Retain bounded queues, gap accounting and normal flush/finalization requirements. A flush interval alone does not bound the age of unwritten queued events. Do not claim an absolute loss window that excludes queue backlog or failed writes.
 
-Finalize the minimal manifest last. The metadata owner can begin atomic Complete publication only after required finalization and flushing have succeeded, the admitted prefix is certified, and the owner obtains authorization before the Stop deadline. Failure or deadline expiry before authorization leaves an incomplete result and diagnostics.
+Finalize the minimal manifest last. The metadata owner can begin atomic Complete publication only after required finalization and flushing have succeeded, the admitted prefix is certified, and the owner obtains authorization before the Stop deadline, except for the explicitly authorized post-Stop revocation repair below. Failure or deadline expiry before authorization leaves an incomplete result and diagnostics unless that exception applies.
 
-If Complete publication was authorized before the deadline, the UI stays responsive and reports final publication pending after that deadline. The same owner retains exclusive ownership until Windows returns. Windows success or failure determines the final result, with the native error included in diagnostics on failure. The shorter shutdown and suspend budgets still apply to their respective waits. Automatic repair is deferred.
+If Complete publication was authorized before the deadline, the UI stays responsive and reports final publication pending after that deadline. The same owner retains exclusive ownership until Windows returns. Windows success or failure determines the final result, with the native error included in diagnostics on failure. The shorter shutdown and suspend budgets still apply to their respective waits. General automatic recovery remains deferred; the user-authorized revocation repair below is a specific exception.
 
 An admitted protected-source failure retains the first substantive cause and bounded cleanup evidence. Unpublished still and media work must fit the exact visit and exclusive cutoff. Keep previously verified artifacts in the retained failed package when publication succeeds. The UI identifies that package only after confirmation. Pause and Stop settle only the certified retired prefix under their existing bounds. The terminal collector acknowledgement establishes host cleanup. The independently received input and context progress establishes how far the prefix can extend. Retain any staging loss with its original first-uncovered QPC and producer gap ranges, including on Stop while paused.
+
+
+**C6.1 Post-Stop revocation repair (user decision, 2026-12-03; implemented, execution pending).**
+
+- Ordinary Stop ends capture promptly under its existing bounds. If revocation requires correction of recorded data, the recorder may then enter an explicit, responsive `Repairing recording` state. This is post-capture processing, not continued recording.
+- Required video re-encoding, correction of still references and affected package metadata, verification and final publication may continue beyond the ordinary Stop deadline. The elapsed ordinary Stop deadline alone must not fail this authorized repair or prevent subsequent Complete authorization. No replacement fixed repair time limit is introduced by this amendment.
+- The package must remain incomplete and unavailable for export/upload until repair, consistency checks, required flushing and final publication succeed. Publish the minimal Complete manifest last; elapsed time or completion of re-encoding alone is not success. Actual repair, verification or publication failures remain explicit failures under the existing reporting rules.
+- The owner retains exclusive control of the affected files and metadata throughout repair. The UI remains responsive and distinguishes capture stopped, repair pending and final publication pending from successful completion.
+- This exception does not extend capture draining, collector cleanup, or the existing Windows shutdown and suspend budgets. If those bounds prevent required repair from completing, do not claim Complete or bypass resource cleanup rules.
+- Existing bounded resource requirements remain in force. This amendment authorizes only the lifecycle extension necessary for late-event revocation; it does not authorize unlimited frame retention, automatic crash recovery, or unrelated M3 functionality. Ordinary Stop without required revocation repair keeps its existing behavior.
+
+This amendment overrides the ordinary Stop deadline for the named post-capture preparation and publication only. The original PDF is unchanged. The implementation and acceptance stages are recorded in SCREEN_FIX_EVENT_APPROVAL_REVOCATION_PLAN.md.
+
+
+**C6.2 Closure before foreground-change processing (user decision, 2026-12-03).**
+
+If the recorder closes before a foreground-window change event has been processed, exclusion of frames containing the unauthorized window is not guaranteed. This includes an event not yet delivered by Windows when the notification subscription closes, or an event that cannot be processed because the recorder terminates first. This is a physical/platform limitation that cannot be eliminated with the means available to this project: the recorder cannot act on a change notification it has not received or finish processing after termination. No documented finite delivery deadline or complete event-drain barrier is available. Waiting for a fixed time or observing an empty queue does not remove this limitation.
+
+For normal controlled completion, the implementation must still process every event already accepted into its internal journal, apply required revocations and finish the final repair and verification before reporting Complete. Keep observation active during repair; close the subscription on its owner, finish callback lifetime, drain accepted events, and repair any additional affected data before final publication. This limitation does not authorize discarding known pending events or reporting successful completion with known unfinished repair. Forced termination and shutdown/suspend budget exhaustion retain their existing incomplete-result behavior.
+
+The completion guarantee covers accepted and processed events, not undiscovered physical transitions whose notifications were not delivered before subscription closure. This explicitly qualifies the foreground-exclusion guarantee at closure for the event-driven revocation design. C6.1 and this clause specify required behavior; implementation has undergone static review, while Windows execution acceptance is separate. The original PDF is unchanged.
+
+**C6.3 Implementation scope of event-driven ordinary approval (2026-12-03).**
+
+Ordinary media approval uses event/lifecycle invalidation instead of A7.8's former stale-observation reset. Same-process ordinary window changes preserve the media approval interval; focus-sensitive input rules and elevated visit certificates remain unchanged. Current checked process/access evidence, event revision and active source epoch guard reopening. Polling for context enrichment and input certification is not removed. Captured payload is provisional until the final temporal decision; a changed generation alone cannot erase an allowed tail after delayed A-B-A events.
+
+Late-event corrections may affect unpublished work and already written media. Retain all eligible neighboring frames; do not discard an entire mixed segment as a shortcut. Re-encode affected video, preserve session time as gaps, and verify replacements with gate 2. Repair of related references and metadata is required before Complete. The accepted observation/closure limitation is C6.2. This narrowly brings automatic late-switch media repair into scope despite the earlier A6.2/C2 deferral; it does not claim delivery of all M3 review, content-wide redaction or recovery features.
+
+Use post-capture sequential software repair under C6.1, after live image owners are released, retaining the existing single-attempt lease. Capture GPU4/RAM20 limits are not enlarged. The application-owned repair sample and output-buffer budgets and ownership are specified in the R1 resource contract of SCREEN_FIX_EVENT_APPROVAL_REVOCATION_PLAN.md; codec-internal allocations are accounted separately.
+
+**C6.4 Conservative whole-frame exclusion (user decision, 2026-12-03).**
+
+When a frame is doubtful, remove the whole frame; false-positive removal of an otherwise permitted boundary frame is acceptable. Keep a frame only if its full capture-time uncertainty and full display interval are authorized. Do not retain a frame merely because its start or both endpoints are authorized: an excluded interval may lie inside it. This supersedes exact clipping/splitting and preservation of permitted pieces of a doubtful frame in earlier R5 descriptions. It does not permit discarding an entire mixed segment instead of evaluating its frames.
+
+Preserve absolute session time and explicit gaps; do not concatenate time across removed frames. Container rounding is acceptable only inside the allowed domain. Check actual output timing before committing the package, retain the original capture provenance, and write actual media timing to the frame mapping. Existing C6.1/C6.2 closure, resource and OS limits remain in force. The original PDF is unchanged.
+
+
+**C6.5 Event-triggered correction during recording (user decision, 2026-12-03; implemented, execution pending).**
+
+Apply each accepted foreground event promptly. Remove already-known disallowed frames
+from pending media work and stop disallowed repeats before further encoding. For media
+already written, start correction of the affected time ranges during recording as soon
+as their owner can safely hand off the affected files; merely marking them for a full
+post-Stop repair does not satisfy this requirement. An affected open segment must
+promptly close and hand off its prefix; waiting for its normal rotation is insufficient. Reuse existing owners and codecs;
+keep the notification callback and UI responsive and retain bounded resources. The
+existing C6.4 whole-frame rejection rule still applies.
+
+**Event/deadline scheduling (user-approved refinement, 2026-12-04).** The existing
+PNG and live-video correction owners sleep until relevant state changes or a concrete
+proof/lifecycle deadline. Periodic 5 ms correction retries are removed. A new PNG request
+starts its normal queue work; an accepted authorization change can also require correction
+of an already published PNG. Pending proof is distinct from rejection and from PNG pacing:
+rate exemptions never bypass proof readiness. A newly sufficient fast source proof may
+release pending work without rebuilding history. Cancellation and Stop release blocked
+jobs for the existing terminal/permission checks, never grant permission themselves.
+Preserve the sole PNG writer, one serial live video repair chain, all existing resource
+limits and the Stop contract below. Necessary history/provenance scans remain; this
+refinement does not introduce incremental indexing or change authorization decisions.
+
+**Joint resource peak (explicit user approval, 2026-12-03).** Capture and live
+correction may coexist with a higher combined memory peak. Preserve the existing
+bounds of each pool: capture GPU4/RAM20 and the R1 repair codec/lease/output envelope.
+Admit at most one live software decode/encode correction chain per attempt. Account
+for capture plus that chain together; do not describe the old post-capture envelope
+as an unchanged process peak. Eight packed NV12 equivalents at 3840x2160 are
+99,532,800 bytes (about 95 MiB), before compressed/native codec buffers. Disk,
+progress, shutdown and suspend checks remain mandatory. No unbounded queue or
+whole-attempt pixel retention is authorized.
+
+Stop closes capture at its existing cutoff. Continue accepting foreground events until
+both (a) at least one second has elapsed since Stop and (b) synchronization and
+postprocessing, including correction already underway, have finished. The user explicitly
+selected “until the end of postprocessing, minimum 1 s”; this is not a one-second upper
+bound and is not a quiet-period timer restarted by each notification. Normal lifecycle
+waits must be interruptible; Windows shutdown/suspend limits retain precedence.
+If those limits prevent required closure or correction, preserve the existing
+incomplete outcome rather than claiming ordinary Complete.
+
+Then close the subscription on its owner and drain/seal every event accepted before
+closure. Correct any additional recorded ranges invalidated by that accepted tail before
+Complete. An event proven not to affect the recorded range requires no video correction.
+Use source occurrence bounds and dependencies, not receipt time alone; unknown
+timing and event loss remain conservative. Previously received
+events must not leave unstarted correction work deliberately deferred until Stop;
+ongoing work may finish after Stop. Do not perform unconditional preliminary/final full
+video rewrites. Revalidate final authorization and package consistency, reusing verified
+media whose retention decisions have not changed. The accepted-event limitation in C6.2
+remains: one second is an operational observation minimum, not a Windows delivery proof,
+and the accepted tail may contain multiple events. This clause supersedes the earlier
+post-capture-only repair ordering in C6.3 and the R1/R5 plan. The original PDF is unchanged.
+
 
 ## 4. Frame-memory planning reference
 

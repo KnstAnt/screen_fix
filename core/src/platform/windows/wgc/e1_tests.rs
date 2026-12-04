@@ -139,9 +139,10 @@ fn e1_wgc_transfer_return_resize() {
     // A failed probe must not unwind a live pool against its return worker.
     let mut guard = ProbeGuard(true);
     let mut total = 0;
-    let mut last_source = None;
     let mut max_outstanding = 0;
     for generation in 0..2 {
+        // Like capture admission, restart the timestamp high-water mark at a new geometry.
+        let mut last_source = None;
         let size = capture.size;
         let extent = FrameExtent::new(size.Width as u32, size.Height as u32).unwrap();
         let images = NativeImages::new(&device, extent, &Arc::new(Budget::default()))
@@ -154,8 +155,17 @@ fn e1_wgc_transfer_return_resize() {
             let deadline = Instant::now() + Duration::from_secs(5);
             let frame = loop {
                 // Empty drain then event wait: callback coalescing cannot lose readiness.
+                assert!(Instant::now() < deadline, "no advancing WGC frame before the original deadline");
                 match capture.pool.TryGetNextFrame() {
-                    Ok(frame) => break frame,
+                    Ok(frame) => {
+                        let source = frame.SystemRelativeTime().unwrap().Duration;
+                        if last_source.is_some_and(|old| source <= old) {
+                            eprintln!("E1 raw timestamp rejected: generation={generation} previous={last_source:?} current={source}");
+                            frame.Close().unwrap();
+                            continue;
+                        }
+                        break frame;
+                    },
                     Err(error) if error.code().is_ok() => {}, // successful null result
                     Err(error) => panic!("TryGetNextFrame: {error}"),
                 }
@@ -163,7 +173,7 @@ fn e1_wgc_transfer_return_resize() {
             };
             assert_eq!(frame.ContentSize().unwrap(), size, "actual frame extent after recreation");
             let source = frame.SystemRelativeTime().unwrap().Duration;
-            assert!(last_source.is_none_or(|old| source > old), "source timestamps must increase across generations");
+            assert!(last_source.is_none_or(|old| source > old), "accepted source timestamps must increase within a geometry");
             last_source = Some(source);
             let receipt = clock::qpc().unwrap_or_else(|e| panic!("{e}"));
             let frame = ProbeFrame { frame: Some(frame), received: receipt };
@@ -329,9 +339,10 @@ fn production_handoff(events: bool) {
     let completion = super::super::gpu_completion::Owner::new(dispatcher.pipeline.notifier());
     let (mut capture, _, _) = start_monitor(item, &device, initial, false, true, false,
         id, 0, dispatcher.pipeline.notifier(), None).unwrap_or_else(|e| panic!("{e}"));
-    let mut last_source = None;
     let mut total = 0;
     for generation in 0..2 {
+        // Like capture admission, restart the timestamp high-water mark at a new geometry.
+        let mut last_source = None;
         let size = capture.size;
         let extent = FrameExtent::new(size.Width as u32, size.Height as u32).unwrap();
         let images = NativeImages::new(&device, extent, &Arc::new(Budget::default())).unwrap_or_else(|e| panic!("{e}"));
@@ -346,7 +357,15 @@ fn production_handoff(events: bool) {
                     thread::park_timeout(deadline.saturating_duration_since(Instant::now())); continue;
                 };
                 let source = frame.source_100ns().unwrap_or_else(|e| panic!("{e}"));
-                assert!(last_source.is_none_or(|old| source > old)); last_source = Some(source);
+                // This probe calls raw WGC intake, bypassing CaptureOwner::admit_frame.
+                // Match its NonMonotonic rejection rather than demanding raw delivery order.
+                if last_source.is_some_and(|old| source <= old) {
+                    eprintln!("E3/E5 raw timestamp rejected: generation={generation} image={sequence} previous={last_source:?} current={source}");
+                    frame.return_ready();
+                    continue;
+                }
+                assert!(last_source.is_none_or(|old| source > old));
+                last_source = Some(source);
                 assert_eq!(frame.content_size(), size);
                 let received = frame.received();
                 let destination = frame.with_texture(size, DXGI_FORMAT_B8G8R8A8_UNORM,

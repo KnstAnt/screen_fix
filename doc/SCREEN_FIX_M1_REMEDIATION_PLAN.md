@@ -638,11 +638,11 @@ With `recv_t_us` set to the capture receipt of the selected frame, the frames jo
 **Monotonicity, within one monitor.** Every row's `recv_t_us` is either a max that includes the previous row's value or a frame receipt that is at least the previous row's value (anything else is rejected). So the sequence is non-decreasing by construction.
 
 **Why rejection does not happen in normal operation.**
-1. WGC delivers a monitor's frames in source-time order, and the capture loop dequeues them in processing order. Both terms of max(dequeue, source) are non-decreasing, so source(f) < source(g) implies receipt(f) ≤ receipt(g).
+1. The capture admission filter rejects raw WGC timestamps that do not advance within the current capture geometry. The accepted frames therefore have increasing source times; dequeue receipts follow processing order. This is an application invariant, not a guarantee of raw WGC delivery order. Both terms of max(dequeue, source) are non-decreasing, so source(f) < source(g) implies receipt(f) ≤ receipt(g).
 2. **Invariant I.** For every row i and every frame g delivered to the worker with source in a slot after i: `recv_t_us`(i) ≤ receipt(g).
    - If row i newly selects f, then f is in slot i and g is in a later slot, so receipt(f) ≤ receipt(g) by item 1.
    - Otherwise, `recv_t_us`(i) = max(`recv_t_us`(i−1), e_i). The first term is covered by induction. For the second term, e_i ≤ source(g) ≤ receipt(g).
-3. So a frame is rejected only if WGC order or receipt stamping is violated. The counter makes such a violation visible without failing the attempt.
+3. The downstream receipt check applies to this already filtered sequence; raw non-advancing WGC frames are rejected earlier by capture admission. The counter makes such a violation visible without failing the attempt.
 
 **Pause, resume, absence.**
 - Every row of a closed epoch has `recv_t_us` ≤ its cutoff, which is < the next opening R.
@@ -1296,7 +1296,7 @@ Stages that are not blocked can run in parallel within these dependencies. A sug
 
 **Algorithm (D-10 option A).**
 - **Deciding a slot.** Slot k `[start_k, end_k)` is decided when either:
-  - the capture owner has delivered a frame with source time ≥ `end_k` (WGC delivers frames in source order, so no later frame can belong to k); or
+  - the capture owner has delivered a frame with source time ≥ `end_k` (capture admission enforces increasing source time within the current capture geometry, so no later admitted frame in that geometry can belong to k); or
   - the decision grace has passed: `now ≥ end_k + G`.
 - **Grace.** `G` = one capture pacing interval + the maximum conversion latency observed bound, which is the existing per-conversion deadline capped at two slot intervals. `G` is recorded in the manifest as an engineering setting.
 - **Frame eligibility.** A frame with source in `[start_k, end_k)` is eligible for k whenever it arrives before k is decided. `recv_t_us < end` is no longer required, but `available` must precede the decision.

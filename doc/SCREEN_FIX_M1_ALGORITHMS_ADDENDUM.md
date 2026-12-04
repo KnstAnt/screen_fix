@@ -619,7 +619,8 @@ Receipt rule (amended, accepted by the user 2026-11-17). Rows are per monitor, i
   - `source_t_us` is the present time. It is monotonic per monitor and is what the user saw, so it places the frame in its video slot and bounds a preceding still from above (the content was composed no later).
   - The frame's capture receipt (`capture_recv_t_us`, and `recv_t_us` of a row that newly selects it) is max(dequeue, present). Source ≤ receipt therefore holds by construction.
   - A present time more than 42 ms (`MAX_PRESENT_LEAD_US`) after the dequeue is not a present time; the frame is rejected and counted as `rejected_time_or_epoch`.
-- Frame approval (amended 2026-11-18). An ordinary approval belongs to the approved process instance. A foreground change to another top-level window of that process continues it: the generation and `since` are kept, so the video is not cut and still openings keep their interval. The continuation is `interrupted`, and a new generation starts, when the context poll sees a lost notice, a desktop switch, or a foreground notice for a window of another process, an unreadable window or a Ghost window, so a brief visit to another application between two polls still ends the approval. A non-approved foreground, a new admission epoch or a stale observation (`FramePolicy::publish`) also ends it. An elevated approval stays bound to its visit and window. The content of a frame was composed no later than min(dequeue, present), its content time. The ordinary frame approval must contain that time. The foreground observation behind the approval is refreshed every 2–5 ms on the input pump and usually lags the content time by less than one refresh, so a frame whose approval is current but not yet observed through its content time waits for the next observations, up to 20 ms after its content time (`MAX_APPROVAL_CATCH_UP_US`), instead of being dropped. A frame whose approval ends or changes meanwhile is rejected and counted as `rejected_approval`. Elevated frames keep the staging and certificate path: their visit coverage is checked at the frame's present time, which is at or after its content time and at or before its receipt, so a frame whose present time falls after the certified cutoff is refused even if its content was composed before it (privacy first; its slot would end past the cutoff anyway). This was reviewed on 2026-11-27 and is intended.
+- Frame approval (amended 2026-12-03). An ordinary approval belongs to the checked process incarnation and current source admission. Native foreground/desktop/loss notices invalidate it directly before slow enrichment. A checked current snapshot can reopen only against the same event revision and active source proof. Same-process ordinary windows continue the interval. Silence is not expiry; a new frame does not wait for a later poll to cover its source time. Polling still supplies context and independent input/focus certification. Already admitted ordinary payloads retain source time, uncertainty, source kind and generation until final temporal reconciliation; a later generation does not permanently invalidate their allowed portions. New intake still requires current authority. Elevated visit/window/certificate freshness and present-time coverage checks are unchanged.
+
 - A transient approval read (`Contended`, or an approval observed after the reader's own clock sample, `NewerThanReceipt`) is retried for every source, not only for elevated visits: frames within the same 20 ms bound, still openings and saves within `ELEVATED_FRAME_WAIT_US` (250 ms) of their receipt. Before, an ordinary still opening that hit this race was dropped as `no_approved_interval`.
 - So every monitor's receipts are non-decreasing by construction. In normal operation no frame is rejected: WGC delivers a monitor's frames in source order and receipts are stamped in processing order, and every later slot's frame has source time, and so receipt, at or after e_k.
 
@@ -648,3 +649,99 @@ makes deferred jobs eligible for terminal handling immediately. Delayed writes
 preserve source/receipt/event times. Publication still requires current approval;
 a completion notification is never approval. PDF, privacy rules, automatic stills,
 thumbnail change detection, video pacing and buffer limits remain unchanged.
+
+## 14. Live correction and accepted-event completion (2026-12-03)
+
+C6.5 applies exclusions while recording. Source and display eligibility are separate:
+whole capture uncertainty and the whole guarded display interval must be allowed.
+An old permitted picture cannot repeat through a display exclusion; a withdrawn source
+cannot reappear after approval reopens. Doubtful whole frames may be removed (C6.4).
+
+Event/deadline scheduling (2026-12-04):
+
+- Clear the owner's persistent wake latch before reading revisions and readiness. Save only
+  the revisions observed before processing; an event received during processing remains
+  dirty for the next iteration. Unchanged Input/Policy/disk notifications do not rebuild
+  grouped history. Bundle generation and epoch revision have separate consumers.
+- An unavailable epoch waits for registration. A PNG proof requires a snapshot fence strictly
+  greater than the latest capture bound; video requires at least its required fence. A closed
+  epoch permits examination once its end is reached, even if the original frame bound is later.
+  Aggregate missing-epoch state and the earliest pending time; retain both when both occur.
+- Compute one-shot time waits from the current QPC session clock, conservatively rounded to
+  microseconds. Recheck readiness after waking (including Resume). Time passing alone must
+  release a time-dependent proof; no additional window event is required.
+- Select another ready PNG while one is proof-blocked. Rate exemption bypasses only pacing.
+  A second stable same-grant read can make the existing fast source proof sufficient without
+  changing repair revision: use that cheap predicate for both queue and deadline readiness,
+  then rerun the existing withdrawal-first publication checks. Do not retain an expired rate
+  deadline as a wake cause for a proof-blocked job.
+- Cancel, Stop and finalization expiry make pending jobs eligible for the existing handling.
+  Stop does not unconditionally discard a source that now satisfies the existing fast proof.
+  Pending correction keeps applicable lifecycle deadlines and disk-evidence expiry; healthy
+  disk notifications check readiness without reconstructing the unchanged history.
+- There is no periodic correction retry. A necessary pass may still scan complete on-disk
+  provenance/history and may occupy the PNG owner until it yields. Incremental scans are
+  outside this scheduling change.
+
+1. Native notifications close admission and append raw evidence promptly. Context reads
+   also wake correction when their semantic grant changes. Keep every raw read for later
+   source-order reconciliation; unchanged sequential same-grant reads cannot shrink the
+   allowed set and need not trigger another scan. Fast source proofs require strictly
+   separated normalized same-grant brackets; older sources use the actual interval index.
+2. Close an affected open video prefix through the existing encoder drain/IDR restart.
+   After verification, move media and a bounded complete provenance sidecar into a private
+   bundle, then publish READY. One correction owner snapshots an acknowledged raw journal
+   prefix and registration generation, normalizes and externally orders the exact prefix.
+   Use real admission starts/ends clipped to a finite snapshot fence. A source/display
+   envelope newer than that fence waits rather than being irrevocably withdrawn.
+3. Evaluate current bundle versions using existing interval containment and media checks.
+   Unchanged files are reused without decoding. A changed version contains complete direct
+   logical-to-physical mappings and immutable capture provenance. Commit verified CURRENT
+   before deleting its predecessor. Source withdrawals are monotonic FrameId facts shared
+   with queued video/PNG decisions. PNG deletion runs on its sole writer, preserving shared
+   permitted digests and updating inventory before yielding. Failures prohibit Complete.
+4. Stop ends capture. Producer queues/journals close within their ordinary bounds; long PNG
+   correction cooperatively transfers to the final owner. Enter post-capture repair before
+   joining live codecs and installing CURRENT mappings. Keep the foreground observer until
+   ordinary synchronization/postprocessing is finished AND fixed Stop is at least one second
+   old. Close/drain/seal all accepted evidence. Compare complete closed domains and canonical
+   allowed runs: equivalent histories reuse staged output; changed histories correct the
+   already-repaired current version. Metadata scans remain necessary; unconditional second
+   decoding/re-encoding is removed. Neither a quiet second nor an empty queue proves full
+   Windows delivery. C6.2 continues to limit the guarantee to accepted evidence.
+5. Keep unaffected MP4 bytes after whole-frame checks. Decode each affected source
+   segment once, monotonically from its verified IDR. Encode whole retained runs using
+   the existing software encoder/no-B-frame scheduler, at most three outstanding pictures
+   and three input leases. Finalize each run to a staged part; keep only O(N) part/timing
+   metadata, where N is the source segment picture capacity. Drain/release the source
+   decoder once after all its runs, then verify the parts sequentially. No raw-pixel
+   history or second simultaneous decoder is introduced.
+   Preselection requires the whole display envelope, expanded by the existing gate-2
+   endpoint bound (1 ms) plus one 100 ns representation tick, to fit an allowed interval.
+   Adjacent retained source samples may close a gap of at most one representation tick
+   only after checking the whole extended interval with that guard. Never join across
+   a removed sample. Keep original PTS relative to the segment's session origin.
+   Read the single-track no-B-frame container's rational mdhd/stts timing and round its
+   bounds outward; unsupported edits, nonzero composition offsets or malformed tables
+   fail closed. Verify both actual container bounds and decoded timing against history,
+   then write actual decoded PTS/durations into the mapping. A normal rounding difference
+   is not an error; crossing authorization is. Recompression remains lossy.
+6. Preserve one logical frames row and one direct physical mapping per retained whole sample. Withdraw
+   revoked source references and reconstruct counters/summaries. Evaluate before/seen still
+   occurrences independently. Keep a digest if an allowed occurrence needs it, including
+   confirmed successful elevated publication under the prior auxiliary-file policy. Durable
+   PNG intents cover ordinary orphan/pending copies; unsuccessful elevated intents do not
+   protect them. Per-digest decisions and reference tallies reside on disk. Input/context
+   remain under their independent focus/privacy contracts with stable sequence references.
+7. Validate staged media and journals, install under the existing Incomplete manifest,
+   delete superseded forbidden files and pending copies, verify the installed inventory,
+   and remove repair workspace copies. Only then authorize Complete for the final revision.
+   Reconcile the PNG inventory-reference counter while preserving separate failed-removal
+   facts. Any required IO/decode/check/cleanup failure leaves an unexportable result.
+
+The ordinary Stop deadline does not expire active repair. Windows session-end and suspend
+budgets, stale/low disk samples and attempt faults still interrupt it. Existing capture
+memory limits remain. The approved combined peak admits one repair chain alongside bounded
+capture pools; active work has a separate suspend guard, released while idle. Repair uses the R1 budget in the event revocation plan, with encoder
+lease/outstanding/input/output peaks in dev.log; codec-internal RAM is not inferred from
+these counters. Crash recovery and full content-wide redaction remain outside this change.

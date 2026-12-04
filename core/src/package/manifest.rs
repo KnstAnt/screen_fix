@@ -17,9 +17,9 @@ use super::{
     source::AdmissionBoundary,
 };
 
-/// The package format version (D-1 A-v6only): the manifest and every journal
-/// schema. A reader opens only this version.
-pub const MANIFEST_VERSION: u16 = 6;
+/// Version 7 adds explicit repaired media fragments per logical video slot.
+/// Readers also accept the unchanged scalar mapping of version 6.
+pub const MANIFEST_VERSION: u16 = 7;
 pub(super) const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +219,9 @@ pub struct MonitorVideo {
     pub degraded: bool,
     pub slots: u64,
     pub encoded: u64,
+    /// Physical pictures after repair; `encoded` still counts logical slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired_samples: Option<u64>,
     #[serde(default)]
     pub approval_suppressed: u64,
     pub unavailable: bool,
@@ -736,6 +739,15 @@ impl HealthSummary {
     }
 }
 
+/// A physical retained piece of one logical frames row (package v7).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MediaFragment {
+    pub segment: SegmentId,
+    pub frame_in_segment: u64,
+    pub pts_100ns: i64,
+    pub duration_100ns: i64,
+}
+
 /// Common time for every stream, independent of whether any segment was saved.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AttemptClock {
@@ -779,6 +791,9 @@ impl From<&ResolvedCaptureConfig> for ProfileInventory {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AttemptManifest {
+    /// Final accepted foreground journal revision used by post-capture repair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_revision: Option<u64>,
     /// Optional v6 diagnostic extension; absent in earlier recordings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_negotiation: Option<EncoderNegotiation>,
@@ -828,7 +843,9 @@ impl AttemptManifest {
         let inconsistent = || PackageError::InconsistentInventory;
         let clock = self.clock.as_ref().ok_or_else(inconsistent)?;
         let input = self.input_capture.as_ref().ok_or_else(inconsistent)?;
-        if clock.stop.is_none() || clock.last_admitted_boundary.is_none()
+        if (self.version < 7 && (self.approval_revision.is_some() || self.monitor_video.iter().any(|video| video.repaired_samples.is_some())))
+            || (self.monitor_video.iter().any(|video| video.repaired_samples.is_some()) && self.approval_revision.is_none())
+            || clock.stop.is_none() || clock.last_admitted_boundary.is_none()
             || clock.utc_anchors.first().is_none_or(|first| first.sample.qpc != clock.origin.origin_qpc)
             || input.blind.is_some() || input.uncertified_closing_tail.is_some()
             || self.monitor_video.len() != self.selected_displays.len()
@@ -867,7 +884,7 @@ impl AttemptManifest {
             }
             let missing = video.counters.missing_by_reason.values().try_fold(0_u64, |total, count| total.checked_add(*count))
                 .ok_or_else(inconsistent)?;
-            if video.encoded != frames || video.encoded != video.counters.indexed_encoded
+            if video.repaired_samples.unwrap_or(video.encoded) != frames || video.encoded != video.counters.indexed_encoded
                 || missing != video.slots - video.encoded
             {
                 return Err(inconsistent());

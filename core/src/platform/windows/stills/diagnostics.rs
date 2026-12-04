@@ -1,4 +1,5 @@
 //! Bounded, aggregate-only diagnostics. No frame/input IDs or private times.
+#[cfg(any(feature = "dev-log", test))]
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(super) enum Event {
@@ -40,6 +41,7 @@ impl Default for Diagnostics {
     }
 }
 impl Diagnostics {
+    #[cfg(any(feature = "dev-log", test))]
     pub fn note(&mut self, _event: Event, _ram: Option<usize>) {
         #[cfg(feature = "dev-log")]
         self.runs[_event as usize].note(|| detail(_ram));

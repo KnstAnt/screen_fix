@@ -96,3 +96,14 @@ passed (E1 transfer/resize and E3 real intake/return/router). The production E3
 fixture checked 16 controlled frame colours, two sizes and drained shutdown.
 E3 runtime acceptance for these cases is closed. No speedup or cross-driver
 coverage is inferred. Continue with the E4 entry lifetime/API gate.
+
+## WGC timestamp qualification correction (2026-12-03)
+
+The 14:29 full matrix exposed three fixture failures at strict raw timestamp
+assertions. These probes bypass CaptureOwner::admit_frame. They now discard raw
+non-advancing frames using the existing return paths, under the same original
+five-second deadline, and restart the timestamp high-water mark after recreation.
+Strict ordering is required for accepted frames, not every raw WGC dequeue.
+Original timestamps are retained verbatim; source/receipt, pixels, sixteen frames
+and actual resize checks remain. No production code changes. The supplied log
+cannot distinguish equal from backward timestamps; new rejection logs show both.

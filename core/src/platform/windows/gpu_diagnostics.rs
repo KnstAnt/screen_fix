@@ -25,9 +25,9 @@ impl Queries {
             start: query(D3D11_QUERY_TIMESTAMP)?, end: query(D3D11_QUERY_TIMESTAMP)? })
     }
 }
-struct Pending { queries: Queries, stage: &'static str, submitted: Instant, session_us: Option<i128> }
+struct Pending { queries: Queries, stage: &'static str, submitted: Instant, session_us: Option<i128>, polls: u64, last_poll: Instant, poll_gap_max_us: u128 }
 #[derive(Clone, Copy)]
-struct Sample { gpu_us: u128, observed_us: u128, session_us: Option<i128> }
+struct Sample { gpu_us: u128, observed_us: u128, session_us: Option<i128>, polls: u64, poll_gap_max_us: u128 }
 struct Profiler {
     context: Option<ID3D11DeviceContext>, free: Vec<Queries>, pending: VecDeque<Pending>,
     metrics: BTreeMap<(&'static str, &'static str), Metric>, since: Instant,
@@ -49,8 +49,8 @@ impl Profiler {
                 value.count, value.total, value.max);
         }
         for ((stage, criterion), sample) in std::mem::take(&mut self.worst) {
-            devlog!("gpu_detail_sample", "stage={stage} criterion={criterion} submitted_session_us={:?} gpu_interval_us={} submit_to_observed_us={}",
-                sample.session_us, sample.gpu_us, sample.observed_us);
+            devlog!("gpu_detail_sample", "stage={stage} criterion={criterion} submitted_session_us={:?} gpu_interval_us={} submit_to_observed_us={} query_polls={} query_poll_gap_max_us={} observation_is_completion_upper_bound=true",
+                sample.session_us, sample.gpu_us, sample.observed_us, sample.polls, sample.poll_gap_max_us);
         }
         self.since = Instant::now();
     }
@@ -60,13 +60,17 @@ impl Profiler {
             // Fixed upper bound. S_FALSE is pending, not a successful zero result.
             let count = self.pending.len();
             for _ in 0..count {
-                let Some(item) = self.pending.pop_front() else { break };
+                let Some(mut item) = self.pending.pop_front() else { break };
+                let observed = Instant::now();
+                item.poll_gap_max_us = item.poll_gap_max_us.max(observed.duration_since(item.last_poll).as_micros());
+                item.last_poll = observed;
+                item.polls = item.polls.saturating_add(1);
                 match result(&context, &item.queries) {
                     Ok(Some(us)) => {
                         self.record(item.stage, "gpu_interval", us);
                         let observed_us = item.submitted.elapsed().as_micros();
                         self.record(item.stage, "submit_to_observed", observed_us);
-                        let sample = Sample { gpu_us: us, observed_us, session_us: item.session_us };
+                        let sample = Sample { gpu_us: us, observed_us, session_us: item.session_us, polls: item.polls, poll_gap_max_us: item.poll_gap_max_us };
                         for (criterion, value) in [("gpu_max", us), ("observation_max", observed_us)] {
                             let best = self.worst.entry((item.stage, criterion)).or_insert(sample);
                             let old = if criterion == "gpu_max" { best.gpu_us } else { best.observed_us };
@@ -167,7 +171,7 @@ impl Drop for Scope {
             p.record("profiler_markers", "cpu_call", marker_us);
             if let Some(queries) = self.queries.take() {
                 p.active = false;
-                p.pending.push_back(Pending { queries, stage: self.stage, submitted: self.submitted, session_us: self.session_us });
+                p.pending.push_back(Pending { queries, stage: self.stage, submitted: self.submitted, session_us: self.session_us, polls: 0, last_poll: self.submitted, poll_gap_max_us: 0 });
             }
         });
     }
@@ -204,10 +208,13 @@ mod tests {
             p.record("thumbnail_draw", "gpu_interval", 30);
             p.record("thumbnail_draw", "cpu_call", 7);
             p.record("thumbnail_draw", "invalid_gpu_clock", 0);
+            p.worst.insert(("thumbnail_draw", "observation_max"), Sample {
+                gpu_us: 30, observed_us: 74_000_000, session_us: None, polls: 1, poll_gap_max_us: 73_999_900 });
         });
         assert!(log.contains("kind=gpu_interval count=2 total_us=40 max_us=30"));
         assert!(log.contains("kind=cpu_call count=1 total_us=7 max_us=7"));
         assert!(log.contains("kind=invalid_gpu_clock count=1"));
+        assert!(log.contains("gpu_interval_us=30 submit_to_observed_us=74000000 query_polls=1 query_poll_gap_max_us=73999900 observation_is_completion_upper_bound=true"));
     }
     #[test]
     #[ignore = "requires a Windows D3D11 hardware device; run manually"]

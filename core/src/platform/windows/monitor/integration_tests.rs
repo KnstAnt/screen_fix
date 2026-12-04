@@ -232,18 +232,20 @@ fn e5_capture_three_video_routes() {
 }
 
 #[test]
-#[ignore = "manual E5 capture service: still/thumbnail progress and stale video rejection"]
+#[ignore = "manual E5 capture service: provisional ordinary payload and stale epoch/elevated rejection"]
 fn e5_capture_service_and_stale_video() {
-    for change in 0..3 {
+    for elevated_source in [false, true] {
+      for change in 0..3 {
         with_owner(true, false, |mut owner, open, receive, _, _| {
             authorize(&owner, open);
+            if elevated_source { elevated(&owner, open, 0); }
             let (texture, metadata) = image(&owner, open, 1, 0);
             let timeline = owner.video.timeline(open.boundary.epoch);
             owner.images.publish(texture, metadata.clone(), &owner.painter, &mut owner.video,
                 timeline, SIZE, Instant::now(), owner.counters, &open, owner.frame_policy).unwrap_or_else(|e| panic!("{e}"));
             owner.observations.fixture_select(&owner.images.native, &metadata);
             assert!(owner.video.pending.is_some());
-            // Stop the policy authorizing this video before its result is serviced.
+            // Close current intake before servicing this already admitted payload.
             let mut active = open;
             if change == 1 {
                 active.boundary.epoch = AdmissionEpoch(2);
@@ -268,11 +270,24 @@ fn e5_capture_service_and_stale_video() {
                     owner.pipeline.as_ref().unwrap().wait(Some(deadline));
                 }
             }
-            assert!(receive.try_recv().is_err(), "obsolete permission/epoch published video");
+            if change == 0 && !elevated_source {
+                let output = receive.try_recv().expect("ordinary payload must survive until temporal repair");
+                assert_eq!(output.metadata.id, metadata.id);
+                assert_eq!(output.metadata.admission, metadata.admission);
+                assert_eq!(output.metadata.approval_generation, metadata.approval_generation);
+                assert_eq!(output.metadata.source_t_us, metadata.source_t_us);
+                assert_eq!(output.metadata.source_uncertainty_us, metadata.source_uncertainty_us);
+                assert!(output.metadata.elevated_visit().is_none());
+                drop(output);
+                assert!(receive.try_recv().is_err(), "duplicate provisional delivery");
+            } else {
+                assert!(receive.try_recv().is_err(), "obsolete epoch/elevated permission or unavailable video delivered");
+            }
             if change == 2 { assert!(owner.video.converter.is_none(), "unavailable video retained its converter"); }
             wait_gpu(&owner);
             owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
         });
+      }
     }
 }
 
@@ -424,7 +439,7 @@ fn e5_capture_pending_approval_services_other_work() {
         let now = current(open);
         let source = Admitted { receipt: open, wgc_time_100ns: 1, source_time: now,
             dequeued_time: now, recv_time: now };
-        let until = SessionTimeUs(now.0 + MAX_APPROVAL_CATCH_UP_US);
+        let until = SessionTimeUs(now.0 + MAX_POLICY_CONTENTION_US);
         let policy = owner.frame_policy;
         let gate = gate.unwrap();
         policy.fixture_with_write(|| {
@@ -507,7 +522,7 @@ pub(in crate::platform::windows) fn cancel_source_approval(frame: wgc::BorrowedF
     let open = Receipt { clock, qpc: frame.received(), boundary: AdmissionBoundary {
         epoch: AdmissionEpoch(1), qpc: QpcTick(0), time: SessionTimeUs(0) }, tick_anchor: None };
     let stamp = clock.time(frame.received()).unwrap();
-    intake.approval = Some(ApprovalPending { borrowed: frame, until: SessionTimeUs(stamp.0 + MAX_APPROVAL_CATCH_UP_US),
+    intake.approval = Some(ApprovalPending { borrowed: frame, until: SessionTimeUs(stamp.0 + MAX_POLICY_CONTENTION_US),
         frame: Admitted { receipt: open, wgc_time_100ns: 1, source_time: stamp, dequeued_time: stamp, recv_time: stamp },
         #[cfg(feature = "dev-log")]
         wait: super::super::video_diagnostics::Timings::new("pending_source_test").span(super::super::video_diagnostics::Stage::CaptureApprovalWait),
@@ -522,4 +537,48 @@ pub(in crate::platform::windows) fn cancel_source_approval(frame: wgc::BorrowedF
             epoch: AdmissionEpoch(2), ..open.boundary }, ..open })),
     }
     assert!(intake.approval.is_none());
+}
+
+
+#[cfg(feature = "dev-log")]
+#[test]
+#[ignore = "manual E5 selection diagnostics: interval mismatch versus released payload; real native frame"]
+fn e5_history_selection_diagnostics() {
+    with_owner(true, false, |mut owner, open, _, _, _| {
+        authorize(&owner, open);
+        let (texture, metadata) = image(&owner, open, 1, 100_000);
+        owner.images.native.remember(texture, metadata.clone());
+        let interval = super::super::still_time::Interval { geometry: metadata.geometry.id,
+            capture: metadata.id.epoch, admission: metadata.admission, approval: metadata.approval_generation,
+            elevated_visit: metadata.elevated_visit() };
+        let adjustment = super::super::still_time::Adjustment::from_receipt(current(open), None).unwrap();
+        // Ordinary payloads survive a generation change until temporal repair;
+        // a different admission must still be rejected by the same selector.
+        let mut later_generation = interval;
+        later_generation.approval = crate::capture::frame::ApprovalGeneration(interval.approval.0 + 1);
+        assert!(super::super::still_time::preceding(&owner.images.native, later_generation, adjustment, (60, 1)).before.is_ok());
+        let mut mismatch = interval;
+        mismatch.admission = AdmissionEpoch(interval.admission.0 + 1);
+        let mut holds = native::Holds::new(owner.readbacks.budget().clone());
+        let output = crate::devlog::capture_fixture(|| {
+            let pair = super::super::still_time::preceding(&owner.images.native, mismatch, adjustment, (60, 1));
+            assert!(matches!(pair.before, Err(super::super::still_time::Missing::NoEligibleFrame)));
+            let pair = super::super::still_time::preceding(&owner.images.native, interval, adjustment, (60, 1));
+            let frame = pair.before.unwrap();
+            frame.note_release("diagnostic_fixture_release".to_owned());
+            frame.release_native();
+            // A second reason cannot overwrite the first shared-reference release.
+            frame.note_release("must_not_replace".to_owned());
+            assert!(holds.retain(frame, super::super::still_png::Priority::BeforeSeen).is_none());
+        });
+        assert!(output.contains("reject_admission=1"));
+        assert!(output.contains("candidate=true candidate_native=true"));
+        assert!(output.contains("result=payload_unavailable"));
+        assert!(output.contains("diagnostic_fixture_release"));
+        assert!(!output.contains("must_not_replace"));
+        assert!(!output.contains("source_t_us="));
+        assert!(!output.contains("frame_id="));
+        drop(holds);
+        owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
+    });
 }

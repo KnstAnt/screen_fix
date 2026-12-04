@@ -25,7 +25,7 @@ impl Interval {
 
     pub fn contains(self, frame: &FrameMetadata) -> bool {
         frame.geometry.id == self.geometry && frame.id.epoch == self.capture
-            && frame.admission == self.admission && frame.approval_generation == self.approval
+            && frame.admission == self.admission && (self.elevated_visit.is_none() || frame.approval_generation == self.approval)
             && frame.elevated_visit() == self.elevated_visit && frame.covered()
     }
 }
@@ -84,8 +84,8 @@ pub(super) fn preceding(
     // Select metadata first, including internal holes. Retention then reports
     // the missing payload instead of substituting an older image. Compacted
     // metadata has unknown scope: conservatively report loss, never guess.
-    let select = |eligible: &dyn Fn(SessionTimeUs) -> bool| {
-        images.history().iter().rev()
+    let select = |_role: &str, eligible: &dyn Fn(SessionTimeUs) -> bool| {
+        let selected = images.history().iter().rev()
             .find(|frame| interval.contains(&frame.metadata) && eligible(frame.metadata.source_t_us))
             .ok_or_else(|| {
                 if images.last_evicted().is_some() {
@@ -93,18 +93,50 @@ pub(super) fn preceding(
                 } else {
                     Missing::NoEligibleFrame
                 }
-            })
+            });
+        #[cfg(feature = "dev-log")]
+        trace_selection(images, interval, _role, eligible, selected.as_ref().ok().copied(), selected.as_ref().err().copied());
+        selected
     };
     BeforeSeen {
-        before: select(&|at| at < adjustment.boundary),
-        seen: adjustment.seen_boundary(refresh).and_then(|boundary| select(&|at| at <= boundary)),
+        before: select("before", &|at| at < adjustment.boundary),
+        seen: adjustment.seen_boundary(refresh).and_then(|boundary| select("seen", &|at| at <= boundary)),
     }
+}
+
+/// No provisional frame/event identity or private source time is emitted.
+/// Counts are independent (a record can fail more than one eligibility check).
+#[cfg(feature = "dev-log")]
+fn trace_selection(images: &NativeImages, interval: Interval, selector: &str,
+    eligible: &dyn Fn(SessionTimeUs) -> bool, selected: Option<&NativeFrame>, missing: Option<Missing>) {
+    let records = images.history();
+    let mut rejected = [0usize; 7];
+    let mut same_interval = 0;
+    let mut same_time = 0;
+    for frame in records {
+        let m = &frame.metadata;
+        let checks = [m.geometry.id == interval.geometry, m.id.epoch == interval.capture,
+            m.admission == interval.admission, interval.elevated_visit.is_none() || m.approval_generation == interval.approval,
+            m.elevated_visit() == interval.elevated_visit, m.covered(), eligible(m.source_t_us)];
+        for (count, check) in rejected.iter_mut().zip(checks) { *count += usize::from(!check); }
+        same_interval += usize::from(interval.contains(m));
+        same_time += usize::from(eligible(m.source_t_us));
+    }
+    let evicted = images.last_evicted();
+    crate::devlog::devlog!("still_selection",
+        "selector={} result={:?} selection_performed={} candidate={} candidate_native={} records={} metadata_compactions={} interval_matches={} time_matches={} reject_geometry={} reject_capture={} reject_admission={} reject_approval={} reject_visit={} reject_coverage={} reject_time={} prior_metadata_eviction={} evicted_matches_interval={} evicted_matches_time={} history_lost_is_conservative={}",
+        selector, missing, selector != "next", selected.is_some(), selected.is_some_and(NativeFrame::native_pending), records.len(), images.metadata_compactions,
+        same_interval, same_time, rejected[0], rejected[1], rejected[2], rejected[3], rejected[4], rejected[5], rejected[6],
+        evicted.is_some(), evicted.as_ref().is_some_and(|m| interval.contains(m)),
+        evicted.as_ref().is_some_and(|m| eligible(m.source_t_us)), matches!(missing, Some(Missing::HistoryLost)) && selected.is_none());
 }
 
 pub(super) fn next(
     images: &NativeImages, interval: Interval, end: SessionTimeUs,
 ) -> Result<Option<&NativeFrame>, Missing> {
     if images.last_evicted().is_some_and(|frame| frame.source_t_us > end) {
+        #[cfg(feature = "dev-log")]
+        trace_selection(images, interval, "next", &|at| at > end, None, Some(Missing::HistoryLost));
         return Err(Missing::HistoryLost);
     }
     Ok(images.history().iter().find(|frame| interval.contains(&frame.metadata) && frame.metadata.source_t_us > end))

@@ -225,14 +225,14 @@ fn copy_case(device: &ID3D11Device, mode: Mode, owner: &Owner, notify: Notify) {
         (&mut done as *mut i32).cast(), 4, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32) };
     assert_eq!(hr.0, 0, "completion event did not cover QUERY_EVENT: {hr:?}");
     assert_ne!(done, 0);
-    let mut actual = Vec::new();
-    assert!(super::super::pixels::poll_rows(&context, &target, width as usize * 4, height as usize,
-        |row| actual.extend_from_slice(row),
-        #[cfg(feature = "dev-log")] ["e4_map", "e4_rows", "e4_unmap"])
-        .unwrap_or_else(|e| panic!("{e}")), "completed destination is not readable; no retry loop");
+    let actual = super::read_completed_pixels(device, &context, &target, width, height,
+        start + Duration::from_secs(5));
     assert_eq!(actual, expected);
     println!("E4 mode={mode:?} elapsed_us={} callback_since_prepare_us={} route_wait_us={} callbacks={} fence={value} query=S_OK/TRUE pixels=OK",
         start.elapsed().as_micros(), wait.state.observed_us.load(Ordering::Acquire), route_wait.as_micros(), wait.state.calls.load(Ordering::Acquire));
+    eprintln!("E4 mode={mode:?} teardown=wait begin");
+    drop(wait);
+    eprintln!("E4 mode={mode:?} teardown=wait done; releasing D3D resources");
 }
 
 #[test]
@@ -247,7 +247,9 @@ fn e4_gpu_notification_lifetime() {
     owner.service();
     for mode in [Mode::RegisteredBeforeFlush, Mode::AlreadyCompletedBeforeRegistration,
         Mode::SignalBeforeWait, Mode::InjectRegistrationFailure] {
+        eprintln!("E4 mode={mode:?} BEGIN");
         copy_case(&device, mode, &owner, dispatcher.pipeline.notifier());
+        eprintln!("E4 mode={mode:?} END (resources released)");
     }
     println!("E4 entry probe complete; production polling unchanged; device-removal/driver-hang not injected");
 }

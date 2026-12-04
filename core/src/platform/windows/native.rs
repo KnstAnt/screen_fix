@@ -19,6 +19,8 @@ pub(super) struct NativeFrame {
     pub change: Option<f64>,
     pub change_sampled: bool,
     texture: Rc<RefCell<Option<Arc<ID3D11Texture2D>>>>,
+    #[cfg(feature = "dev-log")]
+    release_reason: Rc<RefCell<Option<String>>>,
 }
 
 impl NativeFrame {
@@ -27,6 +29,14 @@ impl NativeFrame {
     /// All still aliases relinquish the source together, after CopyResource.
     /// Real video consumers keep their Arc and still prevent pool reuse.
     pub fn release_native(&self) { self.texture.borrow_mut().take(); }
+
+    #[cfg(feature = "dev-log")]
+    pub fn note_release(&self, reason: String) {
+        // Preserve the cause of the first relinquishment of the shared native reference across aliases.
+        if self.native_pending() && self.release_reason.borrow().is_none() {
+            *self.release_reason.borrow_mut() = Some(reason);
+        }
+    }
 
     pub fn copy_into(&self, context: &ID3D11DeviceContext, staging: &ID3D11Texture2D) {
         // Staging owns this copy. Later reuse of native history is ordered behind it.
@@ -44,6 +54,10 @@ impl NativeFrame {
 pub(super) struct NativeImages {
     #[cfg(feature = "dev-log")]
     retired_log: crate::devlog::RunLog,
+    #[cfg(feature = "dev-log")]
+    compact_log: crate::devlog::RunLog,
+    #[cfg(feature = "dev-log")]
+    pub metadata_compactions: u64,
     pub cpu: CpuBuffers,
     pub still_staging: ID3D11Texture2D,
     _staging_bytes: Bytes,
@@ -89,6 +103,8 @@ impl NativeImages {
             frame_bytes as u64 * super::readback::CPU_IMAGES as u64);
         Ok(Self {
             #[cfg(feature = "dev-log")] retired_log: crate::devlog::RunLog::new("still_buffer", "proven_irrelevant_release"),
+            #[cfg(feature = "dev-log")] compact_log: crate::devlog::RunLog::new("still_history", "metadata_compacted"),
+            #[cfg(feature = "dev-log")] metadata_compactions: 0,
             cpu, still_staging, _staging_bytes: staging_bytes, context, extent, allocation_bytes, pool, history: VecDeque::with_capacity(HISTORY), staged: VecDeque::with_capacity(HISTORY), evicted: None, retained: RefCell::new(VecDeque::new()) })
     }
 
@@ -164,6 +180,8 @@ impl NativeImages {
             if frame.native_pending() && !holds.holds(frame.metadata.id) && irrelevant(&frame.metadata) {
                 #[cfg(feature = "dev-log")]
                 self.retired_log.note(|| "certified_progress_and_predecessor checked; no readback".to_owned());
+                #[cfg(feature = "dev-log")]
+                frame.note_release("certified_predecessor_retirement".to_owned());
                 frame.release_native();
             }
         }
@@ -190,24 +208,34 @@ impl NativeImages {
     pub fn remember(&mut self, texture: Arc<ID3D11Texture2D>, metadata: FrameMetadata) {
         if self.history.len() == RECORDS {
             if let Some(old) = self.history.pop_front() {
+                #[cfg(feature = "dev-log")]
+                {
+                    self.metadata_compactions = self.metadata_compactions.saturating_add(1);
+                    self.compact_log.note(|| format!("records_limit={RECORDS}"));
+                }
                 self.retained.borrow_mut().retain(|held| held.metadata.id != old.metadata.id);
                 self.evicted = Some(old.metadata);
             }
         }
-        self.history.push_back(NativeFrame { texture: Rc::new(RefCell::new(Some(texture))), metadata, change: None, change_sampled: false });
+        self.history.push_back(NativeFrame { #[cfg(feature = "dev-log")] release_reason: Rc::new(RefCell::new(None)), texture: Rc::new(RefCell::new(Some(texture))), metadata, change: None, change_sampled: false });
     }
 
     pub fn flush_diagnostics(&mut self) {
         #[cfg(feature = "dev-log")]
-        self.retired_log.summarize();
+        { self.retired_log.summarize(); self.compact_log.summarize(); }
     }
 
     pub fn clear_history(&mut self) {
         self.flush_diagnostics();
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("still_history", "action=clear records={} retained_owners={} staged={} prior_eviction={}",
+            self.history.len(), self.retained.borrow().len(), self.staged.len(), self.evicted.is_some());
         self.history.clear();
         self.retained.borrow_mut().clear();
         self.clear_staged();
         self.evicted = None;
+        #[cfg(feature = "dev-log")]
+        { self.metadata_compactions = 0; }
     }
 
     pub fn history(&self) -> &VecDeque<NativeFrame> {
@@ -267,8 +295,24 @@ impl Holds {
             held.work.borrow_mut().raise_priority(priority);
             return Some(held);
         }
-        if !frame.native_pending() { return None; }
-        let bytes = self.budget.reserve(image_bytes(frame.metadata.extent)?).ok()?;
+        if !frame.native_pending() {
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("still_retention", "result=payload_unavailable live_owner=false native=false release_reason={:?}", frame.release_reason.borrow().as_deref());
+            return None;
+        }
+        let Some(size) = image_bytes(frame.metadata.extent) else {
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("still_retention", "result=invalid_extent native=true");
+            return None;
+        };
+        let bytes = match self.budget.reserve(size) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                #[cfg(feature = "dev-log")]
+                crate::devlog::devlog!("still_retention", "result=budget_refused native=true requested_bytes={}", size);
+                return None;
+            }
+        };
         let held = Rc::new(HeldFrame { metadata: frame.metadata.clone(),
             work: RefCell::new(super::stills::FrameWork::retained(frame.clone(), bytes, priority)) });
         self.live.push((frame.metadata.id, Rc::downgrade(&held)));

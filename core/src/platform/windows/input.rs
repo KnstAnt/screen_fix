@@ -49,6 +49,7 @@ const PAUSED_SERVICE_STEP: Duration = Duration::from_millis(5);
 pub(super) fn with_journal<T>(
     layout: &AttemptLayout,
     frame_policy: &FramePolicy,
+    foreground: super::context::ForegroundInbox,
     input: JournalIngress,
     context: JournalIngress,
     session: &WorkerSession,
@@ -64,7 +65,7 @@ pub(super) fn with_journal<T>(
         let (ready, initialized) = mpsc::sync_channel(1);
         let env = PumpEnv { layout, frame_policy, session, topology, still_endpoints, still_rows, reports };
         let worker = thread::Builder::new().name("input-receiver-context".into()).spawn_scoped(scope, move || {
-            let result = pump(env, ready, input, context, executable_versions);
+            let result = pump(env, ready, input, context, executable_versions, foreground);
             if result.is_err() {
                 session.request_stop();
             }
@@ -130,6 +131,7 @@ fn pump(
     input: JournalIngress,
     context: JournalIngress,
     executable_versions: super::context::ExecutableVersions,
+    foreground: super::context::ForegroundInbox,
 ) -> Result<InputPrefix, ProbeError> {
     let PumpEnv { layout, frame_policy, session, topology, still_endpoints, still_rows, .. } = env;
     let session_id = SessionId::new(layout.id().as_str())
@@ -163,7 +165,7 @@ fn pump(
     }
     let source = Selector::new(layout.id().clone(), session_id, frequency, session.config(), frame_policy, session)
         .map_err(|_| unavailable("Start foreground source selection"))?;
-    let native_context = Context::start(layout, session.config(), topology, executable_versions)?;
+    let native_context = Context::start(layout, session.config(), topology, executable_versions, foreground)?;
     let input_settings = native_context.input_settings();
     let remote = remote_session();
     ready.try_send(InputStartup::Ready).map_err(|_| unavailable("The recording coordinator is unavailable"))?;
@@ -469,7 +471,8 @@ impl Pump<'_> {
             self.drain_inactive_helper(lane, receipt)?;
         }
         if lane == Lane::OrdinaryLive && let Some(timing) = ContextWriter::timing(receipt, observed_at)? {
-            for event in self.native_context.poll(receipt, observed_at, self.env.frame_policy)? {
+            for event in self.native_context.poll(receipt, observed_at, self.env.frame_policy,
+                session.active_source(receipt.boundary.epoch))? {
                 self.context.event(event, timing)?;
             }
         }
@@ -756,8 +759,11 @@ impl Pump<'_> {
         };
         let reasons = session.pause_interval_reasons(closed);
         let all_monitors = ranges.len() == session.config().monitors().len();
-        let pause = pause_row(&reasons, closed.time, tail, &ranges, all_monitors, self.receiver.elevated_hook_loss())
+        let mut pause = pause_row(&reasons, closed.time, tail, &ranges, all_monitors, self.receiver.elevated_hook_loss())
             .map_err(|_| unavailable("Encode a pause row"))?;
+        pause["capture_source"] = json!(if ordinary {
+            crate::package::metadata::SelectedSourceKind::Ordinary
+        } else { crate::package::metadata::SelectedSourceKind::Elevated });
         self.context.boundary(pause, timing)?;
         // Pending context gaps preceded the pause row; later ones follow the resume rows.
         self.context.pause();
@@ -820,8 +826,11 @@ impl Pump<'_> {
             let total = suppressed_health.entry(kind).or_default();
             *total = total.saturating_add(count);
         }
-        let resume = resume_row(&reasons, closed.time, &paused_slots, discarded_context, &suppressed_health)
+        let mut resume = resume_row(&reasons, closed.time, &paused_slots, discarded_context, &suppressed_health)
             .map_err(|_| unavailable("Encode a resume row"))?;
+        resume["capture_source"] = json!(if session.elevated_epoch(opened.boundary.epoch) {
+            crate::package::metadata::SelectedSourceKind::Elevated
+        } else { crate::package::metadata::SelectedSourceKind::Ordinary });
         self.context.boundary(resume, timing)?;
         // Losses noticed during the pause now follow the resume row.
         self.context.resume();
@@ -961,6 +970,9 @@ impl Pump<'_> {
                 let mut stop = json!({
                     "kind": "recorder_control", "command": "stop_boundary",
                     "cutoff_t_us": cutoff.time, "stop_t_us": stopped.time, "paused_slots": paused_slots,
+                    "capture_source": if session.elevated_epoch(cutoff.epoch) {
+                        crate::package::metadata::SelectedSourceKind::Elevated
+                    } else { crate::package::metadata::SelectedSourceKind::Ordinary },
                 });
                 if let Some(before) = receiver.elevated_hook_loss() {
                     stop["required_hook_first_uncovered_qpc"] = json!(before);

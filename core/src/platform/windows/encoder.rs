@@ -49,6 +49,16 @@ pub(super) struct Encoder {
     pub rejected: Vec<RejectedEncoder>,
 }
 
+/// Post-capture repair uses the existing software configuration at the original
+/// dimensions/rate. Every repaired output is checked for order, IDR/no-B and
+/// decoded before publication; no capture device or rescaling is involved.
+pub(super) fn for_repair(size: [u32; 2], fps: u32) -> Result<Encoder, ProbeError> {
+    if size.contains(&0) || size.iter().any(|side| side % 2 != 0) || fps == 0 {
+        return Err(unavailable("Invalid repair video format"));
+    }
+    configure(None, gpu::VideoFormat { source: size, content: size, encoded: size, fps }, EncoderStrategy::Full, None)
+}
+
 /// A request for one self-check picture of a candidate format. The capture
 /// owner converts it on its device, so the selecting video thread never uses
 /// that device's immediate context (VID-12).

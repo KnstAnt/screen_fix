@@ -91,6 +91,9 @@ pub(super) struct Facts {
     pub(super) session_end_deadline: Option<Instant>,
     pub(super) complete_publication: CompletePublication,
     pub(super) completed_prefix: Option<AdmissionBoundary>,
+    /// Only the joined recording worker enters repair; never reopens admission.
+    pub(super) repair: Option<Repair>,
+    pub(super) live_repair: Option<LiveRepair>,
     /// The Stop and session-end bound on segment finalization and
     /// verification. Suspend never sets it (D-5 A).
     pub(super) segment_deadline: Option<Instant>,
@@ -246,8 +249,25 @@ impl ControlPrefix {
     }
 }
 
+pub(super) struct LiveRepair {
+    pub(super) clients: u32,
+    pub(super) suspend_sequence: u64,
+    pub(super) hard_deadline: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Repair {
+    pub(super) suspend_sequence: u64,
+    pub(super) hard_deadline: Option<Instant>,
+    pub(super) verified_revision: Option<u64>,
+}
+
 impl Facts {
     pub(super) fn finalization_deadline(&self) -> Option<Instant> {
+        if let Some(repair) = self.repair {
+            return repair.hard_deadline.into_iter().chain(self.session_end_deadline)
+                .chain(self.pause.suspend.cleanup).min();
+        }
         self.stop_deadline.map(|stop| {
             let normal = self.still_finalization_until.map_or(stop, |until| stop.max(until));
             self.session_end_deadline.map_or(normal, |hard| normal.min(hard))
@@ -262,6 +282,7 @@ impl Facts {
     /// The UI status with the fields derived from the other facts.
     pub(super) fn status_view(&self) -> SessionStatus {
         let mut status = self.status.clone();
+        status.repairing = self.repair.is_some() && status.phase == SessionPhase::Stopping;
         status.pause_reasons = self.pause.reasons.iter().copied().collect();
         status.final_publication_pending = status.phase == SessionPhase::Stopping
             && self.complete_publication == CompletePublication::Authorized
@@ -321,5 +342,26 @@ mod still_burst_tests {
         assert_eq!(facts.segment_deadline, Some(stop));
         facts.session_end_deadline = Some(stop + Duration::from_secs(2));
         assert_eq!(facts.finalization_deadline(), facts.session_end_deadline);
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+    use std::time::Duration;
+    #[test]
+    fn repair_ignores_only_the_ordinary_stop_deadline() {
+        let now = Instant::now();
+        let mut facts = Facts::default();
+        facts.stop_deadline = Some(now);
+        facts.repair = Some(Repair { suspend_sequence: 0, hard_deadline: None, verified_revision: None });
+        assert_eq!(facts.finalization_deadline(), None);
+        facts.session_end_deadline = Some(now + Duration::from_secs(2));
+        assert_eq!(facts.finalization_deadline(), facts.session_end_deadline);
+        facts.repair.as_mut().unwrap().hard_deadline = Some(now + Duration::from_secs(1));
+        assert_eq!(facts.finalization_deadline(), Some(now + Duration::from_secs(1)));
+        facts.pause.suspend.cleanup = Some(now);
+        assert_eq!(facts.finalization_deadline(), Some(now));
+        assert!(facts.repair.unwrap().verified_revision.is_none());
     }
 }

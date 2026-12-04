@@ -27,12 +27,20 @@ fn e4_approval_original_bound_survives_repeated_service() {
     policy.publish(Some(window()), SessionTimeUs(500), frame.receipt.boundary, false);
     let until = SessionTimeUs(21_000);
     let mut log = AdmissionLog::default();
-    for now in [600, 1_100, 8_000, 20_999] {
-        assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(now), &mut log), ApprovalDecision::Waiting));
+    // Ordinary admission does not wait for a later observation to cover the
+    // frame, and silence beyond the old TTL does not expire its authority.
+    for now in [1_100, 21_000, 10_000_000] {
+        assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(now), &mut log), ApprovalDecision::Ready(_)));
     }
-    assert!(matches!(approval_decision(&policy, &frame, until, until, &mut log), ApprovalDecision::Rejected));
-    // Preserve the old final policy lookup: real approval at the bound is valid.
-    policy.publish(Some(window()), SessionTimeUs(1_100), frame.receipt.boundary, false);
+    // Only an actual transient read failure waits. Repeated service cannot
+    // extend the original contention bound, even with a valid stored policy.
+    policy.fixture_with_write(|| {
+        for now in [1_100, 8_000, 20_999] {
+            assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(now), &mut log), ApprovalDecision::Waiting));
+        }
+        assert!(matches!(approval_decision(&policy, &frame, until, until, &mut log), ApprovalDecision::Rejected));
+    });
+    // A readable policy at the bound is valid without a refreshing publish.
     assert!(matches!(approval_decision(&policy, &frame, until, until, &mut log), ApprovalDecision::Ready(_)));
 }
 
@@ -42,9 +50,12 @@ fn e4_approval_publication_revocation_and_epoch_are_rechecked() {
     let mut frame = frame();
     let until = SessionTimeUs(21_000);
     let mut log = AdmissionLog::default();
+    assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_100), &mut log), ApprovalDecision::Rejected));
     policy.publish(Some(window()), SessionTimeUs(500), frame.receipt.boundary, false);
-    assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_100), &mut log), ApprovalDecision::Waiting));
+    assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_100), &mut log), ApprovalDecision::Ready(_)));
+    // A policy observed after the caller's receipt still needs a fresh read.
     policy.publish(Some(window()), SessionTimeUs(1_100), frame.receipt.boundary, false);
+    assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_000), &mut log), ApprovalDecision::Waiting));
     assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_100), &mut log), ApprovalDecision::Ready(_)));
     frame.receipt.boundary.epoch = AdmissionEpoch(2);
     assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_100), &mut log), ApprovalDecision::Rejected));

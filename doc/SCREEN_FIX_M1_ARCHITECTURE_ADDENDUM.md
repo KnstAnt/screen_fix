@@ -474,7 +474,46 @@ The official release requires a machine-wide installation in the protected 64-bi
 
 The Recorder uses the selected monitors and one controller clock. Per-monitor capture owners supply both paced video and history for native stills. Video uses independently verified segments. A still can reference a native observation even when that observation has no encoded video sample.
 
-The package writer publishes v6 attempts ([M1 journal schema](SCREEN_FIX_M1_JOURNAL_SCHEMA.md)). The reader opens only v6 attempts (D-1 A-v6only) and can inspect optional selected-source evidence when present. The package inventory supplies native still references.
+The package writer publishes v7 attempts ([M1 journal schema](SCREEN_FIX_M1_JOURNAL_SCHEMA.md)); the reader also accepts legacy v6 scalar mappings. V7 supports physical fragment mappings without duplicating logical slots; C6.4 repair emits at most one whole retained sample per original encoded frame. The package inventory supplies native still references.
+
+C6.5 uses one serial live correction owner per attempt alongside bounded capture pools
+(the combined peak is explicitly approved). Verified ordinary segments transfer to private
+immutable bundles. Capture retains its append-only journal; only the final package owner
+installs the durable current mappings after producers close. A ready marker follows the
+media move and flushed descriptors; no old verifier retains publication authority. Bundle
+local IDs are remapped to unique canonical IDs at exclusive final installation.
+
+The existing selector, decoder, software encoder scheduler and MP4 checks repair whole
+samples; each source segment is decoded once per necessary correction. Verified CURRENT
+is committed before its predecessor is physically removed. PNG correction remains on its
+sole publication/dedup owner. Disk-backed source withdrawals prevent old occurrences from
+reappearing while preserving a digest required by another permitted occurrence.
+
+The existing pipeline Wake latch now also belongs to the live-video correction owner.
+Control/Policy notifications reach that owner; Input continues to reach PNG without waking
+video correction. Epoch publication/closure and disk samples notify both correction owners;
+verified video bundle registration notifies video only. Epoch revision is separate from the
+bundle generation, so a video handoff cannot dirty PNG history. Queues and journal revisions
+remain authoritative; notifications may coalesce. Publish state before notification, clear
+the persistent latch before observing state, and retain changes arriving during native work.
+
+Each pending PNG job retains a bounded proof dependency and the revisions actually observed
+before proof. Its pacing timestamp remains separate. Queue selection and deadline selection
+share the same readiness predicate, including a newly available existing fast source proof.
+The grouped PNG correction retains only aggregate epoch/time dependencies, not an unbounded
+per-image wait list. Waits retain journal, disk freshness and applicable lifecycle deadlines.
+No additional thread, codec chain or pixel pool is introduced. See SCREEN_FIX_EVENT_REPAIR_PLAN.md.
+
+After Stop, capture closes within its ordinary bounds. PNG correction yields cooperatively;
+the package owner joins the live chain in post-capture repair state. Foreground subscription
+closure requires both completed postprocessing and at least one second from fixed Stop.
+All accepted close/drain evidence is sealed and checked against the current files. Equivalent
+histories reuse staged output; changed decisions repair only affected current segments.
+Final validation and sensitive-copy cleanup precede Complete. UI responsiveness, OS/suspend,
+disk and codec progress checks remain; active live scopes carry the suspend budget separately
+from capture deadlines. Input/focus privacy and elevated certificates keep their independent
+authorities. See ALG §14 and the active L1–L5 plan. Implementation is statically reviewed
+separately from Windows execution; the earlier test log does not qualify this new path.
 
 ## 15. M1 scope and later extensions
 

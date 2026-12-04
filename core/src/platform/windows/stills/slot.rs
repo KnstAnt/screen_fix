@@ -8,7 +8,7 @@ use crate::{
         observation::ProvisionalInputKind,
         save::{MonitorRoutingBasis, SaveKind, SaveObservation},
     },
-    package::row::RowKind,
+    package::{row::RowKind, metadata::SelectedSourceKind},
     protocol::{
         AdmissionEpoch, DeviceId, EventRef, Evidence, FrameId, FrameSequence, GeometryId, MonitorId, SaveId, SessionTimeUs,
     },
@@ -227,6 +227,7 @@ pub(super) struct FrameEvidence {
     source_t_us: SessionTimeUs,
     recv_t_us: SessionTimeUs,
     approval_generation: ApprovalGeneration,
+    capture_source: SelectedSourceKind,
     width: u32,
     height: u32,
     color: crate::capture::frame::CaptureColor,
@@ -364,6 +365,7 @@ impl FrameEvidence {
     fn new(meta: &FrameMetadata) -> Self {
         Self { id: meta.id, source_t_us: meta.source_t_us, recv_t_us: meta.recv_t_us,
             approval_generation: meta.approval_generation, width: meta.extent.width.get(),
+            capture_source: if meta.coverage.is_some() { SelectedSourceKind::Elevated } else { SelectedSourceKind::Ordinary },
             height: meta.extent.height.get(), color: meta.color, source_uncertainty_us: meta.source_uncertainty_us }
     }
 }
@@ -544,6 +546,7 @@ pub(super) mod tests {
         FrameEvidence {
             id: FrameId { monitor: MonitorId(1), epoch: CaptureEpoch(5), sequence: FrameSequence(sequence) },
             source_t_us: SessionTimeUs(900), recv_t_us: SessionTimeUs(950), approval_generation: ApprovalGeneration(6),
+            capture_source: SelectedSourceKind::Ordinary,
             width: 8, height: 6, color: CaptureColor::Sdr, source_uncertainty_us: None,
         }
     }
@@ -592,7 +595,7 @@ pub(super) mod tests {
     #[test]
     fn saved_row_bytes() -> serde_json::Result<()> {
         assert_eq!(serde_json::to_string(&saved_row().value()?)?,
-            r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":null,"file":"images/a.png","frame":{"approval_generation":6,"color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":4},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8},"frame_obs_id":4,"geometry":{"epoch":2,"monitor":1},"height":6,"kind":"still","monitor":1,"outcome":{"deduplicated":false,"image":"images/a.png","kind":"saved"},"reason":null,"role":"before","save":null,"scroll_device":null,"settled_confirmed_t_us":980,"source_t_us":900,"trigger":"pre_action","trigger_t_us":1000,"width":8}"#);
+            r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":null,"file":"images/a.png","frame":{"approval_generation":6,"capture_source":"ordinary","color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":4},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8},"frame_obs_id":4,"geometry":{"epoch":2,"monitor":1},"height":6,"kind":"still","monitor":1,"outcome":{"deduplicated":false,"image":"images/a.png","kind":"saved"},"reason":null,"role":"before","save":null,"scroll_device":null,"settled_confirmed_t_us":980,"source_t_us":900,"trigger":"pre_action","trigger_t_us":1000,"width":8}"#);
         Ok(())
     }
 
@@ -602,7 +605,7 @@ pub(super) mod tests {
     fn join_seen_bytes() -> serde_json::Result<()> {
         const BEFORE: &str = r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":null,"file":"images/a.png","frame":null,"frame_obs_id":null,"geometry":{"epoch":2,"monitor":1},"height":null,"kind":"still","monitor":1,"outcome":{"deduplicated":false,"image":"images/a.png","kind":"saved"},"reason":null,"role":"before","save":null,"scroll_device":null,"#;
         const AFTER: &str = r#""settled_confirmed_t_us":null,"source_t_us":null,"trigger":"pre_action","trigger_t_us":1000,"width":null}"#;
-        const FRAME: &str = r#"{"approval_generation":6,"color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":5},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8}"#;
+        const FRAME: &str = r#"{"approval_generation":6,"capture_source":"ordinary","color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":5},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8}"#;
         let before = || slot().row_value(&saved("images/a.png", false));
         let seen = Public { role: Role::Seen, frame: Some(frame(5)), ..slot() };
         let joined = before().join_seen(seen.row_value(&saved("images/b.png", false)));

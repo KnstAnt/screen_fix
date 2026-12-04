@@ -1,11 +1,11 @@
-# M1 journal schema (package format v6)
+# M1 journal schema (package format v7; v6 reader compatibility)
 
 Date: 2026-11-18 (Europe/Moscow)
 Project: screen_fix / Intercall Recorder
 
 ## 1. Version and conventions
 
-Package format v6 (`MANIFEST_VERSION = 6` in `core/src/package/manifest.rs`) versions `manifest.json` and every journal schema below. Rows carry no version of their own; a row's `version` field is only the foreground product version. Under D-1 A-v6only, `PackageReader::open` reads `version` first and opens v6 only; any other value is `UnsupportedVersion`. Packages recorded before v6 no longer open.
+Package format v7 (`MANIFEST_VERSION = 7` in `core/src/package/manifest.rs`) versions `manifest.json` and all journal schemas. Rows have no independent schema version. The reader accepts v6 scalar mappings and v7; other versions remain unsupported. V6 cannot carry repaired physical mappings or repair revision extensions. This is the narrow compatibility change required for exact late-event repair, superseding D-1 A-v6only.
 
 Marks:
 - **PDF**: the kind or field is named literally by the Intercall Recorder technical spec v1 (Windows).
@@ -104,7 +104,7 @@ The input stream holds at most 32 pending health conditions. Beyond that, a cond
 
 | Field | Mark | Content |
 | --- | --- | --- |
-| `version` | ext | `6`. |
+| `version` | ext | `7`; legacy reader input may be `6`. |
 | `attempt_id`, `state` | PDF | `state` is `complete` or `incomplete`. |
 | `capture` | ext | `pending`, `recorded`, `stopped_before_first_frame`, `approval_suppressed`, `video_unavailable`, `input_unavailable` or `failed`. `approval_suppressed`: every slot of every monitor with slots was approval-suppressed. Approval is per approved process instance, so moving among windows of that process suppresses no slot. |
 | `selected_displays` | ext | Selected monitor ids. |
@@ -327,17 +327,21 @@ One row per decided, non-paused slot per selected monitor, without `kind`. The s
 | `recv_t_us` | PDF | Capture receipt or ordering receipt (below). |
 | `pts_us` | PDF | Slot start on the session clock. |
 | `encoded` | PDF | Whether the slot has an encoded sample. |
-| `segment`, `frame_in_segment` | PDF | Encoded rows only. |
+| `segment`, `frame_in_segment` | PDF | Scalar mapping for unaffected encoded rows; absent with `media_fragments`. |
 | `repeated` | PDF | Absent without a frame. |
 | `change` | PDF | Change score; only on rows that newly select a frame and have a score. |
 | `geometry_version` | PDF | Geometry epoch of the frame; absent without a frame. |
 | `slot`, `slot_decided_t_us`, `published_t_us`, `admission_epoch` | ext | Always present. |
 | `reason` | ext | Missing-slot reason, on rows without an encoded sample. |
-| `pts_100ns`, `duration_100ns` | ext | Decoded-local sample time; encoded rows only. |
+| `pts_100ns`, `duration_100ns` | ext | Scalar decoded-local sample time; absent with `media_fragments`. |
+| `media_fragments` | ext | V7 only: nonempty ordered physical mappings `{segment, frame_in_segment, pts_100ns, duration_100ns}` for one logical encoded row. Mutually exclusive with scalar mapping. |
+| `capture_source` | ext | Original `ordinary` or `elevated` source, including repeated frames and both still-frame occurrences. Legacy v6 may omit it. |
+| `decision_grace_us` | ext | Original slot decision grace, retained for exact monitor-interval reconstruction after repair. |
 | `frame_id`, `capture_recv_t_us`, `geometry` | ext | Frame identity, its capture receipt (max of the dequeue and the present time) and monitor geometry; absent without a frame. |
+| `approval_generation`, `source_uncertainty_us` | ext | Original capture approval generation and optional source-time uncertainty, copied from `FrameMetadata`. Generation is positive when present. Optional additions to v6; legacy rows may omit them. No timestamp or precision is invented when a field is absent. |
 | `late` | ext | Repeat rows with a frame: whether a changed frame of this slot arrived after the decision. |
 
-`reason` values (`MissingVideoSlot`): `before_first_frame`, `approval_suppressed`, `capture_unavailable`, `monitor_missing`, `conversion_pressure`, `queue_pressure`, `encoder_unavailable`, `segment_unpublished`, `encoder_skipped`, `timeline_pending`, `segment_unverified`. An `approval_suppressed` slot has no approval covering it; a change of approval generation also ends the open segment. Because the generation changes only with the approved process, the epoch or an interruption, switching among windows of the approved process neither suppresses slots nor cuts the video.
+`reason` values (`MissingVideoSlot`): `before_first_frame`, `approval_suppressed`, `capture_unavailable`, `monitor_missing`, `conversion_pressure`, `queue_pressure`, `encoder_unavailable`, `segment_unpublished`, `encoder_skipped`, `timeline_pending`, `segment_unverified`. An `approval_suppressed` slot has no retained authorized media. Ordinary generation records provenance: delayed changes are reconciled temporally, not by permanently dropping every older-generation payload. Elevated generation/visit fences remain. Switching among windows of the approved ordinary process neither suppresses slots nor cuts video.
 
 **`recv_t_us` of frames rows (plan §6.5, amended).** Let e_k be the end of slot k, limited by the epoch cutoff.
 - `recv_t_us` is the true capture receipt only on a row that newly selects a frame (`repeated: false`). It then equals `capture_recv_t_us`.
@@ -345,11 +349,11 @@ One row per decided, non-paused slot per selected monitor, without `kind`. The s
 - Timing analysis uses `slot_decided_t_us` (slot decision), `source_t_us` (frame present time; it can be later than the dequeue, ALG §13.14) and `capture_recv_t_us` (frame receipt), never `recv_t_us` of a repeated or frameless row.
 - By design, a repeated or frameless row's `recv_t_us` can be less than its `slot_decided_t_us`, because the ordering receipt is the slot end bounded below by the previous row. Consumers must not treat that difference as an anomaly.
 
-A repeated row keeps the `obs_id`, `source_t_us`, `frame_id` and `capture_recv_t_us` of the repeated frame. Monitors are merged by (`recv_t_us`, `monitor`, `slot`).
+A repeated row keeps the `obs_id`, `source_t_us`, `frame_id`, `capture_recv_t_us`, `approval_generation` and optional `source_uncertainty_us` of the repeated frame. Withdrawing its capture reference removes all of these fields. A new display slot never replaces the capture time or generation. Monitors are merged by (`recv_t_us`, `monitor`, `slot`).
 
 ## 8. Validation
 
-`PackageReader::open` checks the manifest: `version` is 6; `selected_displays` is non-empty, unique and within the monitor bound; `state: complete` exactly when `capture: recorded`; `failed_step` exactly when `capture: failed`; `health` equals its recomputation from `streams`, and a complete attempt has no `undelivered_frames` and no required activity loss; `source_evidence` intervals are valid; and a complete attempt with `profile` passes the recorded-inventory check.
+`PackageReader::open` checks the manifest: `version` is 6 or 7; `selected_displays` is non-empty, unique and within the monitor bound; `state: complete` exactly when `capture: recorded`; `failed_step` exactly when `capture: failed`; `health` equals its recomputation from `streams`, and a complete attempt has no `undelivered_frames` and no required activity loss; `source_evidence` intervals are valid; and a complete attempt with `profile` passes the recorded-inventory check.
 
 `PackageReader::validate_gates` reads each listed journal once, context first, then input, frames and stills. A complete attempt with `profile` is checked strictly: every stream summary must exist. Listed segment files must exist with their `published_bytes`.
 
@@ -358,7 +362,7 @@ A repeated row keeps the `obs_id`, `source_t_us`, `frame_id` and `capture_recv_t
 | All (gate 1) | Each line ends with LF, parses, has `seq` = previous + 1 and a non-decreasing `recv_t_us`. Gap rows deserialize and are valid (§2.1). Health rows have a receipt and a known `HealthKind`. At the end: `rows`, `last_receipt` and `dropped` match the summary, `gap_rows` matches when `profile` is present, and with a `health` block the per-reason gap totals, `unavailable_by_reason`, `uia_unavailable`, `health_rows`, `pause_rows`, `blind_rows`, `suppressed_interval_rows`/`suppressed_interval_us` and the `offered` identity reconcile. |
 | context | Gate 4: between a `pause` row and its `resume` row only `pause`, `resume`, `discontinuity`, `gap`, `health`, `recorder_control`, `recorder_control_gap`, `input_source_loss` and unapproved `foreground` rows. A pause interval runs from its `cutoff_t_us` to the resume receipt, or to the end when not resumed. `cursor_asset` rows: an available asset references an inventoried cursor PNG and an XOR mask of the same size or `null`; an unavailable one has `image: null`. |
 | input | Gate 2 action rows: non-synthetic `key_down`, `key_up`, `pointer_down`, `pointer_up`, `pointer_move`, `scroll`, `pen`. Gate 3: presses are keyed by `vk` or `button` and the observed `source_device`, else `device`; a down opens a press unless `repeat` is true or `null` (synthetic downs always open); a down for an open press, a non-synthetic release without a press or `press_unavailable`, a press open across a pause cutoff, and a press never released are findings, excused when the span overlaps a pause (a press open across a pause cutoff is not excused by that pause), `blind` (`start_us`–`end_us`), gap (`first_recv_t_us`–`last_recv_t_us`), `discontinuity` or `suppressed_interval` interval. Pen tip and contact transitions are not part of gate 3 (spec addendum A7.10). Gate 4: inside a pause interval only `gap`, `blind`, `input_health` and `suppressed_interval` rows. |
-| frames | Rows without `kind` deserialize; `monitor` is selected and matches `frame_id` and `geometry`, whose epoch equals `geometry_version`. Strict: per-monitor `slot` is contiguous from 0, except that it jumps from `first_paused_slot` to `end_slot_exclusive` across a paused range that a context `resume` row names in `paused_slots`, and a row with `kind` fails. Encoded rows: a listed segment, `pts_100ns` and a positive `duration_100ns`, a `frame_id`, no `reason`, `frame_in_segment` consecutive from 0, a first PTS within 1 ms of 0, increasing PTS, the segment's admission epoch, first frame and first geometry, and at most `frame_count` rows. Rows without a sample: a `reason` and no segment, index, PTS or duration. Strict end: each segment's frame count and end PTS, and each monitor's `slots` (its count of frames rows), match. Gate 4: no row whose `pts_us` lies inside a pause interval. |
+| frames | Rows without `kind` deserialize; optional `approval_generation` is nonzero, and supplying it or `source_uncertainty_us` requires `frame_id`, `source_t_us` and `capture_recv_t_us`; legacy omissions remain valid. `monitor` is selected and matches `frame_id` and `geometry`, whose epoch equals `geometry_version`. Strict: per-monitor `slot` is contiguous from 0, except that it jumps from `first_paused_slot` to `end_slot_exclusive` across a paused range that a context `resume` row names in `paused_slots`, and a row with `kind` fails. Encoded rows: a listed segment, `pts_100ns` and a positive `duration_100ns`, a `frame_id`, no `reason`, `frame_in_segment` consecutive from 0, a first PTS within 1 ms of 0, increasing PTS, the segment's admission epoch, first frame and first geometry, and at most `frame_count` rows. Rows without a sample: a `reason` and no segment, index, PTS or duration. Strict end: each segment's frame count and end PTS, and each monitor's `slots` (its count of frames rows), match. Gate 4: no row whose `pts_us` lies inside a pause interval. |
 | stills | A non-null `event_ref` names an input action row within the input stream (gate 2). A `still` row has a `geometry` and `frame.id` on the same selected monitor, and its `raw/` + `file` is an inventoried PNG whose header, size and dimensions match `images` and the row's `width` and `height`. A `seen_file` differs from `file` and is a valid inventoried PNG. Gate 4: no `still` or `still_dropped` row whose `trigger_t_us` lies inside a pause interval. |
 
 The decode comparison of gate 2 is not part of `validate_gates`: the per-monitor segment verifier decodes each finalized segment before publishing it, and `package::verify_attempt` (the `verify_attempt` example) decodes it again on a closed package.
@@ -432,3 +436,39 @@ Mandatory manifest counters remain available without `dev-log`.
 
 `dev.log` is separately opt-in and does not change the package schema or privacy
 rules. See SCREEN_FIX_M1_LOGGING.md for the closed message vocabulary and tests.
+
+## 9. Final repair representation and internal evidence (v7)
+
+`approval_revision` in the final manifest names the sealed accepted-event revision used
+for repair and verification. Each monitor may carry `repaired_samples`: the number of
+physical samples in its listed segments. `encoded` and `counters.indexed_encoded` remain
+logical row counts; `slots` also remains logical. One logical row can map to several
+physical fragments separated by removed time. Every fragment has positive duration,
+ordered nonoverlapping session-time extent and one unique physical sample index. Segment
+start plus local PTS preserves the session timeline; gaps are not compacted. No scalar
+mapping is present on a fragmented row. Unchanged rows preserve their scalar mapping.
+
+A fully revoked row is `encoded:false`, `reason:approval_suppressed`, without media or
+capture references. Original sequence, ordering receipt, admission and logical slot are
+preserved. Withdrawn still occurrences lose their file/frame fields and use
+`outcome.kind:dropped`, reason `approval_revoked`; before and seen are independent. If the
+allowed seen occurrence shared the removed primary digest, its explicit `seen_file`
+retains the reference. Input/context sequence references are unchanged.
+
+Repair rebuilds stream row counts and monitor summaries using the existing shared tally
+rules. PNG `unreferenced_images` replaces the old listed-inventory contribution with the
+new one while retaining the owner's separate failed-removal count. Other PNG operation
+counters describe the original execution, not a fictional second capture.
+
+Internal `raw/approval_evidence.jsonl` is normalized accepted timing; the raw staging
+journal retains source QPC/message timing. `raw/image_provenance.jsonl` is a sole-PNG-owner,
+sequential durable intent/publication journal containing canonical file, source kind,
+admission, generation, frame identity, source/receipt times and uncertainty. `published`
+distinguishes intent from confirmed publication; a failed elevated intent does not protect
+a digest from ordinary revocation. These are internal completion evidence, not new input
+or context observations, and do not claim delivery of all Windows notifications.
+
+The `repair/` workspace is temporary and must be removed before successful publication.
+Replacement journals/media are checked under an in-memory strict candidate; disk manifest
+stays Incomplete until all installation, final checks and forbidden-copy cleanup succeed.
+A failed/interrupted repair must not become Complete or exportable.

@@ -25,6 +25,7 @@ pub(super) use facts::ControlPrefix;
 pub(crate) use lifecycle::Control;
 pub(super) use source::{ActiveSourceProof, SourceDispatch, SourcePreparation};
 pub(super) use worker::{
+    MediaRepairLease,
     Admission, Budget, FixtureNotice, InputFailure, PauseProducer, PausedVideo, Receipt, VideoFailure, WorkerSession,
 };
 
@@ -169,8 +170,8 @@ fn run(
         let (remaining, release_session_end_wait) = {
             let mut facts = lifecycle.lock();
             lifecycle.apply_session_end_deadlines(&mut facts);
-            let deadline = facts.finalization_deadline().unwrap_or_else(Instant::now);
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = facts.finalization_deadline().map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|| if facts.repair.is_some() { CONTROL_WAIT } else { Duration::ZERO });
             if remaining.is_zero() && facts.complete_publication != CompletePublication::Authorized {
                 if worker.finished() {
                     break;

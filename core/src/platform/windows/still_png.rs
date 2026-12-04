@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Write},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
@@ -70,6 +70,7 @@ struct Job {
     pixels: Pixels,
     policy: Arc<Mutex<Policy>>,
     not_before: Instant,
+    permission_wait: Option<super::live_repair::PendingProof>,
     digest: Option<ImageDigest>,
     reply: SyncSender<Outcome>,
     /// Set when the requesting slot gave up the job; checked before the image
@@ -161,7 +162,7 @@ impl Inbox {
             }
         }
         let policy = Arc::new(Mutex::new(Policy { coverage, priority, exempt }));
-        jobs.push_back(Job { offered_at, pixels, policy: Arc::clone(&policy), not_before: offered_at,
+        jobs.push_back(Job { offered_at, pixels, policy: Arc::clone(&policy), not_before: offered_at, permission_wait: None,
             digest: None, reply, cancelled: Arc::clone(&cancelled) });
         self.0.peak.fetch_max(jobs.len(), Ordering::Relaxed);
         drop(jobs);
@@ -237,8 +238,13 @@ impl RateWindow {
 }
 
 pub(super) struct Worker {
+    live_policy: Option<super::context::FramePolicy>,
+    live_checked: Option<super::live_repair::Revisions>,
+    live_wait: super::live_repair::WaitFor,
     #[cfg(test)]
     fixture_gate: Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>, super::pipeline::Notify)>,
+    #[cfg(test)]
+    fixture_iteration: Option<(SyncSender<()>, Receiver<()>)>,
     input: Arc<Queue>,
     rows: StillJournal,
     rate: RateWindow,
@@ -248,6 +254,10 @@ pub(super) struct Worker {
     encoder_lost: bool,
     /// Every image this worker published (M1-09 output inventory).
     images: Vec<ImageFile>,
+    /// Append-only publication intent, durable before a digest can be exposed.
+    /// Also covers successful files whose requesting slot loses its row.
+    provenance: Option<File>,
+    provenance_sequence: u64,
     /// Images whose authorization was revoked after their rename and whose
     /// removal failed. Such a file is never reused as a deduplicated image.
     revoked: HashSet<ImageDigest>,
@@ -261,10 +271,71 @@ impl Worker {
         input.senders.store(1, Ordering::Relaxed);
         let (rows, journal) = StillJournal::new(lanes);
         (Inbox(Arc::clone(&input)), rows, Self {
-            input, rows: journal, rate: RateWindow::default(), failing: None, encoder_lost: false, images: Vec::new(),
-            revoked: HashSet::new(),
+            input, rows: journal, rate: RateWindow::default(), failing: None, encoder_lost: false, images: Vec::new(), provenance: None, provenance_sequence: 0,
+            revoked: HashSet::new(), live_policy: None, live_checked: None, live_wait: super::live_repair::WaitFor::default(),
             #[cfg(test)] fixture_gate: None,
+            #[cfg(test)] fixture_iteration: None,
         })
+    }
+
+    pub fn attach_live(&mut self, policy: super::context::FramePolicy) { self.live_policy = Some(policy); }
+
+    fn proof_observation(&self) -> Result<Option<super::live_repair::Observation>, ProbeError> {
+        self.live_policy.as_ref().and_then(|policy| policy.live().map(|live| (policy, live)))
+            .map(|(policy, live)| live.observe(policy).map_err(|error| live.failure(error))).transpose()
+    }
+
+    fn correct_live_images(&mut self, session: &WorkerSession) -> Result<(), ProbeError> {
+        // Stop transfers correction to the package owner, while ordinary PNG
+        // requests and journal rows drain under their original limits.
+        if session.stop_requested() { self.live_wait = Default::default(); return Ok(()); }
+        if !session.started() { return Ok(()); }
+        if let Some(policy) = &self.live_policy && let Some(live) = policy.live() {
+            let observation = live.observe(policy).map_err(|error| live.failure(error))?;
+            if self.live_wait.pending() { live.check_wait().map_err(|error| live.failure(error))?; }
+            if self.live_checked != Some(observation.revisions) || self.live_wait.reached(observation.time) {
+                self.live_wait = match live.correct_images(&mut self.images).map_err(|error| live.failure(error))? {
+                    super::live_repair::ImageCorrection::Complete => Default::default(),
+                    super::live_repair::ImageCorrection::Pending(wait) => wait,
+                    super::live_repair::ImageCorrection::Stopped => { self.live_wait = Default::default(); return Ok(()); },
+                };
+                // A later event remains dirty, even if it arrived during proof.
+                self.live_checked = Some(observation.revisions);
+            }
+        }
+        Ok(())
+    }
+
+    fn job_permission_ready(&self, job: &Job, observation: Option<super::live_repair::Observation>) -> bool {
+        if job.permission_wait.is_none_or(|pending| observation.is_some_and(|observation| pending.ready(observation))) {
+            return true;
+        }
+        // A second stable same-grant read can enable the existing fast proof
+        // without changing repair_revision. This only selects work; save still
+        // checks the withdrawal marker before granting publication authority.
+        let metadata = &job.pixels.metadata;
+        let Some(policy) = &self.live_policy else { return false; };
+        super::repair::capture_bounds(metadata.source_t_us, metadata.source_uncertainty_us).is_ok_and(|bounds|
+            bounds.latest <= metadata.recv_t_us && policy.current_source(metadata.admission, bounds).unwrap_or(false))
+    }
+
+    fn next_job_deadline(&self, observation: Option<super::live_repair::Observation>) -> Result<Option<Instant>, ProbeError> {
+        let live = self.live_policy.as_ref().and_then(|policy| policy.live());
+        let mut deadline = None;
+        for job in self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            let next = if let Some(pending) = job.permission_wait
+                && !self.job_permission_ready(job, observation) {
+                // An elapsed rate deadline cannot wake a permission-blocked job.
+                match live { Some(live) => live.deadline(pending.wait).map_err(|error| live.failure(error))?, None => None }
+            } else { Some(job.not_before) };
+            deadline = deadline.into_iter().chain(next).min();
+        }
+        Ok(deadline)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_iteration(&mut self, entered: SyncSender<()>, resume: Receiver<()>) {
+        self.fixture_iteration = Some((entered, resume));
     }
 
     #[cfg(test)]
@@ -293,7 +364,7 @@ impl Worker {
     pub(super) fn fixture_step(&mut self, layout: &AttemptLayout, session: &WorkerSession,
         counters: &mut PngCounters,
     ) {
-        if let Some(mut job) = self.take_job(session.finalization_deadline()) {
+        if let Some(mut job) = self.take_job(session.finalization_deadline(), self.proof_observation().unwrap_or_else(|error| panic!("{}", error.to_error(FailureComponent::Stills))), session.stop_requested()) {
             if let Some(outcome) = self.process(layout, &mut job, session, counters) {
                 self.input.progressed();
                 let _ = job.reply.try_send(outcome);
@@ -317,8 +388,22 @@ impl Worker {
         let frequency = clock::frequency()?;
         loop {
             self.input.wake.take();
+            self.correct_live_images(session)?;
+            #[cfg(test)]
+            if let Some((entered, resume)) = &self.fixture_iteration {
+                // Disconnection releases the worker during fixture unwinding.
+                let _ = entered.send(());
+                let _ = resume.recv();
+            }
             self.rows.service(&mut journal, session, frequency)?;
-            if let Some(mut job) = self.take_job(session.finalization_deadline()) {
+            let permission_pending = self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner)
+                .iter().any(|job| job.permission_wait.is_some());
+            if permission_pending && !session.stop_requested()
+                && let Some(live) = self.live_policy.as_ref().and_then(|policy| policy.live()) {
+                live.check_wait().map_err(|error| live.failure(error))?;
+            }
+            let observation = self.proof_observation()?;
+            if let Some(mut job) = self.take_job(session.finalization_deadline(), observation, session.stop_requested()) {
                 let outcome = self.process(layout, &mut job, session, counters);
                 // A slot that gave up the job after its image was published
                 // leaves the file without a row; it is kept and counted at the end.
@@ -335,9 +420,15 @@ impl Worker {
             {
                 break;
             } else {
-                let queued = self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner)
-                    .iter().map(|job| job.not_before).min();
-                let deadline = queued.into_iter().chain(self.rows.next_deadline()).chain(session.finalization_deadline().filter(|_| queued.is_some())).min();
+                let queued = !self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
+                let live_deadline = match self.live_policy.as_ref().and_then(|policy| policy.live()) {
+                    Some(live) => live.deadline(self.live_wait).map_err(|error| live.failure(error))?,
+                    None => None,
+                };
+                let deadline = self.next_job_deadline(observation)?.into_iter().chain(self.rows.next_deadline())
+                    .chain(live_deadline)
+                    .chain(session.media_repair_wait_deadline().filter(|_| self.live_wait.pending() || permission_pending))
+                    .chain(session.finalization_deadline().filter(|_| queued)).min();
                 self.input.wake.wait(deadline);
             }
         }
@@ -408,13 +499,16 @@ impl Worker {
         u64::try_from(published + revoked).unwrap_or(u64::MAX)
     }
 
-    fn take_job(&self, finish: Option<Instant>) -> Option<Job> {
+    fn take_job(&self, finish: Option<Instant>, observation: Option<super::live_repair::Observation>, stopping: bool) -> Option<Job> {
         let queue = &self.input;
         let mut jobs = queue.jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         let index = jobs.iter().enumerate().filter_map(|(index, job)| {
             let policy = job.policy.lock().unwrap_or_else(PoisonError::into_inner);
-            (finish.is_some_and(|at| now >= at) || job.cancelled.load(Ordering::Acquire) || policy.exempt || now >= job.not_before)
+            let permission_ready = self.job_permission_ready(job, observation);
+            (finish.is_some_and(|at| now >= at) || job.cancelled.load(Ordering::Acquire)
+                || (stopping && job.permission_wait.is_some())
+                || (permission_ready && (policy.exempt || now >= job.not_before)))
                 .then_some((index, policy.priority))
         }).max_by_key(|(index, priority)| (*priority, std::cmp::Reverse(*index))).map(|(index, _)| index);
         let index = index?;
@@ -440,15 +534,65 @@ impl Worker {
         Some(Outcome::Dropped(Dropped::PngWorkerUnavailable))
     }
 
+    fn prove_publication(&mut self, layout: &AttemptLayout, reference: &ArtifactRef,
+        metadata: &crate::capture::frame::FrameMetadata, session: &WorkerSession, published: bool) -> io::Result<()> {
+        let result: io::Result<()> = (|| {
+            if self.provenance.is_none() {
+                self.provenance = Some(File::create_new(layout.root().join("raw/image_provenance.jsonl"))?);
+            }
+            let sequence = self.provenance_sequence.checked_add(1).ok_or_else(|| io::Error::other("Image provenance sequence overflow"))?;
+            let source = if metadata.coverage.is_some() { crate::package::metadata::SelectedSourceKind::Elevated }
+                else { crate::package::metadata::SelectedSourceKind::Ordinary };
+            let row = serde_json::json!({"seq":sequence, "published":published, "file":reference.relative_uri(), "admission_epoch":metadata.admission,
+                "capture_source":source, "approval_generation":metadata.approval_generation,
+                "frame_id":metadata.id, "source_t_us":metadata.source_t_us, "recv_t_us":metadata.recv_t_us,
+                "source_uncertainty_us":metadata.source_uncertainty_us});
+            let file = self.provenance.as_mut().ok_or_else(|| io::Error::other("Missing image provenance owner"))?;
+            serde_json::to_writer(&mut *file, &row).map_err(io::Error::other)?;
+            file.write_all(b"\n")?; file.sync_all()?;
+            self.provenance_sequence = sequence;
+            Ok(())
+        })();
+        if let Err(error) = &result {
+            let failure = crate::CaptureError::owned(FailureComponent::Journal, "Persist image publication provenance", error.raw_os_error(), error.to_string());
+            session.report_fault(FaultReport::attempt(&failure));
+        }
+        result
+    }
+
     fn save(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession) -> Option<Outcome> {
         let cancelled = Arc::clone(&job.cancelled);
         let expired = || cancelled.load(Ordering::Acquire)
             || session.finalization_deadline().is_some_and(|deadline| Instant::now() >= deadline);
         if expired() { return Some(Outcome::Dropped(Dropped::Deadline)); }
+        job.permission_wait = None;
         let metadata = job.pixels.metadata.clone();
         let policy = job.policy.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let live_policy = self.live_policy.clone();
+        let revision = live_policy.as_ref().map(super::context::FramePolicy::repair_revision);
+        if metadata.coverage.is_none() && let Some(foreground) = &live_policy && let Some(live) = foreground.live() {
+            let observed = live.revisions(foreground);
+            let permission = (|| -> io::Result<super::live_repair::Permission> {
+                if live.image_withdrawn(metadata.id)? { return Ok(super::live_repair::Permission::Decided(false)); }
+                let bounds = super::repair::capture_bounds(metadata.source_t_us, metadata.source_uncertainty_us)?;
+                if bounds.latest <= metadata.recv_t_us && foreground.current_source(metadata.admission, bounds).unwrap_or(false) {
+                    return Ok(super::live_repair::Permission::Decided(true));
+                }
+                live.image_permission(&metadata)
+            })();
+            match permission {
+                Ok(super::live_repair::Permission::Decided(true)) => {},
+                Ok(super::live_repair::Permission::Decided(false)) => return Some(Outcome::Dropped(Dropped::ApprovalSuppressed)),
+                Ok(super::live_repair::Permission::Pending(wait)) => {
+                    job.permission_wait = Some(super::live_repair::PendingProof { observed, wait });
+                    return None;
+                },
+                Err(error) => { let _ = live.failure(io::Error::other(error.to_string())); return Some(failed("check_live_image_permission", error)); },
+            }
+        }
         let coverage = &policy.coverage;
-        let authorized = || metadata.covered() && coverage.as_ref().is_none_or(StillCoverage::allows);
+        let authorized = || metadata.covered() && coverage.as_ref().is_none_or(StillCoverage::allows)
+            && (metadata.coverage.is_some() || live_policy.as_ref().is_none_or(|policy| Some(policy.repair_revision()) == revision));
         if !authorized() { return Some(Outcome::Dropped(Dropped::ApprovalSuppressed)); }
         let digest = *job.digest.get_or_insert_with(|| digest(&job.pixels));
         let kind = ArtifactKind::StillImage(digest);
@@ -471,7 +615,12 @@ impl Worker {
             }
             Ok(_) if !authorized() => return Some(Outcome::Dropped(Dropped::ApprovalSuppressed)),
             Ok(_) if expired() => return Some(Outcome::Dropped(Dropped::Deadline)),
-            Ok(_) => return Some(Outcome::Saved { reference, reused: true }),
+            Ok(_) => {
+                if let Err(error) = self.prove_publication(layout, &reference, &metadata, session, true) {
+                    return Some(failed("persist_image_provenance", error));
+                }
+                return Some(Outcome::Saved { reference, reused: true });
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Some(failed("check_image_path", error)),
         }
@@ -482,6 +631,9 @@ impl Worker {
             return None;
         }
 
+        if let Err(error) = self.prove_publication(layout, &reference, &metadata, session, false) {
+            return Some(failed("persist_image_provenance", error));
+        }
         let temporary = image.with_extension("png.pending");
         let file = match OpenOptions::new().create_new(true).write(true).open(&temporary) {
             Ok(file) => file,
@@ -512,6 +664,11 @@ impl Worker {
         }
         self.images.push(ImageFile { file: reference.relative_uri(), bytes,
             width: metadata.extent.width.get(), height: metadata.extent.height.get() });
+        // Successful elevated publication keeps its established auxiliary
+        // retention semantics even if its requesting slot later loses the row.
+        if metadata.coverage.is_some() && let Err(error) = self.prove_publication(layout, &reference, &metadata, session, true) {
+            return Some(failed("persist_image_provenance", error));
+        }
         Some(Outcome::Saved { reference, reused: false })
     }
 }
@@ -600,7 +757,7 @@ mod burst_tests {
         let mut completed = 0;
         while completed < BURST_IMAGES {
             assert!(Instant::now() < limit, "burst did not drain");
-            if let Some(mut job) = worker.take_job(None) {
+            if let Some(mut job) = worker.take_job(None, None, false) {
                 let original = job.pixels.metadata.clone();
                 if let Some(outcome) = worker.process(&layout, &mut job, &session, &mut counters) {
                     assert!(matches!(outcome, Outcome::Saved { reused: false, .. }));
@@ -631,7 +788,7 @@ mod burst_tests {
         }
         for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1)); }
         let reuse = inbox.request(fixture_pixels(0), Priority::Next, false, None).unwrap();
-        let mut job = worker.take_job(None).unwrap();
+        let mut job = worker.take_job(None, None, false).unwrap();
         let outcome = worker.process(&layout, &mut job, &session, &mut counters).unwrap();
         assert!(matches!(outcome, Outcome::Saved { reused: true, .. }));
         job.reply.try_send(outcome).unwrap();
@@ -646,7 +803,7 @@ mod burst_tests {
         let ticket = inbox.request(fixture_pixels(1), Priority::Next, false, None).unwrap();
         inbox.0.jobs.lock().unwrap().front_mut().unwrap().not_before = Instant::now() + WINDOW;
         ticket.promote(Priority::BeforeSeen, true, None);
-        let job = worker.take_job(None).expect("before must not wait for the pacing window");
+        let job = worker.take_job(None, None, false).expect("before must not wait for the pacing window");
         let policy = job.policy.lock().unwrap();
         assert_eq!(policy.priority, Priority::BeforeSeen);
         assert!(policy.exempt);
@@ -658,15 +815,63 @@ mod burst_tests {
         let ticket = inbox.request(fixture_pixels(7), Priority::Next, false, None).unwrap();
         assert!(inbox.0.wake.take());
         inbox.0.jobs.lock().unwrap().front_mut().unwrap().not_before = Instant::now() + WINDOW;
-        assert!(worker.take_job(None).is_none());
+        assert!(worker.take_job(None, None, false).is_none());
         ticket.promote(Priority::Next, false, None);
         assert!(inbox.0.wake.take());
-        assert!(worker.take_job(None).is_none());
-        let job = worker.take_job(Some(Instant::now())).expect("finalization cannot wait for the rate window");
+        assert!(worker.take_job(None, None, false).is_none());
+        let job = worker.take_job(Some(Instant::now()), None, false).expect("finalization cannot wait for the rate window");
         assert_eq!(job.pixels.metadata.id.sequence.0, 7);
         drop(job);
         ticket.cancel();
         assert!(inbox.0.wake.take());
+    }
+
+
+    #[test]
+    fn pending_permission_is_not_pacing_and_does_not_starve_ready_jobs() {
+        use super::super::live_repair::{Observation, PendingProof, Revisions, WaitFor};
+        use crate::protocol::SessionTimeUs;
+        let (inbox, _rows, worker) = Worker::new(1);
+        let blocked = inbox.request(fixture_pixels(1), Priority::BeforeSeen, true, None).unwrap();
+        let revisions = Revisions { registration: 1, policy: 2, capture: 3 };
+        let at = |time| Some(Observation { revisions, time: Some(SessionTimeUs(time)) });
+        inbox.0.jobs.lock().unwrap().front_mut().unwrap().permission_wait = Some(PendingProof {
+            observed: revisions, wait: WaitFor { epoch_registration: false, fence: Some(SessionTimeUs(100)) },
+        });
+        // Both the rate timestamp and priority would previously make this job
+        // immediately eligible, even without any new proof evidence.
+        assert!(worker.take_job(None, at(99), false).is_none());
+        blocked.promote(Priority::BeforeSeen, true, None);
+        assert!(worker.take_job(None, at(99), false).is_none());
+        let ready = inbox.request(fixture_pixels(2), Priority::Next, false, None).unwrap();
+        let job = worker.take_job(None, at(99), false).expect("ready lower-priority image must progress");
+        assert_eq!(job.pixels.metadata.id.sequence.0, 2);
+        drop(job); drop(ready);
+        let job = worker.take_job(None, at(100), false).expect("time alone releases the exact fence");
+        assert_eq!(job.pixels.metadata.id.sequence.0, 1);
+        worker.input.jobs.lock().unwrap().push_back(job);
+        blocked.cancel();
+        assert!(worker.take_job(None, at(99), false).is_some(), "cancellation bypasses pending proof");
+    }
+
+    #[test]
+    fn pending_permission_has_no_expired_rate_wake_and_drains_at_stop() {
+        use super::super::live_repair::{Observation, PendingProof, Revisions, WaitFor};
+        let (inbox, _rows, worker) = Worker::new(1);
+        let _ticket = inbox.request(fixture_pixels(1), Priority::BeforeSeen, true, None).unwrap();
+        let revisions = Revisions { registration: 1, policy: 2, capture: 3 };
+        let observation = Some(Observation { revisions, time: None });
+        inbox.0.jobs.lock().unwrap().front_mut().unwrap().permission_wait = Some(PendingProof {
+            observed: revisions, wait: WaitFor { epoch_registration: true, fence: None },
+        });
+        assert!(worker.take_job(None, observation, false).is_none());
+        assert_eq!(worker.next_job_deadline(observation).unwrap_or_else(|error| panic!("{error}")), None);
+        let changed = Some(Observation { revisions: Revisions { registration: 2, ..revisions }, time: None });
+        let job = worker.take_job(None, changed, false).expect("epoch publication releases proof");
+        worker.input.jobs.lock().unwrap().push_back(job);
+        let job = worker.take_job(None, observation, true).expect("Stop must drain pending work");
+        worker.input.jobs.lock().unwrap().push_back(job);
+        assert!(worker.take_job(Some(Instant::now()), observation, false).is_some());
     }
 
     #[test]

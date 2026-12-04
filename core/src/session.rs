@@ -190,6 +190,8 @@ pub struct SessionStatus {
     pub outcome: Option<SessionOutcome>,
     /// Stop reached its deadline after the owner was authorized to publish Complete.
     pub final_publication_pending: bool,
+    /// Capture owners have ended; the same attempt is repairing its output.
+    pub repairing: bool,
     pub countdown_seconds: Option<u8>,
     pub startup: StartupStep,
     pub source: SourceStatus,
