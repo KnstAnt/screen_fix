@@ -13,9 +13,20 @@ mod still_rows;
 mod stills;
 mod wgc;
 mod gpu;
+mod gpu_completion;
+mod pipeline;
+#[cfg(test)]
+mod event_api_tests;
+#[cfg(feature = "dev-log")]
+mod video_diagnostics;
+#[cfg(feature = "dev-log")]
+mod gpu_diagnostics;
 mod h264;
 mod slots;
 mod video;
+mod repair_video;
+mod live_repair;
+mod repair;
 mod encode;
 mod encoder;
 mod mp4;
@@ -81,6 +92,10 @@ pub(crate) enum ProbeKind {
     ProbeInterrupted,
     /// The startup encoder probe found a B-frame.
     BFrameFound,
+    /// A probe could not release its transform; another activation is unsafe.
+    EncoderReleaseFailed,
+    /// Enumeration cannot supply another output type for this configuration.
+    EncoderTypesUnavailable,
     /// The elevated video prefix was revoked before publication.
     Revoked,
     /// The MP4 publication deadline expired.
@@ -243,6 +258,9 @@ fn record_with_disk(worker: &WorkerSession, preflight: DiskPreflight, disk: disk
     let mut diagnostics = DiagnosticContext::for_config(config);
     diagnostics.attempt = Some(layout.id().clone());
     let mut owners = Vec::new();
+    let mut foreground = None;
+    let mut approval_evidence = None;
+    let mut live_correction = None;
     let output: Result<RecordedVideo, CaptureError> = (|| {
         let mut stream = |id| {
             let (ingress, owner) = spawn_journal(worker, id, layout.path(ArtifactKind::Journal(id)), JournalLimits::for_stream(id))?;
@@ -255,7 +273,31 @@ fn record_with_disk(worker: &WorkerSession, preflight: DiskPreflight, disk: disk
         let stills = stream(StreamId::Stills)?;
         let frames = video::Frames::spawn(worker, frames.into_verified())
             .map_err(|error| error.to_error(FailureComponent::Journal))?;
-        record(worker, &layout, input, context, frames, stills)
+        // The native subscription precedes session admission. Preserve raw QPC
+        // provenance with an explicit staging clock, then normalize after Stop.
+        let staging_clock = crate::protocol::ClockOrigin {
+            origin_qpc: clock::qpc().map_err(|error| error.to_error(FailureComponent::Context))?,
+            qpc_frequency: clock::frequency().map_err(|error| error.to_error(FailureComponent::Context))?,
+        };
+        let evidence_worker = worker.clone();
+        let evidence = crate::package::revocation::journal::Owner::start(
+            layout.root().join("raw/approval_native.jsonl"), move |error| {
+                evidence_worker.report_fault(FaultReport::attempt(&CaptureError::journal(journal_operation(error.step), error)));
+            }).map_err(|error| ProbeError::from(error).to_error(FailureComponent::Journal))?;
+        let frame_policy = context::FramePolicy::with_evidence(worker.pipeline_notify(),
+            crate::package::revocation::raw::Capture { clock: staging_clock, recorder: evidence.recorder() });
+        let live = live_repair::Owner::start(layout.root(), worker, evidence.recorder(), frame_policy.clone())
+            .map_err(|error| io_error("Start live recording correction", error).to_error(FailureComponent::Video))?;
+        if !frame_policy.attach_live(live.handle()) {
+            return Err(unavailable("Live correction was attached twice").to_error(FailureComponent::Video));
+        }
+        live_correction = Some(live);
+        approval_evidence = Some(evidence);
+        let observer = context::Foreground::start(frame_policy.clone())
+            .map_err(|error| error.to_error(FailureComponent::Context))?;
+        let inbox = observer.inbox();
+        foreground = Some(observer);
+        record(worker, &layout, input, context, frames, stills, &frame_policy, inbox)
             .map_err(|error| error.to_error(FailureComponent::Controller))
     })();
 
@@ -267,7 +309,7 @@ fn record_with_disk(worker: &WorkerSession, preflight: DiskPreflight, disk: disk
         RecordedVideo::default()
     });
     let RecordedVideo {
-        video, png, images, input: mut producer_prefix, failure, required_finalization_failure, undelivered_frames,
+        mut video, mut png, images, input: mut producer_prefix, failure, required_finalization_failure, undelivered_frames,
         monitor_capture, monitor_epochs,
     } = recorded;
     if let Some(error) = failure {
@@ -297,6 +339,39 @@ fn record_with_disk(worker: &WorkerSession, preflight: DiskPreflight, disk: disk
     if !worker.attempt_failed() && let Some(prefix) = producer_prefix {
         verify_prefixes(worker, &prefix, &streams, &video);
     }
+    metadata.set_monitor_capture(monitor_capture.clone(), monitor_epochs.clone());
+    metadata.set_clock(worker.attempt_clock());
+    if worker.started() && !worker.attempt_failed() {
+        if let Err(error) = repair::finish_recording(worker, &mut metadata, &mut video, &mut streams, &mut png, &mut foreground, &mut approval_evidence, &mut live_correction) {
+            if let Some(cause) = error.get_ref().and_then(|cause| cause.downcast_ref::<CaptureError>()) {
+                report(cause);
+            } else {
+                report(&io_error("Repair recording against accepted foreground events", error).to_error(FailureComponent::Video));
+            }
+        }
+    }
+    // The input owner and all image/codec owners have ended. Keep foreground
+    // delivery alive until this final observation boundary, independently of
+    // Context's clipboard/UIA/cursor lifetime.
+    if let Some(observer) = &mut foreground && let Err(error) = observer.finish() {
+        report(&error.to_error(FailureComponent::Context));
+    }
+    if let Some(owner) = approval_evidence {
+        let normalized = owner.seal().and_then(|sealed| {
+            if let Some(clock) = worker.attempt_clock() {
+                sealed.normalize(clock.origin, &layout.root().join("raw/approval_evidence.jsonl"), || {
+                    let deadline = worker.finalization_deadline().into_iter().chain(worker.still_hard_deadline()).min();
+                    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                        Err(std::io::Error::other("The foreground evidence finalization deadline expired"))
+                    } else { Ok(()) }
+                })?;
+            }
+            Ok(())
+        });
+        if let Err(error) = normalized {
+            report(&io_error("Seal accepted foreground evidence", error).to_error(FailureComponent::Journal));
+        }
+    }
     drop(disk);
     let faults = worker.fault_outcome();
     diagnostics.additional_failures.extend(faults.additional);
@@ -317,9 +392,11 @@ fn record_with_disk(worker: &WorkerSession, preflight: DiskPreflight, disk: disk
     metadata.set_monitor_capture(monitor_capture, monitor_epochs);
     metadata.set_clock(worker.attempt_clock());
     metadata.set_png(png);
+    metadata.set_encoder_negotiation(worker.take_encoder_negotiation());
     let publication = metadata.finish_recording(
         AttemptFaults { failed_step, activity_losses: faults.activity_losses, omitted_health, undelivered_frames }, streams, video,
-        || worker.stop_deadline(), || worker.authorize_complete_publication(),
+        || worker.finalization_deadline().into_iter().chain(worker.still_hard_deadline()).min(),
+        || worker.authorize_complete_publication(),
     ).map_err(package_error);
     if let Some(mut error) = failure {
         let saved = matches!(&publication, Ok(CaptureDisposition::Failed));
@@ -602,6 +679,7 @@ pub(super) enum RecordingReport {
 fn record(
     worker: &WorkerSession, layout: &AttemptLayout, input: JournalIngress,
     context: JournalIngress, frames: video::Frames, stills: JournalIngress,
+    frame_policy: &context::FramePolicy, foreground: context::ForegroundInbox,
 ) -> Result<RecordedVideo, ProbeError> {
     let cancelled = || Ok(RecordedVideo {
         images: Some(Vec::new()), input: Some(input::InputPrefix::cancelled()), ..RecordedVideo::default()
@@ -623,13 +701,13 @@ fn record(
     if worker.stop_requested() {
         return cancelled();
     }
-    let frame_policy = &context::FramePolicy::default();
-    let topology = &display::topology::Topology::default();
+    let topology = &display::topology::Topology::with_notifications(worker.pipeline_notify());
     let topology_stop = &AtomicBool::new(false);
     let recorded = thread::scope(|scope| {
         topology.spawn(scope, worker, topology_stop).map_err(|error| error.owned_by(FailureComponent::Capture))?;
         let _stop_topology = TopologyStop(topology_stop);
-        let (png, mut lanes, still_worker) = still_png::Worker::new(worker.config().monitors().len() + 1);
+        let (png, mut lanes, mut still_worker) = still_png::Worker::new(worker.config().monitors().len() + 1);
+        if frame_policy.live().is_some() { still_worker.attach_live(frame_policy.clone()); }
         let still_rows = lanes.pop().expect("the input still producer has a lane");
         let mut lanes = lanes.into_iter();
         let still_owner = thread::Builder::new().name("native-png".into())
@@ -647,7 +725,7 @@ fn record(
             InputRun::cancelled()
         } else {
             worker.startup_step(StartupStep::InputHelper);
-            InputRun::of(input::with_journal(layout, frame_policy, input, context, worker, topology, &still_endpoints, &still_rows, reports.as_ref(), executable_versions, || {
+            InputRun::of(input::with_journal(layout, frame_policy, foreground, input, context, worker, topology, &still_endpoints, &still_rows, reports.as_ref(), executable_versions, || {
                 let controller = |error: ProbeError| error.owned_by(FailureComponent::Controller);
                 if let Admission::Closed(cutoff) = worker.admit().map_err(controller)? {
                     return Ok(cutoff);
@@ -869,7 +947,8 @@ fn capture_device(adapter: &IDXGIAdapter1) -> Result<ID3D11Device, ProbeError> {
     let device = device.ok_or_else(|| unavailable("D3D11 did not return a device"))?;
     let context = stage(unsafe { device.GetImmediateContext() }, "Get the D3D11 context")?;
     let multithread: ID3D11Multithread = stage(context.cast(), "Protect the shared D3D11 context")?;
-    // The video encoder uses its own device. Protect contexts used by a native callback.
+    // Hardware MFTs may share this device through the DXGI device manager.
+    // Retain protection even when application GPU work has a single owner.
     // The return value reports the previous protection state.
     let _ = unsafe { multithread.SetMultithreadProtected(true) };
     Ok(device)

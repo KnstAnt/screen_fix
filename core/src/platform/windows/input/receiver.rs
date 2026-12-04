@@ -501,11 +501,8 @@ impl Receiver {
                     self.note_packet_lost(LossReason::ResyncPending, &packet.sample, at);
                     return Ok(());
                 }
-                if closing.is_none() && matches!(packet.sample,
-                    crate::protocol::ipc::InputSample::RawPointer(_) | crate::protocol::ipc::InputSample::HookPointer(_))
-                {
-                    context.sample_cursor(true);
-                }
+                let sample_cursor = closing.is_none() && matches!(packet.sample,
+                    crate::protocol::ipc::InputSample::RawPointer(_) | crate::protocol::ipc::InputSample::HookPointer(_));
                 let layout = packet.foreground_at_receipt.and_then(|foreground| foreground.focus)
                     .map(|focus| focus.keyboard_layout);
                 let qpc = packet.receipt.qpc;
@@ -519,6 +516,9 @@ impl Receiver {
                     window_geometry,
                     |change| requests.stage(change, source),
                 ).map_err(|_| unavailable("The input request ID counter overflowed"))?;
+                // The early request has already woken capture; cursor enrichment
+                // remains on this owner before the record can be published.
+                if sample_cursor { context.sample_cursor(true); }
             }
             HelperToCore::Progress(progress) => {
                 let before = receipt.clock.time(progress.before_qpc)?;

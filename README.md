@@ -22,7 +22,7 @@ cargo build --release -p screen-fix -p screen-fix-input-helper
 
 Keep `screen-fix-input-helper.exe` beside `screen-fix.exe` and run the desktop normally. The Recorder and standard helper run asInvoker with UIAccess disabled. They use the launch token, which can already be high when the built-in Windows Administrator starts the Recorder normally. The workspace sets the desktop as its default member. Development and portable builds support ordinary recording. A foreground eligible for the standard source under that token can be recorded directly. An approved foreground that requires the separate collector returns deployment-required status. The source ZIP carries the Rust code and release authoring. Windows executables, signatures and an MSI are absent. `Cargo.lock` is tracked, so builds use the locked dependency resolution. The workspace is Windows-only: every crate except the platform-independent `screen-fix-protocol` stops a build for another target with `compile_error!`.
 
-The desktop crate enables the `dev-log` feature by default for manual testing. It writes a development `dev.log` (timing, counters, reasons, error messages and window class names; no titles, text, keys or paths) into each attempt directory. Build without it for anything you distribute:
+Development logging is off by default. Enable it explicitly at compile time with `cargo build --release -p screen-fix --features dev-log`. It writes a development `dev.log` (timing, counters, reasons, error messages and window class names; no titles, text, keys or paths) into each attempt directory. Build without it for anything you distribute:
 
 ```powershell
 cargo build --release --no-default-features -p screen-fix -p screen-fix-input-helper
@@ -74,7 +74,9 @@ raw/images/<digest>.png
 raw/cursors/<digest>.png
 ```
 
-The manifest and journals use package format v6, and the reader opens v6 only. The [M1 journal schema](doc/SCREEN_FIX_M1_JOURNAL_SCHEMA.md) lists every row kind and field per stream, marked as PDF or extension, with the loss and health vocabularies and the validation rules.
+Hardware selection tries alternative media-type negotiations before reducing resolution or selecting the existing 15 fps software fallback. Finalized `manifest.encoder_negotiation` and `dev.log` show each probe's strategy, size, FPS and error. A fallback does not by itself prove that the GPU lacks H.264 support. Compatibility on an affected AMD/Intel machine still requires a real recording and `verify_attempt`.
+
+The manifest and journals use package format v7, and the reader also opens legacy v6 scalar mappings. Automatic late-event media repair is implemented; see the [R1–R7 plan](doc/SCREEN_FIX_EVENT_APPROVAL_REVOCATION_PLAN.md) and [pending Windows execution checks](doc/SCREEN_FIX_EVENT_REVOCATION_ACCEPTANCE.md). The [M1 journal schema](doc/SCREEN_FIX_M1_JOURNAL_SCHEMA.md) lists every row kind and field per stream, marked as PDF or extension, with the loss and health vocabularies and the validation rules.
 
 | Evidence | How to join it |
 | --- | --- |

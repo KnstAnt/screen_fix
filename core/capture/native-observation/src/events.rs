@@ -5,7 +5,7 @@ use std::{
     cell::{Cell, UnsafeCell},
     ptr::{null, null_mut},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicI64, Ordering::{Acquire, Release}},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
@@ -26,9 +26,24 @@ use windows_sys::{
 
 use screen_fix_protocol::{MessageTickMs, QpcTick, WindowId};
 
-use crate::{LossCounter, LossSpan, owner::{self, StartupError}};
+use crate::{LossCounter, LossSpan, wake::WakeEvent, owner::{self, StartupError}};
 
 pub use screen_fix_protocol::ipc::elevated::WindowNotice as Notice;
+
+/// The ordinary authorization consumer. Called on the foreground owner, outside
+/// Windows callbacks. Must not perform enrichment, filesystem IO or long/native
+/// waits. Short state locks are allowed; this is not a lock-free callback contract.
+pub trait ForegroundObserver: Send + Sync {
+    fn notice(&self, notice: Notice);
+    fn lost(&self);
+    /// Original callback-ring loss, unlike failure to deliver a metadata copy
+    /// after the observer has already accepted the notice.
+    fn source_lost(&self, _span: LossSpan) { self.lost(); }
+    fn closed(&self, exit: ForegroundExit);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForegroundExit { Stopped, Unexpected }
 
 #[derive(Debug)]
 pub enum StartError {
@@ -88,35 +103,35 @@ impl Drop for Binding {
 enum Loop {
     Main,
     Locations,
+    Foreground,
 }
 
+/// Enrichment subscriptions retain their existing progress contract. The
+/// independent foreground subscription is owned by the recording finalizer.
 pub struct Notifications {
     stop: Arc<AtomicBool>,
     lost: Arc<LossCounter>,
     main: Option<JoinHandle<()>>,
     locations: Option<JoinHandle<()>>,
-    /// The loop threads' IDs, posted a wake message on stop.
     threads: [u32; 2],
     progress: Arc<[AtomicI64; 2]>,
     notices: Receiver<Notice>,
 }
 
 impl Notifications {
-    pub fn start() -> Result<Self, StartError> {
-        Self::open(false)
-    }
+    pub fn start() -> Result<Self, StartError> { Self::open(false, false) }
+    pub fn start_scoped() -> Result<Self, StartError> { Self::open(true, false) }
 
-    pub fn start_scoped() -> Result<Self, StartError> {
-        Self::open(true)
-    }
+    /// Use only with a separately owned ForegroundNotifications subscription.
+    pub fn start_enrichment() -> Result<Self, StartError> { Self::open(false, true) }
 
-    fn open(scoped: bool) -> Result<Self, StartError> {
+    fn open(scoped: bool, split_foreground: bool) -> Result<Self, StartError> {
         let (send, notices) = sync_channel(QUEUE_LENGTH);
         let stop = Arc::new(AtomicBool::new(false));
         let lost = Arc::new(LossCounter::default());
         let progress = Arc::new([const { AtomicI64::new(0) }; 2]);
-        let (main, main_thread) = start(Loop::Main, Arc::clone(&stop), Arc::clone(&lost), Arc::clone(&progress), send.clone(), scoped)?;
-        let (locations, locations_thread) = match start(Loop::Locations, Arc::clone(&stop), Arc::clone(&lost), Arc::clone(&progress), send, scoped) {
+        let (main, main_thread) = start(Loop::Main, Arc::clone(&stop), Arc::clone(&lost), Arc::clone(&progress), send.clone(), scoped, split_foreground, None, None)?;
+        let (locations, locations_thread) = match start(Loop::Locations, Arc::clone(&stop), Arc::clone(&lost), Arc::clone(&progress), send, scoped, split_foreground, None, None) {
             Ok(worker) => worker,
             Err(error) => {
                 stop.store(true, Release);
@@ -125,9 +140,8 @@ impl Notifications {
                 return Err(error);
             }
         };
-        Ok(Self {
-            stop, lost, main: Some(main), locations: Some(locations), threads: [main_thread, locations_thread], progress, notices,
-        })
+        Ok(Self { stop, lost, main: Some(main), locations: Some(locations),
+            threads: [main_thread, locations_thread], progress, notices })
     }
 
     pub fn drain(&self) -> impl Iterator<Item = Notice> + '_ {
@@ -144,6 +158,8 @@ impl Notifications {
             && self.locations.as_ref().is_some_and(|owner| !owner.is_finished())
     }
 
+    /// Progress of the existing enrichment loops only. The optional event-only
+    /// foreground owner does not certify time by waking periodically.
     pub fn before_qpc(&self) -> QpcTick {
         QpcTick(self.progress[0].load(Acquire).min(self.progress[1].load(Acquire)))
     }
@@ -151,22 +167,113 @@ impl Notifications {
     fn request_stop(&self) {
         self.stop.store(true, Release);
         for thread in self.threads {
-            wake(thread);
+            if thread != 0 { wake(thread); }
         }
     }
 
-    pub fn join(mut self) -> bool {
+    /// End native producers while preserving accepted notices for a final drain.
+    /// A caller must drain after this succeeds before discarding the receiver.
+    pub fn stop_producers(&mut self) -> bool {
         self.request_stop();
-        let main = self.main.take().is_some_and(|owner| owner.join().is_ok());
-        let locations = self.locations.take().is_some_and(|owner| owner.join().is_ok());
+        let main = self.main.take().is_none_or(|owner| owner.join().is_ok());
+        let locations = self.locations.take().is_none_or(|owner| owner.join().is_ok());
         main && locations
     }
+
+    pub fn join(mut self) -> bool { self.stop_producers() }
 }
 
 impl Drop for Notifications {
     fn drop(&mut self) {
         self.request_stop();
     }
+}
+
+/// Only receipt delivery is shared. Dropping Context cannot unsubscribe the
+/// foreground owner; its recording owner ends the subscription explicitly.
+#[derive(Clone)]
+pub struct ForegroundInbox(Arc<ForegroundReceipts>);
+
+struct ForegroundReceipts {
+    notices: Mutex<Receiver<Notice>>,
+    lost: Arc<LossCounter>,
+    alive: AtomicBool,
+    orderly_exit: AtomicBool,
+}
+
+impl ForegroundInbox {
+    pub fn drain(&self) -> Vec<Notice> {
+        self.0.notices.lock().unwrap_or_else(PoisonError::into_inner)
+            .try_iter().take(QUEUE_LENGTH).collect()
+    }
+    pub fn take_loss(&self) -> Option<LossSpan> {
+        // Serialize the single-consumer LossCounter drain across the ownership
+        // handoff from Context to recording finalization.
+        let _receiver = self.0.notices.lock().unwrap_or_else(PoisonError::into_inner);
+        self.0.lost.take()
+    }
+    pub fn running(&self) -> bool { self.0.alive.load(Acquire) }
+}
+
+pub struct ForegroundNotifications {
+    stop: Arc<AtomicBool>,
+    stop_wake: Arc<WakeEvent>,
+    owner: Option<JoinHandle<()>>,
+    thread: u32,
+    inbox: ForegroundInbox,
+}
+
+struct ObservedForeground {
+    observer: Arc<dyn ForegroundObserver>,
+    inbox: ForegroundInbox,
+}
+impl ForegroundObserver for ObservedForeground {
+    fn notice(&self, notice: Notice) { self.observer.notice(notice); }
+    fn lost(&self) { self.observer.lost(); }
+    fn source_lost(&self, span: LossSpan) { self.observer.source_lost(span); }
+    fn closed(&self, exit: ForegroundExit) {
+        struct Ended<'a>(&'a ForegroundReceipts);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) { self.0.alive.store(false, Release); }
+        }
+        let _ended = Ended(&self.inbox.0);
+        // Even a panicking observer must not leave the inbox reporting alive.
+        self.observer.closed(exit);
+        self.inbox.0.orderly_exit.store(exit == ForegroundExit::Stopped, Release);
+    }
+}
+
+impl ForegroundNotifications {
+    pub fn start(observer: Arc<dyn ForegroundObserver>) -> Result<Self, StartError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_wake = Arc::new(WakeEvent::new(false).map_err(StartError::Spawn)?);
+        let lost = Arc::new(LossCounter::default());
+        let (send, notices) = sync_channel(QUEUE_LENGTH);
+        let inbox = ForegroundInbox(Arc::new(ForegroundReceipts {
+            notices: Mutex::new(notices), lost: lost.clone(), alive: AtomicBool::new(true), orderly_exit: AtomicBool::new(false),
+        }));
+        let observer = Arc::new(ObservedForeground { observer, inbox: inbox.clone() });
+        let progress = Arc::new([const { AtomicI64::new(0) }; 2]);
+        let (owner, thread) = start(Loop::Foreground, stop.clone(), lost, progress, send,
+            false, true, Some(stop_wake.clone()), Some(observer))?;
+        Ok(Self { stop, stop_wake, owner: Some(owner), thread, inbox })
+    }
+    pub fn inbox(&self) -> ForegroundInbox { self.inbox.clone() }
+    fn request_stop(&self) {
+        self.stop.store(true, Release);
+        let _ = self.stop_wake.set();
+        wake(self.thread);
+    }
+    /// Unsubscribe, finish accepted callbacks, then allow the final receipt drain.
+    /// This is not a barrier proving that Windows delivered every physical change.
+    pub fn stop_producer(&mut self) -> bool {
+        self.request_stop();
+        let joined = self.owner.take().is_none_or(|owner| owner.join().is_ok());
+        joined && self.inbox.0.orderly_exit.load(Acquire)
+    }
+}
+impl Drop for ForegroundNotifications {
+    fn drop(&mut self) { self.request_stop(); }
 }
 
 /// End a loop's idle wait, so that it observes a stop request at once. After
@@ -176,21 +283,65 @@ fn wake(thread: u32) {
     unsafe { PostThreadMessageW(thread, WM_NULL, 0, 0) };
 }
 
+/// Detach the callback ring before calling the Rust observer. Even a reentrant
+/// observer cannot alias the pending ring through a live mutable reference.
+fn flush_pending(storage: &UnsafeCell<Pending>, send: &SyncSender<Notice>, lost: &LossCounter,
+    observer: Option<&Arc<dyn ForegroundObserver>>) {
+    let pending = unsafe { std::mem::replace(&mut *storage.get(), Pending::new()) };
+    if let Some(span) = pending.lost {
+        lost.note(span);
+        if let Some(observer) = observer { observer.source_lost(span); }
+    }
+    for notice in &pending.notices[..pending.used] {
+        if let Some(observer) = observer { observer.notice(*notice); }
+        match send.try_send(*notice) {
+            Ok(()) => {},
+            Err(TrySendError::Full(_)) => {
+                lost.note(LossSpan::at(notice.receipt));
+                if let Some(observer) = observer { observer.lost(); }
+            },
+            Err(TrySendError::Disconnected(_)) => {
+                lost.note(LossSpan::at(notice.receipt));
+                if let Some(observer) = observer { observer.lost(); }
+            },
+        }
+    }
+}
+
 /// Start a loop thread; returns its owner and its thread ID.
 fn start(
-    kind: Loop, stop: Arc<AtomicBool>, lost: Arc<LossCounter>, progress: Arc<[AtomicI64; 2]>, send: SyncSender<Notice>, scoped: bool,
+    kind: Loop, stop: Arc<AtomicBool>, lost: Arc<LossCounter>, progress: Arc<[AtomicI64; 2]>, send: SyncSender<Notice>, scoped: bool, split_foreground: bool, stop_wake: Option<Arc<WakeEvent>>, observer: Option<Arc<dyn ForegroundObserver>>,
 ) -> Result<(JoinHandle<()>, u32), StartError> {
-    let name = match kind { Loop::Main => "context-window", Loop::Locations => "context-location" };
+    let name = match kind { Loop::Main => "context-window", Loop::Locations => "context-location", Loop::Foreground => "foreground-events" };
     let worker_stop = Arc::clone(&stop);
     // A loop that has not reported ready observes the stop flag before its first wait.
-    let on_failure = || stop.store(true, Release);
+    let failure_wake = stop_wake.clone();
+    let on_failure = || {
+        stop.store(true, Release);
+        if let Some(wake) = &failure_wake { let _ = wake.set(); }
+    };
     let started = owner::spawn(name, scoped, on_failure, move |ready| {
+        struct ObserverClosed { observer: Option<Arc<dyn ForegroundObserver>>, exit: ForegroundExit }
+        impl Drop for ObserverClosed {
+            fn drop(&mut self) { if let Some(observer) = &self.observer { observer.closed(self.exit); } }
+        }
+        let mut observer_closed = ObserverClosed { observer: observer.clone(), exit: ForegroundExit::Unexpected };
         let storage = UnsafeCell::new(Pending::new());
         let _binding = Binding::install(&storage);
-        let hooks = Hooks::open(kind);
+        struct FinalDrain<'a> {
+            storage: &'a UnsafeCell<Pending>, send: &'a SyncSender<Notice>, lost: &'a LossCounter,
+            observer: Option<&'a Arc<dyn ForegroundObserver>>,
+        }
+        impl Drop for FinalDrain<'_> {
+            fn drop(&mut self) { flush_pending(self.storage, self.send, self.lost, self.observer); }
+        }
+        // Declared before hooks: unsubscribe first, then drain accepted callbacks,
+        // then clear TLS. This also covers WM_QUIT and failed waits.
+        let _final_drain = FinalDrain { storage: &storage, send: &send, lost: &lost, observer: observer.as_ref() };
+        let hooks = Hooks::open(kind, split_foreground);
         let window = match kind {
             Loop::Main => HiddenWindow::open().map(Some),
-            Loop::Locations => Ok(None),
+            Loop::Locations | Loop::Foreground => Ok(None),
         };
         let (_hooks, _window) = match hooks.and_then(|hooks| window.map(|window| (hooks, window))) {
             Ok(owners) => owners,
@@ -221,27 +372,23 @@ fn start(
                 busy = true;
                 unsafe { DispatchMessageW(&message) };
             }
-            // No Windows dispatch is performed while reading this ring.
-            let pending = unsafe { &mut *storage.get() };
-            if let Some(span) = pending.lost.take() {
-                lost.note(span);
-            }
-            for notice in &pending.notices[..pending.used] {
-                match send.try_send(*notice) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => lost.note(LossSpan::at(notice.receipt)),
-                    Err(TrySendError::Disconnected(_)) => return,
-                }
-            }
-            pending.used = 0;
+            flush_pending(&storage, &send, &lost, observer.as_ref());
             if exhausted {
-                progress[match kind { Loop::Main => 0, Loop::Locations => 1 }].store(before, Release);
+                match kind {
+                    Loop::Main => progress[0].store(before, Release),
+                    Loop::Locations => progress[1].store(before, Release),
+                    Loop::Foreground => {},
+                }
             }
             if !busy {
                 // Wait for new messages, a stop wake or the next progress update.
-                unsafe { MsgWaitForMultipleObjectsEx(0, null(), IDLE_WAIT_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+                if let Some(wake) = &stop_wake {
+                    if wake.wait_messages(u32::MAX).is_err() { return; }
+                } else if unsafe { MsgWaitForMultipleObjectsEx(0, null(), IDLE_WAIT_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+                    == windows_sys::Win32::Foundation::WAIT_FAILED { return; }
             }
         }
+        observer_closed.exit = ForegroundExit::Stopped;
     });
     match started {
         Ok((worker, ())) => Ok((worker.handle, worker.thread_id)),
@@ -254,7 +401,7 @@ fn start(
 struct Hooks(Vec<HWINEVENTHOOK>);
 
 impl Hooks {
-    fn open(kind: Loop) -> Result<Self, StartError> {
+    fn open(kind: Loop, split_foreground: bool) -> Result<Self, StartError> {
         const MAIN: &[(u32, u32)] = &[
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MENUSTART, EVENT_SYSTEM_MENUPOPUPEND),
@@ -269,12 +416,20 @@ impl Hooks {
             (EVENT_OBJECT_IME_SHOW, EVENT_OBJECT_IME_CHANGE),
         ];
         const LOCATION: &[(u32, u32)] = &[(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE)];
-        let pairs = match kind { Loop::Main => MAIN, Loop::Locations => LOCATION };
+        const FOREGROUND: &[(u32, u32)] = &[
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
+        ];
+        let pairs = match kind { Loop::Main => MAIN, Loop::Locations => LOCATION, Loop::Foreground => FOREGROUND };
         let mut hooks = Self(Vec::with_capacity(pairs.len()));
         for &(from, to) in pairs {
+            if split_foreground && matches!(kind, Loop::Main)
+                && matches!(from, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH) { continue; }
+            let flags = if matches!(kind, Loop::Foreground) { WINEVENT_OUTOFCONTEXT }
+                else { WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS };
             let hook = unsafe {
                 SetWinEventHook(from, to, null_mut(), Some(on_event), 0, 0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+                    flags)
             };
             if hook.is_null() {
                 return Err(StartError::HookRegistration);
@@ -377,4 +532,141 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     };
     let _ = std::panic::catch_unwind(|| enqueue(event, hwnd, 0, 0, None));
     0
+}
+
+
+#[cfg(test)]
+mod foreground_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn foreground_callback_retains_the_intermediate_window_and_source_ticks() {
+        let storage = UnsafeCell::new(Pending::new());
+        let binding = Binding::install(&storage);
+        for (window, tick) in [(1_usize, 10), (2, 11), (1, 12)] {
+            unsafe { on_event(std::ptr::null_mut(), EVENT_SYSTEM_FOREGROUND, window as HWND, 0, 0, 7, tick); }
+        }
+        let pending = unsafe { &*storage.get() };
+        assert_eq!(pending.used, 3);
+        assert_eq!(pending.notices[..3].iter().map(|n| n.window.0).collect::<Vec<_>>(), vec![1, 2, 1]);
+        assert_eq!(pending.notices[..3].iter().map(|n| n.source_tick).collect::<Vec<_>>(),
+            vec![Some(MessageTickMs(10)), Some(MessageTickMs(11)), Some(MessageTickMs(12))]);
+        drop(binding);
+        assert!(ACTIVE.with(|active| active.get().is_null()));
+    }
+
+    struct Observer { closed: AtomicUsize }
+    impl ForegroundObserver for Observer {
+        fn notice(&self, _: Notice) {}
+        fn lost(&self) {}
+        fn closed(&self, _: ForegroundExit) { self.closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+    }
+
+    #[test]
+    fn original_loss_is_distinct_from_an_undelivered_metadata_copy() {
+        #[derive(Default)]
+        struct LossObserver { source: Mutex<Vec<LossSpan>>, metadata: AtomicUsize, accepted: AtomicUsize }
+        impl ForegroundObserver for LossObserver {
+            fn notice(&self, _: Notice) { self.accepted.fetch_add(1, Acquire); }
+            fn lost(&self) { self.metadata.fetch_add(1, Acquire); }
+            fn source_lost(&self, span: LossSpan) { self.source.lock().unwrap().push(span); }
+            fn closed(&self, _: ForegroundExit) {}
+        }
+        let observer = Arc::new(LossObserver::default());
+        let delivery: Arc<dyn ForegroundObserver> = observer.clone();
+        let (send, _receive) = sync_channel(1);
+        send.try_send(EMPTY).unwrap();
+        let lost = LossCounter::default();
+        let mut pending = Pending::new();
+        pending.notices[0] = Notice { receipt: QpcTick(20), ..EMPTY };
+        pending.used = 1;
+        let original = LossSpan { first: QpcTick(10), last: QpcTick(15), count: 2 };
+        pending.lost = Some(original);
+        flush_pending(&UnsafeCell::new(pending), &send, &lost, Some(&delivery));
+        assert_eq!(*observer.source.lock().unwrap(), vec![original]);
+        assert_eq!(observer.accepted.load(Acquire), 1);
+        assert_eq!(observer.metadata.load(Acquire), 1);
+        assert_eq!(lost.take().unwrap().count, 3);
+    }
+
+    #[test]
+    fn foreground_unexpected_return_is_not_a_successful_stop() {
+        for stopped_before_callback in [false, true] {
+            let stop = Arc::new(AtomicBool::new(stopped_before_callback));
+            let lost = Arc::new(LossCounter::default());
+            let (send, receive) = sync_channel(QUEUE_LENGTH);
+            let inbox = ForegroundInbox(Arc::new(ForegroundReceipts {
+                notices: Mutex::new(receive), lost, alive: AtomicBool::new(true),
+                orderly_exit: AtomicBool::new(false),
+            }));
+            let observer = Arc::new(Observer { closed: AtomicUsize::new(0) });
+            let observed = ObservedForeground { observer: observer.clone(), inbox: inbox.clone() };
+            let (ready, entered) = sync_channel(1);
+            let owner = std::thread::spawn(move || {
+                // The native path already selected an error return. A racing
+                // Stop must not rewrite its cause merely because its flag is set.
+                observed.closed(ForegroundExit::Unexpected);
+                ready.send(()).unwrap();
+                drop(send);
+            });
+            entered.recv().unwrap();
+            let mut notifications = ForegroundNotifications {
+                stop, stop_wake: Arc::new(WakeEvent::new(false).unwrap()),
+                owner: Some(owner), thread: 0, inbox,
+            };
+            assert!(!notifications.stop_producer());
+            assert!(!notifications.stop_producer(), "the failed outcome is sticky");
+            assert!(!notifications.inbox().running());
+            assert_eq!(observer.closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn foreground_accepted_receipts_survive_context_and_owner_closure() {
+        let lost = Arc::new(LossCounter::default());
+        let (send, receive) = sync_channel(QUEUE_LENGTH);
+        let inbox = ForegroundInbox(Arc::new(ForegroundReceipts {
+            notices: Mutex::new(receive), lost: lost.clone(), alive: AtomicBool::new(true),
+            orderly_exit: AtomicBool::new(false),
+        }));
+        let context_inbox = inbox.clone();
+        let observer = Arc::new(Observer { closed: AtomicUsize::new(0) });
+        let observed: Arc<dyn ForegroundObserver> = Arc::new(ObservedForeground {
+            observer: observer.clone(), inbox: inbox.clone(),
+        });
+        let mut pending = Pending::new();
+        pending.notices[0] = Notice { window: WindowId(1), receipt: QpcTick(10), ..EMPTY };
+        pending.notices[1] = Notice { window: WindowId(2), receipt: QpcTick(20), ..EMPTY };
+        pending.used = 2;
+        pending.lost = Some(LossSpan::at(QpcTick(15)));
+        drop(context_inbox);
+        flush_pending(&UnsafeCell::new(pending), &send, &lost, Some(&observed));
+        observed.closed(ForegroundExit::Stopped);
+        drop(send);
+        assert!(!inbox.running());
+        assert_eq!(inbox.drain().iter().map(|n| n.window.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(inbox.take_loss(), Some(LossSpan::at(QpcTick(15))));
+        assert!(inbox.drain().is_empty());
+        assert_eq!(inbox.take_loss(), None);
+        assert_eq!(observer.closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[ignore = "manual Windows event-owner subscription/idle-stop probe"]
+    fn event_foreground_owner_stops_without_a_periodic_wake() {
+        let observer = Arc::new(Observer { closed: AtomicUsize::new(0) });
+        let mut notifications = ForegroundNotifications::start(observer.clone()).expect("foreground subscription");
+        let inbox = notifications.inbox();
+        assert!(inbox.running());
+        // Context/enrichment may end while the foreground owner stays alive.
+        let enrichment = Notifications::start_enrichment().expect("context enrichment");
+        assert!(enrichment.join());
+        drop(inbox.clone());
+        assert!(inbox.running());
+        assert!(notifications.stop_producer());
+        let _accepted_tail = inbox.drain();
+        assert_eq!(observer.closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!inbox.running());
+    }
 }

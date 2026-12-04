@@ -5,6 +5,7 @@ use std::fmt;
 pub mod metadata;
 pub mod diagnostics;
 mod error;
+mod frozen;
 pub(crate) mod finalize;
 pub(crate) mod journal;
 mod manifest;
@@ -12,6 +13,7 @@ pub(crate) mod outcome;
 mod owner;
 mod reader;
 pub(crate) mod row;
+pub(crate) mod revocation;
 pub(crate) mod source;
 #[cfg(test)]
 mod tests;
@@ -118,7 +120,7 @@ impl ArtifactKind {
     }
 
     /// Stable attempt-relative URI. No input path is used to form the URI.
-    fn relative_uri(self) -> String {
+    pub(crate) fn relative_uri(self) -> String {
         match self {
             Self::Manifest => MANIFEST.into(),
             Self::Journal(stream) => journal_file(stream).into(),

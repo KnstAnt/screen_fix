@@ -1,7 +1,7 @@
 //! Provisional still requests of the bounded input prefix: the private
 //! envelopes opened as input is matched, resolved as its rows are published.
 
-use std::{collections::BTreeMap, sync::mpsc::SyncSender};
+use std::collections::BTreeMap;
 
 use crate::{
     capture::{
@@ -47,7 +47,7 @@ struct MotionRest {
 
 struct PrivateRequest {
     envelope: ProvisionalInputObservation,
-    decision: Option<SyncSender<stills::Permission>>,
+    decision: Option<stills::DecisionSender>,
     deferred_source: Option<VisitBinding>,
     rows: Option<stills::EarlyRows>,
 }
@@ -227,7 +227,7 @@ impl ProvisionalRequests {
     }
 
     fn open(endpoints: &BTreeMap<MonitorId, stills::Requests>, request: ProvisionalInputObservation, visit: Option<VisitBinding>)
-        -> Option<SyncSender<stills::Permission>>
+        -> Option<stills::DecisionSender>
     {
         let Evidence::Observed(geometry) = request.geometry else { return None; };
         endpoints.get(&geometry.monitor)?.open(request, visit)

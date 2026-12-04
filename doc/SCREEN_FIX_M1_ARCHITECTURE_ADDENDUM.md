@@ -22,6 +22,18 @@ The session controller runs on a dedicated thread as required by PDF section 2. 
 
 No build, test, benchmark or source migration has been performed as part of this document.
 
+### Planned event-driven capture follow-up (2026-12-02)
+
+[SCREEN_FIX_M1_EVENT_PIPELINE_PLAN.md](SCREEN_FIX_M1_EVENT_PIPELINE_PLAN.md)
+defines the accepted direction and implementation stages for one lightweight
+pipeline dispatcher, WGC intake/return executors, the existing GPU owner and a
+bounded CPU executor. E2 has passed user-run tests; E3 WGC ownership is implemented
+with static/runtime validation tracked in that plan. E4 event integration and E5
+fixtures are implemented; their new Windows/lifecycle acceptance is pending. It preserves current
+selection, evidence, privacy and resource contracts; its API/lifecycle entry gates
+must be closed before dependent source changes. The implementation status elsewhere
+in this architecture is not evidence that these acceptance gates are complete.
+
 ## 2. Target system and stage allocation
 
 The product produces GUI trajectories, native-command data, evaluation/task packs, grading labels and logged video. No single product's missing evidence may silently invalidate unrelated products, and missing evidence must never be invented.
@@ -99,7 +111,7 @@ Current module layout of the core crate (`core/src/`):
 
 In `screen-fix-native-observation`, `owner` holds the owner-thread start handshake, `wake` the `WakeEvent`, `com` the `ComApartment` guard and `channel` the unnamed input channel between the Recorder and a helper.
 
-The workspace builds only for Windows: each crate except the platform-independent `screen-fix-protocol` fails on another target with `compile_error!`, and there are no non-Windows stubs (SPEC addendum A7.4). The desktop crate's default `dev-log` feature writes a development `dev.log` into each attempt directory. It is for manual testing only; a release build uses `--no-default-features`, and `elevated-release` together with `dev-log` is a compile error (A7.5).
+The workspace builds only for Windows: each crate except the platform-independent `screen-fix-protocol` fails on another target with `compile_error!`, and there are no non-Windows stubs (SPEC addendum A7.4). The desktop crate's opt-in `dev-log` feature writes a development `dev.log` into each attempt directory. It is off by default and enabled with `--features dev-log` for manual testing; a release build uses `--no-default-features`, and `elevated-release` together with `dev-log` is a compile error (A7.5).
 
 The PDF core/capture/screen, input, context, files; privacy; hub; package; packs; pipeline; tools remain logical locations. Cargo manifests and source paths can reflect them without one package per directory. Existing source files should be moved only when the ownership/dependency split needs it.
 
@@ -163,7 +175,10 @@ Use standard Rust threads and bounded channels for these native workloads. No as
 
 - UI thread renders snapshots and sends commands. It performs no capture, database transaction, hashing, PNG encoding, manifest flush or blocking adapter request.
 - Session controller has its own thread. It owns transitions and does not write files directly.
-- Each monitor has a capture thread, as VID-12 requires. All immediate-context operations stay there.
+- Each monitor retains its capture/GPU owner. E3 adds WGC intake and return owners:
+  intake owns the native pool/session, return owns frame Close/final release.
+  This change does not move application immediate-context work or change existing
+  device multithread protection/video-owner interactions.
 - Video/mux work is isolated from capture so synchronous Finalize cannot block frame collection. One worker per monitor initially is sufficient.
 - One PNG worker initially; increase up to the PDF limit only on measured need.
 - Native producers run the required Raw Input and hook loops. Callbacks copy bounded evidence; matching stays on the Recorder Receiver.
@@ -177,7 +192,10 @@ Queue overflow policies are contract-specific: input/context drop-newest with ou
 
 Each admitted request has one terminal outcome or a recorded deadline/failure. Data counters distinguish offered, retained, suppressed, dropped and persisted. Progress/ordering markers are local to the stream, never a global barrier across all capture paths.
 
-A frame is copied from WGC into recorder-owned storage then the borrowed frame is closed as VID-12 requires. Owned surfaces remain alive until consumers release them. Treat encoder sample ownership, staging copies and PNG buffers explicitly; no assumptions that input acceptance means GPU consumption is complete.
+A frame is copied from WGC into recorder-owned storage, source aliases end, then
+its lease is handed to the return owner for Close as VID-12 requires. Three
+pre-reserved return cells bound all outstanding WGC leases; pool teardown waits
+for their drain. A late Close error follows the existing attempt-fault/Stop path. Owned surfaces remain alive until consumers release them. Treat encoder sample ownership, staging copies and PNG buffers explicitly; no assumptions that input acceptance means GPU consumption is complete.
 
 Native resources cross thread boundaries only where their actual API/threading contract permits it. Do not add blanket unsafe Send/Sync implementations to make a planned queue compile. Keep thread-affine COM objects on their owner and use the required native handoff/marshalling or a value-only request; immediate GPU-context work stays on the capture thread.
 
@@ -456,7 +474,46 @@ The official release requires a machine-wide installation in the protected 64-bi
 
 The Recorder uses the selected monitors and one controller clock. Per-monitor capture owners supply both paced video and history for native stills. Video uses independently verified segments. A still can reference a native observation even when that observation has no encoded video sample.
 
-The package writer publishes v6 attempts ([M1 journal schema](SCREEN_FIX_M1_JOURNAL_SCHEMA.md)). The reader opens only v6 attempts (D-1 A-v6only) and can inspect optional selected-source evidence when present. The package inventory supplies native still references.
+The package writer publishes v7 attempts ([M1 journal schema](SCREEN_FIX_M1_JOURNAL_SCHEMA.md)); the reader also accepts legacy v6 scalar mappings. V7 supports physical fragment mappings without duplicating logical slots; C6.4 repair emits at most one whole retained sample per original encoded frame. The package inventory supplies native still references.
+
+C6.5 uses one serial live correction owner per attempt alongside bounded capture pools
+(the combined peak is explicitly approved). Verified ordinary segments transfer to private
+immutable bundles. Capture retains its append-only journal; only the final package owner
+installs the durable current mappings after producers close. A ready marker follows the
+media move and flushed descriptors; no old verifier retains publication authority. Bundle
+local IDs are remapped to unique canonical IDs at exclusive final installation.
+
+The existing selector, decoder, software encoder scheduler and MP4 checks repair whole
+samples; each source segment is decoded once per necessary correction. Verified CURRENT
+is committed before its predecessor is physically removed. PNG correction remains on its
+sole publication/dedup owner. Disk-backed source withdrawals prevent old occurrences from
+reappearing while preserving a digest required by another permitted occurrence.
+
+The existing pipeline Wake latch now also belongs to the live-video correction owner.
+Control/Policy notifications reach that owner; Input continues to reach PNG without waking
+video correction. Epoch publication/closure and disk samples notify both correction owners;
+verified video bundle registration notifies video only. Epoch revision is separate from the
+bundle generation, so a video handoff cannot dirty PNG history. Queues and journal revisions
+remain authoritative; notifications may coalesce. Publish state before notification, clear
+the persistent latch before observing state, and retain changes arriving during native work.
+
+Each pending PNG job retains a bounded proof dependency and the revisions actually observed
+before proof. Its pacing timestamp remains separate. Queue selection and deadline selection
+share the same readiness predicate, including a newly available existing fast source proof.
+The grouped PNG correction retains only aggregate epoch/time dependencies, not an unbounded
+per-image wait list. Waits retain journal, disk freshness and applicable lifecycle deadlines.
+No additional thread, codec chain or pixel pool is introduced. See SCREEN_FIX_EVENT_REPAIR_PLAN.md.
+
+After Stop, capture closes within its ordinary bounds. PNG correction yields cooperatively;
+the package owner joins the live chain in post-capture repair state. Foreground subscription
+closure requires both completed postprocessing and at least one second from fixed Stop.
+All accepted close/drain evidence is sealed and checked against the current files. Equivalent
+histories reuse staged output; changed decisions repair only affected current segments.
+Final validation and sensitive-copy cleanup precede Complete. UI responsiveness, OS/suspend,
+disk and codec progress checks remain; active live scopes carry the suspend budget separately
+from capture deadlines. Input/focus privacy and elevated certificates keep their independent
+authorities. See ALG §14 and the active L1–L5 plan. Implementation is statically reviewed
+separately from Windows execution; the earlier test log does not qualify this new path.
 
 ## 15. M1 scope and later extensions
 
@@ -508,3 +565,18 @@ Future recovery must not be assumed to make arbitrary blocked OS calls cancellab
 
 All milestones retain their PDF required/expected/optional strength. Architecture availability is not implementation, and implementation is not measured acceptance.
 
+
+## Event-pipeline production integration — 2026-12-03
+
+The E4 implementation connects the existing GPU executor to a fixed destination
+notification owner (conversion1/thumbnail3/still1) and the existing single PNG
+worker to an event latch. No new CPU worker pool or image history is introduced.
+Cancelled native registrations remain owned until actual event signalling and
+callback draining. Pause and format replacement retire the prior generation;
+replacement releases the old GPU4/RAM20 pool before constructing the next one.
+Native registration lifetime and output authorization are independent.
+
+Capture and PNG wait on published work or exact existing domain deadlines. The
+one-second GPU health check and out-of-scope controller/input/encoder qualification
+loops retain their original roles. See SCREEN_FIX_M1_EVENT_PIPELINE_E4.md for
+ownership, shutdown, failures and explicit Windows validation boundaries.

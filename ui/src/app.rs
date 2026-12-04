@@ -887,6 +887,9 @@ fn status_panel(ui: &mut egui::Ui, status: &SessionStatus, stopping: bool) {
                 ui.label(pause_label(*reason));
             }
         }
+        StatusSummary::Stopping if status.repairing && !status.final_publication_pending => {
+            ui.label("Repairing recording…");
+        }
         StatusSummary::Stopping if status.final_publication_pending => {
             ui.label("Final publication pending. Waiting for Windows…");
         }

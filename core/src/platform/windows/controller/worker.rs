@@ -135,7 +135,97 @@ pub(in crate::platform::windows) struct FixtureNotice {
     pub reply: SyncSender<FixtureSaveResult>,
 }
 
+/// Lifetime of active live media work, distinct from capture and its Stop
+/// deadline. PNG and the single video correction chain can share this guard.
+pub(in crate::platform::windows) struct MediaRepairLease { lifecycle: Arc<Lifecycle> }
+impl Drop for MediaRepairLease {
+    fn drop(&mut self) {
+        let mut facts = self.lifecycle.lock();
+        if let Some(active) = &mut facts.live_repair {
+            active.clients -= 1;
+            if active.clients == 0 { facts.live_repair = None; }
+        }
+    }
+}
+
 impl WorkerSession {
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn still_fixture(root: std::path::PathBuf) -> Self {
+        use crate::config::{CapturePace, ClipboardMode, DisplayKey, ResolvedProfile, SelectedMonitor};
+        let profile = ResolvedProfile::m1_stub(std::num::NonZeroU16::MIN, vec![], ClipboardMode::Disabled, CapturePace::Fps30).unwrap();
+        let config = ResolvedCaptureConfig::new(root, vec![SelectedMonitor {
+            id: MonitorId(1), key: DisplayKey::new("still-burst-fixture").unwrap(),
+        }], profile, vec![]).unwrap();
+        Self { lifecycle: Arc::new(Lifecycle::new([0; 4])), config: Arc::new(config),
+            ready: mpsc::sync_channel(1).0, wake: mpsc::sync_channel(1).0 }
+    }
+
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_repair_ready(&self) {
+        let mut facts = self.lifecycle.lock();
+        let boundary = AdmissionBoundary { epoch: crate::protocol::AdmissionEpoch(1),
+            qpc: crate::protocol::QpcTick(1), time: SessionTimeUs(1) };
+        facts.status.phase = SessionPhase::Stopping;
+        facts.bounds.closed = Some(boundary); facts.bounds.stop = Some(boundary);
+        facts.completed_prefix = Some(boundary);
+        facts.stop_deadline = Some(Instant::now() + Duration::from_secs(10));
+        facts.disk = Some(disk::Sample { started: Instant::now(), available_bytes: Some(u64::MAX) });
+    }
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_repair_disk(&self) {
+        self.disk_sample(disk::Sample { started: Instant::now(), available_bytes: Some(u64::MAX) });
+    }
+
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn connect_fixture_pipeline(&self, pipeline: Arc<super::super::pipeline::Pipeline>) {
+        assert!(self.lifecycle.pipeline.set(pipeline).is_ok());
+    }
+
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_boundary(&self, receipt: Receipt, closed: bool) {
+        let mut facts = self.lifecycle.lock();
+        facts.bounds.origin = Some(receipt.clock);
+        facts.bounds.opened = Some(receipt.boundary);
+        facts.bounds.closed = closed.then_some(receipt.boundary);
+        facts.pause.prefix.input = closed.then_some(receipt.boundary);
+        facts.status.phase = if closed { SessionPhase::Paused } else { SessionPhase::Recording };
+        drop(facts);
+        self.lifecycle.changed.notify_all();
+        self.pipeline_notify().publish(super::super::pipeline::Event::Control);
+    }
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_stop(&self, receipt: Receipt) {
+        let mut facts = self.lifecycle.lock();
+        facts.status.phase = SessionPhase::Stopping;
+        facts.bounds.closed = Some(receipt.boundary); facts.bounds.stop = Some(receipt.boundary);
+        facts.pause.prefix.input = Some(receipt.boundary);
+        drop(facts);
+        self.lifecycle.changed.notify_all();
+        self.pipeline_notify().publish(super::super::pipeline::Event::Control);
+    }
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_control_receiver(&mut self) -> Receiver<()> {
+        let (send, receive) = mpsc::sync_channel(16); self.wake = send; receive
+    }
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_capture_paused(&self, id: MonitorId) -> bool {
+        self.lifecycle.lock().pause.prefix.finished.contains(&PauseProducer::Capture(id))
+    }
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_suspend_resume(&self) {
+        self.lifecycle.environment.power.fixture_suspend_resume();
+        self.pipeline_notify().publish(super::super::pipeline::Event::Control);
+    }
+
+    pub(in crate::platform::windows) fn pipeline_notify(&self) -> super::super::pipeline::Notify {
+        self.lifecycle.pipeline_notify()
+    }
+
+    pub(in crate::platform::windows) fn pipeline_owner(&self, id: MonitorId) -> Result<Option<super::super::pipeline::Owner>, ProbeError> {
+        self.lifecycle.pipeline.get().map(|pipeline| pipeline.register(id)
+            .map_err(super::super::unavailable)).transpose()
+    }
+
     /// Wake the controller. A full wake slot already guarantees that it wakes up.
     pub(super) fn wake(&self) {
         let _ = self.wake.try_send(());
@@ -147,6 +237,7 @@ impl WorkerSession {
 
     pub(super) fn disk_sample(&self, sample: disk::Sample) {
         self.lifecycle.lock().disk = Some(sample);
+        self.pipeline_notify().correction_changed();
         self.wake();
     }
 
@@ -177,6 +268,36 @@ impl WorkerSession {
 
     pub(in crate::platform::windows) fn stop_deadline(&self) -> Option<Instant> {
         self.lifecycle.lock().stop_deadline
+    }
+
+    pub(in crate::platform::windows) fn finalization_deadline(&self) -> Option<Instant> {
+        let mut facts = self.lifecycle.lock();
+        self.lifecycle.apply_session_end_deadlines(&mut facts);
+        facts.finalization_deadline()
+    }
+
+    /// Forced shutdown/suspend remains bounded even during healthy still work.
+    pub(in crate::platform::windows) fn still_hard_deadline(&self) -> Option<Instant> {
+        let mut facts = self.lifecycle.lock();
+        self.lifecycle.apply_session_end_deadlines(&mut facts);
+        match (facts.session_end_deadline, facts.pause.suspend.cleanup) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub(in crate::platform::windows) fn still_drain_progress(&self, monitor: MonitorId, until: Instant) {
+        let mut facts = self.lifecycle.lock();
+        facts.still_drains.insert(monitor, until);
+        facts.still_finalization_until = Some(facts.still_finalization_until.map_or(until, |old| old.max(until)));
+    }
+
+    pub(in crate::platform::windows) fn finish_still_drain(&self, monitor: MonitorId) {
+        let mut facts = self.lifecycle.lock();
+        if facts.still_drains.remove(&monitor).is_none() { return; }
+        // Bounded package/journal cleanup after the last healthy still outcome.
+        let until = Instant::now() + Duration::from_secs(10);
+        facts.still_finalization_until = Some(facts.still_finalization_until.map_or(until, |old| old.max(until)));
     }
 
     /// The latest suspend and resume QPC marks, for excluding sleep from QPC intervals.
@@ -260,6 +381,8 @@ impl WorkerSession {
         if facts.bounds.closed == Some(cutoff) {
             facts.pause.prefix.input = Some(cutoff);
             self.lifecycle.changed.notify_all();
+            drop(facts);
+            self.pipeline_notify().publish(super::super::pipeline::Event::Control);
         }
     }
 
@@ -288,6 +411,8 @@ impl WorkerSession {
                 facts.pause.prefix.finished.insert(PauseProducer::Video(video.monitor));
             }
             self.lifecycle.changed.notify_all();
+            drop(facts);
+            self.pipeline_notify().publish(super::super::pipeline::Event::Control);
             self.wake();
         }
     }
@@ -393,6 +518,113 @@ impl WorkerSession {
         Ok(())
     }
 
+    /// Called only after capture, conversion, codec, still and journal owners
+    /// have joined. The original Stop deadline must not already have expired.
+    pub(in crate::platform::windows) fn begin_repair(&self) -> io::Result<()> {
+        let mut facts = self.lifecycle.lock();
+        self.lifecycle.apply_session_end_deadlines(&mut facts);
+        if facts.status.phase != SessionPhase::Stopping || facts.bounds.closed.is_none()
+            || facts.completed_prefix != facts.bounds.closed || facts.repair.is_some()
+            || facts.complete_publication != CompletePublication::Awaiting
+            || facts.clock.failed || facts.reports.faults.attempt_failure().is_some()
+            || facts.finalization_deadline().is_none_or(|deadline| Instant::now() >= deadline)
+        {
+            return Err(io::Error::other("Recording owners did not finish in time to enter repair"));
+        }
+        let marks = self.suspend_marks();
+        let stop_qpc = facts.bounds.stop.map(|boundary| boundary.qpc);
+        let unhandled_suspend = marks.sequence != 0 && (marks.resume.is_none()
+            || marks.suspend.zip(stop_qpc).is_none_or(|(suspended, stopped)| suspended >= stopped));
+        facts.repair = Some(super::facts::Repair {
+            suspend_sequence: if unhandled_suspend { marks.sequence - 1 } else { marks.sequence },
+            hard_deadline: None, verified_revision: None });
+        self.lifecycle.apply_session_end_deadlines(&mut facts);
+        drop(facts);
+        self.lifecycle.changed.notify_all();
+        let _ = self.wake.try_send(());
+        Ok(())
+    }
+
+    pub(in crate::platform::windows) fn check_repair(&self) -> io::Result<()> {
+        self.check_media_repair_state(false)
+    }
+
+    /// The single live correction owner uses the existing bounded software
+    /// chain alongside capture. It never grants capture a longer Stop budget.
+    pub(in crate::platform::windows) fn check_media_repair(&self) -> io::Result<()> {
+        self.check_media_repair_state(true)
+    }
+
+    pub(in crate::platform::windows) fn media_repair_scope(&self) -> io::Result<MediaRepairLease> {
+        self.check_media_repair()?;
+        let mut facts = self.lifecycle.lock();
+        if let Some(active) = &mut facts.live_repair {
+            active.clients = active.clients.checked_add(1).ok_or_else(|| io::Error::other("Live repair lease overflow"))?;
+        } else {
+            let marks = self.suspend_marks();
+            let suspended = marks.sequence != 0 && marks.suspend.is_some_and(|at| marks.resume.is_none_or(|resume| resume < at));
+            facts.live_repair = Some(super::facts::LiveRepair { clients: 1,
+                suspend_sequence: if suspended { marks.sequence - 1 } else { marks.sequence }, hard_deadline: None });
+        }
+        self.lifecycle.apply_session_end_deadlines(&mut facts);
+        drop(facts);
+        let lease = MediaRepairLease { lifecycle: self.lifecycle.clone() };
+        self.check_media_repair()?;
+        Ok(lease)
+    }
+
+    pub(in crate::platform::windows) fn media_repair_deadline(&self) -> Option<Instant> {
+        let mut facts = self.lifecycle.lock();
+        self.lifecycle.apply_session_end_deadlines(&mut facts);
+        let deadline = if facts.repair.is_some() { facts.finalization_deadline() }
+            else { facts.session_end_deadline.into_iter().chain(facts.pause.suspend.cleanup).min() };
+        deadline.into_iter().chain(facts.live_repair.as_ref().and_then(|repair| repair.hard_deadline)).min()
+    }
+
+    /// Waiting for proof still owns unfinished correction. A stalled disk
+    /// sampler must not leave that wait alive after its evidence expires.
+    pub(in crate::platform::windows) fn media_repair_wait_deadline(&self) -> Option<Instant> {
+        let lifecycle = self.media_repair_deadline();
+        let disk = self.lifecycle.lock().disk.and_then(|sample|
+            sample.started.checked_add(super::disk::MAX_SAMPLE_AGE)?.checked_add(Duration::from_nanos(1)));
+        lifecycle.into_iter().chain(disk).min()
+    }
+
+    fn check_media_repair_state(&self, live: bool) -> io::Result<()> {
+        let mut facts = self.lifecycle.lock();
+        self.lifecycle.apply_session_end_deadlines(&mut facts);
+        let deadline = if live && facts.repair.is_none() {
+            facts.session_end_deadline.into_iter().chain(facts.pause.suspend.cleanup).min()
+        } else { facts.finalization_deadline() };
+        let deadline = deadline.into_iter().chain(facts.live_repair.as_ref().and_then(|repair| repair.hard_deadline)).min();
+        if (!live && facts.repair.is_none())
+            || (live && !matches!(facts.status.phase, SessionPhase::Recording | SessionPhase::Paused | SessionPhase::Stopping))
+            || facts.clock.failed || facts.reports.faults.attempt_failure().is_some()
+            || deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(io::Error::other("Recording repair was interrupted"));
+        }
+        let disk = facts.disk.ok_or_else(|| io::Error::other("Repair disk space is unknown"))?;
+        if disk.started.elapsed() > super::disk::MAX_SAMPLE_AGE
+            || disk.available_bytes.is_none_or(|bytes| bytes < super::disk::PAUSE_BELOW)
+        {
+            return Err(io::Error::other("Recording repair has insufficient verified disk space"));
+        }
+        Ok(())
+    }
+
+    /// The package owner calls this after final sealed revision validation,
+    /// replacement and removal of superseded sensitive files have succeeded.
+    pub(in crate::platform::windows) fn repaired(&self, revision: u64) -> io::Result<()> {
+        self.check_repair()?;
+        let mut facts = self.lifecycle.lock();
+        let repair = facts.repair.as_mut().ok_or_else(|| io::Error::other("Repair was not started"))?;
+        if repair.verified_revision.replace(revision).is_some() {
+            return Err(io::Error::other("Repair was already verified"));
+        }
+        Ok(())
+    }
+
     pub(in crate::platform::windows) fn authorize_complete_publication(&self) -> io::Result<()> {
         let mut facts = self.lifecycle.lock();
         match facts.complete_publication {
@@ -416,10 +648,14 @@ impl WorkerSession {
         // this decision can shorten later waits, but cannot revoke authorization.
         let now = Instant::now();
         self.lifecycle.apply_session_end_deadlines(&mut facts);
-        let Some(deadline) = facts.stop_deadline else {
+        if facts.repair.is_some_and(|repair| repair.verified_revision.is_none()) {
+            return Err(io::Error::other("The final foreground revision was not repaired and verified"));
+        }
+        let deadline = facts.finalization_deadline();
+        if deadline.is_none() && facts.repair.is_none() {
             return Err(io::Error::other("The recording Stop deadline is missing"));
-        };
-        if now >= deadline {
+        }
+        if deadline.is_some_and(|deadline| now >= deadline) {
             facts.complete_publication = CompletePublication::Expired;
             return Err(publication_timeout());
         }
@@ -528,6 +764,19 @@ impl WorkerSession {
         &self, kind: HealthKind, failure: Failure, monitor: Option<MonitorId>, ongoing: bool,
     ) {
         self.lifecycle.lock().push_health(kind, failure, monitor, ongoing);
+    }
+
+    pub(in crate::platform::windows) fn report_encoder_attempt(
+        &self, monitor: MonitorId, attempt: crate::package::metadata::EncoderAttempt,
+    ) {
+        devlog!("video", "encoder negotiation m{} name={:?} software={} source={:?} size={:?} fps={} strategy={:?} type_index={:?} qualified={} cause={:?} hresult={:?}",
+            monitor.0, attempt.name, attempt.software, attempt.source, attempt.size, attempt.fps,
+            attempt.strategy, attempt.type_index, attempt.qualified, attempt.cause, attempt.native_code);
+        self.lifecycle.lock().reports.encoder_negotiation.push(monitor, attempt);
+    }
+
+    pub(in crate::platform::windows) fn take_encoder_negotiation(&self) -> crate::package::metadata::EncoderNegotiation {
+        std::mem::take(&mut self.lifecycle.lock().reports.encoder_negotiation)
     }
 
     pub(in crate::platform::windows) fn omitted_health(&self) -> u64 {
@@ -695,12 +944,14 @@ impl Drop for WorkerExit {
 impl RecordingWorker {
     pub(super) fn spawn(
         endpoint: WorkerSession, record: fn(&WorkerSession) -> Result<SessionResult, CaptureError>, lease: StaticLease,
+        dispatcher: super::super::pipeline::Dispatcher,
     ) -> Result<Self, CaptureError> {
         let (sender, outcome) = mpsc::sync_channel(1);
         let thread = thread::Builder::new().name("video-recording".into())
             .spawn(move || {
                 // The worker and all nested owners hold the lease until the thread exits.
                 let _lease = lease;
+                let _dispatcher = dispatcher;
                 let exit = WorkerExit { outcome: Some(sender), wake: endpoint.wake.clone() };
                 let result = record(&endpoint);
                 exit.finish((Instant::now(), result));
@@ -732,5 +983,85 @@ impl RecordingWorker {
         };
         received.filter(|_| exited)
             .ok_or_else(|| failure("Record the display", "The recording worker terminated unexpectedly."))
+    }
+}
+
+
+#[cfg(test)]
+mod still_drain_tests {
+    use super::*;
+
+    #[test]
+    fn empty_or_input_only_finish_does_not_extend_stop() {
+        let worker = WorkerSession::still_fixture(std::env::temp_dir());
+        let stop = Instant::now() + Duration::from_secs(10);
+        worker.lifecycle.lock().stop_deadline = Some(stop);
+        worker.finish_still_drain(MonitorId(1));
+        assert_eq!(worker.finalization_deadline(), Some(stop));
+        assert!(worker.lifecycle.lock().still_finalization_until.is_none());
+    }
+
+    #[test]
+    fn accepted_work_gets_cleanup_but_never_changes_input_video_deadlines() {
+        let worker = WorkerSession::still_fixture(std::env::temp_dir());
+        let stop = Instant::now();
+        {
+            let mut facts = worker.lifecycle.lock();
+            facts.stop_deadline = Some(stop);
+            facts.segment_deadline = Some(stop);
+        }
+        let until = stop + Duration::from_secs(30);
+        worker.still_drain_progress(MonitorId(1), until);
+        assert_eq!(worker.finalization_deadline(), Some(until));
+        worker.finish_still_drain(MonitorId(1));
+        let facts = worker.lifecycle.lock();
+        assert!(facts.still_drains.is_empty());
+        assert_eq!(facts.stop_deadline, Some(stop));
+        assert_eq!(facts.segment_deadline, Some(stop));
+    }
+}
+
+#[cfg(test)]
+mod repair_publication_tests {
+    use super::*;
+    #[test]
+    fn live_repair_scope_is_bounded_by_power_without_extending_capture_stop() {
+        let worker = WorkerSession::still_fixture(std::env::temp_dir());
+        worker.fixture_repair_ready();
+        let capture_deadline = worker.finalization_deadline();
+        let first = worker.media_repair_scope().unwrap();
+        let second = worker.media_repair_scope().unwrap();
+        assert_eq!(worker.lifecycle.lock().live_repair.as_ref().unwrap().clients, 2);
+        assert!(worker.check_media_repair().is_ok());
+        assert!(worker.check_repair().is_err(), "live scope is not final repair authorization");
+        worker.fixture_suspend_resume();
+        // The existing fixture emits an old suspend mark; the real deadline
+        // propagation must immediately exhaust its remaining cleanup budget.
+        assert!(worker.check_media_repair().is_err());
+        let facts = worker.lifecycle.lock();
+        assert!(facts.live_repair.as_ref().unwrap().hard_deadline.is_some());
+        assert_eq!(facts.live_repair.as_ref().unwrap().suspend_sequence, worker.suspend_marks().sequence);
+        drop(facts);
+        assert_eq!(worker.finalization_deadline(), capture_deadline);
+        drop(first);
+        assert_eq!(worker.lifecycle.lock().live_repair.as_ref().unwrap().clients, 1);
+        drop(second);
+        assert!(worker.lifecycle.lock().live_repair.is_none(), "idle owner must not retain a stale suspend budget");
+        assert!(worker.check_media_repair().is_ok());
+    }
+
+    #[test]
+    fn complete_requires_the_final_repair_receipt_and_keeps_shutdown_bound() {
+        for shutdown in [false, true] {
+            let worker = WorkerSession::still_fixture(std::env::temp_dir());
+            worker.fixture_repair_ready();
+            worker.begin_repair().unwrap();
+            worker.lifecycle.lock().stop_deadline = Some(Instant::now());
+            assert!(worker.check_repair().is_ok(), "ordinary Stop expiry cannot abort repair");
+            assert!(worker.authorize_complete_publication().is_err(), "preliminary work cannot publish Complete");
+            worker.repaired(17).unwrap();
+            if shutdown { worker.lifecycle.lock().session_end_deadline = Some(Instant::now()); }
+            assert_eq!(worker.authorize_complete_publication().is_ok(), !shutdown);
+        }
     }
 }

@@ -233,3 +233,20 @@ pub(crate) fn write(_tag: &str, _message: Arguments<'_>) {
     #[cfg(feature = "dev-log")]
     sink::line(_tag, _message);
 }
+
+/// Test the real sink/RunLog path without opening a recording or changing its clock.
+#[cfg(all(test, feature = "dev-log"))]
+pub(crate) fn capture_fixture(run: impl FnOnce()) -> String {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = SERIAL.lock().unwrap();
+    let path = std::env::temp_dir().join(format!("screen-fix-devlog-test-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let file = std::fs::File::create(&path).unwrap();
+    let previous = sink::SINK.lock().unwrap().replace(std::io::LineWriter::new(file));
+    run();
+    let current = std::mem::replace(&mut *sink::SINK.lock().unwrap(), previous);
+    drop(current);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    text
+}

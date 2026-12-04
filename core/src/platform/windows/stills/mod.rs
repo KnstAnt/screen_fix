@@ -6,15 +6,19 @@
 //! - `settle`: the quiet tracker of settling slots;
 //! - `work`: the shared readback and PNG work of held frames.
 
+mod diagnostics;
 mod private;
 mod scroll;
 mod settle;
 mod slot;
 mod work;
+mod deadlines;
+
+#[cfg(test)]
+use std::time::Instant;
 
 use std::{
     collections::VecDeque,
-    rc::Rc,
     sync::{Arc, atomic::{AtomicI64, Ordering}, mpsc::{Receiver, SyncSender, sync_channel}},
     thread::{self, Thread},
 };
@@ -29,10 +33,12 @@ use crate::{
 
 use super::{
     context::{ELEVATED_FRAME_WAIT_US, FrameApproval, FramePolicy, PointerLink},
-    native::{HeldFrame, Holds, NativeFrame, NativeImages},
+    native::{Holds, NativeFrame, NativeImages},
     readback, still_png, still_rows,
     still_time::{self, Interval, Missing},
 };
+
+pub(super) use work::FrameWork;
 
 pub(super) use private::{EarlyRows, Permission, trigger_rows};
 pub(super) use slot::{DropReason, Role, StillRow, Trigger, fallback_row, save_slot};
@@ -47,7 +53,7 @@ use slot::{DropLog, Public, Selected, SlotOutcome, State};
 const PRIVATE_SLOTS: usize = 128;
 const CHANNEL: usize = 64;
 /// Confirmed saves queued for this owner; one step drains at most this many.
-const SAVE_QUEUE: usize = 8;
+const SAVE_QUEUE: usize = readback::BURST_IMAGES;
 const PUBLIC_SLOTS: usize = 128;
 const NEXT_US: i64 = 1_000_000;
 const SETTLED_US: i64 = 10_000_000;
@@ -77,15 +83,52 @@ enum Command {
     Rest(Rest),
 }
 
+impl Command {
+    /// A delayed scroll tick may not be overtaken by another tick of that
+    /// stream. Rest observations share quiet-state dependencies with all inputs.
+    fn blocks(&self, later: &Self) -> bool {
+        use crate::capture::observation::ProvisionalInputKind::Scroll;
+        match (self, later) {
+            (Self::Rest(_), _) | (_, Self::Rest(_)) => true,
+            (Self::Opening(old), Self::Opening(new)) => match (old.request.kind, new.request.kind) {
+                (Scroll { axis: a }, Scroll { axis: b }) => a == b && old.request.device == new.request.device,
+                _ => false,
+            },
+        }
+    }
+}
+
 /// The input owner's progress, read by the still owner at each step.
 #[derive(Default)]
 struct Signals {
+    notifications: std::sync::OnceLock<super::pipeline::Notify>,
     /// The latest input activity; it postpones the next observe still.
     last_activity: AtomicI64,
     /// The input certification prefix (`Requests::input_progress`).
     input_before: AtomicI64,
     /// The latest approved action; it restarts the quiet run.
     last_action: AtomicI64,
+}
+
+/// Single decision sender; wake follows both publication and disconnection.
+pub(super) struct DecisionSender {
+    send: Option<SyncSender<Permission>>,
+    signals: Arc<Signals>,
+    owner: Thread,
+}
+impl DecisionSender {
+    pub fn try_send(&self, permission: Permission) -> Result<(), std::sync::mpsc::TrySendError<Permission>> {
+        let result = self.send.as_ref().expect("live decision sender").try_send(permission);
+        self.notify();
+        result
+    }
+    fn notify(&self) {
+        if let Some(notify) = self.signals.notifications.get() { notify.publish(super::pipeline::Event::Input); }
+        self.owner.unpark();
+    }
+}
+impl Drop for DecisionSender {
+    fn drop(&mut self) { drop(self.send.take()); self.notify(); }
 }
 
 #[derive(Clone)]
@@ -97,37 +140,55 @@ pub(super) struct Requests {
 }
 
 impl Requests {
-    pub fn open(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>) -> Option<SyncSender<Permission>> {
-        let (decision, resolved) = sync_channel(1);
-        self.send.try_send(Command::Opening(Opening { request, visit, decision: resolved })).ok()?;
+    pub fn connect_notifications(&self, notifications: super::pipeline::Notify) {
+        let _ = self.signals.notifications.set(notifications);
+    }
+    fn notify(&self) {
+        if let Some(notifications) = self.signals.notifications.get() {
+            notifications.publish(super::pipeline::Event::Input);
+        }
+        // Preserve the direct old wake until pending-state consumers migrate in E4.
         self.owner.unpark();
-        Some(decision)
+    }
+
+    pub fn open(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>) -> Option<DecisionSender> {
+        let (decision, resolved) = sync_channel(1);
+        #[cfg(feature = "dev-log")]
+        let dispatched_session_us = super::clock::qpc().ok().and_then(crate::devlog::session_us);
+        self.send.try_send(Command::Opening(Opening { request, visit, decision: resolved, dispatched: std::time::Instant::now(),
+            #[cfg(feature = "dev-log")]
+            dispatched_session_us,
+        })).ok()?;
+        self.notify();
+        Some(DecisionSender { send: Some(decision), signals: self.signals.clone(), owner: self.owner.clone() })
     }
 
     pub fn input_progress(&self, before: SessionTimeUs) {
         self.signals.input_before.fetch_max(before.0, Ordering::Release);
+        self.notify();
     }
 
     pub fn action(&self, at: SessionTimeUs) {
         self.signals.last_action.fetch_max(at.0, Ordering::Release);
-        self.owner.unpark();
+        self.notify();
     }
 
     pub fn activity(&self, at: SessionTimeUs) {
-        self.signals.last_activity.fetch_max(at.0, Ordering::Relaxed);
+        self.signals.last_activity.fetch_max(at.0, Ordering::Release);
+        self.notify();
     }
 
     pub fn confirmed_save(&self, save: Save) -> bool {
         let queued = self.saves.try_send(save).is_ok();
         if queued {
-            self.owner.unpark();
+            self.notify();
         }
         queued
     }
 
     pub fn pointer_rest(&self, rest: Rest) {
         if self.send.try_send(Command::Rest(rest)).is_ok() {
-            self.owner.unpark();
+            self.notify();
         }
     }
 }
@@ -169,11 +230,15 @@ impl Step<'_> {
 }
 
 pub(super) struct Stills {
+    #[cfg(test)]
+    fixture_drain_wait: Option<Box<dyn FnMut(Instant, Instant)>>,
+
+    again: bool,
     input: Receiver<Command>,
     rows: still_rows::Rows,
     receipt: SessionTimeUs,
     saves: Receiver<Save>,
-    deferred: Option<Command>,
+    deferred: VecDeque<Command>,
     deferred_save: Option<Save>,
     signals: Arc<Signals>,
     seen_action: SessionTimeUs,
@@ -186,6 +251,9 @@ pub(super) struct Stills {
     quiet: Quiet,
     /// Development log of dropped slots (`dev-log` only).
     drop_log: DropLog,
+    diagnostics: diagnostics::Diagnostics,
+    pub counters: crate::package::metadata::StillBufferCounters,
+    retire_before: Option<SessionTimeUs>,
 }
 
 impl Stills {
@@ -195,10 +263,10 @@ impl Stills {
         let signals = Arc::new(Signals::default());
         let observer = Observer { activity: SessionTimeUs(0), at: SessionTimeUs(OBSERVE_US), frame: None, change: None };
         (Requests { send, saves: save_send, signals: Arc::clone(&signals), owner: thread::current() },
-         Self { input, rows, receipt: SessionTimeUs(0), saves, deferred: None, deferred_save: None, signals,
+         Self { #[cfg(test)] fixture_drain_wait: None, again: false, input, rows, receipt: SessionTimeUs(0), saves, deferred: VecDeque::new(), deferred_save: None, signals,
              seen_action: SessionTimeUs(0), observer, scrolls: Vec::with_capacity(MAX_SCROLLS), holds: Holds::new(budget),
              pending: VecDeque::with_capacity(PRIVATE_SLOTS), public: VecDeque::with_capacity(PUBLIC_SLOTS), start: None,
-             quiet: Quiet::default(), drop_log: DropLog::default() })
+             quiet: Quiet::default(), drop_log: DropLog::default(), diagnostics: Default::default(), counters: Default::default(), retire_before: None })
     }
 
     pub fn arm_start(&mut self, boundary: AdmissionBoundary, geometry: GeometryId) {
@@ -214,6 +282,7 @@ impl Stills {
         &mut self, images: &NativeImages, mode: &MonitorCapture, policy: &FramePolicy,
         config: &ResolvedCaptureConfig, admission: AdmissionEpoch, now: SessionTimeUs,
     ) {
+        self.again = false;
         let step = Step { images, mode, policy, config, admission, now };
         let input_before = SessionTimeUs(self.signals.input_before.load(Ordering::Acquire));
         self.receipt = self.receipt.max(now);
@@ -233,6 +302,18 @@ impl Stills {
         self.settle_step(step, approval.clone(), input_before);
         self.observe(step, approval);
         self.rows.advance(self.receipt);
+        self.retire_before = None;
+        // An unknown refresh or unresolved selector is not a proof of irrelevance.
+        if openings_drained && self.deferred_save.is_none() && self.pending.is_empty()
+            && self.scrolls.is_empty() && !self.public.iter().any(Public::unselected)
+            && let (Some(n), Some(d)) = (mode.refresh_numerator, mode.refresh_denominator)
+            && n != 0
+        {
+            let delay = config.calibrations().iter().map(|c| c.receipt_delay_p999_us.0).max().unwrap_or(0);
+            let lookback = delay.saturating_add((1_000_000 * u64::from(d.get())).div_ceil(u64::from(n)));
+            self.retire_before = input_before.and_then(|before| i64::try_from(lookback).ok()
+                .and_then(|lookback| before.0.checked_sub(lookback)).map(SessionTimeUs));
+        }
     }
 
     /// Take the confirmed saves received by `now`. An elevated save waits for
@@ -253,45 +334,74 @@ impl Stills {
             }
             self.save_step(save, step, approval.ok().flatten());
         }
+        if self.deferred_save.is_none() {
+            if let Ok(save) = self.saves.try_recv() { self.deferred_save = Some(save); self.again = true; }
+        }
     }
 
     /// Take the openings and pointer rests received by `now`, while private
     /// slots remain. True when every command received by `now` was taken.
     fn drain_commands(&mut self, step: Step<'_>) -> bool {
         let now = step.now;
-        for _ in 0..CHANNEL {
-            if self.pending.len() == PRIVATE_SLOTS {
+        let mut commands = std::mem::take(&mut self.deferred);
+        while commands.len() < CHANNEL {
+            let Ok(command) = self.input.try_recv() else { break };
+            commands.push_back(command);
+        }
+        let mut serviced = 0;
+        while let Some(command) = commands.pop_front() {
+            if serviced == 8 {
+                self.again = true;
+                self.deferred.push_back(command);
+                self.deferred.extend(commands);
                 return false;
             }
-            let Some(command) = self.deferred.take().or_else(|| self.input.try_recv().ok()) else {
-                return true;
-            };
+            if self.deferred.iter().any(|earlier| earlier.blocks(&command)) {
+                self.deferred.push_back(command);
+                continue;
+            }
+            if self.pending.len() == PRIVATE_SLOTS {
+                self.deferred.push_back(command);
+                self.deferred.extend(commands);
+                return false;
+            }
             let at = match &command {
                 Command::Opening(opening) => opening.request.time.recv_t_us,
                 Command::Rest(rest) => rest.at,
             };
-            if at > now {
-                self.deferred = Some(command);
-                return true;
-            }
             let (proof, visit) = match &command {
                 Command::Opening(opening) => (opening.request.foreground_at_receipt, opening.visit),
                 Command::Rest(rest) => (Some(rest.proof), rest.visit),
             };
             let approval = proof.map_or(Ok(None), |proof| step.policy.for_receipt(proof, step.admission, visit, at, now));
-            // A contended or newer-than-`now` read is transient for every source;
-            // an elevated one also waits for its certificate. Retry it later.
-            if approval.is_err() && now.0.saturating_sub(at.0) < ELEVATED_FRAME_WAIT_US {
-                self.deferred = Some(command);
-                return false;
+            if at > now || approval.is_err() && now.0.saturating_sub(at.0) < ELEVATED_FRAME_WAIT_US {
+                self.deferred.push_back(command);
+                continue;
             }
             let approval = approval.ok().flatten();
+            serviced += 1;
             match command {
-                Command::Opening(opening) => self.open_private(opening, step, approval),
+                Command::Opening(opening) => {
+                    self.counters.opening_queue_max_us = self.counters.opening_queue_max_us.max(
+                        u64::try_from(opening.dispatched.elapsed().as_micros()).unwrap_or(u64::MAX));
+                    self.counters.receipt_to_handle_max_us = self.counters.receipt_to_handle_max_us.max(
+                        now.0.saturating_sub(at.0).max(0) as u64);
+                    #[cfg(feature = "dev-log")]
+                    if let Some(delay) = opening.dispatched_session_us.and_then(|dispatch|
+                        u64::try_from(dispatch - i128::from(at.0)).ok())
+                    {
+                        self.counters.receipt_to_dispatch_max_us = Some(self.counters.receipt_to_dispatch_max_us.unwrap_or(0).max(delay));
+                    }
+                    self.open_private(opening, step, approval);
+                }
                 Command::Rest(rest) => self.rest(rest, step, approval),
             }
         }
-        false
+        // Do not certify a prefix across commands left in either bounded inbox.
+        // A nonblocking receive distinguishes an empty inbox without losing it.
+        if self.deferred.is_empty() {
+            if let Ok(command) = self.input.try_recv() { self.deferred.push_back(command); self.again = true; false } else { true }
+        } else { false }
     }
 
     fn start_step(&mut self, images: &NativeImages, now: SessionTimeUs) {
@@ -300,7 +410,7 @@ impl Stills {
             && frame.geometry.id == start.geometry && frame.source_t_us >= start.at;
         // An evicted eligible frame preceded every frame still in history, so
         // a later frame is never presented as the first one (ALG §8.2).
-        let first = if images.last_evicted().is_some_and(|frame| eligible(&frame)) {
+        let first = if images.last_evicted().is_some_and(|frame| frame.source_t_us >= start.at) {
             Some(Err(Missing::HistoryLost))
         } else {
             images.history().iter().find(|frame| eligible(&frame.metadata)).map(Ok)
@@ -394,13 +504,10 @@ impl Stills {
 
     fn retain(&mut self, frame: Result<&NativeFrame, Missing>, priority: still_png::Priority) -> Selected {
         let frame = match frame { Ok(frame) => frame, Err(reason) => return Selected::Missing(reason) };
-        loop {
-            if let Some(held) = self.holds.retain(frame) {
-                return Selected::Retained(held);
-            }
-            if !self.reclaim(priority, false) {
-                return Selected::Capacity;
-            }
+        match self.holds.retain(frame, priority) {
+            Some(held) => Selected::Retained(held),
+            None if !frame.native_pending() => Selected::Missing(Missing::HistoryLost),
+            None => Selected::Capacity,
         }
     }
 
@@ -412,75 +519,6 @@ impl Stills {
             Ok(Some(frame)) => self.retain(Ok(frame), still_png::Priority::Next),
             Err(reason) => Selected::Missing(reason),
         }
-    }
-
-    /// Release the holds of the lowest IMG-7 priority below `priority`; among
-    /// equal priority the newest goes first (REL-2). Private pending
-    /// selections take part; with `private_only` only they do. Preceding
-    /// private selections have the highest priority and are never released.
-    ///
-    /// Slots that select the same frame share one hold, so releasing only
-    /// some of them frees nothing (ALG §13.12). Outside `private_only` a frame
-    /// is released only when every holder is a victim; a holder outside the
-    /// victims, such as the frame a readback is being fitted for, keeps it.
-    pub(super) fn reclaim(&mut self, priority: still_png::Priority, private_only: bool) -> bool {
-        use still_png::Priority::{Next, Settled};
-        enum Victim { Quiet, Public(usize), Scroll(usize), PrivateNext(usize), PrivateScroll(usize) }
-        /// The victims holding one frame: their highest priority, newest
-        /// receipt, the frame's holder count and the victims.
-        struct Group { priority: still_png::Priority, at: SessionTimeUs, frame: *const HeldFrame, holders: usize, victims: Vec<Victim> }
-        let mut groups: Vec<Group> = Vec::new();
-        let mut add = |low: still_png::Priority, at: SessionTimeUs, frame: &Rc<HeldFrame>, victim: Victim| {
-            if low >= priority { return; }
-            let pointer = Rc::as_ptr(frame);
-            match groups.iter_mut().find(|group| group.frame == pointer) {
-                Some(group) => {
-                    group.priority = group.priority.max(low);
-                    group.at = group.at.max(at);
-                    group.victims.push(victim);
-                }
-                None => groups.push(Group { priority: low, at, frame: pointer, holders: Rc::strong_count(frame), victims: vec![victim] }),
-            }
-        };
-        if !private_only {
-            for (index, slot) in self.public.iter().enumerate() {
-                if let State::Selected(Selected::Retained(frame)) = &slot.state {
-                    add(slot.priority(), slot.at, frame, Victim::Public(index));
-                }
-            }
-            if let Some(quiet) = self.quiet.candidate() {
-                add(Settled, quiet.since, &quiet.frame, Victim::Quiet);
-            }
-            for (index, scroll) in self.scrolls.iter().enumerate() {
-                if let Some(frame) = scroll.next.retained() {
-                    add(Next, scroll.end, frame, Victim::Scroll(index));
-                }
-            }
-        }
-        for (index, entry) in self.pending.iter().enumerate() {
-            let at = entry.received();
-            if let PrivateSelection::Next(selected) = &entry.selection && let Some(frame) = selected.retained() {
-                add(Next, at, frame, Victim::PrivateNext(index));
-            }
-            if let Some(frame) = entry.scroll_next.retained() {
-                add(Next, at, frame, Victim::PrivateScroll(index));
-            }
-        }
-        let Some(group) = groups.into_iter().filter(|group| private_only || group.victims.len() == group.holders)
-            .min_by_key(|group| (group.priority, std::cmp::Reverse(group.at))) else { return false };
-        for victim in group.victims {
-            match victim {
-                Victim::Quiet => {
-                    self.quiet.release();
-                    self.drop_settling(DropReason::SettledRetentionPressure, |_| true);
-                }
-                Victim::Public(index) => self.public[index].state = State::dropped(DropReason::RetentionLowerPriority),
-                Victim::Scroll(index) => self.scrolls[index].next = Selected::Capacity,
-                Victim::PrivateNext(index) => self.pending[index].selection = PrivateSelection::Next(Selected::Capacity),
-                Victim::PrivateScroll(index) => self.pending[index].scroll_next = Selected::Capacity,
-            }
-        }
-        true
     }
 
     fn push_public(&mut self, mut slot: Public) {
@@ -599,7 +637,7 @@ impl Stills {
             }
         });
         if terminal {
-            self.deferred = None;
+            self.deferred.clear();
             for _ in 0..CHANNEL { if self.input.try_recv().is_err() { break; } }
         }
         self.abandon_unselected(Public::unselected,
@@ -610,7 +648,78 @@ impl Stills {
         self.rows.advance(SessionTimeUs(at.0.saturating_add(1)));
     }
 
+    /// Finish old selected work before replacing its native and CPU pools.
+    pub fn prepare_epoch_end(&mut self, images: &NativeImages, config: &ResolvedCaptureConfig, now: SessionTimeUs) {
+        self.resolve_private(images, config, now);
+        self.abandon_unselected(Public::unselected,
+            DropReason::GeometryChangedBeforeSelection, DropReason::GeometryChangedBeforeScrollEnd);
+    }
+
+    pub fn flush_diagnostics(&mut self) { self.diagnostics.flush(); }
+    #[cfg(feature = "dev-log")]
+    pub fn retired_owner_wait(&mut self, used: usize) {
+        self.diagnostics.note(diagnostics::Event::RetiredOwnerWait, Some(used));
+    }
+
+    pub fn epoch_drained(&self) -> bool { self.drained() && self.pending.is_empty() }
+
     pub fn drained(&self) -> bool {
         self.public.is_empty()
+    }
+}
+
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    use crate::{capture::{input::WheelAxis, observation::ProvisionalInputKind}, protocol::{
+        DeviceId, Evidence, ObservationId, RecordTime, SourceSequence, UnavailableReason, ipc::Producer,
+    }};
+
+    pub(super) fn opening(kind: ProvisionalInputKind, device: u64, at: i64) -> Command {
+        let (_, decision) = sync_channel(1);
+        Command::Opening(Opening { request: ProvisionalInputObservation {
+            id: ObservationId(at as u64), admission: AdmissionEpoch(1),
+            time: RecordTime { recv_t_us: SessionTimeUs(at), source_t_us: None, source_uncertainty_us: None, coarse: None },
+            kind, geometry: Evidence::Unavailable(UnavailableReason::NotObserved),
+            position: Evidence::Unavailable(UnavailableReason::NotObserved), device: Some(DeviceId(device)),
+            foreground_at_receipt: None, producer: Producer::RawInput, source_sequence: SourceSequence(1), packet_part: 0,
+        }, visit: None, decision, dispatched: std::time::Instant::now(),
+            #[cfg(feature = "dev-log")] dispatched_session_us: None,
+        })
+    }
+
+    #[test]
+    fn deferred_scroll_tick_fences_its_stream_but_not_independent_requests() {
+        use ProvisionalInputKind::{Scroll, PreAction};
+        let old = opening(Scroll { axis: WheelAxis::Vertical }, 1, 100);
+        let newer = opening(Scroll { axis: WheelAxis::Vertical }, 1, 200);
+        assert!(old.blocks(&newer));
+        assert!(!old.blocks(&opening(Scroll { axis: WheelAxis::Vertical }, 2, 200)));
+        assert!(!old.blocks(&opening(Scroll { axis: WheelAxis::Horizontal }, 1, 200)));
+        assert!(!old.blocks(&opening(PreAction, 1, 200)));
+    }
+}
+
+#[cfg(test)]
+impl Stills {
+    pub(super) fn fixture_select(&mut self, images: &super::native::NativeImages, metadata: &FrameMetadata) {
+        let interval = super::still_time::Interval { geometry: metadata.geometry.id, capture: metadata.id.epoch,
+            admission: metadata.admission, approval: metadata.approval_generation, elevated_visit: metadata.elevated_visit() };
+        let at = SessionTimeUs(metadata.source_t_us.0 - 1);
+        let selected = self.select_next(images, interval, at);
+        assert!(matches!(selected, slot::Selected::Retained(_)));
+        let mut slot = slot::Public::new(slot::Trigger::Next, slot::Role::Image, at,
+            metadata.geometry.id, metadata.admission, slot::State::Selected(selected));
+        slot.interval = Some(interval);
+        self.public.push_back(slot);
+    }
+}
+
+#[cfg(test)]
+impl Stills {
+    pub(super) fn fixture_drain_hook(&mut self, hook: Box<dyn FnMut(Instant, Instant)>) { self.fixture_drain_wait = Some(hook); }
+    pub(super) fn fixture_before_drain_wait(&mut self, input: Instant, progress: Instant) {
+        if let Some(hook) = &mut self.fixture_drain_wait { hook(input, progress); }
     }
 }

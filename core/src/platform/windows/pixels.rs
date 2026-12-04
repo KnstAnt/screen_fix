@@ -76,7 +76,10 @@ impl Painter {
         &self, immediate: &ID3D11DeviceContext, shader: &ID3D11PixelShader,
         source: &ID3D11Texture2D, target: &ID3D11Texture2D, width: u32, height: u32,
         constants: Option<&ID3D11Buffer>,
+        #[cfg(feature = "dev-log")] diagnostic_stage: &'static str,
     ) -> Result<(), ProbeError> {
+        #[cfg(feature = "dev-log")]
+        let preparation = super::gpu_diagnostics::Cpu::new(if diagnostic_stage == "hdr_draw" { "hdr_prepare" } else { "thumbnail_prepare" });
         let mut input = None;
         stage(unsafe { self.device.CreateShaderResourceView(source, None, Some(&mut input)) },
             "Create the capture shader input view")?;
@@ -103,6 +106,10 @@ impl Painter {
             self.deferred.Draw(3, 0);
             stage(self.deferred.FinishCommandList(false, Some(&mut commands)), "Finish capture shader commands")?;
             let commands = commands.ok_or_else(|| unavailable("D3D11 did not return capture shader commands"))?;
+            #[cfg(feature = "dev-log")]
+            drop(preparation);
+            #[cfg(feature = "dev-log")]
+            let _gpu = super::gpu_diagnostics::Scope::new(immediate, diagnostic_stage);
             immediate.ExecuteCommandList(&commands, true);
         }
         Ok(())
@@ -143,14 +150,21 @@ pub(super) fn poll_rows(
     context: &ID3D11DeviceContext, staging: &ID3D11Texture2D,
     row_bytes: usize, height: usize,
     mut row: impl FnMut(&[u8]),
+    #[cfg(feature = "dev-log")] diagnostic_stages: [&'static str; 3],
 ) -> Result<bool, ProbeError> {
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    let map = unsafe { context.Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped)) };
+    let map = {
+        #[cfg(feature = "dev-log")]
+        let _cpu = super::gpu_diagnostics::Cpu::new(diagnostic_stages[0]);
+        unsafe { context.Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped)) }
+    };
     if map.as_ref().err().is_some_and(|error| error.code() == DXGI_ERROR_WAS_STILL_DRAWING) {
         return Ok(false);
     }
     stage(map, "Map the capture staging texture")?;
-    let _mapped = Mapped { context, staging };
+    let _mapped = Mapped { context, staging,
+        #[cfg(feature = "dev-log")] diagnostic_stage: diagnostic_stages[2],
+    };
     let pitch = mapped.RowPitch as usize;
     let extent = height.checked_sub(1).and_then(|last| last.checked_mul(pitch))
         .and_then(|offset| offset.checked_add(row_bytes))
@@ -159,6 +173,8 @@ pub(super) fn poll_rows(
     if mapped.pData.is_null() || pitch < row_bytes || (mapped.DepthPitch != 0 && extent > mapped.DepthPitch as usize) {
         return Err(unavailable("The capture staging layout is invalid"));
     }
+    #[cfg(feature = "dev-log")]
+    let _cpu = super::gpu_diagnostics::Cpu::new(diagnostic_stages[1]);
     for index in 0..height {
         // Pitch and mapped dimensions were checked. Padding never leaves the owner.
         row(unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(index * pitch), row_bytes) });
@@ -169,10 +185,13 @@ pub(super) fn poll_rows(
 struct Mapped<'a> {
     context: &'a ID3D11DeviceContext,
     staging: &'a ID3D11Texture2D,
+    #[cfg(feature = "dev-log")] diagnostic_stage: &'static str,
 }
 
 impl Drop for Mapped<'_> {
     fn drop(&mut self) {
+        #[cfg(feature = "dev-log")]
+        let _cpu = super::gpu_diagnostics::Cpu::new(self.diagnostic_stage);
         unsafe { self.context.Unmap(self.staging, 0) };
     }
 }
@@ -183,10 +202,12 @@ fn luma_shader() -> String {
 }
 
 pub(super) struct Thumbnails {
+    pub completion: Option<std::rc::Rc<super::gpu_completion::Owner>>,
+    device: ID3D11Device,
     shader: ID3D11PixelShader,
     target: ID3D11Texture2D,
     available: Vec<ID3D11Texture2D>,
-    pending: VecDeque<(FrameId, ID3D11Texture2D)>,
+    pending: VecDeque<(FrameId, ID3D11Texture2D, Option<super::gpu_completion::Ticket>)>,
     previous: Option<(FrameId, Vec<u8>)>,
 }
 
@@ -198,37 +219,62 @@ impl Thumbnails {
         for _ in 0..THUMB_SLOTS {
             available.push(texture(device, THUMB_WIDTH, THUMB_HEIGHT, DXGI_FORMAT_R8_UNORM, 0, true)?);
         }
-        Ok(Self { shader, target, available, pending: VecDeque::with_capacity(THUMB_SLOTS), previous: None })
+        Ok(Self { completion: None, device: device.clone(), shader, target, available, pending: VecDeque::with_capacity(THUMB_SLOTS), previous: None })
     }
 
     pub fn submit(
         &mut self, painter: &Painter, context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D, frame: FrameId,
     ) -> Result<bool, ProbeError> {
+        let prepared = if let Some(owner) = &self.completion {
+            let Some(prepared) = owner.prepare(&self.device, super::gpu_completion::Kind::Thumbnail)? else { return Ok(false) };
+            Some(prepared)
+        } else { None };
         let Some(staging) = self.available.pop() else { return Ok(false) };
-        painter.draw(context, &self.shader, source, &self.target, THUMB_WIDTH, THUMB_HEIGHT, None)?;
-        unsafe {
-            context.CopyResource(&staging, &self.target);
-            context.Flush();
+        {
+            painter.draw(context, &self.shader, source, &self.target, THUMB_WIDTH, THUMB_HEIGHT, None,
+                #[cfg(feature = "dev-log")] "thumbnail_draw")?;
         }
-        self.pending.push_back((frame, staging));
+        {
+            #[cfg(feature = "dev-log")]
+            let _gpu = super::gpu_diagnostics::Scope::new(context, "thumbnail_copy");
+            unsafe { context.CopyResource(&staging, &self.target); }
+        }
+        {
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("thumbnail_flush");
+            unsafe { context.Flush(); }
+        }
+        let completion = prepared.map(|prepared| prepared.submit(context)).transpose()?;
+        self.pending.push_back((frame, staging, completion));
         Ok(true)
     }
+
+    pub fn cancel(&mut self) { if self.has_pending() { self.pending.clear(); } }
 
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
 
     pub fn poll(&mut self, context: &ID3D11DeviceContext) -> Result<Option<(FrameId, Option<f64>)>, ProbeError> {
-        let Some(&(frame, ref staging)) = self.pending.front() else { return Ok(None) };
+        if let Some(owner) = &self.completion { owner.service()?; }
+        let Some(&(frame, ref staging, ref completion)) = self.pending.front() else { return Ok(None) };
+        if completion.as_ref().is_some_and(|ticket| !ticket.ready()) { return Ok(None); }
         let mut luma = Vec::new();
         if !poll_rows(context, staging, THUMB_WIDTH as usize, THUMB_HEIGHT as usize, |row| {
             luma.extend_from_slice(row);
-        })? {
+        }, #[cfg(feature = "dev-log")] ["thumbnail_map", "thumbnail_rows", "thumbnail_unmap"])? {
+            if let Some(owner) = &self.completion {
+                let prepared = owner.prepare(&self.device, super::gpu_completion::Kind::Thumbnail)?
+                    .ok_or_else(|| unavailable("The thumbnail completion slot is occupied"))?;
+                self.pending.front_mut().expect("pending thumbnail").2 = Some(prepared.submit(context)?);
+            }
             return Ok(None);
         }
-        let (_, stage) = self.pending.pop_front().ok_or_else(|| unavailable("The thumbnail staging queue is empty"))?;
+        let (_, stage, _) = self.pending.pop_front().ok_or_else(|| unavailable("The thumbnail staging queue is empty"))?;
         self.available.push(stage);
+        #[cfg(feature = "dev-log")]
+        let _cpu = super::gpu_diagnostics::Cpu::new("thumbnail_compare");
         let change = self.previous.take().and_then(|(previous_id, previous)| {
             if previous_id.epoch != frame.epoch || previous_id.sequence.0.checked_add(1) != Some(frame.sequence.0) {
                 return None;

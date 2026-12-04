@@ -1,5 +1,7 @@
 # M1 algorithms addendum
 
+**Latest still-buffer amendment (2026-12-02; implemented, Windows acceptance pending):** [§7 of the still-burst amendment](SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md) requires four retained GPU history frames and one shared twenty-image RAM buffer, including unresolved spill. Evict unresolved images before selected images; an unconfirmed arrival cannot evict selected work. Delayed events select across GPU/RAM with original temporal rules. [Implementation plan](SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md). The ownership map and actual verification limits are in amendment §9.
+
 Date: 2026-11-15 (Europe/Moscow)
 Project: screen_fix / Intercall Recorder
 ## 1. Scope and authority
@@ -99,11 +101,11 @@ For foreground source selection, protected preparation and handoff:
 ### 5.1 Per-monitor capture loop
 
 1. Wake on frame availability, pacing/readback timer, configuration/control request.
-2. Read available WGC frames. Check ContentSize and geometry version. Close each borrowed frame after copying; never retain its surface across pool recreation.
+2. Before dequeue, obtain a free slot in the four-texture pool: release proven-irrelevant history or submit its shared-RAM spill. If transfer/video owners still occupy all four, service work and retry without an extra retained texture. Read available WGC frames. Check ContentSize and geometry version. Close each borrowed frame after copying; never retain its surface across pool recreation.
 3. For a valid frame, obtain an available recorder-owned native texture. Apply fixed HDR-to-SDR conversion when required; history and PNG pixels are native-size SDR BGRA8.
 4. Attach monotonically assigned frame ID, source/receipt time, geometry version, dimensions and color contract.
 5. Produce the 256x144 luma thumbnail. Score is mean absolute luma difference normalized to [0,1]; 0.002 refers to this normalized scale.
-6. Install the frame into the four-entry paced history and run pending temporal selectors before releasing displaced history references.
+6. Install frame metadata into the bounded temporal index (256 records, including holes) and run selectors across native/RAM work. Only four native textures retain pixels; metadata records are not additional raw buffers.
 7. Submit eligible video-slot work and nonblocking staging-copy work.
 8. Poll staging readiness without waiting. Return quickly to collection.
 
@@ -113,15 +115,23 @@ No-image availability is a normal wait, not a capture error. A healthy unchanged
 
 ### 5.2 Retention accounting
 
-Four history references and one settled-candidate reference are the baseline. Additional pending requests may retain older frames, but count unique retained image bytes, not reference count. Maintain independent hard bounds for retained bytes and number of jobs.
+The current amendment replaces the old 256 MB / extra-GPU-hold design with
+four retained native textures and one shared twenty-image raw RAM pool per monitor.
+Private history spill, selected work, reserved readback and active PNG all use the
+same pool. Extents determine pre-admission allocation; no intermediate compression.
+A settled candidate is a reference to shared work, not an additional native copy.
+One staging transfer may be pending. Original WGC/HDR/video working resources
+remain separately bounded and accounted (amendment §9).
 
-IMG-3's pending-still targets are 256 MB per monitor (decimal bytes, 256,000,000) and 256 jobs; M1 uses tighter bounds: one PNG worker with a 12-job queue and at most 6 new images per second (spec addendum A7.10). Count pinned pending images as well as CPU pixel buffers conservatively; do not use the CPU queue limit to justify unlimited GPU pinning. Temporary readback duplication counts until one representation is released.
-
-The pool may grow only to its explicit configured limit. Do not allocate one full-resolution copy per logical trigger. When an image is already retained, add a request reference. Do not overwrite an image while any lease remains.
-
-On pressure, drop eligible queued optional work in IMG-7 order. In-flight work already using staging/encoder resources is not recycled until its owner releases it. If an important request still cannot be retained, report that request as dropped; importance is not a promise of infinite memory.
-
-Maintain independent bounded encoder-sample capacity; when unavailable, mark the affected video slot encoded=false and keep input/still processing alive. Repeated pressure is visible in health counters.
+Metadata-first selectors preserve internal holes; missing pixels are explicit
+loss, not a neighboring replacement. On pressure, live authorized references
+(including approved scroll-next) protect the shared image. Unconfirmed work loses
+first and never evicts selected work. Within a category preserve IMG-7 priorities,
+strictly higher incoming priority and newest logical-consumer victim ordering.
+Do not reclaim bytes still owned by readback/PNG or substitute a selected victim
+for an unreleased unconfirmed one. The final PNG queue defers its six-new-image
+pacing goal instead of rate-rejecting accepted work. See the amendment for
+conservative certified-progress retirement and metadata-prefix compaction.
 
 ## 6. Input collection, matching and state
 
@@ -226,7 +236,7 @@ Pointer requests preserve the original physical hit and root in addition to fore
 
 ### 8.1 Trigger lifecycle
 
-A trigger has a private request ID, monitor, geometry/continuity interval, event reference when publishable, role and timestamp. Its states are PendingSelection -> Retained -> Readback -> Encoding -> Saved, or Suppressed/Dropped/Failed.
+A trigger has a private request ID, monitor, geometry/continuity interval, event reference when publishable, role and timestamp. Its states are PendingSelection -> Retained -> Readback -> ReadyRAM -> Encoding -> Saved, or Suppressed/Dropped/Failed.
 
 Temporal selection happens before slow classification/encoding. A provisional pre_action/pre_motion candidate MUST request retention immediately, before waiting for matching or UIA, but no PNG/journal row is published until approval/text/control classification permits it. If matching changes the applicable device calibration, reselect from retained history where possible; otherwise mark the result uncertain. Suppression releases retention.
 
@@ -284,13 +294,13 @@ pointer_rest and observe use their timer decision time and current eligible fram
 
 ### 8.5 Readback, hashing, deduplication and priority
 
-1. Capture owner schedules one chosen retained frame into staging.
+1. Capture owner schedules one chosen retained frame into staging immediately, including private/quiet candidates. All native sources share the four-texture pool; unresolved spill and selected work share twenty preallocated raw RAM buffers per selected monitor.
 2. Poll readiness in subsequent iterations with nonblocking Map; a still-drawing result is a retry, not a failure.
 3. When ready, copy only width*4 bytes per row into tightly packed CPU pixels; Unmap promptly. CPU row copying is bounded work and its cost must be measured.
-4. Release the GPU retention once no other consumer needs it. Pass owned CPU pixels to the PNG worker.
+4. Release the GPU retention after submitting its ordered staging copy. Shared private/public work owns the packed CPU pixels. Private candidates wait in RAM until authorized; only then pass owned pixels to the PNG worker.
 5. Hash versioned dimensions/format/color header and packed rows with full BLAKE3.
 6. If a successfully saved identical hash already exists, reuse it. Do not charge another unique-image rate token or encode another PNG.
-7. Otherwise apply the new-image cap and persist a PNG through a temporary file; publish its hash path only after success.
+7. Otherwise pace non-exempt new images at six per rolling second by deferring the job, not dropping it. Continue journal service and eligible/exempt jobs while waiting. Persist PNG through a temporary file; publish its hash path only after success.
 8. Resolve all corresponding ordered observation slots and release buffers.
 
 Use one PNG worker initially, which serializes deduplication and avoids duplicate concurrent writes. The successful-image index contains only completed files, never queued intentions. Hash naming is session-local content addressing, not a reason to keep full pixel history in RAM.
@@ -569,6 +579,11 @@ Read corrections (C1):
 - A rejected verification is L-required for that monitor (row 9). A result not received within the verification allowance resolves the segment's rows as `segment_unverified`, keeps the `.part` and is L-required (row 19). Only an unfinished required segment at the Stop deadline is F.
 - Display read failures give unavailable fields instead of failing. An output whose color mode or rectangle cannot be read affects only that monitor; another selected monitor still resolves. HDR without an SDR white level uses the system BGRA8 conversion with a health row. Encoder selection failure at reconfigure is L-required for that monitor (capability selection, not recovery). Rejected hardware candidates are recorded with their causes (`encoder_candidate_rejected`), also when the selection fails because no encoder qualifies. The encoder self-check pictures are converted on the capture thread.
 - Pause: while rows of the closed epoch await verification, the paused worker applies arrived verdicts and publishes each verified segment (`.part` → `.mp4`) and its rows at once, instead of at Resume or Stop. The overdue check (row 19) is not applied during the pause, so a pause does not change which parts are abandoned. A video-loss report from a rejected verification during the pause can therefore precede the resume rows.
+- Hardware format negotiation (A7.11) extends the existing native-first/binary size search. For each size, try `full` (codec controls, full H.264 output, full NV12 input), `types_first` (same media types, then codec controls), `minimal_output` (output without optional color attributes, full NV12 input, then controls), and `encoder_type` (clone each driver-advertised H.264 output, supply required shape/profile/bitrate, then controls). In every strategy the supported B-picture-count control is set to zero before setting the output type (VID-5); the deferred controls above are latency/VBR/peak/GOP. The last strategy sets NV12 input first where accepted; an output-first MFT returning `MF_E_TRANSFORM_TYPE_NOT_SET` may advertise its output without input, which is set after output. Advertised types are tried in driver order on separate transforms, up to 64; an activation/device/input failure before reading a type ends that strategy without advancing its index; enumeration errors and limit exhaustion are explicit diagnostic outcomes. A driver-provided type is never accepted merely because it was advertised.
+- Every successfully configured attempt runs the existing 30-picture check, including SPS/VUI, dimensions, FPS, PTS order, no B-slices and initial/forced IDR. Existing B-frame rejection ends that hardware candidate; an admission interruption ends selection. ShutdownObject releases the activation's cached object before another attempt. A shutdown failure ends selection rather than risking instance reuse. Remember both the size and negotiation strategy/type index for the final re-creation of the best size, and repeat its self-check. Software keeps the original `full` configuration.
+- NV12 conversion remains studio-range BT.709 gamma 2.2. Minimal output negotiation omits optional output color attributes only; the input retains them. The existing SPS parser rejects explicit conflicting VUI. The MP4 output media type is labelled with the converter's color attributes, including when VUI is absent, without renegotiating the encoder after a successful probe.
+- Each attempt reports monitor, encoder name/mode, source and encoded sizes, FPS, strategy, advertised type index, qualification result, failing operation and HRESULT (null for non-native failures). The controller retains the first 4096 entries across all selections and counts omissions independently of loss/health queues; finalization places the history in `manifest.encoder_negotiation`, even on failed startup or an interrupted format selection. Development logging emits one line per attempt. A process crash before final manifest publication can still leave the pending manifest without this history.
+
 - Suspend: a monitor that has not closed its open segment within 2 s of `PBT_APMSUSPEND` writes `suspend_finalize_late` and finishes after wake (D-5 A). The encoder watchdog, the elevated prefix wait and the conversion deadline restart on a suspend.
 
 ### 13.11 Session and completion rules
@@ -582,12 +597,12 @@ Read corrections (C1):
 - The PNG inbox takes a short blocking lock; `capacity` is reported only when the queue is full and the new job does not outrank the lowest one.
 - Drop reasons are set at their cause: a save without an eligible interval gives `admission_closed` or `save_interval_changed`; a pointer rest gives `admission_changed`, `geometry_changed` or `frame_not_approved`; an approved private request with no selection gives `no_approved_interval` or `adjustment_failed`. Fallback reasons remain only for a handoff disconnect.
 - A PNG write failure gives one context health row (`still_write_failure`) per episode of the same failing operation; each still row keeps its operation and native code.
-- At the drain deadline a finished PNG job keeps its result; an unfinished job is cancelled before its write and before its rename. An image published after its slot gave up is kept, unreferenced. The manifest PNG counter `unreferenced_images` is exact: every inventoried image that no journaled still row names in `file` or `seen_file`, plus revoked images whose removal failed.
+- At a forced drain deadline a finished PNG job keeps its result; an unfinished job is cancelled before its write and before its rename. An image published after its slot gave up is kept, unreferenced. The manifest PNG counter `unreferenced_images` is exact: every inventoried image that no journaled still row names in `file` or `seen_file`, plus revoked images whose removal failed.
 - A `pre_motion` envelope, with its still-row reservations, opens only for the first motion after 300 ms without motion, decided at receipt in the Receiver. Later motion reserves nothing.
-- Retention: pending private selections take part in reclaim by IMG-7 priority, newest first among equal priority. Pending private selections hold at most two distinct frames, so one extra hold stays available to public requests.
+- Retention: pending private selections take part in reclaim by IMG-7 priority, newest first among equal priority. All private/public/history work shares twenty physical RAM places and four native textures. Live confirmation category precedes IMG-7 role ordering; newest means latest logical-consumer receipt, not source time.
 - `start` returns `history_lost` when an eligible frame after the boundary was already evicted, instead of a later frame.
 - Scroll ticks without device attribution form one unknown-device burst per monitor and axis; known devices are never merged.
-- One readback and one PNG job serve every slot that selected the same held frame. The job uses the highest attached priority, the rate exemption if any attached slot is exempt and the least restrictive coverage; each row is still checked against its own coverage. The work is released with its last attached slot. The staging texture is kept per frame extent and recreated only on an extent change or epoch cancellation.
+- One readback and one PNG job serve every slot that selected the same held frame. The job uses the highest attached priority, the rate exemption if any attached slot is exempt and the least restrictive coverage; each row is still checked against its own coverage. The work is released with its last private/public/quiet/history holder; history ownership is bounded and retired by certified progress or metadata compaction. The staging texture belongs to the native resource epoch; old accepted work drains before ordinary epoch replacement. Queue promotion updates an already waiting PNG job.
 
 ### 13.13 Output inventory (P4)
 
@@ -604,7 +619,8 @@ Receipt rule (amended, accepted by the user 2026-11-17). Rows are per monitor, i
   - `source_t_us` is the present time. It is monotonic per monitor and is what the user saw, so it places the frame in its video slot and bounds a preceding still from above (the content was composed no later).
   - The frame's capture receipt (`capture_recv_t_us`, and `recv_t_us` of a row that newly selects it) is max(dequeue, present). Source ≤ receipt therefore holds by construction.
   - A present time more than 42 ms (`MAX_PRESENT_LEAD_US`) after the dequeue is not a present time; the frame is rejected and counted as `rejected_time_or_epoch`.
-- Frame approval (amended 2026-11-18). An ordinary approval belongs to the approved process instance. A foreground change to another top-level window of that process continues it: the generation and `since` are kept, so the video is not cut and still openings keep their interval. The continuation is `interrupted`, and a new generation starts, when the context poll sees a lost notice, a desktop switch, or a foreground notice for a window of another process, an unreadable window or a Ghost window, so a brief visit to another application between two polls still ends the approval. A non-approved foreground, a new admission epoch or a stale observation (`FramePolicy::publish`) also ends it. An elevated approval stays bound to its visit and window. The content of a frame was composed no later than min(dequeue, present), its content time. The ordinary frame approval must contain that time. The foreground observation behind the approval is refreshed every 2–5 ms on the input pump and usually lags the content time by less than one refresh, so a frame whose approval is current but not yet observed through its content time waits for the next observations, up to 20 ms after its content time (`MAX_APPROVAL_CATCH_UP_US`), instead of being dropped. A frame whose approval ends or changes meanwhile is rejected and counted as `rejected_approval`. Elevated frames keep the staging and certificate path: their visit coverage is checked at the frame's present time, which is at or after its content time and at or before its receipt, so a frame whose present time falls after the certified cutoff is refused even if its content was composed before it (privacy first; its slot would end past the cutoff anyway). This was reviewed on 2026-11-27 and is intended.
+- Frame approval (amended 2026-12-03). An ordinary approval belongs to the checked process incarnation and current source admission. Native foreground/desktop/loss notices invalidate it directly before slow enrichment. A checked current snapshot can reopen only against the same event revision and active source proof. Same-process ordinary windows continue the interval. Silence is not expiry; a new frame does not wait for a later poll to cover its source time. Polling still supplies context and independent input/focus certification. Already admitted ordinary payloads retain source time, uncertainty, source kind and generation until final temporal reconciliation; a later generation does not permanently invalidate their allowed portions. New intake still requires current authority. Elevated visit/window/certificate freshness and present-time coverage checks are unchanged.
+
 - A transient approval read (`Contended`, or an approval observed after the reader's own clock sample, `NewerThanReceipt`) is retried for every source, not only for elevated visits: frames within the same 20 ms bound, still openings and saves within `ELEVATED_FRAME_WAIT_US` (250 ms) of their receipt. Before, an ordinary still opening that hit this race was dropped as `no_approved_interval`.
 - So every monitor's receipts are non-decreasing by construction. In normal operation no frame is rejected: WGC delivers a monitor's frames in source order and receipts are stamped in processing order, and every later slot's frame has source time, and so receipt, at or after e_k.
 
@@ -616,3 +632,116 @@ Merge (no loss, no blocking between monitors):
 - Row 20 (F): staging that still exceeds its bound after one slot interval of waiting for lane space.
 - Row 21 (F): the merge thread's watchdog reports a worker whose mark does not advance for T = segment duration + IDR allowance + verification allowance + one slot, measured as suspend-excluded elapsed time; an unknown interval restarts the measurement. It applies only while the controller is Recording. It skips a monitor whose full lane still holds rows, because those rows wait for another monitor's mark. It also watches an older epoch's mark that was never closed: at a pause a worker publishes its closing mark only when no staged row remains, so while rows of that epoch still await verification its last mark keeps constraining. On a report the lane is closed at its last mark, later rows of that worker are discarded and the undelivered slot range is recorded in diagnostics and the manifest.
 - Each row also keeps its publication time as `published_t_us`; `recv_t_us` is never taken from publication time.
+
+## Event scheduling clarification — 2026-12-03
+
+E4 changes readiness scheduling, not frame selection or timestamp meaning. GPU
+completion, input permission/disconnection, policy, PNG outcome and buffer release
+publish readiness. The capture owner then rechecks authoritative state. Its next
+wait is bounded by the existing selection, quiet, scroll, Observe, approval,
+readback, conversion and lifecycle deadlines. A batch limited by its service quota
+continues without waiting for a new external event. A missing/reconfiguring monitor
+retains private decision and selected-work bounds but does not schedule an Observe
+operation that cannot run in that state.
+
+The existing PNG rate window schedules its exact next admission. Finalization
+makes deferred jobs eligible for terminal handling immediately. Delayed writes
+preserve source/receipt/event times. Publication still requires current approval;
+a completion notification is never approval. PDF, privacy rules, automatic stills,
+thumbnail change detection, video pacing and buffer limits remain unchanged.
+
+## 14. Live correction and accepted-event completion (2026-12-03)
+
+C6.5 applies exclusions while recording. Source and display eligibility are separate:
+whole capture uncertainty and the whole guarded display interval must be allowed.
+An old permitted picture cannot repeat through a display exclusion; a withdrawn source
+cannot reappear after approval reopens. Doubtful whole frames may be removed (C6.4).
+
+Event/deadline scheduling (2026-12-04):
+
+- Clear the owner's persistent wake latch before reading revisions and readiness. Save only
+  the revisions observed before processing; an event received during processing remains
+  dirty for the next iteration. Unchanged Input/Policy/disk notifications do not rebuild
+  grouped history. Bundle generation and epoch revision have separate consumers.
+- An unavailable epoch waits for registration. A PNG proof requires a snapshot fence strictly
+  greater than the latest capture bound; video requires at least its required fence. A closed
+  epoch permits examination once its end is reached, even if the original frame bound is later.
+  Aggregate missing-epoch state and the earliest pending time; retain both when both occur.
+- Compute one-shot time waits from the current QPC session clock, conservatively rounded to
+  microseconds. Recheck readiness after waking (including Resume). Time passing alone must
+  release a time-dependent proof; no additional window event is required.
+- Select another ready PNG while one is proof-blocked. Rate exemption bypasses only pacing.
+  A second stable same-grant read can make the existing fast source proof sufficient without
+  changing repair revision: use that cheap predicate for both queue and deadline readiness,
+  then rerun the existing withdrawal-first publication checks. Do not retain an expired rate
+  deadline as a wake cause for a proof-blocked job.
+- Cancel, Stop and finalization expiry make pending jobs eligible for the existing handling.
+  Stop does not unconditionally discard a source that now satisfies the existing fast proof.
+  Pending correction keeps applicable lifecycle deadlines and disk-evidence expiry; healthy
+  disk notifications check readiness without reconstructing the unchanged history.
+- There is no periodic correction retry. A necessary pass may still scan complete on-disk
+  provenance/history and may occupy the PNG owner until it yields. Incremental scans are
+  outside this scheduling change.
+
+1. Native notifications close admission and append raw evidence promptly. Context reads
+   also wake correction when their semantic grant changes. Keep every raw read for later
+   source-order reconciliation; unchanged sequential same-grant reads cannot shrink the
+   allowed set and need not trigger another scan. Fast source proofs require strictly
+   separated normalized same-grant brackets; older sources use the actual interval index.
+2. Close an affected open video prefix through the existing encoder drain/IDR restart.
+   After verification, move media and a bounded complete provenance sidecar into a private
+   bundle, then publish READY. One correction owner snapshots an acknowledged raw journal
+   prefix and registration generation, normalizes and externally orders the exact prefix.
+   Use real admission starts/ends clipped to a finite snapshot fence. A source/display
+   envelope newer than that fence waits rather than being irrevocably withdrawn.
+3. Evaluate current bundle versions using existing interval containment and media checks.
+   Unchanged files are reused without decoding. A changed version contains complete direct
+   logical-to-physical mappings and immutable capture provenance. Commit verified CURRENT
+   before deleting its predecessor. Source withdrawals are monotonic FrameId facts shared
+   with queued video/PNG decisions. PNG deletion runs on its sole writer, preserving shared
+   permitted digests and updating inventory before yielding. Failures prohibit Complete.
+4. Stop ends capture. Producer queues/journals close within their ordinary bounds; long PNG
+   correction cooperatively transfers to the final owner. Enter post-capture repair before
+   joining live codecs and installing CURRENT mappings. Keep the foreground observer until
+   ordinary synchronization/postprocessing is finished AND fixed Stop is at least one second
+   old. Close/drain/seal all accepted evidence. Compare complete closed domains and canonical
+   allowed runs: equivalent histories reuse staged output; changed histories correct the
+   already-repaired current version. Metadata scans remain necessary; unconditional second
+   decoding/re-encoding is removed. Neither a quiet second nor an empty queue proves full
+   Windows delivery. C6.2 continues to limit the guarantee to accepted evidence.
+5. Keep unaffected MP4 bytes after whole-frame checks. Decode each affected source
+   segment once, monotonically from its verified IDR. Encode whole retained runs using
+   the existing software encoder/no-B-frame scheduler, at most three outstanding pictures
+   and three input leases. Finalize each run to a staged part; keep only O(N) part/timing
+   metadata, where N is the source segment picture capacity. Drain/release the source
+   decoder once after all its runs, then verify the parts sequentially. No raw-pixel
+   history or second simultaneous decoder is introduced.
+   Preselection requires the whole display envelope, expanded by the existing gate-2
+   endpoint bound (1 ms) plus one 100 ns representation tick, to fit an allowed interval.
+   Adjacent retained source samples may close a gap of at most one representation tick
+   only after checking the whole extended interval with that guard. Never join across
+   a removed sample. Keep original PTS relative to the segment's session origin.
+   Read the single-track no-B-frame container's rational mdhd/stts timing and round its
+   bounds outward; unsupported edits, nonzero composition offsets or malformed tables
+   fail closed. Verify both actual container bounds and decoded timing against history,
+   then write actual decoded PTS/durations into the mapping. A normal rounding difference
+   is not an error; crossing authorization is. Recompression remains lossy.
+6. Preserve one logical frames row and one direct physical mapping per retained whole sample. Withdraw
+   revoked source references and reconstruct counters/summaries. Evaluate before/seen still
+   occurrences independently. Keep a digest if an allowed occurrence needs it, including
+   confirmed successful elevated publication under the prior auxiliary-file policy. Durable
+   PNG intents cover ordinary orphan/pending copies; unsuccessful elevated intents do not
+   protect them. Per-digest decisions and reference tallies reside on disk. Input/context
+   remain under their independent focus/privacy contracts with stable sequence references.
+7. Validate staged media and journals, install under the existing Incomplete manifest,
+   delete superseded forbidden files and pending copies, verify the installed inventory,
+   and remove repair workspace copies. Only then authorize Complete for the final revision.
+   Reconcile the PNG inventory-reference counter while preserving separate failed-removal
+   facts. Any required IO/decode/check/cleanup failure leaves an unexportable result.
+
+The ordinary Stop deadline does not expire active repair. Windows session-end and suspend
+budgets, stale/low disk samples and attempt faults still interrupt it. Existing capture
+memory limits remain. The approved combined peak admits one repair chain alongside bounded
+capture pools; active work has a separate suspend guard, released while idle. Repair uses the R1 budget in the event revocation plan, with encoder
+lease/outstanding/input/output peaks in dev.log; codec-internal RAM is not inferred from
+these counters. Crash recovery and full content-wide redaction remain outside this change.

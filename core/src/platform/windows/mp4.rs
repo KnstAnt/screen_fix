@@ -23,7 +23,7 @@ const REVOKED: &str = "The elevated video prefix was revoked before publication"
 const RENAME_RETRIES: u32 = 5;
 const RENAME_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 /// The tolerance between decoded and planned timing, in 100 ns (1 ms).
-const TIMING_TOLERANCE_100NS: u64 = 10_000;
+pub(super) const TIMING_TOLERANCE_100NS: u64 = 10_000;
 
 pub(super) struct Recording {
     writer: IMFSinkWriter,
@@ -211,7 +211,7 @@ pub(super) fn verify_segments(
 }
 
 impl SegmentToVerify {
-    fn publish(
+    pub(super) fn publish(
         self, decoder: Option<&IMFDXGIDeviceManager>, deadline: &impl Fn() -> Option<std::time::Instant>,
     ) -> Result<Option<Published>, ProbeError> {
         // A rejected or abandoned part stays `.part`.
@@ -294,10 +294,14 @@ pub(crate) fn verify_segment_decoding(path: &Path, expected: &[(i64, i64)], size
     verify_decoded_frames(path, &mut expected.to_vec(), size, &|| Ok(()), None).map(drop)
 }
 
-fn verify_decoded_frames(
-    path: &Path, expected: &mut [(i64, i64)], size: [u32; 2],
-    check: &impl Fn() -> Result<(), ProbeError>, decoder: Option<&IMFDXGIDeviceManager>,
-) -> Result<i64, ProbeError> {
+/// One streaming decoder shared by gate 2 and post-capture repair.
+pub(super) struct Decoder {
+    reader: IMFSourceReader,
+    ended: bool,
+    hardware: bool,
+}
+impl Decoder {
+    pub(super) fn open(path: &Path, size: [u32; 2], decoder: Option<&IMFDXGIDeviceManager>) -> Result<Self, ProbeError> {
     let filename = wide(path);
     let reader = mf::mp4_part_reader(PCWSTR(filename.as_ptr()), decoder)?;
     let output = mf::media_type()?;
@@ -309,23 +313,40 @@ fn verify_decoded_frames(
     if actual != mf::pack(size[0], size[1]) {
         return Err(unavailable("The decoded segment dimensions do not match the manifest"));
     }
+        Ok(Self { reader, ended: false, hardware: decoder.is_some() })
+    }
+    pub(super) fn next(&mut self, check: &impl Fn() -> Result<(), ProbeError>) -> Result<Option<(IMFSample, i64)>, ProbeError> {
+        loop {
+            check()?;
+            if self.ended { return Ok(None); }
+            let (mut timestamp, mut flags, mut sample) = (0, 0, None);
+            stage(unsafe { self.reader.ReadSample(0, 0, None, Some(&mut flags), Some(&mut timestamp), Some(&mut sample)) },
+                "Read a decoded MP4 frame")?;
+            check()?;
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err(unavailable("The decoder reported an error reading the MP4"));
+            }
+            self.ended = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
+            if let Some(sample) = sample {
+                if self.hardware || stage(unsafe { sample.GetTotalLength() }, "Check the decoded frame size")? != 0 {
+                    return Ok(Some((sample, timestamp)));
+                }
+            }
+        }
+    }
+}
+
+fn verify_decoded_frames(
+    path: &Path, expected: &mut [(i64, i64)], size: [u32; 2],
+    check: &impl Fn() -> Result<(), ProbeError>, decoder: Option<&IMFDXGIDeviceManager>,
+) -> Result<i64, ProbeError> {
+    let mut reader = Decoder::open(path, size, decoder)?;
     let mut decoded = 0;
     let mut previous_pts: Option<i64> = None;
     let mut previous_end = 0;
     loop {
         check()?;
-        let (mut timestamp, mut flags, mut sample) = (0, 0, None);
-        stage(
-            unsafe { reader.ReadSample(0, 0, None, Some(&mut flags), Some(&mut timestamp), Some(&mut sample)) },
-            "Read a decoded MP4 frame",
-        )?;
-        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-            return Err(unavailable("The decoder reported an error reading the MP4"));
-        }
-        if let Some(sample) = sample {
-            // A hardware decoder returns surfaces whose buffer length is not a
-            // picture size; every sample it returns is a decoded picture.
-            if decoder.is_some() || stage(unsafe { sample.GetTotalLength() }, "Check the decoded frame size")? != 0 {
+        if let Some((sample, timestamp)) = reader.next(check)? {
                 let timing = expected.get_mut(decoded).ok_or_else(|| unavailable("The MP4 contains an unindexed frame"))?;
                 let (pts, expected_duration) = *timing;
                 let duration = stage(unsafe { sample.GetSampleDuration() }, "Read the MP4 frame duration")?;
@@ -341,9 +362,7 @@ fn verify_decoded_frames(
                 previous_pts = Some(timestamp);
                 previous_end = end;
                 decoded += 1;
-            }
-        }
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+        } else {
             if decoded == expected.len() && decoded != 0 {
                 return Ok(previous_end);
             }

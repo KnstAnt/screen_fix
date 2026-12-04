@@ -25,6 +25,7 @@ pub(super) use facts::ControlPrefix;
 pub(crate) use lifecycle::Control;
 pub(super) use source::{ActiveSourceProof, SourceDispatch, SourcePreparation};
 pub(super) use worker::{
+    MediaRepairLease,
     Admission, Budget, FixtureNotice, InputFailure, PauseProducer, PausedVideo, Receipt, VideoFailure, WorkerSession,
 };
 
@@ -144,11 +145,16 @@ fn run(
     lease: StaticLease,
 ) -> Result<SessionResult, CaptureError> {
     let frequency = clock::frequency().map_err(controller_error)?;
+    // Keep the environment startup order. The hub is installed before either owner starts.
+    let dispatcher = super::pipeline::Dispatcher::start(endpoint.config.monitors().iter().map(|monitor| monitor.id))
+        .map_err(|error| CaptureError::owned(FailureComponent::Controller, "Start pipeline dispatcher", None, error.to_string()))?;
+    if lifecycle.pipeline.set(dispatcher.pipeline.clone()).is_err() {
+        return Err(failure("Start pipeline dispatcher", "Pipeline already started"));
+    }
     let (environment, notifications_ready) =
-        environment::Notifications::spawn(Arc::clone(&lifecycle.environment), endpoint.wake.clone())?;
-    // The controller reads the suspend marks through the same accessor as the owners.
+        environment::Notifications::spawn(Arc::clone(&lifecycle.environment), endpoint.wake.clone(), lifecycle.pipeline_notify())?;
     let session = endpoint.clone();
-    let mut worker = RecordingWorker::spawn(endpoint, record, lease)?;
+    let mut worker = RecordingWorker::spawn(endpoint, record, lease, dispatcher)?;
     let result = Controller {
         lifecycle, session: &session, hotkeys: &hotkeys, environment: &environment, notifications_ready, frequency,
         countdown: None, countdown_wait: None, pause_finished: None, disk_resume: None, subscribed: false,
@@ -164,8 +170,8 @@ fn run(
         let (remaining, release_session_end_wait) = {
             let mut facts = lifecycle.lock();
             lifecycle.apply_session_end_deadlines(&mut facts);
-            let deadline = facts.stop_deadline.unwrap_or_else(Instant::now);
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = facts.finalization_deadline().map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|| if facts.repair.is_some() { CONTROL_WAIT } else { Duration::ZERO });
             if remaining.is_zero() && facts.complete_publication != CompletePublication::Authorized {
                 if worker.finished() {
                     break;
@@ -201,7 +207,7 @@ fn run(
         // holds this controller failure, so its first attempt failure is retained.
         Err(error) => return Err(worker_result.err().unwrap_or(error)),
     };
-    if facts.stop_deadline.is_some_and(|deadline| completed >= deadline) {
+    if facts.finalization_deadline().is_some_and(|deadline| completed >= deadline) {
         let late = failure("Finish recording", "The recording owners finished after the finalization deadline.");
         facts.record_fault(FaultReport::attempt(&late));
         return Err(match worker_result {

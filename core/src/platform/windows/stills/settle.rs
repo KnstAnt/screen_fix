@@ -15,7 +15,7 @@ use super::{
     slot::{DropReason, Public, Selected, State},
 };
 
-const QUIET_US: i64 = 500_000;
+pub(super) const QUIET_US: i64 = 500_000;
 const CHANGE_LIMIT: f64 = 0.002;
 
 /// The quiet tracker of the settling slots.

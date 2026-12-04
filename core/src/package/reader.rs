@@ -1,4 +1,4 @@
-//! Streaming inspection of closed v6 evidence. Inspection never modifies an attempt.
+//! Streaming inspection of closed v6/v7 evidence. Inspection never modifies an attempt.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,12 +47,31 @@ struct FrameRow {
     admission_epoch: AdmissionEpoch,
     segment: Option<SegmentId>,
     frame_in_segment: Option<u64>,
+    media_fragments: Option<Vec<super::manifest::MediaFragment>>,
     pts_100ns: Option<i64>,
     duration_100ns: Option<i64>,
     frame_id: Option<FrameId>,
+    /// Optional for older v6 recordings; new video rows retain capture provenance.
+    approval_generation: Option<u64>,
+    capture_source: Option<SelectedSourceKind>,
+    source_t_us: Option<SessionTimeUs>,
+    capture_recv_t_us: Option<SessionTimeUs>,
+    source_uncertainty_us: Option<crate::protocol::UncertaintyUs>,
     geometry_version: Option<GeometryEpoch>,
     geometry: Option<crate::capture::frame::MonitorGeometry>,
     reason: Option<MissingVideoSlot>,
+}
+
+impl FrameRow {
+    fn valid_capture_provenance(&self) -> bool {
+        if self.approval_generation == Some(0) { return false; }
+        if self.capture_source.is_some() && self.approval_generation.is_none() { return false; }
+        // Both additions are optional for older v6 rows. When supplied, they
+        // must describe an actual capture, never a row without source identity.
+        if self.approval_generation.is_some() || self.source_uncertainty_us.is_some() || self.capture_source.is_some() {
+            self.frame_id.is_some() && self.source_t_us.is_some() && self.capture_recv_t_us.is_some()
+        } else { true }
+    }
 }
 
 /// A monitor's slot range that a resume row names as paused.
@@ -69,6 +88,7 @@ struct MonitorSlots {
     /// The next slot: contiguous except across a paused range.
     next: u64,
     rows: u64,
+    encoded: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -167,10 +187,13 @@ impl PackageReader {
         struct Version { version: u16 }
         let decode_error = |error: serde_json::Error| PackageError::io(PackageOperation::ReadManifest, error.into());
         let version = serde_json::from_slice::<Version>(&bytes).map_err(decode_error)?.version;
-        if version != MANIFEST_VERSION {
+        if version != 6 && version != MANIFEST_VERSION {
             return Err(PackageError::UnsupportedVersion(version));
         }
         let manifest: AttemptManifest = serde_json::from_slice(&bytes).map_err(decode_error)?;
+        if manifest.version == 6 && manifest.monitor_video.iter().any(|video| video.repaired_samples.is_some()) {
+            return Err(PackageError::InvalidManifest);
+        }
         if manifest.selected_displays.is_empty()
             || manifest.selected_displays.len() > crate::config::MAX_SELECTED_MONITORS
             || manifest.selected_displays.iter().enumerate().any(|(index, id)| manifest.selected_displays[..index].contains(id))
@@ -196,6 +219,11 @@ impl PackageReader {
         }
         let layout = AttemptLayout::new(manifest.attempt_id.clone(), root.to_owned());
         Ok(Self { layout, manifest })
+    }
+
+    pub(crate) fn for_repair(root: &Path, mut manifest: AttemptManifest) -> Self {
+        manifest.state = PackageState::Complete;
+        Self { layout: AttemptLayout::new(manifest.attempt_id.clone(), root.to_owned()), manifest }
     }
 
     pub fn manifest(&self) -> &AttemptManifest {
@@ -254,7 +282,11 @@ impl PackageReader {
     /// Gates 1–4 of M1-10 are checked in the same single pass over each journal;
     /// the first failing rule is returned with its gate, stream and row.
     pub fn validate_gates(&self) -> PackageResult<()> {
-        let mut scan = JournalScan::new(self)?;
+        self.validate_gates_checked(&|| Ok(()))
+    }
+
+    pub(crate) fn validate_gates_checked(&self, check: &dyn Fn() -> io::Result<()>) -> PackageResult<()> {
+        let mut scan = JournalScan::new(self, check)?;
         for stream in STREAMS {
             let Some(summary) = self.manifest.streams.get(&stream) else {
                 if scan.strict { return Err(PackageError::InvalidManifest); }
@@ -320,6 +352,7 @@ struct SegmentProgress<'a> {
 
 /// The single pass over an attempt's journals (M1-10 gates 1–4).
 struct JournalScan<'a> {
+    check: &'a dyn Fn() -> io::Result<()>,
     reader: &'a PackageReader,
     /// A complete attempt with a profile: every inventory rule applies.
     strict: bool,
@@ -333,11 +366,12 @@ struct JournalScan<'a> {
 
 impl<'a> JournalScan<'a> {
     /// Every inventoried segment is a nonempty file of its listed size.
-    fn new(reader: &'a PackageReader) -> PackageResult<Self> {
+    fn new(reader: &'a PackageReader, check: &'a dyn Fn() -> io::Result<()>) -> PackageResult<Self> {
         let manifest = &reader.manifest;
         let mut segments = BTreeMap::new();
         for video in &manifest.monitor_video {
             for segment in &video.segments {
+                check().map_err(|error| PackageError::io(PackageOperation::ReadArtifact, error))?;
                 let artifact = ArtifactRef {
                     attempt: manifest.attempt_id.clone(),
                     kind: ArtifactKind::VideoSegment { monitor: video.monitor, segment: segment.segment },
@@ -355,7 +389,7 @@ impl<'a> JournalScan<'a> {
             }
         }
         Ok(Self {
-            reader, strict: manifest.state == PackageState::Complete && manifest.profile.is_some(),
+            check, reader, strict: manifest.state == PackageState::Complete && manifest.profile.is_some(),
             segments, monitor_slots: BTreeMap::new(), paused_slots: BTreeMap::new(), gates: Gates::default(),
         })
     }
@@ -373,6 +407,7 @@ impl<'a> JournalScan<'a> {
         let mut counts = RowCounts::default();
         let mut line = Vec::new();
         loop {
+            (self.check)().map_err(|error| PackageError::io(PackageOperation::ReadArtifact, error))?;
             let error = || PackageError::InvalidJournal { stream, row: count.saturating_add(1) };
             line.clear();
             let bytes = (&mut file).take((MAX_ROW_BYTES + 32) as u64).read_until(b'\n', &mut line)
@@ -443,7 +478,8 @@ impl<'a> JournalScan<'a> {
     /// next frame of its listed segment.
     fn check_frame_row(&mut self, value: &Value, error: impl Fn() -> PackageError + Copy) -> PackageResult<()> {
         let row = FrameRow::deserialize(value).map_err(|_| error())?;
-        if !self.reader.manifest.selected_displays.contains(&row.monitor)
+        if !row.valid_capture_provenance()
+            || !self.reader.manifest.selected_displays.contains(&row.monitor)
             || row.frame_id.is_some_and(|frame| frame.monitor != row.monitor)
             || row.geometry.is_some_and(|geometry| geometry.id.monitor != row.monitor
                 || Some(geometry.id.epoch) != row.geometry_version)
@@ -457,20 +493,37 @@ impl<'a> JournalScan<'a> {
         }
         slots.next = row.slot.checked_add(1).ok_or_else(error)?;
         slots.rows += 1;
+        slots.encoded += u64::from(row.encoded);
         if !row.encoded {
             if row.reason.is_none() || row.segment.is_some() || row.frame_in_segment.is_some()
-                || row.pts_100ns.is_some() || row.duration_100ns.is_some()
+                || row.pts_100ns.is_some() || row.duration_100ns.is_some() || row.media_fragments.is_some()
             {
                 return Err(error());
             }
             return Ok(());
         }
-        let id = row.segment.ok_or_else(error)?;
+        let scalar;
+        let fragments = if let Some(fragments) = row.media_fragments.as_deref() {
+            if self.reader.manifest.version < 7 || fragments.is_empty() || row.segment.is_some()
+                || row.frame_in_segment.is_some() || row.pts_100ns.is_some() || row.duration_100ns.is_some() {
+                return Err(error());
+            }
+            fragments
+        } else {
+            scalar = [super::manifest::MediaFragment { segment: row.segment.ok_or_else(error)?,
+                frame_in_segment: row.frame_in_segment.ok_or_else(error)?, pts_100ns: row.pts_100ns.ok_or_else(error)?,
+                duration_100ns: row.duration_100ns.ok_or_else(error)? }];
+            &scalar
+        };
+        let mut prior_end = None;
+        for fragment in fragments {
+        let id = fragment.segment;
         let progress = self.segments.get_mut(&(row.monitor, id)).ok_or_else(error)?;
-        let pts = row.pts_100ns.ok_or_else(error)?;
-        let duration = row.duration_100ns.filter(|value| *value > 0).ok_or_else(error)?;
+        let pts = fragment.pts_100ns;
+        let duration = fragment.duration_100ns;
+        if duration <= 0 { return Err(error()); }
         let first = progress.frames == 0;
-        if row.reason.is_some() || row.frame_id.is_none() || row.frame_in_segment != Some(progress.frames)
+        if row.reason.is_some() || row.frame_id.is_none() || fragment.frame_in_segment != progress.frames
             || (first && pts.unsigned_abs() > 10_000)
             || progress.last_pts.is_some_and(|previous| pts <= previous)
         {
@@ -488,6 +541,10 @@ impl<'a> JournalScan<'a> {
         progress.end_100ns = pts.checked_add(duration).ok_or_else(error)?;
         if progress.frames > progress.summary.frame_count {
             return Err(error());
+        }
+        let absolute = progress.summary.common_start_us.0.checked_mul(10).and_then(|start| start.checked_add(pts)).ok_or_else(error)?;
+        if prior_end.is_some_and(|end| absolute < end) { return Err(error()); }
+        prior_end = Some(absolute.checked_add(duration).ok_or_else(error)?);
         }
         Ok(())
     }
@@ -530,6 +587,11 @@ impl<'a> JournalScan<'a> {
             }
         }
         // IMG-2: a seen image is named only when it differs from the row's image.
+        for field in ["frame", "seen_frame"] {
+            if let Some(source) = value[field].get("capture_source") {
+                SelectedSourceKind::deserialize(source).map_err(|_| error())?;
+            }
+        }
         if let Some(seen) = value.get("seen_file") {
             let seen = seen.as_str().filter(|seen| Some(*seen) != file).ok_or_else(error)?;
             reader.validate_image(journal_image(seen), true, error)?;
@@ -561,10 +623,13 @@ impl<'a> JournalScan<'a> {
 
     /// Every listed segment and monitor slot of a complete attempt was journaled.
     fn finish(self) -> PackageResult<()> {
+        (self.check)().map_err(|error| PackageError::io(PackageOperation::ReadArtifact, error))?;
         if self.strict && (self.segments.values().any(|progress| {
             progress.frames != progress.summary.frame_count || progress.end_100ns != progress.summary.local_end_100ns
         }) || self.reader.manifest.monitor_video.iter().any(|video| {
-            self.monitor_slots.get(&video.monitor).map(|slots| slots.rows) != Some(video.slots)
+            self.monitor_slots.get(&video.monitor).map_or((0, 0), |slots| (slots.rows, slots.encoded)) != (video.slots, video.encoded)
+                || video.segments.iter().try_fold(0_u64, |sum, segment| sum.checked_add(segment.frame_count))
+                    != Some(video.repaired_samples.unwrap_or(video.encoded))
         })) {
             return Err(PackageError::InvalidJournal { stream: StreamId::Frames, row: 0 });
         }
@@ -727,5 +792,46 @@ impl Gates {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn video_provenance_accepts_legacy_and_requires_capture_identity_when_present() {
+        let legacy = json!({ "monitor": 1, "slot": 0, "encoded": true, "admission_epoch": 1,
+            "segment": 1, "frame_in_segment": 0, "pts_100ns": 0, "duration_100ns": 100,
+            "frame_id": { "monitor": 1, "epoch": 1, "sequence": 1 }, "geometry_version": 1 });
+        let read = |value: &Value| FrameRow::deserialize(value).unwrap();
+        assert!(read(&legacy).valid_capture_provenance());
+        let mut current = legacy.clone();
+        current["approval_generation"] = json!(7);
+        current["capture_source"] = json!("ordinary");
+        current["source_t_us"] = json!(-10);
+        current["capture_recv_t_us"] = json!(20);
+        current["source_uncertainty_us"] = json!(4);
+        let parsed = read(&current);
+        assert!(parsed.valid_capture_provenance());
+        assert_eq!(parsed.approval_generation, Some(7));
+        assert_eq!(parsed.capture_source, Some(SelectedSourceKind::Ordinary));
+        assert_eq!(parsed.source_t_us, Some(SessionTimeUs(-10)));
+        assert_eq!(parsed.source_uncertainty_us, Some(crate::protocol::UncertaintyUs(4)));
+        for field in ["frame_id", "approval_generation", "source_t_us", "capture_recv_t_us"] {
+            let mut broken = current.clone(); broken[field] = Value::Null;
+            assert!(!read(&broken).valid_capture_provenance(), "missing {field}");
+        }
+        current["approval_generation"] = json!(0);
+        assert!(!read(&current).valid_capture_provenance());
+        current["approval_generation"] = json!(7);
+        current["source_uncertainty_us"] = Value::Null;
+        assert!(read(&current).valid_capture_provenance());
+        assert_eq!(read(&current).source_uncertainty_us, None, "no invented numeric uncertainty");
+        current["capture_source"] = json!("elevated");
+        assert_eq!(read(&current).capture_source, Some(SelectedSourceKind::Elevated));
+        current["capture_source"] = json!("unknown");
+        assert!(FrameRow::deserialize(&current).is_err());
     }
 }
