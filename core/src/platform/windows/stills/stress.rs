@@ -31,12 +31,15 @@ fn large_frame_stress_matrix() {
     let _apartment = com_apartment().unwrap_or_else(|e| panic!("{e}"));
     let seconds: u32 = std::env::var("SCREEN_FIX_STRESS_SECONDS").map(|s| s.parse().expect("integer seconds")).unwrap_or(10);
     assert!((1..=120).contains(&seconds), "duration must be 1..120 seconds per mode");
+    let repeats: u32 = std::env::var("SCREEN_FIX_STRESS_REPEATS").map(|s| s.parse().expect("integer repeats")).unwrap_or(1);
+    assert!((1..=5).contains(&repeats), "repeats must be 1..5");
     let report = std::env::temp_dir().join(format!("screen-fix-stress-{}-{}.csv", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     let mut csv = fs::File::create(&report).unwrap();
-    let header = "mode,base_fps,width,height,target_fps,scheduled,generated,missed_source_slots,saved,dropped,feed_seconds,drain_seconds,actual_source_fps,saved_total_fps,png_mib,write_mib_s,ram_peak,readbacks,readback_max_us,map_copy_max_us,save_latency_max_ms";
+    let header = "mode,base_fps,width,height,target_fps,scheduled,generated,missed_source_slots,saved,dropped,feed_seconds,drain_seconds,actual_source_fps,saved_total_fps,png_mib,write_mib_s,ram_peak,readbacks,readback_max_us,map_copy_max_us,save_latency_max_ms,repeat,queue_wait_max_us,processing_max_us,publication_age_max_us,processing_drops,failed_jobs,worker_steps,worker_step_total_us,worker_step_max_us,generate_total_us,generate_max_us,service_total_us,service_max_us";
     writeln!(csv, "{header}").unwrap();
     eprintln!("Stress CSV: {}\n{header}", report.display());
+    for repeat in 1..=repeats {
     for (width, height) in [(1920, 1080), (3000, 2000), (3840, 2160)] {
         for base_fps in [6u32, 20, 60] {
           for peak in [true, false] {
@@ -51,29 +54,40 @@ fn large_frame_stress_matrix() {
             let (mut saved, mut dropped, mut latency) = (0, 0, 0);
             let (mut generated, mut missed) = (0u64, 0u64);
             let scheduled = u64::from(run_seconds) * u64::from(fps);
+            let (mut generate_total, mut generate_max, mut service_total, mut service_max) = (0u128, 0u128, 0u128, 0u128);
             let start = Instant::now();
-            let (feed, drain, counters) = thread::scope(|scope| {
+            let (feed, drain, counters, steps, step_total, step_max) = thread::scope(|scope| {
                 let (stop, receiver) = std::sync::mpsc::channel::<()>();
                 let writer = scope.spawn(move || {
                     let layout = AttemptLayout::still_fixture(root.clone());
                     let session = WorkerSession::still_fixture(root);
                     let mut counters = PngCounters::default();
+                    let (mut steps, mut total, mut max) = (0u64, 0u128, 0u128);
                     // Sender disconnection also ends the thread when the source panics.
                     while matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                        let started = Instant::now();
                         worker.fixture_step(&layout, &session, &mut counters);
+                        let elapsed = started.elapsed().as_micros();
+                        steps += 1; total += elapsed; max = max.max(elapsed);
                         thread::sleep(Duration::from_millis(1));
                     }
-                    counters
+                    (counters, steps, total, max)
                 });
                 let mut next = 0u64;
                 while start.elapsed() < Duration::from_secs(u64::from(run_seconds)) {
+                    let started = Instant::now();
                     f.service(false);
+                    let elapsed = started.elapsed().as_micros();
+                    service_total += elapsed; service_max = service_max.max(elapsed);
                     collect(&mut f, &mut saved, &mut dropped, &mut latency);
                     let slot = (start.elapsed().as_secs_f64() * f64::from(fps)) as u64;
                     if slot >= scheduled { break; }
                     if slot >= next {
                         missed += slot - next;
+                        let started = Instant::now();
                         f.generate(slot, true);
+                        let elapsed = started.elapsed().as_micros();
+                        generate_total += elapsed; generate_max = generate_max.max(elapsed);
                         if peak {
                             assert!(start.elapsed() < Duration::from_secs(1),
                                 "peak generation exceeded one second; {}", f.root.display());
@@ -90,18 +104,25 @@ fn large_frame_stress_matrix() {
                 let deadline = if peak { start + Duration::from_secs(6) }
                     else { drain_start + Duration::from_secs(120) };
                 while !f.stills.public.is_empty() {
+                    let started = Instant::now();
                     f.service(false);
+                    let elapsed = started.elapsed().as_micros();
+                    service_total += elapsed; service_max = service_max.max(elapsed);
                     collect(&mut f, &mut saved, &mut dropped, &mut latency);
                     assert!(Instant::now() < deadline,
                         "{mode} write deadline exceeded: saved={saved}, dropped={dropped}, generated={generated}; {}", f.root.display());
                     thread::sleep(Duration::from_millis(1));
                 }
                 drop(stop);
-                (feed, drain_start.elapsed(), writer.join().expect("PNG worker panicked"))
+                let drain = drain_start.elapsed();
+                let (counters, steps, total, max) = writer.join().expect("PNG worker panicked");
+                (feed, drain, counters, steps, total, max)
             });
             assert_eq!(generated + missed, scheduled);
             assert_eq!(saved + dropped, generated);
             assert_eq!(counters.new_images, saved);
+            assert_eq!(counters.failed_jobs, 0, "PNG IO/encoding failed");
+            assert!(f.expected.is_empty(), "every generated frame needs a terminal result");
             assert!(saved > 0, "no PNG output at all");
             let files: Vec<_> = fs::read_dir(f.root.join("raw/images")).unwrap().map(Result::unwrap).collect();
             assert_eq!(files.len() as u64, saved);
@@ -111,6 +132,12 @@ fn large_frame_stress_matrix() {
             let line = format!("{mode},{base_fps},{width},{height},{fps},{scheduled},{generated},{missed},{saved},{dropped},{:.3},{:.3},{:.2},{:.2},{:.2},{:.2},{},{readbacks},{readback_us},{map_us},{:.2}",
                 feed.as_secs_f64(), drain.as_secs_f64(), generated as f64 / feed.as_secs_f64(), saved as f64 / total,
                 bytes as f64 / 1048576.0, bytes as f64 / 1048576.0 / total, f.stills.counters.ram_peak, latency as f64 / 1000.0);
+            // queue_wait is observed job age, publication_age is source age;
+            // neither is an exclusive CPU stage. Worker steps include idle polls.
+            // No session clock is configured here: source age is unavailable, not zero.
+            let line = format!("{line},{repeat},{},{},{},{},{},{steps},{step_total},{step_max},{generate_total},{generate_max},{service_total},{service_max}",
+                counters.queue_wait_max_us, counters.processing_max_us, "NA",
+                counters.dropped_at_processing, counters.failed_jobs);
             eprintln!("{line}");
             writeln!(csv, "{line}").unwrap();
             csv.sync_all().unwrap();
@@ -127,6 +154,7 @@ fn large_frame_stress_matrix() {
             fs::remove_dir_all(root).unwrap();
           }
         }
+    }
     }
     eprintln!("Stress complete; CSV retained: {}", report.display());
 }

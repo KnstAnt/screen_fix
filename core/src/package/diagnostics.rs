@@ -17,6 +17,8 @@ use crate::{
 
 use super::{StreamSummary, metadata::{CaptureCounters, PngCounters, VideoCounters, is_zero}};
 
+pub(crate) mod cause;
+
 static REPORT_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// The owner that reported a failure. It is always the reporting owner,
@@ -65,6 +67,8 @@ pub struct Failure {
     stream: Option<StreamId>,
     native_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    io: Option<cause::IoFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source: Option<super::source::SourceFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) raw_input_registration: Option<crate::protocol::ipc::RawInputRegistrationMismatch>,
@@ -72,23 +76,29 @@ pub struct Failure {
 
 impl Failure {
     pub(crate) fn without_report_detail(mut self) -> Self {
+        self.io = None;
         self.raw_input_registration = None;
         self.source = self.source.map(super::source::SourceFailure::without_report_detail);
         self
     }
 
     pub fn new(component: FailureComponent, operation: &'static str, native_code: Option<i32>) -> Self {
-        Self { component, operation, stream: None, native_code, source: None, raw_input_registration: None }
+        Self { component, operation, stream: None, native_code, io: None, source: None, raw_input_registration: None }
+    }
+
+    pub(crate) fn with_io(mut self, detail: cause::IoFailure) -> Self {
+        self.io = Some(detail);
+        self
     }
 
     pub(crate) fn component(&self) -> FailureComponent {
         self.component
     }
 
-    /// The same owner reported the same operation and native result.
+    /// The same owner reported the same operation, native result and safe I/O facts.
     pub(crate) fn same_cause(&self, other: &Self) -> bool {
         self.component == other.component && self.operation == other.operation && self.stream == other.stream
-            && self.native_code == other.native_code && self.source == other.source
+            && self.native_code == other.native_code && self.source == other.source && self.io == other.io
     }
 
     pub(crate) fn operation(&self) -> &'static str {
@@ -100,7 +110,7 @@ impl Failure {
     }
 
     pub(crate) fn journal(operation: &'static str, stream: StreamId, native_code: Option<i32>) -> Self {
-        Self { component: FailureComponent::Journal, operation, stream: Some(stream), native_code, source: None, raw_input_registration: None }
+        Self { component: FailureComponent::Journal, operation, stream: Some(stream), native_code, io: None, source: None, raw_input_registration: None }
     }
 }
 
@@ -169,6 +179,8 @@ pub struct DiagnosticSnapshot {
     platform: &'static str,
     utc_ns: Option<u64>,
     failure: Failure,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    additional_failures: Vec<Failure>,
     context: Option<DiagnosticContext>,
 }
 
@@ -180,8 +192,14 @@ impl DiagnosticSnapshot {
             platform: std::env::consts::OS,
             utc_ns: utc_ns(),
             failure,
+            additional_failures: Vec::new(),
             context: None,
         }
+    }
+
+    pub(crate) fn with_additional_failures(mut self, failures: Vec<Failure>) -> Self {
+        self.additional_failures = failures;
+        self
     }
 
     pub(crate) fn with_context(mut self, context: DiagnosticContext) -> Self {

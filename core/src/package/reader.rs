@@ -1,7 +1,7 @@
 //! Streaming inspection of closed v6/v7 evidence. Inspection never modifies an attempt.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -362,6 +362,10 @@ struct JournalScan<'a> {
     /// context journal's resume rows, which are read before the frames.
     paused_slots: BTreeMap<MonitorId, BTreeMap<u64, u64>>,
     gates: Gates,
+    // Closed artifacts, shared only within this journal scan. FIFO eviction
+    // changes IO cost, never which row/type/dimension checks run.
+    images: VecDeque<(ArtifactKind, [u32; 2])>,
+    #[cfg(test)] image_reads: usize,
 }
 
 impl<'a> JournalScan<'a> {
@@ -391,6 +395,8 @@ impl<'a> JournalScan<'a> {
         Ok(Self {
             check, reader, strict: manifest.state == PackageState::Complete && manifest.profile.is_some(),
             segments, monitor_slots: BTreeMap::new(), paused_slots: BTreeMap::new(), gates: Gates::default(),
+            images: VecDeque::new(),
+            #[cfg(test)] image_reads: 0,
         })
     }
 
@@ -549,10 +555,26 @@ impl<'a> JournalScan<'a> {
         Ok(())
     }
 
+    fn image(&mut self, artifact: Option<ArtifactRef>, still: bool,
+        row_error: impl Fn() -> PackageError) -> PackageResult<[u32; 2]> {
+        let artifact = artifact.ok_or_else(&row_error)?;
+        if !matches!((artifact.kind, still), (ArtifactKind::StillImage(_), true) | (ArtifactKind::CursorImage(_), false)) {
+            return Err(row_error());
+        }
+        if artifact.attempt != *self.reader.layout.id() { return Err(PackageError::WrongAttempt); }
+        if let Some((_, size)) = self.images.iter().find(|(kind, _)| *kind == artifact.kind) { return Ok(*size); }
+        #[cfg(test)] { self.image_reads += 1; }
+        let kind = artifact.kind;
+        let size = self.reader.validate_image(Some(artifact), still, row_error)?;
+        if self.images.len() == 32 { self.images.pop_front(); }
+        self.images.push_back((kind, size));
+        Ok(size)
+    }
+
     /// A still or dropped-still row at `seq`: its event reference names an
     /// input action row (gate 2), and the images it names are inventoried.
     fn check_still_row(
-        &self, kind: RowKind, value: &Value, seq: u64, error: impl Fn() -> PackageError + Copy,
+        &mut self, kind: RowKind, value: &Value, seq: u64, error: impl Fn() -> PackageError + Copy,
     ) -> PackageResult<()> {
         let reader = self.reader;
         let manifest = &reader.manifest;
@@ -579,7 +601,7 @@ impl<'a> JournalScan<'a> {
             if frame.monitor != geometry.monitor || !manifest.selected_displays.contains(&frame.monitor) {
                 return Err(error());
             }
-            let size = reader.validate_image(journal_image(file.ok_or_else(error)?), true, error)?;
+            let size = self.image(journal_image(file.ok_or_else(error)?), true, error)?;
             if value["width"].as_u64() != Some(u64::from(size[0]))
                 || value["height"].as_u64() != Some(u64::from(size[1]))
             {
@@ -594,21 +616,21 @@ impl<'a> JournalScan<'a> {
         }
         if let Some(seen) = value.get("seen_file") {
             let seen = seen.as_str().filter(|seen| Some(*seen) != file).ok_or_else(error)?;
-            reader.validate_image(journal_image(seen), true, error)?;
+            self.image(journal_image(seen), true, error)?;
         }
         Ok(())
     }
 
     /// A cursor asset row: an available asset names inventoried cursor images
     /// of one size; an unavailable one names none.
-    fn check_cursor_asset(&self, value: &Value, error: impl Fn() -> PackageError + Copy) -> PackageResult<()> {
+    fn check_cursor_asset(&mut self, value: &Value, error: impl Fn() -> PackageError + Copy) -> PackageResult<()> {
         let reader = self.reader;
         let image = &value["image"];
         match (value["available"].as_bool(), image["png"].as_str()) {
             (Some(true), Some(png)) => {
-                let size = reader.validate_image(reader.artifact_for_uri(png), false, error)?;
+                let size = self.image(reader.artifact_for_uri(png), false, error)?;
                 if let Some(mask) = image["xor_mask"].as_str() {
-                    if reader.validate_image(reader.artifact_for_uri(mask), false, error)? != size {
+                    if self.image(reader.artifact_for_uri(mask), false, error)? != size {
                         return Err(error());
                     }
                 } else if !image["xor_mask"].is_null() {
@@ -784,7 +806,17 @@ impl Gates {
                 }));
                 self.findings.sort_unstable_by_key(|finding| finding.row);
                 // A finding is excused when an excluded interval overlaps the span in which its missing transition could lie.
-                let excluded = |from: SessionTimeUs, to: SessionTimeUs| self.excluded.iter().any(|(start, end)| *start <= to && from <= *end);
+                // All context and input exclusions are present now. Prefix
+                // maxima preserve nested/overlapping ranges and arbitrary
+                // finding order without a second interval collection.
+                self.excluded.sort_unstable_by_key(|(start, _)| *start);
+                for index in 1..self.excluded.len() {
+                    self.excluded[index].1 = self.excluded[index].1.max(self.excluded[index - 1].1);
+                }
+                let excluded = |from: SessionTimeUs, to: SessionTimeUs| {
+                    let end = self.excluded.partition_point(|(start, _)| *start <= to);
+                    end != 0 && from <= self.excluded[end - 1].1
+                };
                 if let Some(finding) = self.findings.iter().find(|finding| !excluded(finding.from, finding.to)) {
                     return Err(PackageError::GateViolation { gate: 3, stream, row: finding.row, reason: finding.reason });
                 }
@@ -833,5 +865,79 @@ mod provenance_tests {
         assert_eq!(read(&current).capture_source, Some(SelectedSourceKind::Elevated));
         current["capture_source"] = json!("unknown");
         assert!(FrameRow::deserialize(&current).is_err());
+    }
+}
+
+#[cfg(test)]
+mod repeated_validation_tests {
+    use super::*;
+    use crate::package::tests::{complete_attempt, Scratch};
+
+    #[test]
+    fn png_cache_reuses_headers_but_preserves_row_dimensions_type_and_pass_lifetime() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = Scratch::new("png-pass-cache")?;
+        complete_attempt(&scratch.0)?;
+        let reader = PackageReader::open(&scratch.0)?;
+        let text = fs::read_to_string(scratch.0.join("raw/stills.jsonl"))?;
+        let mut row: Value = serde_json::from_str(text.lines().next().unwrap())?;
+        let error = || PackageError::InvalidJournal { stream: StreamId::Stills, row: 1 };
+        let mut scan = JournalScan::new(&reader, &|| Ok(()))?;
+        for stream in [StreamId::Context, StreamId::Input] {
+            scan.journal(stream, &reader.manifest.streams[&stream])?;
+        }
+        for _ in 0..1000 { scan.check_still_row(RowKind::Still, &row, 1, error)?; }
+        assert_eq!(scan.image_reads, 1);
+        let artifact = reader.artifact_for_uri(&format!("raw/{}", row["file"].as_str().unwrap()));
+        assert!(matches!(scan.image(artifact, false, error), Err(PackageError::InvalidJournal { .. })));
+        row["width"] = Value::from(3);
+        assert!(matches!(scan.check_still_row(RowKind::Still, &row, 1, error), Err(PackageError::InvalidJournal { .. })));
+        drop(scan);
+        fs::remove_file(scratch.0.join("raw").join(row["file"].as_str().unwrap()))?;
+        row["width"] = Value::from(2);
+        let mut new_scan = JournalScan::new(&reader, &|| Ok(()))?;
+        for stream in [StreamId::Context, StreamId::Input] {
+            new_scan.journal(stream, &reader.manifest.streams[&stream])?;
+        }
+        assert!(new_scan.check_still_row(RowKind::Still, &row, 1, error).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn png_cache_eviction_revalidates_and_never_grows_past_32() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = Scratch::new("png-cache-eviction")?;
+        complete_attempt(&scratch.0)?;
+        let mut reader = PackageReader::open(&scratch.0)?;
+        let original = reader.manifest.images.as_ref().unwrap()[0].clone();
+        let mut artifacts = Vec::new();
+        for index in 0..33 {
+            let file = format!("raw/images/{index:064x}.png");
+            fs::copy(scratch.0.join(&original.file), scratch.0.join(&file))?;
+            reader.manifest.images.as_mut().unwrap().push(ImageFile { file: file.clone(), ..original.clone() });
+            artifacts.push(reader.artifact_for_uri(&file).unwrap());
+        }
+        reader.manifest.images.as_mut().unwrap().sort_by(|left, right| left.file.cmp(&right.file));
+        let mut scan = JournalScan::new(&reader, &|| Ok(()))?;
+        let error = || PackageError::InvalidManifest;
+        for artifact in &artifacts { scan.image(Some(artifact.clone()), true, error)?; assert!(scan.images.len() <= 32); }
+        assert_eq!(scan.image_reads, 33);
+        fs::remove_file(reader.artifact_path(&artifacts[0])?)?;
+        assert!(scan.image(Some(artifacts[0].clone()), true, error).is_err());
+        assert_eq!(scan.image_reads, 34);
+        assert_eq!(scan.images.len(), 32);
+        Ok(())
+    }
+
+    #[test]
+    fn gate3_exclusion_lookup_matches_linear_overlap_for_nonmonotonic_findings() {
+        let intervals = [(20, 25), (2, 100), (5, 6), (130, 140), (100, 100), (-10, -5)];
+        for from in (-12..145).rev() {
+            for to in [from, from + 1, from + 20, 160] {
+                let expected = intervals.iter().any(|(start, end)| *start <= to && from <= *end);
+                let mut gates = Gates::default();
+                gates.excluded = intervals.iter().map(|(start, end)| (SessionTimeUs(*start), SessionTimeUs(*end))).collect();
+                gates.findings.push(Finding { row: 1, from: SessionTimeUs(from), to: SessionTimeUs(to), reason: "fixture" });
+                assert_eq!(gates.finish(StreamId::Input).is_ok(), expected, "{from}..{to}");
+            }
+        }
     }
 }

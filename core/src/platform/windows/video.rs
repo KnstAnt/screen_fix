@@ -95,6 +95,8 @@ pub(super) fn run(
     reports: Option<SyncSender<RecordingReport>>,
     png: super::still_png::Inbox, still_rows: super::still_rows::Rows,
 ) -> Result<Finished, ProbeError> {
+    #[cfg(feature = "dev-log")]
+    let _diagnostics = crate::platform::windows::video_diagnostics::OwnerSession::start();
     let lane = frames.lane(monitor.id)?;
     let _exit = ExitMark(&lane.mark);
     let _apartment = super::com_apartment()?;
@@ -263,6 +265,7 @@ impl Selection<'_> {
 struct SourcePermission { id: crate::protocol::FrameId, revision: u64, withdrawal: u64, allowed: bool }
 fn source_permission(policy: &FramePolicy, cache: &std::cell::RefCell<VecDeque<SourcePermission>>,
     frame: &FrameMetadata) -> std::io::Result<Option<bool>> {
+        crate::platform::windows::trace_result!(VideoPermission, [frame.id.monitor.0 as u64, frame.id.epoch.0 as u64, frame.id.sequence.0], {
     let Some(live) = policy.live() else { return Ok(Some(true)); };
     let (revision, withdrawal) = (policy.repair_revision(), live.capture_revision());
     if let Some(known) = cache.borrow().iter().find(|item| item.id == frame.id && item.revision == revision && item.withdrawal == withdrawal) {
@@ -271,7 +274,14 @@ fn source_permission(policy: &FramePolicy, cache: &std::cell::RefCell<VecDeque<S
     let bounds = super::repair::capture_bounds(frame.source_t_us, frame.source_uncertainty_us)?;
     let allowed = if live.image_withdrawn(frame.id)? { Some(false) }
         else if bounds.latest <= frame.recv_t_us && policy.current_source(frame.admission, bounds).unwrap_or(false) { Some(true) }
-        else { live.image_permission(frame)?.decision() };
+        else {
+            let permission = live.image_permission(frame)?;
+            #[cfg(feature = "dev-log")]
+            if let super::live_repair::Permission::Pending(wait) = &permission {
+                super::video_diagnostics::observe_wait(*wait, [frame.id.monitor.0 as u64, frame.id.epoch.0 as u64, frame.id.sequence.0]);
+            }
+            permission.decision()
+        };
     if let Some(allowed) = allowed {
         let mut cache = cache.borrow_mut();
         cache.retain(|entry| entry.id != frame.id);
@@ -279,7 +289,9 @@ fn source_permission(policy: &FramePolicy, cache: &std::cell::RefCell<VecDeque<S
         cache.push_back(SourcePermission { id: frame.id, revision, withdrawal, allowed });
     }
     Ok(allowed)
-}
+
+        })
+    }
 
 #[cfg(test)]
 pub(super) fn fixture_source_permission(policy: &FramePolicy, frame: &FrameMetadata) -> std::io::Result<Option<bool>> {
@@ -545,7 +557,7 @@ fn record(
         if let Some(live) = frame_policy.live() {
             let source = if worker.elevated_epoch(start.boundary.epoch) { crate::package::metadata::SelectedSourceKind::Elevated }
                 else { crate::package::metadata::SelectedSourceKind::Ordinary };
-            live.epoch(start.boundary, source, None).map_err(|error| live.failure(error))?;
+            live.epoch(start.boundary, source, None)?;
         }
         let capacity = capacity_for(fps);
         // The slot evidence is sized for the highest qualifiable frame rate.
@@ -773,6 +785,7 @@ impl encode::EncodeOwner for Video<'_> {
     }
 
     fn next_frame(&mut self) -> Result<encode::Next, ProbeError> {
+        crate::platform::windows::trace_result!(VideoNext, [self.id.0 as u64, self.opening.epoch.0, self.progress.next], {
         let slot = self.timeline.slot(self.progress.next)?;
         if self.change_at_slot(slot) {
             return Ok(encode::Next::End);
@@ -815,6 +828,7 @@ impl encode::EncodeOwner for Video<'_> {
         let Ok(current) = self.topology.capture_geometry(self.id) else { return Ok(encode::Next::Wait) };
         let geometry = current.map(|current| current.id);
         let source_revision = self.frame_policy.repair_revision();
+        let history_revision = self.frame_policy.live().map_or(0, |live| live.history_revision());
         let source_error = std::cell::RefCell::new(None);
         let source_wait = std::cell::Cell::new(false);
         let approved = |frame: &Observation| if self.elevated {
@@ -854,6 +868,7 @@ impl encode::EncodeOwner for Video<'_> {
             return Err(self.frame_policy.live().ok_or_else(|| unavailable("Missing live source authority"))?.failure(error));
         }
         if source_wait.get() || source_revision != self.frame_policy.repair_revision()
+            || history_revision != self.frame_policy.live().map_or(0, |live| live.history_revision())
             || capture_revision != self.frame_policy.live().map_or(0, |live| live.capture_revision()) {
             return Ok(encode::Next::Wait);
         }
@@ -900,6 +915,8 @@ impl encode::EncodeOwner for Video<'_> {
             return Ok(encode::Next::Wait);
         }
         self.submit_slot(row, slot, cutoff)
+    
+        })
     }
 
     fn prefix_drained(&mut self) -> Result<(), ProbeError> {
@@ -985,7 +1002,7 @@ impl Video<'_> {
         if let (Some(live), Some(cutoff)) = (self.frame_policy.live(), self.cutoff) {
             let source = if self.elevated { crate::package::metadata::SelectedSourceKind::Elevated }
                 else { crate::package::metadata::SelectedSourceKind::Ordinary };
-            live.epoch(self.opening, source, Some(cutoff.time)).map_err(|error| live.failure(error))?;
+            live.epoch(self.opening, source, Some(cutoff.time))?;
         }
         Ok(())
     }
@@ -1091,8 +1108,18 @@ impl Video<'_> {
         } else if !self.elevated && decision_due.0 < at.0.saturating_sub(slot.end.0 - slot.start.0)
             || self.elevated && at > expiry
         {
+
+        #[cfg(feature = "dev-log")]
+        crate::platform::windows::video_diagnostics::owner_record(crate::platform::windows::video_diagnostics::Stage::VideoLate, Duration::from_micros(at.0.saturating_sub(decision_due.0).max(0) as u64), [self.id.0 as u64, self.opening.epoch.0, slot.index]);
             row.miss(slots::Missing::QueuePressure);
         } else if repeated && let Some(pressure) = self.evidence.pressure(slot.index) {
+        #[cfg(feature = "dev-log")]
+        crate::platform::windows::video_diagnostics::owner_record(match pressure {
+            slots::Missing::QueuePressure => crate::platform::windows::video_diagnostics::Stage::VideoQueueEvidence,
+            slots::Missing::ConversionPressure => crate::platform::windows::video_diagnostics::Stage::VideoConversionEvidence,
+            _ => crate::platform::windows::video_diagnostics::Stage::VideoPressureEvidence,
+        }, Duration::ZERO, [self.id.0 as u64, self.opening.epoch.0, slot.index]);
+
             row.miss(pressure);
         } else if self.selection.previous.is_none() {
             row.miss(slots::Missing::BeforeFirstFrame);
@@ -1159,6 +1186,7 @@ impl Video<'_> {
     }
 
     fn finish_current(&mut self, end: SegmentEnd) -> Result<(), ProbeError> {
+        crate::platform::windows::trace_result!(VideoClose, [self.id.0 as u64, self.opening.epoch.0, self.progress.next], {
         if self.elevated && self.current.is_some()
             && let Admission::Closed(Some(closed)) = self.worker.admit()?
             && closed.epoch == self.opening.epoch
@@ -1216,6 +1244,8 @@ impl Video<'_> {
             }
         }
         Ok(())
+    
+        })
     }
 
     /// No frame of a closed epoch arrives after its pause, so its late flags
@@ -1345,6 +1375,7 @@ impl Video<'_> {
     }
 
     fn apply_verdict(&mut self, verdict: mp4::Verdict) -> Result<Option<ProbeError>, ProbeError> {
+        crate::platform::windows::trace_result!(VideoVerdict, [self.id.0 as u64, self.opening.epoch.0, verdict.segment.0 as u64], {
         let verifying = &mut self.publication.verifying;
         let Some(position) = verifying.iter().position(|entry| entry.summary.segment == verdict.segment) else { return Ok(None) };
         let Some(mut entry) = verifying.remove(position) else { return Ok(None) };
@@ -1365,7 +1396,7 @@ impl Video<'_> {
                 entry.summary.local_end_100ns = published.local_end_100ns;
                 entry.summary.published_bytes = Some(published.bytes);
                 if let Some(live) = self.frame_policy.live() {
-                    live.register_video(&entry.summary, &entry.index, self.grace).map_err(|error| live.failure(error))?;
+                    live.register_video(&entry.summary, &entry.index, self.grace)?;
                 }
                 self.summary.encoded += entry.summary.frame_count;
                 self.summary.segments.push(entry.summary);
@@ -1391,6 +1422,8 @@ impl Video<'_> {
         self.frames.request_flush(last);
         self.worker.request_journal_flush();
         Ok(lost)
+    
+        })
     }
 
     /// The merge key of a segment's last row, which its flush must include.

@@ -31,16 +31,16 @@ Scope: existing pipeline, PNG and live-repair tests. Cover pending epoch registr
 
 Update C6.5 scheduling details and implementation status without changing accepted contracts. Compare every changed file with the baseline, verify no new dependencies or pool/thread changes, no periodic repair retries, preserved current-version repair/atomic publication. Critic reviews the complete linked result including each item's scope and remaining runtime uncertainty. Deliver a cumulative delta relative to the previously supplied full archive, with exact manifest and Windows validation instructions.
 
-## Known limitation
+## Historical scheduling-only limitation (superseded by audit P4)
 
-Each necessary correction may still scan provenance/history. This work removes unnecessary polling/reproof; it does not introduce incremental indexing or split correction transactions across PNG publication. Such an optimization requires separate consistency analysis.
+Each necessary correction may still scan provenance/history. This work removes unnecessary polling/reproof; it does not introduce incremental indexing or split correction transactions across PNG publication. That separate consistency analysis and incremental implementation are now recorded in `SCREEN_FIX_AUDIT_P4_DESIGN_20261204.md` and ALG §14; the statement above describes the earlier scheduling-only slice.
 
 ## Status
 
 - E1: implemented; Critic statically accepted.
 - E2: implemented; Critic statically accepted after preserving closed-epoch handling at the maximum timestamp.
 - E3: implemented; Critic statically accepted after retaining fast source proof at Stop and handling stable-read readiness in both queue and deadline selection.
-- E4: implemented; Critic statically accepted. Tests have not been executed.
+- E4: implemented; Critic statically accepted. User-run regressions passed in both feature modes on 2026-12-04 (02:41 matrix).
 - E5: documentation and integrated source review accepted by the Critic; final packaging verifies manifests and byte-for-byte reconstruction.
 
 
@@ -57,6 +57,7 @@ Changed Rust files: pipeline.rs; controller/worker.rs; live_repair.rs; live_repa
 live_repair/bundles.rs; still_png.rs; video.rs (typed-result adapter only); live_repair/tests.rs.
 Existing codec/capture-selection implementations and final package closure are reused.
 
-Execution remains pending. No compiler, typecheck, formatter, test runner or application
-was launched. Existing successful logs qualify older revisions only. Exact temporal
-readiness has new predicate/queue coverage, not an executed timed native-owner proof.
+User-run execution is now confirmed by the 02:41 Windows matrix (31 stages, no failures
+or skips) and the latest supplied Complete/Recorded session. The assistant did not execute
+builds or tests. Exact coverage and limits are in SCREEN_FIX_VALIDATION_20261204.md.
+C1.1 records the accepted older-permitted-seen behavior; no selector code changes are needed.

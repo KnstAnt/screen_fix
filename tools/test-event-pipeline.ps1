@@ -83,7 +83,7 @@ try {
         $names = @($listed.Lines | Where-Object { $_ -match '^([A-Za-z0-9_:]+): test$' } | ForEach-Object { $_.Substring(0, $_.Length - 6) })
         if ($names.Count -eq 0) { $failures.Add("No ignored tests discovered: $target"); continue }
         foreach ($name in $names) {
-            if (-not $Stress -and $name.EndsWith('::large_frame_stress_matrix')) {
+            if (-not $Stress -and ($name.EndsWith('::large_frame_stress_matrix') -or $name.EndsWith('::history_performance_stress_matrix'))) {
                 $skipped.Add($name)
                 Write-RunLog "SKIP $name (enable -Stress; minutes, about 1 GiB RAM and substantial disk writes)"
                 continue

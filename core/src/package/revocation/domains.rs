@@ -1,14 +1,16 @@
 //! Exact closed admissions from reserved lifecycle rows, not diagnostic traces.
 //! One active epoch and one pending discontinuity suffice for arbitrary history.
+use crate::package::diagnostics::cause::technical_error;
+
 use std::{fs::{self, File}, io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write}, path::Path};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use crate::{package::{journal::MAX_ROW_BYTES, metadata::{AttemptClock, SelectedSourceKind}}, protocol::SessionTimeUs};
 use super::timeline::Span;
 
 const HEADER: u64 = 16;
 const RECORD: u64 = 32;
 const MAGIC: &[u8; 8] = b"SF EPOCH";
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Domain { pub epoch: u64, pub span: Span, pub source: SelectedSourceKind }
 #[derive(Deserialize)]
 struct Row {
@@ -20,21 +22,6 @@ struct Row {
 
 pub(crate) struct Domains { file: File, count: u64 }
 impl Domains {
-    /// One actual admission clipped to a finite, acknowledged live snapshot.
-    /// Callers must defer artifacts outside the fence rather than withdrawing
-    /// them merely because the snapshot does not yet include their time range.
-    pub fn snapshot(domain: Domain, path: &Path, check: &dyn Fn() -> io::Result<()>) -> io::Result<Self> {
-        check()?;
-        if domain.epoch == 0 || domain.span.start >= domain.span.end { return Err(invalid()); }
-        let mut file = File::create_new(path)?;
-        file.write_all(MAGIC)?;
-        file.write_all(&1_u64.to_le_bytes())?;
-        append(&mut file, domain)?;
-        file.sync_all()?;
-        drop(file);
-        check()?;
-        Ok(Self { file: File::open(path)?, count: 1 })
-    }
     pub fn build(context: &Path, clock: &AttemptClock, path: &Path, check: &dyn Fn() -> io::Result<()>) -> io::Result<Self> {
         check()?;
         let first = clock.utc_anchors.first().ok_or_else(invalid)?.admission_epoch.0;
@@ -146,9 +133,90 @@ fn append(file: &mut File, domain: Domain) -> io::Result<()> {
     }
     Ok(())
 }
-fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "The closed admission history is incomplete or inconsistent") }
+fn invalid() -> io::Error { technical_error(io::ErrorKind::InvalidData, "The closed admission history is incomplete or inconsistent") }
 
 fn closed_span(start: SessionTimeUs, end: SessionTimeUs) -> io::Result<Span> {
     if start > end { return Err(invalid()); }
     Ok(Span { start, end })
+}
+
+/// The same fixed-record domain format, edited only in a private root-T stage.
+/// Empty live epochs remain searchable boundaries; closed package build keeps
+/// its existing nonempty-domain contract.
+pub(crate) struct LiveEditor { file: File, count: u64 }
+impl LiveEditor {
+    pub(crate) fn create(previous: Option<&Path>, destination: &Path) -> io::Result<Self> {
+        if let Some(previous) = previous {
+            if destination.try_exists()? { return Err(invalid()); }
+            fs::copy(previous, destination)?;
+            let mut file = File::options().read(true).write(true).open(destination)?;
+            let count = live_header(&mut file)?;
+            Ok(Self { file, count })
+        } else {
+            let mut file = File::options().read(true).write(true).create_new(true).open(destination)?;
+            file.write_all(MAGIC)?; file.write_all(&0_u64.to_le_bytes())?;
+            Ok(Self { file, count: 0 })
+        }
+    }
+    pub(crate) fn set(&mut self, domain: Domain) -> io::Result<()> {
+        if domain.epoch == 0 || domain.span.start > domain.span.end { return Err(invalid()); }
+        let (mut lo, mut hi) = (0, self.count);
+        while lo < hi { let mid = lo + (hi-lo)/2; if live_at(&mut self.file, self.count, mid)?.epoch < domain.epoch { lo = mid + 1; } else { hi = mid; } }
+        if lo < self.count {
+            let old = live_at(&mut self.file, self.count, lo)?;
+            if old.epoch != domain.epoch || old.span.start != domain.span.start || old.source != domain.source
+                || (old.span.end != SessionTimeUs(i64::MAX) && old.span.end != domain.span.end) { return Err(invalid()); }
+        } else if lo != self.count { return Err(invalid()); }
+        if lo != 0 {
+            let previous = live_at(&mut self.file, self.count, lo - 1)?;
+            if previous.epoch >= domain.epoch || previous.span.end > domain.span.start { return Err(invalid()); }
+        }
+        if lo + 1 < self.count {
+            let next = live_at(&mut self.file, self.count, lo + 1)?;
+            if domain.epoch >= next.epoch || domain.span.end > next.span.start { return Err(invalid()); }
+        }
+        let count = if lo == self.count { self.count.checked_add(1).ok_or_else(invalid)? } else { self.count };
+        self.file.seek(SeekFrom::Start(HEADER.checked_add(lo.checked_mul(RECORD).ok_or_else(invalid)?).ok_or_else(invalid)?))?;
+        append(&mut self.file, domain)?; self.count = count;
+        Ok(())
+    }
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(8))?; self.file.write_all(&self.count.to_le_bytes())?; self.file.sync_all()
+    }
+}
+fn live_header(file: &mut File) -> io::Result<u64> {
+    file.seek(SeekFrom::Start(0))?; let mut bytes = [0; HEADER as usize]; file.read_exact(&mut bytes)?;
+    let count = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    if &bytes[..8] != MAGIC || count.checked_mul(RECORD).and_then(|n| n.checked_add(HEADER)) != Some(file.metadata()?.len()) { return Err(invalid()); }
+    Ok(count)
+}
+fn live_at(file: &mut File, count: u64, position: u64) -> io::Result<Domain> {
+    if position >= count { return Err(invalid()); }
+    file.seek(SeekFrom::Start(HEADER.checked_add(position.checked_mul(RECORD).ok_or_else(invalid)?).ok_or_else(invalid)?))?;
+    let mut bytes = [0; RECORD as usize]; file.read_exact(&mut bytes)?;
+    let number = |n| u64::from_le_bytes(bytes[n..n+8].try_into().unwrap());
+    let domain = Domain { epoch: number(0), span: Span { start: SessionTimeUs(number(8) as i64), end: SessionTimeUs(number(16) as i64) },
+        source: match number(24) { 0 => SelectedSourceKind::Ordinary, 1 => SelectedSourceKind::Elevated, _ => return Err(invalid()) } };
+    if domain.epoch == 0 || domain.span.start > domain.span.end { return Err(invalid()); }
+    Ok(domain)
+}
+pub(crate) fn live_affected(path: &Path, from: SessionTimeUs, check: &dyn Fn() -> io::Result<()>,
+    mut accept: impl FnMut(Domain) -> io::Result<()>) -> io::Result<()> {
+    let mut file = File::open(path)?; let count = live_header(&mut file)?;
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi { check()?; let mid = lo + (hi-lo)/2; if live_at(&mut file, count, mid)?.span.end <= from { lo = mid + 1; } else { hi = mid; } }
+    for position in lo..count {
+        check()?; let domain = live_at(&mut file, count, position)?;
+        if domain.span.start < domain.span.end && domain.source == SelectedSourceKind::Ordinary { accept(domain)?; }
+    }
+    Ok(())
+}
+
+pub(crate) fn live_find(path: &Path, epoch: u64) -> io::Result<Option<Domain>> {
+    let mut file = File::open(path)?; let count = live_header(&mut file)?;
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi { let mid = lo + (hi-lo)/2; if live_at(&mut file, count, mid)?.epoch < epoch { lo = mid + 1; } else { hi = mid; } }
+    if lo == count { return Ok(None); }
+    let domain = live_at(&mut file, count, lo)?;
+    Ok((domain.epoch == epoch).then_some(domain))
 }

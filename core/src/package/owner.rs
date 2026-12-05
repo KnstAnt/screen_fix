@@ -1,5 +1,7 @@
 //! The metadata owner is the only live publisher of an attempt manifest.
 
+use crate::package::diagnostics::cause::technical_error;
+
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -95,7 +97,7 @@ impl MetadataOwner {
             }
         }
         let layout = layout.ok_or_else(|| PackageError::io(
-            PackageOperation::CreateAttempt, io::Error::new(io::ErrorKind::AlreadyExists, "Attempt IDs are already in use"),
+            PackageOperation::CreateAttempt, technical_error(io::ErrorKind::AlreadyExists, "Attempt IDs are already in use"),
         ))?;
         let owner = Self {
             manifest: AttemptManifest {
@@ -168,8 +170,8 @@ impl MetadataOwner {
     }
 
     pub(crate) fn repair_images(&self) -> io::Result<(Vec<ImageFile>, Vec<ImageFile>)> {
-        Ok((self.manifest.images.clone().ok_or_else(|| io::Error::other("Missing closed image inventory"))?,
-            self.manifest.cursors.clone().ok_or_else(|| io::Error::other("Missing closed cursor inventory"))?))
+        Ok((self.manifest.images.clone().ok_or_else(|| technical_error(io::ErrorKind::Other, "Missing closed image inventory"))?,
+            self.manifest.cursors.clone().ok_or_else(|| technical_error(io::ErrorKind::Other, "Missing closed cursor inventory"))?))
     }
 
     /// Check a staged revision with the existing strict reader, without ever
@@ -212,7 +214,7 @@ impl MetadataOwner {
     ) -> PackageResult<()> {
         let faults = AttemptFaults { failed_step, activity_losses: Vec::new(), omitted_health: 0, undelivered_frames: Vec::new() };
         self.finish_recording(faults, streams, video, || None, || {
-            Err(io::Error::other("Complete publication requires authorization"))
+            Err(technical_error(io::ErrorKind::Other, "Complete publication requires authorization"))
         }).map(|_| ())
     }
 
@@ -265,7 +267,7 @@ impl MetadataOwner {
             self.manifest.validate_recorded_inventory().and_then(|()| {
                 self.reconcile_closed_media(&self.manifest.monitor_video, || {
                     if deadline().is_some_and(|limit| Instant::now() >= limit) {
-                        Err(io::Error::new(io::ErrorKind::TimedOut, "The closed media reconciliation deadline expired"))
+                        Err(technical_error(io::ErrorKind::TimedOut, "The closed media reconciliation deadline expired"))
                     } else { Ok(()) }
                 }).map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error))
             })
@@ -285,7 +287,7 @@ impl MetadataOwner {
         } else {
             let check_deadline = || {
                 if deadline().is_some_and(|limit| Instant::now() >= limit) {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "The recording deadline expired"));
+                    return Err(technical_error(io::ErrorKind::TimedOut, "The recording deadline expired"));
                 }
                 Ok(())
             };
@@ -315,7 +317,7 @@ impl MetadataOwner {
         file.write_all(b"\n").map_err(|e| PackageError::io(PackageOperation::EncodeManifest, e))?;
         if file.metadata().map_err(|e| PackageError::io(PackageOperation::EncodeManifest, e))?.len() > MAX_MANIFEST_BYTES {
             return Err(PackageError::io(PackageOperation::EncodeManifest,
-                io::Error::new(io::ErrorKind::InvalidData, "The recording inventory exceeds the manifest size limit")));
+                technical_error(io::ErrorKind::InvalidData, "The recording inventory exceeds the manifest size limit")));
         }
         file.sync_all().map_err(|e| PackageError::io(PackageOperation::FlushManifest, e))
     }

@@ -36,9 +36,15 @@ A required source failure follows the same bounded closure path and retains its 
 
 | Path | Contents |
 | --- | --- |
-| `manifest.json` | v6 attempt, clock and boundaries, selected monitors and geometry, inventories, stream summaries and optional selected-source evidence |
+| `manifest.json` | v7 attempt (v6 reader compatibility), clock and boundaries, selected monitors and geometry, inventories, stream summaries and optional selected-source evidence |
 | `raw/input.jsonl`, `raw/context.jsonl` | Typed input and context, controls, blind/gap evidence and independent journal order |
 | `raw/frames.jsonl`, `raw/video/m<monitor>/seg_<segment>.mp4` | Frame and slot index plus published segment media |
 | `raw/stills.jsonl`, `raw/images/`, `raw/cursors/` | Logical still outcomes, durable evidence references and PNG assets |
 
-The read-only v6 package API validates stream, segment and asset relationships when called. The [M1 journal schema](SCREEN_FIX_M1_JOURNAL_SCHEMA.md) describes the v6 rows. Desktop Stop uses the owner-produced index and closed summaries. A complete attempt can include accounted losses. Windows capture, installed trust, hardware profiles, performance and end-to-end operator behavior require verification against the [M1 acceptance criteria](SCREEN_FIX_M1_SPEC_ADDENDUM.md#6-revised-m1-acceptance-mapping).
+The read-only package API (v7 publication with v6 compatibility) validates stream, segment and asset relationships when called. The [M1 journal schema](SCREEN_FIX_M1_JOURNAL_SCHEMA.md) describes the v6 rows. Desktop Stop uses the owner-produced index and closed summaries. A complete attempt can include accounted losses. Windows capture, installed trust, hardware profiles, performance and end-to-end operator behavior require verification against the [M1 acceptance criteria](SCREEN_FIX_M1_SPEC_ADDENDUM.md#6-revised-m1-acceptance-mapping).
+
+## 5. Incremental live correction (2026-12-04)
+
+Existing video and PNG owners use one shared history store, with append progress, source ordering and affected-domain reconciliation on disk. A bounded immutable index cache reuses equivalent finite epoch/fence proofs; independent readers pin artifacts, and eviction does not revoke a proof or generate authority changes. Dependencies and dirty/pending claims are disk-backed. Resident readiness state is scalar; normal new-bundle/new-occurrence work does not revisit all old pending records. The PNG writer alone advances its committed provenance cursor, reduces touched shared digests and deletes images. Actual deletion facts reconcile inventory even when Stop interrupts a batch. No extra publisher, codec chain or thread is introduced.
+
+Registration retains the short shared control lock and the private writer reservation protocol: prepare durable descriptors outside the observer mutex, publish complete READY/epoch files atomically, then commit prechecked generation counters. Finish closes reservations and joins the existing owner. The final owner still closes/drains/seals accepted evidence and performs complete authorization and package checks. Live progress/caches never certify Complete. See ALG §14 and the P4 design for keys, bounds, artifact lifetime and conservative invalidation. Authored regression and operation counters are not evidence of executed Windows validation.

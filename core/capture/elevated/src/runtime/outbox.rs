@@ -36,6 +36,9 @@ pub(super) struct Outbox {
 struct State {
     visit: Option<VisitBinding>,
     positions: [u64; PRODUCERS],
+    // At most one UIA batch (5 reason counters + 4 retained commits) and
+    // one Overflow run for each of the four other producers. The UIA owner
+    // gates the next drain; already assigned exact positions/causes stay intact.
     lost: VecDeque<Item>,
 }
 
@@ -108,6 +111,17 @@ impl Outbox {
             Err(TrySendError::Full(_)) => Ok(false),
             Err(TrySendError::Disconnected(_)) => Err(Failure::Transport),
         }
+    }
+
+    /// The sole UIA owner must not assign another batch of TextEdit
+    /// positions while older runs wait. Callback counters/slots stay bounded.
+    /// A canceled exact visit may drain only through the existing discard path.
+    pub(super) fn commits_ready(&self, grant: &Arc<Grant>, visit: VisitBinding) -> Result<bool> {
+        let mut state = self.state.lock().map_err(|_| Failure::Supervisor)?;
+        if !state.select(grant, visit) { return Ok(true); }
+        self.flush(&mut state)?;
+        Ok(!state.lost.iter().any(|item| matches!(&item.evidence,
+            Observation::Gap(gap) if gap.producer == ContextProducer::TextEdit)))
     }
 
     pub(super) fn flush_losses(&self) -> Result<()> {

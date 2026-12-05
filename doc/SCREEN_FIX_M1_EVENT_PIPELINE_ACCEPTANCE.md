@@ -1,5 +1,11 @@
 # E4/E5 Windows acceptance — 2026-12-03
 
+> Current status, 2026-12-04: the user-run 02:41 Windows matrix passed all 31 stages,
+> and the latest supplied recording completed with package validation. See
+> [current validation and accepted seen behavior](SCREEN_FIX_VALIDATION_20261204.md) for exact coverage and remaining limits.
+> Earlier execution-pending/failure statements below are dated historical checkpoints
+> and are superseded only for the checks explicitly confirmed in that report.
+
 The implementation is delivered for Windows validation. No author/critic build,
 test or application execution is claimed. Earlier user logs validate E1/E3, the
 entry E4 API probe, routing and the preceding scheduling slice; they are not runs

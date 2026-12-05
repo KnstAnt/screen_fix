@@ -1,9 +1,20 @@
-use std::{fs::File, io::{self, BufRead, BufReader, BufWriter, Read, Write}, path::Path};
+use crate::package::diagnostics::cause::technical_error;
+
+use std::{fs::File, io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path};
 use serde_json::Value;
 use crate::package::journal::MAX_ROW_BYTES;
 pub(crate) struct Rows { input: BufReader<File>, bytes: Vec<u8>, sequence: u64 }
 impl Rows {
     pub fn open(path: &Path) -> io::Result<Self> { Ok(Self { input: BufReader::new(File::open(path)?), bytes: Vec::new(), sequence: 0 }) }
+    /// Resume only at an owner-acknowledged complete row boundary.
+    pub fn resume(path: &Path, sequence: u64, offset: u64) -> io::Result<Self> {
+        let mut rows = Self::open(path)?;
+        if offset > rows.input.get_ref().metadata()?.len() { return Err(invalid()); }
+        rows.input.seek(SeekFrom::Start(offset))?;
+        rows.sequence = sequence;
+        Ok(rows)
+    }
+    pub fn position(&mut self) -> io::Result<u64> { self.input.stream_position() }
     pub fn next(&mut self, check: &dyn Fn() -> io::Result<()>) -> io::Result<Option<Value>> {
         check()?; self.bytes.clear();
         let size = (&mut self.input).take(MAX_ROW_BYTES as u64 + 33).read_until(b'\n', &mut self.bytes)?;
@@ -27,7 +38,7 @@ impl Writer {
         check()?; self.0.flush()?; self.0.get_ref().sync_all()?; check()
     }
 }
-pub(crate) fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "Invalid repair journal row") }
+pub(crate) fn invalid() -> io::Error { technical_error(io::ErrorKind::InvalidData, "Invalid repair journal row") }
 
 /// Recompute the same shared row tallies the normal journal owner and reader
 /// use. Replacement keeps sequence and receipt, hence the ingress totals stay.

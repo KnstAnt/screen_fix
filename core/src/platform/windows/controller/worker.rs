@@ -2,6 +2,8 @@
 //! recording worker thread. The source methods are in `source.rs`, the
 //! startup admission check in `startup.rs`.
 
+use crate::package::diagnostics::cause::technical_error;
+
 use std::{
     collections::VecDeque,
     io,
@@ -529,7 +531,7 @@ impl WorkerSession {
             || facts.clock.failed || facts.reports.faults.attempt_failure().is_some()
             || facts.finalization_deadline().is_none_or(|deadline| Instant::now() >= deadline)
         {
-            return Err(io::Error::other("Recording owners did not finish in time to enter repair"));
+            return Err(technical_error(io::ErrorKind::Other, "Recording owners did not finish in time to enter repair"));
         }
         let marks = self.suspend_marks();
         let stop_qpc = facts.bounds.stop.map(|boundary| boundary.qpc);
@@ -559,7 +561,7 @@ impl WorkerSession {
         self.check_media_repair()?;
         let mut facts = self.lifecycle.lock();
         if let Some(active) = &mut facts.live_repair {
-            active.clients = active.clients.checked_add(1).ok_or_else(|| io::Error::other("Live repair lease overflow"))?;
+            active.clients = active.clients.checked_add(1).ok_or_else(|| technical_error(io::ErrorKind::Other, "Live repair lease overflow"))?;
         } else {
             let marks = self.suspend_marks();
             let suspended = marks.sequence != 0 && marks.suspend.is_some_and(|at| marks.resume.is_none_or(|resume| resume < at));
@@ -602,13 +604,13 @@ impl WorkerSession {
             || facts.clock.failed || facts.reports.faults.attempt_failure().is_some()
             || deadline.is_some_and(|deadline| Instant::now() >= deadline)
         {
-            return Err(io::Error::other("Recording repair was interrupted"));
+            return Err(technical_error(io::ErrorKind::Other, "Recording repair was interrupted"));
         }
-        let disk = facts.disk.ok_or_else(|| io::Error::other("Repair disk space is unknown"))?;
+        let disk = facts.disk.ok_or_else(|| technical_error(io::ErrorKind::Other, "Repair disk space is unknown"))?;
         if disk.started.elapsed() > super::disk::MAX_SAMPLE_AGE
             || disk.available_bytes.is_none_or(|bytes| bytes < super::disk::PAUSE_BELOW)
         {
-            return Err(io::Error::other("Recording repair has insufficient verified disk space"));
+            return Err(technical_error(io::ErrorKind::Other, "Recording repair has insufficient verified disk space"));
         }
         Ok(())
     }
@@ -618,9 +620,9 @@ impl WorkerSession {
     pub(in crate::platform::windows) fn repaired(&self, revision: u64) -> io::Result<()> {
         self.check_repair()?;
         let mut facts = self.lifecycle.lock();
-        let repair = facts.repair.as_mut().ok_or_else(|| io::Error::other("Repair was not started"))?;
+        let repair = facts.repair.as_mut().ok_or_else(|| technical_error(io::ErrorKind::Other, "Repair was not started"))?;
         if repair.verified_revision.replace(revision).is_some() {
-            return Err(io::Error::other("Repair was already verified"));
+            return Err(technical_error(io::ErrorKind::Other, "Repair was already verified"));
         }
         Ok(())
     }
@@ -630,18 +632,18 @@ impl WorkerSession {
         match facts.complete_publication {
             CompletePublication::Awaiting => {}
             CompletePublication::Expired => return Err(publication_timeout()),
-            CompletePublication::Authorized => return Err(io::Error::other("Complete publication was already authorized")),
+            CompletePublication::Authorized => return Err(technical_error(io::ErrorKind::Other, "Complete publication was already authorized")),
         }
         if facts.clock.failed {
-            return Err(io::Error::other("The session clock or lifecycle controller failed"));
+            return Err(technical_error(io::ErrorKind::Other, "The session clock or lifecycle controller failed"));
         }
         if let Some(fault) = facts.reports.faults.attempt_failure() {
-            return Err(io::Error::other(fault.operation()));
+            return Err(technical_error(io::ErrorKind::Other, fault.operation()));
         }
         if facts.status.phase != SessionPhase::Stopping || facts.bounds.stop.is_none()
             || facts.bounds.closed.is_none() || facts.completed_prefix != facts.bounds.closed
         {
-            return Err(io::Error::other("The recording worker did not finish the admitted producer prefixes"));
+            return Err(technical_error(io::ErrorKind::Other, "The recording worker did not finish the admitted producer prefixes"));
         }
         // Read the notification timestamp directly at admission, even if the
         // controller has yet to observe the wake. A notification published after
@@ -649,11 +651,11 @@ impl WorkerSession {
         let now = Instant::now();
         self.lifecycle.apply_session_end_deadlines(&mut facts);
         if facts.repair.is_some_and(|repair| repair.verified_revision.is_none()) {
-            return Err(io::Error::other("The final foreground revision was not repaired and verified"));
+            return Err(technical_error(io::ErrorKind::Other, "The final foreground revision was not repaired and verified"));
         }
         let deadline = facts.finalization_deadline();
         if deadline.is_none() && facts.repair.is_none() {
-            return Err(io::Error::other("The recording Stop deadline is missing"));
+            return Err(technical_error(io::ErrorKind::Other, "The recording Stop deadline is missing"));
         }
         if deadline.is_some_and(|deadline| now >= deadline) {
             facts.complete_publication = CompletePublication::Expired;
@@ -896,7 +898,7 @@ fn reopened(facts: &Facts, cutoff: AdmissionBoundary) -> Result<Option<Recording
 }
 
 fn publication_timeout() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "The recording deadline expired before Complete publication")
+    technical_error(io::ErrorKind::TimedOut, "The recording deadline expired before Complete publication")
 }
 
 /// The recording worker's finish time and result.

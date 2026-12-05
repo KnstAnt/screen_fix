@@ -1,10 +1,12 @@
 //! Read-only timing bounds for our single-track, no-B-frame MF MP4 files.
 //! The decoder's integer timestamps cannot prove a rational container boundary.
+use crate::package::diagnostics::cause::technical_error;
+
 use std::{fs::File, io::{self, Read, Seek, SeekFrom}, path::Path};
 
 #[derive(Clone, Copy)]
 struct Region { start: u64, end: u64 }
-fn invalid() -> io::Error { io::Error::other("Unsupported or invalid repair MP4 timing tables") }
+fn invalid() -> io::Error { technical_error(io::ErrorKind::Other, "Unsupported or invalid repair MP4 timing tables") }
 fn read<const N: usize>(file: &mut File, region: Region, offset: u64) -> io::Result<[u8; N]> {
     let start = region.start.checked_add(offset).ok_or_else(invalid)?;
     if start.checked_add(N as u64).is_none_or(|end| end > region.end) { return Err(invalid()); }

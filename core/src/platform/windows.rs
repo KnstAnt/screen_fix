@@ -1,3 +1,17 @@
+// Timed closures preserve early-return/error semantics in both feature modes.
+macro_rules! trace_result {
+    ($stage:ident, $id:expr, $body:block) => {{
+        #[cfg(feature = "dev-log")]
+        let mut trace = $crate::platform::windows::video_diagnostics::owner_span(
+            $crate::platform::windows::video_diagnostics::Stage::$stage, $id);
+        let result = (|| $body)();
+        #[cfg(feature = "dev-log")]
+        trace.outcome(if result.is_ok() { 1 } else { 2 });
+        result
+    }};
+}
+pub(super) use trace_result;
+
 mod display;
 pub(crate) mod ui_window;
 mod os;
@@ -17,6 +31,8 @@ mod gpu_completion;
 mod pipeline;
 #[cfg(test)]
 mod event_api_tests;
+#[cfg(test)]
+mod diagnostic_tests;
 #[cfg(feature = "dev-log")]
 mod video_diagnostics;
 #[cfg(feature = "dev-log")]
@@ -109,6 +125,8 @@ pub(crate) struct ProbeError {
     kind: ProbeKind,
     source: Option<core::Error>,
     journal: Option<JournalError>,
+    io: Option<crate::package::diagnostics::cause::IoFailure>,
+    retained_cause: Option<crate::error::CaptureCause>,
     raw_input_registration: Option<crate::protocol::ipc::RawInputRegistrationMismatch>,
     /// The owner that first attributed the error at its boundary.
     owner: Option<FailureComponent>,
@@ -116,12 +134,18 @@ pub(crate) struct ProbeError {
 
 impl fmt::Display for ProbeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(cause) = &self.retained_cause {
+            return f.write_str(&cause.message);
+        }
         if let Some(journal) = &self.journal {
             return fmt::Display::fmt(journal, f);
         }
         f.write_str(self.stage)?;
         if let Some(source) = &self.source {
             write!(f, " ({:#010x}): {source}", source.code().0 as u32)?;
+        }
+        if let Some(detail) = &self.io {
+            write!(f, ": {detail}")?;
         }
         Ok(())
     }
@@ -130,7 +154,7 @@ impl fmt::Display for ProbeError {
 impl ProbeError {
     /// A failure at `stage` with no native source, owner or journal error.
     fn new(stage: &'static str) -> Self {
-        Self { stage, kind: ProbeKind::Other, source: None, journal: None, raw_input_registration: None, owner: None }
+        Self { stage, kind: ProbeKind::Other, source: None, journal: None, io: None, retained_cause: None, raw_input_registration: None, owner: None }
     }
 
     fn with_source(mut self, source: Option<core::Error>) -> Self {
@@ -161,14 +185,19 @@ impl ProbeError {
 
     /// The error of the owner at this boundary, unless a deeper owner attributed it.
     pub(crate) fn to_error(&self, owner: FailureComponent) -> CaptureError {
+        if let Some(cause) = &self.retained_cause {
+            return CaptureError::from(cause.clone());
+        }
         if let Some(journal) = &self.journal {
             return CaptureError::journal(self.stage, journal);
         }
         let code = self.source.as_ref().map(|source| source.code().0);
         let remedy = (self.kind == ProbeKind::MediaFoundationMissing).then_some(crate::Remedy::InstallMediaFeaturePack);
-        CaptureError::owned(self.owner.unwrap_or(owner), self.stage, code, self.to_string())
+        let mut error = CaptureError::owned(self.owner.unwrap_or(owner), self.stage, code, self.to_string())
             .with_raw_input_registration(self.raw_input_registration)
-            .with_remedy(remedy)
+            .with_remedy(remedy);
+        if let Some(detail) = self.io { error = error.with_io(detail); }
+        error
     }
 }
 
@@ -196,11 +225,14 @@ pub(crate) fn unavailable(stage: &'static str) -> ProbeError {
     ProbeError::new(stage)
 }
 
-/// An I/O failure at `stage`. Only an operating-system error carries a native
-/// code; any other I/O error has no source and reports the stage alone.
+/// Preserve typed technical facts; arbitrary custom/serde Display may contain
+/// captured journal values. Native errors keep the existing HRESULT mapping.
 fn io_error(stage: &'static str, error: std::io::Error) -> ProbeError {
+    let retained_cause = error.get_ref().and_then(|source| source.downcast_ref::<CaptureError>())
+        .map(|capture| capture.cause().clone());
     let source = error.raw_os_error().map(|code| core::Error::new(core::HRESULT::from_win32(code as u32), error.to_string()));
-    ProbeError::new(stage).with_source(source)
+    ProbeError { io: Some(crate::package::diagnostics::cause::IoFailure::from_io(error)), retained_cause,
+        ..ProbeError::new(stage).with_source(source) }
 }
 
 /// A NUL-terminated UTF-16 copy of `value` for a wide Win32 parameter.
@@ -362,7 +394,7 @@ fn record_with_disk(worker: &WorkerSession, preflight: DiskPreflight, disk: disk
                 sealed.normalize(clock.origin, &layout.root().join("raw/approval_evidence.jsonl"), || {
                     let deadline = worker.finalization_deadline().into_iter().chain(worker.still_hard_deadline()).min();
                     if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-                        Err(std::io::Error::other("The foreground evidence finalization deadline expired"))
+                        Err(crate::package::diagnostics::cause::technical_error(std::io::ErrorKind::Other, "The foreground evidence finalization deadline expired"))
                     } else { Ok(()) }
                 })?;
             }
@@ -576,8 +608,16 @@ fn spawn_journal(
 }
 
 fn package_error(error: PackageError) -> CaptureError {
+    if let PackageError::Io { operation, source } = error {
+        let code = source.raw_os_error();
+        let detail = crate::package::diagnostics::cause::IoFailure::from_io(source);
+        let message = match code {
+            Some(code) => format!("{}: {detail} (system code {code}).", operation.message()),
+            None => format!("{}: {detail}.", operation.message()),
+        };
+        return CaptureError::owned(FailureComponent::PackageMetadata, operation.message(), code, message).with_io(detail);
+    }
     let (operation, code) = match &error {
-        PackageError::Io { operation, source } => (operation.message(), source.raw_os_error()),
         PackageError::InconsistentInventory => ("Reconcile the closed recording inventory", None),
         _ => ("Read the recording package", None),
     };

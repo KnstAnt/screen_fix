@@ -292,3 +292,88 @@ fn canceled_external_sort_cannot_produce_a_final_index() {
     assert!(sort::<Evidence>(&sealed.path, &dir.0, "canceled", false,
         Validation::Original(sealed.revision), &check).is_err());
 }
+
+#[test]
+fn durable_snapshot_reuse_requires_ack_and_rejects_closed_or_invalidated_ingress() {
+    for invalidate in [false, true] {
+        let dir = Directory::new();
+        let owner = Owner::<Evidence>::start(dir.path("durable.jsonl"), |_| {}).unwrap();
+        let recorder = owner.recorder();
+        assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 0);
+        assert_eq!(recorder.snapshot_counts(), (1, 0), "even an empty prefix needs its first flush");
+        assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 0);
+        assert_eq!(recorder.snapshot_counts(), (1, 1));
+        assert!(recorder.append(event(0, 10, Eligibility::Allowed)));
+        assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 1);
+        assert_eq!(recorder.snapshot_counts(), (2, 1));
+        assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 1);
+        assert_eq!(recorder.snapshot_counts(), (2, 2));
+        if invalidate {
+            recorder.invalidate();
+            assert!(recorder.snapshot(&|| Ok(())).is_err());
+            assert!(owner.seal().is_err());
+        } else {
+            owner.seal().unwrap();
+            assert!(recorder.snapshot(&|| Ok(())).is_err());
+        }
+    }
+}
+
+#[test]
+fn older_flush_completion_cannot_claim_new_appends_or_regress_newer_ack() {
+    for newer_ack_first in [false, true] {
+        let dir = Directory::new();
+        let owner = Owner::<Evidence>::start(dir.path("racing.jsonl"), |_| {}).unwrap();
+        let recorder = owner.recorder();
+        assert!(recorder.append(event(0, 10, Eligibility::Allowed)));
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let old = recorder.clone();
+            let task = scope.spawn(move || {
+                let calls = std::cell::Cell::new(0);
+                old.snapshot(&|| {
+                    calls.set(calls.get() + 1);
+                    // First check is before enqueue; the second is before receiving
+                    // its acknowledgement. No ingress lock is held here.
+                    if calls.get() == 2 { entered.send(()).unwrap(); resume.recv_timeout(std::time::Duration::from_secs(10)).unwrap(); }
+                    Ok(())
+                }).unwrap().records.revision
+            });
+            waiting.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert_eq!(recorder.ingress.lock().unwrap().durable_revision, None);
+            assert!(recorder.append(event(0, 20, Eligibility::Forbidden)));
+            if newer_ack_first {
+                assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 2);
+            }
+            release.send(()).unwrap();
+            assert_eq!(task.join().unwrap(), 1, "old flush only proves its captured prefix");
+        });
+        if !newer_ack_first {
+            assert_eq!(recorder.ingress.lock().unwrap().durable_revision, Some(1), "old acknowledgement must not cover the new append");
+            assert_eq!(recorder.snapshot_counts(), (1, 0));
+            assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 2);
+            assert_eq!(recorder.snapshot_counts(), (2, 0));
+        }
+        assert_eq!(recorder.ingress.lock().unwrap().durable_revision, Some(2));
+        assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 2);
+        assert_eq!(recorder.snapshot_counts(), (2, 1));
+        owner.seal().unwrap();
+    }
+}
+
+#[test]
+fn cancelled_flush_wait_does_not_cache_unobserved_acknowledgement() {
+    let dir = Directory::new();
+    let owner = Owner::<Evidence>::start(dir.path("cancelled.jsonl"), |_| {}).unwrap();
+    let recorder = owner.recorder();
+    let calls = std::cell::Cell::new(0);
+    assert!(recorder.snapshot(&|| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 { Err(io::Error::from(io::ErrorKind::Interrupted)) } else { Ok(()) }
+    }).is_err());
+    assert_eq!(recorder.ingress.lock().unwrap().durable_revision, None);
+    recorder.snapshot(&|| Ok(())).unwrap();
+    assert_eq!(recorder.snapshot_counts(), (2, 0));
+    owner.seal().unwrap();
+}

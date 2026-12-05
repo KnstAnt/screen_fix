@@ -47,6 +47,26 @@ mod sink {
     };
 
     pub(super) static SINK: Mutex<Option<LineWriter<File>>> = Mutex::new(None);
+    #[derive(Default)]
+    struct Stats { since: Option<std::time::Instant>, count: u64, lock_us: u128, lock_max_us: u128,
+        write_us: u128, write_max_us: u128, failed_lines: u64 }
+    static STATS: Mutex<Stats> = Mutex::new(Stats { since: None, count: 0, lock_us: 0, lock_max_us: 0,
+        write_us: 0, write_max_us: 0, failed_lines: 0 });
+    pub(super) fn reset_stats() { *STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Stats::default(); }
+    pub(super) fn stats(file: &mut LineWriter<File>, force: bool) {
+        let mut stats = STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elapsed = stats.since.map(|since| since.elapsed()).unwrap_or_default();
+        if stats.count == 0 || !force && elapsed < std::time::Duration::from_secs(1) { return; }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        if writeln!(file, "{}.{:06} t_us={} [devlog] log_io: calls={} window_us={} lock_us={} lock_max_us={} write_us={} write_max_us={} failed_lines={}",
+            now.as_secs(), now.subsec_micros(), session_time(), stats.count, elapsed.as_micros(), stats.lock_us,
+            stats.lock_max_us, stats.write_us, stats.write_max_us, stats.failed_lines).is_ok() {
+            *stats = Stats::default();
+        } else {
+            if stats.failed_lines == 0 { let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("screen-fix: diagnostic log write failed; recording policy is unchanged\n")); }
+            stats.failed_lines += 1;
+        }
+    }
     /// The session clock origin; a zero frequency means no origin yet.
     pub(super) static ORIGIN_QPC: AtomicI64 = AtomicI64::new(0);
     pub(super) static FREQUENCY: AtomicU64 = AtomicU64::new(0);
@@ -89,13 +109,28 @@ mod sink {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let t_us = session_time();
         let thread = std::thread::current();
+        let waiting = std::time::Instant::now();
         let mut sink = SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock_us = waiting.elapsed().as_micros();
         if let Some(file) = sink.as_mut() {
+            let writing = std::time::Instant::now();
             let (secs, micros) = (now.as_secs(), now.subsec_micros());
-            let _ = match thread.name() {
+            let result = match thread.name() {
                 Some(name) => writeln!(file, "{secs}.{micros:06} t_us={t_us} [{name}] {tag}: {message}"),
                 None => writeln!(file, "{secs}.{micros:06} t_us={t_us} [{:?}] {tag}: {message}", thread.id()),
             };
+            let write_us = writing.elapsed().as_micros();
+            {
+                let mut stats = STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                stats.since.get_or_insert(waiting); stats.count += 1;
+                stats.lock_us += lock_us; stats.lock_max_us = stats.lock_max_us.max(lock_us);
+                stats.write_us += write_us; stats.write_max_us = stats.write_max_us.max(write_us);
+                if result.is_err() {
+                    if stats.failed_lines == 0 { let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("screen-fix: diagnostic log write failed; recording policy is unchanged\n")); }
+                    stats.failed_lines += 1;
+                }
+            }
+            stats(file, false);
         }
     }
 }
@@ -107,9 +142,13 @@ pub(crate) fn open(_attempt: &Path, _config: &ResolvedCaptureConfig) {
     #[cfg(feature = "dev-log")]
     {
         use std::sync::atomic::Ordering;
-        let file = std::fs::File::create(_attempt.join(FILE_NAME)).ok().map(std::io::LineWriter::new);
+        let file = match std::fs::File::create(_attempt.join(FILE_NAME)) {
+            Ok(file) => Some(std::io::LineWriter::new(file)),
+            Err(error) => { let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("screen-fix: diagnostic log could not be opened: {error}\n")); None }
+        };
         *sink::SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = file;
         sink::FREQUENCY.store(0, Ordering::Release);
+        sink::reset_stats();
         let profile = _config.profile();
         write("devlog", format_args!(
             "opened build={} features=[dev-log] debug_assertions={} monitors={} profile_revision={} fps={} clipboard={:?} pen_hid={} approved_executables={} calibrations={}",
@@ -163,7 +202,10 @@ pub(crate) fn close() {
         sink::FREQUENCY.store(0, std::sync::atomic::Ordering::Release);
         let file = sink::SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let Some(mut file) = file {
-            let _ = std::io::Write::flush(&mut file);
+            sink::stats(&mut file, true);
+            if let Err(error) = std::io::Write::flush(&mut file) {
+                let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("screen-fix: diagnostic log final flush failed: {error}\n"));
+            }
         }
     }
 }

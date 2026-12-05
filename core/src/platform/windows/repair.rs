@@ -1,5 +1,7 @@
 //! Post-capture staging. Originals remain intact until the final accepted
 //! revision has been repaired and checked by the package owner.
+use crate::package::diagnostics::cause::technical_error;
+
 use std::{fs, io, path::Path};
 use serde::Deserialize;
 use crate::{package::{ArtifactKind, metadata::{MediaFragment, MonitorVideo, SegmentSummary, SelectedSourceKind},
@@ -19,7 +21,7 @@ struct Frame {
     capture_source: Option<SelectedSourceKind>, approval_generation: Option<u64>,
     source_t_us: Option<SessionTimeUs>, source_uncertainty_us: Option<UncertaintyUs>, capture_recv_t_us: Option<SessionTimeUs>,
 }
-fn invalid() -> io::Error { io::Error::other("Invalid frozen video provenance for repair") }
+fn invalid() -> io::Error { technical_error(io::ErrorKind::Other, "Invalid frozen video provenance for repair") }
 fn path(root: &Path, kind: ArtifactKind) -> std::path::PathBuf {
     // ArtifactKind provides the established raw-relative file names.
     root.join(kind.relative_uri())
@@ -227,7 +229,7 @@ fn publish_run(pending: PendingRun, frames: &[Frame], original: &SegmentSummary,
     let first = &frames[run.first().ok_or_else(invalid)?.0];
     let mut encoding = original.encoding.clone().ok_or_else(invalid)?;
     let published = part.publish(None, &|| worker.media_repair_deadline()).map_err(video_error)?
-        .ok_or_else(|| io::Error::other("Repair verification was interrupted"))?;
+        .ok_or_else(|| technical_error(io::ErrorKind::Other, "Repair verification was interrupted"))?;
     let check = || worker.check_media_repair();
     let bounds = repair_video::container_bounds(&output, run.len(), &check)?;
     if published.timing.len() != run.len() { return Err(invalid()); }
@@ -237,7 +239,7 @@ fn publish_run(pending: PendingRun, frames: &[Frame], original: &SegmentSummary,
         let from = start.checked_add(pts.min(bounds[index].0)).ok_or_else(invalid)?;
         let through = start.checked_add(end.max(bounds[index].1)).ok_or_else(invalid)?;
         if !allows_display(&frames[*source], from, through, 0, history, &check)? {
-            return Err(io::Error::other("Repair output escaped its authorized display interval"));
+            return Err(technical_error(io::ErrorKind::Other, "Repair output escaped its authorized display interval"));
         }
     }
     let format = super::gpu::VideoFormat { source: original.geometry.video_size, content: original.geometry.video_size,
@@ -256,7 +258,7 @@ fn publish_run(pending: PendingRun, frames: &[Frame], original: &SegmentSummary,
 }
 pub(super) fn copy_unchanged(from: &Path, to: &Path, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     check()?;
-    if to.exists() { return Err(io::Error::other("Repair output already exists")); }
+    if to.exists() { return Err(technical_error(io::ErrorKind::Other, "Repair output already exists")); }
     if fs::hard_link(from, to).is_err() { fs::copy(from, to)?; }
     check()
 }
@@ -452,8 +454,10 @@ pub(super) fn finish_recording(worker: &WorkerSession, metadata: &mut crate::pac
     png: &mut Option<crate::package::metadata::PngCounters>, foreground: &mut Option<super::context::Foreground>,
     evidence: &mut Option<crate::package::revocation::journal::Owner<crate::package::revocation::raw::Raw>>,
     live: &mut Option<super::live_repair::Owner>) -> io::Result<()> {
+    #[cfg(feature = "dev-log")]
+    let _diagnostics = super::video_diagnostics::OwnerSession::start();
     use crate::package::revocation::domains::Domains;
-    let png = png.as_mut().ok_or_else(|| io::Error::other("Missing closed PNG owner counters"))?;
+    let png = png.as_mut().ok_or_else(|| technical_error(io::ErrorKind::Other, "Missing closed PNG owner counters"))?;
     worker.begin_repair()?;
     live.take().ok_or_else(invalid)?.finish(video, streams)?;
     let check = || worker.check_repair();
@@ -541,7 +545,7 @@ fn wait_observer_minimum(worker: &WorkerSession, clock: &crate::package::metadat
 fn observer_minimum_elapsed(stop: crate::protocol::QpcTick, now: crate::protocol::QpcTick,
     frequency: crate::protocol::QpcFrequency) -> io::Result<bool> {
     let elapsed = i128::from(now.0) - i128::from(stop.0);
-    if elapsed < 0 { return Err(io::Error::other("Observer clock precedes Stop")); }
+    if elapsed < 0 { return Err(technical_error(io::ErrorKind::Other, "Observer clock precedes Stop")); }
     Ok(elapsed >= i128::from(frequency.0.get()))
 }
 fn install(root: &Path, staged: &Staged, originals: &[MonitorVideo], original_images: &[crate::package::metadata::ImageFile],
@@ -589,6 +593,40 @@ fn install(root: &Path, staged: &Staged, originals: &[MonitorVideo], original_im
     check()
 }
 
+/// Shared live/sealed provenance shape. Elevated legacy rows intentionally do
+/// not require ordinary admission, generation, timestamp or FrameId fields.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ImageProvenance {
+    pub file: String,
+    pub evidence: ImageEvidence,
+}
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) enum ImageEvidence {
+    Ordinary { id: crate::protocol::FrameId, admission: crate::protocol::AdmissionEpoch,
+        bounds: crate::package::revocation::timeline::Bounds },
+    Elevated { published: bool },
+}
+impl ImageProvenance {
+    pub fn parse(row: &serde_json::Value) -> io::Result<Self> {
+        let file = row["file"].as_str().ok_or_else(invalid)?;
+        let relative = crate::package::raw_relative(file).ok_or_else(invalid)?;
+        if !matches!(ArtifactKind::from_journal_file(relative), Some(ArtifactKind::StillImage(_))) { return Err(invalid()); }
+        let source: SelectedSourceKind = serde_json::from_value(row["capture_source"].clone()).map_err(io::Error::other)?;
+        let evidence = if source == SelectedSourceKind::Elevated {
+            ImageEvidence::Elevated { published: row["published"] == true }
+        } else {
+            if row["approval_generation"].as_u64().is_none_or(|value| value == 0) { return Err(invalid()); }
+            ImageEvidence::Ordinary {
+                id: serde_json::from_value(row["frame_id"].clone()).map_err(io::Error::other)?,
+                admission: serde_json::from_value(row["admission_epoch"].clone()).map_err(io::Error::other)?,
+                bounds: capture_bounds(SessionTimeUs(row["source_t_us"].as_i64().ok_or_else(invalid)?),
+                    serde_json::from_value(row["source_uncertainty_us"].clone()).map_err(io::Error::other)?)?,
+            }
+        };
+        Ok(Self { file: file.to_owned(), evidence })
+    }
+}
+
 /// The PNG owner's durable intents cover files that never acquired a still
 /// row, including a failed publication's pending file. No filename is used to
 /// guess source kind or authorization.
@@ -598,26 +636,16 @@ fn image_provenance(root: &Path, history: &mut History, worker: &WorkerSession, 
     let check = || worker.check_media_repair();
     let mut rows = Rows::open(&proof)?;
     while let Some(row) = rows.next(&check)? {
-        let file = row["file"].as_str().ok_or_else(invalid)?;
-        let relative = crate::package::raw_relative(file).ok_or_else(invalid)?;
-        if !matches!(ArtifactKind::from_journal_file(relative), Some(ArtifactKind::StillImage(_))) { return Err(invalid()); }
-        let source: SelectedSourceKind = serde_json::from_value(row["capture_source"].clone()).map_err(io::Error::other)?;
-        if source == SelectedSourceKind::Elevated {
-            if row["published"] == true { decisions.record(file, true)?; }
-            continue;
+        let occurrence = ImageProvenance::parse(&row)?;
+        match occurrence.evidence {
+            ImageEvidence::Elevated { published: true } => decisions.record(&occurrence.file, true)?,
+            ImageEvidence::Elevated { published: false } => {},
+            ImageEvidence::Ordinary { id, admission, bounds } => {
+                let allowed = !super::live_repair::image_withdrawn(root, id)?
+                    && history.permits_capture(admission.0, SelectedSourceKind::Ordinary, bounds, &check)?;
+                decisions.record(&occurrence.file, allowed)?;
+            }
         }
-        if row["approval_generation"].as_u64().is_none_or(|generation| generation == 0)
-            || row["frame_id"].is_null() { return Err(invalid()); }
-        if super::live_repair::image_withdrawn(root,
-            serde_json::from_value(row["frame_id"].clone()).map_err(io::Error::other)?)? {
-            decisions.record(file, false)?;
-            continue;
-        }
-        let epoch = row["admission_epoch"].as_u64().ok_or_else(invalid)?;
-        let uncertainty = serde_json::from_value(row["source_uncertainty_us"].clone()).map_err(io::Error::other)?;
-        if history.permits_capture(epoch, source, capture_bounds(SessionTimeUs(row["source_t_us"].as_i64().ok_or_else(invalid)?), uncertainty)?, &check)? {
-            decisions.record(file, true)?;
-        } else { decisions.record(file, false)?; }
     }
     Ok(())
 }

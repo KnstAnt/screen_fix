@@ -1,5 +1,11 @@
 # C6.5 live correction — implementation and verification
 
+> Current status, 2026-12-04: the user-run 02:41 Windows matrix passed all 31 stages,
+> and the latest supplied recording completed with package validation. See
+> [current validation and accepted seen behavior](../doc/SCREEN_FIX_VALIDATION_20261204.md) for exact coverage and remaining limits.
+> Earlier execution-pending/failure statements below are dated historical checkpoints
+> and are superseded only for the checks explicitly confirmed in that report.
+
 Date: 2026-12-03 (Europe/Moscow)
 Baseline: current source after `screen_fix_live_repair_contract_docs_delta_20261203.zip`.
 Status: implementation and regression source completed; independent connected static review accepted (v8, 2026-12-03).

@@ -1,5 +1,7 @@
 //! Disk-backed rewritten physical mappings. One fixed-size descriptor per
 //! original journal sequence; payloads are appended in source-picture order.
+use crate::package::diagnostics::cause::technical_error;
+
 use std::{fs::File, io::{self, Read, Seek, SeekFrom, Write}, path::Path};
 use crate::{package::metadata::MediaFragment, protocol::SegmentId};
 const MAX_FRAGMENTS: u64 = 4096;
@@ -56,4 +58,4 @@ impl Mapping {
         Ok(Some(output))
     }
 }
-fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "Invalid repaired slot mapping or fragment bound exceeded") }
+fn invalid() -> io::Error { technical_error(io::ErrorKind::InvalidData, "Invalid repaired slot mapping or fragment bound exceeded") }

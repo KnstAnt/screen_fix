@@ -1,5 +1,11 @@
 # Event-driven foreground approval and retroactive media revocation
 
+> Current status, 2026-12-04: the user-run 02:41 Windows matrix passed all 31 stages,
+> and the latest supplied recording completed with package validation. See
+> [current validation and accepted seen behavior](SCREEN_FIX_VALIDATION_20261204.md) for exact coverage and remaining limits.
+> Earlier execution-pending/failure statements below are dated historical checkpoints
+> and are superseded only for the checks explicitly confirmed in that report.
+
 Date: 2026-12-03
 Baseline: screen_fix_event_latency_delta_20261203.zip and its prerequisites.
 Status: R1–R7 implementation and regression fixtures completed; independent combined
@@ -8,7 +14,7 @@ User execution evidence and subsequent test corrections are recorded below.
 Execution acceptance remains pending under the project restriction; implementation completion
 must not be read as a claim of tested runtime readiness. Q1/C6.1 and Q2/C6.2 are resolved.
 
-## Latest execution feedback — 2026-12-04
+## Historical execution feedback — 2026-12-04 01:12
 
 The 01:12:28 Windows matrix failed to compile core tests in both feature
 configurations (eight ProbeError/Debug E0277 errors in the new display-gap
@@ -1008,3 +1014,7 @@ and focused regressions. C6.5 ownership, resource bounds, whole-frame decisions 
 Stop closure remain unchanged. No new builds or tests have been run for this follow-up;
 the earlier successful user matrix does not qualify the new scheduling code. E5 records the
 integrated static review and delivery status in that plan.
+
+## Audit P4 incremental follow-up — 2026-12-04
+
+The historical startup/scheduling observations above describe their respective slices. The audit follow-up now retains accepted raw/source-order progress, shared bounded immutable index reuse and disk-backed affected bundle/PNG occurrence dependencies. Routine unchanged wakeups do not rebuild history; new data enters through committed suffix/READY progress. Pending readiness is retained across passes. Conservative global invalidation and the complete accepted sealed-evidence verification remain. See `SCREEN_FIX_AUDIT_P4_DESIGN_20261204.md` and ALG §14. This supersedes the earlier live full-scan limitation for ordinary updates, without claiming native execution or measured speedups.

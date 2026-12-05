@@ -44,14 +44,19 @@ impl Profiler {
     }
     fn flush(&mut self) {
         let window = self.since.elapsed().as_micros();
+        use std::fmt::Write as _;
+        let mut metrics = String::new();
         for ((stage, kind), value) in std::mem::take(&mut self.metrics) {
-            devlog!("gpu_detail", "stage={stage} kind={kind} count={} total_us={} max_us={} window_us={window}",
+            let _ = write!(metrics, " stage={stage} kind={kind} count={} total_us={} max_us={};",
                 value.count, value.total, value.max);
         }
+        if !metrics.is_empty() { devlog!("gpu_detail", "window_us={window}{metrics}"); }
+        let mut samples = String::new();
         for ((stage, criterion), sample) in std::mem::take(&mut self.worst) {
-            devlog!("gpu_detail_sample", "stage={stage} criterion={criterion} submitted_session_us={:?} gpu_interval_us={} submit_to_observed_us={} query_polls={} query_poll_gap_max_us={} observation_is_completion_upper_bound=true",
+            let _ = write!(samples, " stage={stage} criterion={criterion} submitted_session_us={:?} gpu_interval_us={} submit_to_observed_us={} query_polls={} query_poll_gap_max_us={} observation_is_completion_upper_bound=true;",
                 sample.session_us, sample.gpu_us, sample.observed_us, sample.polls, sample.poll_gap_max_us);
         }
+        if !samples.is_empty() { devlog!("gpu_detail_sample", "window_us={window}{samples}"); }
         self.since = Instant::now();
     }
     fn poll(&mut self) {
@@ -251,7 +256,7 @@ mod tests {
             }
         });
         println!("{log}");
-        let completed: u64 = log.lines()
+        let completed: u64 = log.split(';')
             .filter(|line| line.contains("stage=test_copy kind=gpu_interval "))
             .filter_map(|line| line.split_whitespace().find_map(|field| field.strip_prefix("count=")))
             .map(|count| count.parse::<u64>().unwrap()).sum();

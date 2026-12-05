@@ -28,10 +28,10 @@ use super::{
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// A scratch attempt directory, removed when dropped.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(name: &str) -> std::io::Result<Self> {
+    pub(super) fn new(name: &str) -> std::io::Result<Self> {
         let root = std::env::temp_dir().join(format!("screen-fix-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("raw"))?;
@@ -174,7 +174,7 @@ fn image_digest() -> String {
 /// inventoried PNG. The segment files are placeholders of their listed size:
 /// `validate_gates` checks only their size, and the decode part of gate 2
 /// (`verify_attempt`) is not run on this attempt.
-fn complete_attempt(root: &Path) -> TestResult {
+pub(super) fn complete_attempt(root: &Path) -> TestResult {
     let context = journal(root, StreamId::Context, |context| {
         context.try_submit(at(100), json!({ "kind": "foreground", "approved": true, "window": 1 }))?;
         context.submit_boundary(at(200), [json!({

@@ -1,5 +1,9 @@
 # M1 algorithms addendum
 
+> Current execution evidence (2026-12-04): see [validation status](SCREEN_FIX_VALIDATION_20261204.md).
+> Dated execution-pending notes refer to their earlier checkpoints; confirmation is limited
+> to the scenarios and configuration listed in that report.
+
 **Latest still-buffer amendment (2026-12-02; implemented, Windows acceptance pending):** [§7 of the still-burst amendment](SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md) requires four retained GPU history frames and one shared twenty-image RAM buffer, including unresolved spill. Evict unresolved images before selected images; an unconfirmed arrival cannot evict selected work. Delayed events select across GPU/RAM with original temporal rules. [Implementation plan](SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md). The ownership map and actual verification limits are in amendment §9.
 
 Date: 2026-11-15 (Europe/Moscow)
@@ -650,7 +654,7 @@ preserve source/receipt/event times. Publication still requires current approval
 a completion notification is never approval. PDF, privacy rules, automatic stills,
 thumbnail change detection, video pacing and buffer limits remain unchanged.
 
-## 14. Live correction and accepted-event completion (2026-12-03)
+## 14. Live correction and accepted-event completion (2026-12-03; incremental follow-up 2026-12-04)
 
 C6.5 applies exclusions while recording. Source and display eligibility are separate:
 whole capture uncertainty and the whole guarded display interval must be allowed.
@@ -680,8 +684,8 @@ Event/deadline scheduling (2026-12-04):
   Pending correction keeps applicable lifecycle deadlines and disk-evidence expiry; healthy
   disk notifications check readiness without reconstructing the unchanged history.
 - There is no periodic correction retry. A necessary pass may still scan complete on-disk
-  provenance/history and may occupy the PNG owner until it yields. Incremental scans are
-  outside this scheduling change.
+  provenance/history in the historical scheduling-only implementation. The P4 follow-up
+  below replaces routine full scans; explicit sealed verification remains complete.
 
 1. Native notifications close admission and append raw evidence promptly. Context reads
    also wake correction when their semantic grant changes. Keep every raw read for later
@@ -690,16 +694,55 @@ Event/deadline scheduling (2026-12-04):
    separated normalized same-grant brackets; older sources use the actual interval index.
 2. Close an affected open video prefix through the existing encoder drain/IDR restart.
    After verification, move media and a bounded complete provenance sidecar into a private
-   bundle, then publish READY. One correction owner snapshots an acknowledged raw journal
-   prefix and registration generation, normalizes and externally orders the exact prefix.
+   bundle, then publish READY. The existing correction consumers snapshot an acknowledged raw
+   journal prefix and registration generation. Shared history ingests only the new raw suffix,
+   maintaining disk-backed source ordering and reconciled domain heads. A bounded immutable
+   index cache shares equivalent epoch/fence proofs; readers retain independent cursors and
+   pinned artifacts survive eviction until their last reader releases them. Late source events
+   replay their conservatively affected domains with boundary context, not arrival-order guesses.
+   Global loss/unknown evidence can require broader invalidation; final verification rebuilds
+   the complete sealed reference. Cache eviction alone neither changes authority nor wakes work.
    Use real admission starts/ends clipped to a finite snapshot fence. A source/display
    envelope newer than that fence waits rather than being irrevocably withdrawn.
-3. Evaluate current bundle versions using existing interval containment and media checks.
+   Registration uses one bounded reservation held by the existing producer owner.
+   A private writer gate orders competing epoch/bundle transfers; revision observers,
+   PNG, correction and finish never wait on it. Under the short state mutex reject
+   closed/failed ownership, precheck next counters and reserve the in-flight slot.
+   Release the state mutex for reads, validation, serialization, flush and moves.
+   Atomically publish complete staged epoch/READY descriptors with the existing
+   write-through move; initial CURRENT and sidecars are durable before READY.
+   A pass parses only complete READY and ignores its future generation until the
+   reserved owner commits. Commit the prechecked generation/epoch revision and
+   release the reservation together, without a fallible check after durable success.
+   Epoch publication notifies PNG after commit; bundle publication wakes video only.
+   An old observed epoch revision remains dirty when a concurrently published epoch
+   commits, so a proof using that complete file cannot consume the new revision early.
+   Preserve the existing snapshot fences and monotonic epoch end validation.
+
+   No-change epoch validation releases its reservation without increment or failure.
+   A preparation error reports the original typed cause before abort releases/wakes;
+   abort or unwind latches failed ownership, disallowing future generation reuse and
+   installation of uncertain private files. Finish closes admission to reservations
+   without the writer gate and joins the correction owner. Both generation-zero and
+   completed-pass exit paths require closed AND no in-flight reservation. A successful
+   last transfer changes generation; a no-change last transfer changes drained closure;
+   either wakes/revises the closing pass. Cancellation before publication aborts;
+   cancellation after durable success cannot prevent its state commit. Existing
+   producer joins, failure cleanup and accepted-tail sealing remain mandatory.
+3. Persist bundle/occurrence dependencies and route invalidation through disk-backed epoch,
+   source-frame and digest links. New READY bundles and committed PNG provenance suffixes
+   are dirty independently of history revisions. Claim dirty work before evaluation; a mark
+   received during a claim remains for a later pass. Aggregate pending epoch/fence readiness
+   in scalar owner state; a new unrelated item does not rescan all older pending items.
+   Evaluate affected current bundle versions using existing interval containment and media checks.
    Unchanged files are reused without decoding. A changed version contains complete direct
    logical-to-physical mappings and immutable capture provenance. Commit verified CURRENT
    before deleting its predecessor. Source withdrawals are monotonic FrameId facts shared
    with queued video/PNG decisions. PNG deletion runs on its sole writer, preserving shared
-   permitted digests and updating inventory before yielding. Failures prohibit Complete.
+   permitted digests. A fresh reduction over every occurrence linked to a touched digest
+   preserves Allowed/Pending ordinary references and successful elevated publication. Record
+   actual deletions separately and filter inventory once, including cooperative Stop before
+   returning control to finalization. Untouched files remain listed; failures prohibit Complete.
 4. Stop ends capture. Producer queues/journals close within their ordinary bounds; long PNG
    correction cooperatively transfers to the final owner. Enter post-capture repair before
    joining live codecs and installing CURRENT mappings. Keep the foreground observer until
@@ -745,3 +788,24 @@ memory limits remain. The approved combined peak admits one repair chain alongsi
 capture pools; active work has a separate suspend guard, released while idle. Repair uses the R1 budget in the event revocation plan, with encoder
 lease/outstanding/input/output peaks in dev.log; codec-internal RAM is not inferred from
 these counters. Crash recovery and full content-wide redaction remain outside this change.
+
+
+## 15. Older ordinary seen frames and latency interpretation (2026-12-04)
+
+Apply C1.1 without changing the existing selector: calculate the calibrated event boundary
+(or retain missing-calibration uncertainty), subtract one ceiling-rounded display period
+for seen, then select the latest eligible source timestamp at or before that boundary.
+An intervening disallowed-window interval does not itself invalidate an earlier permitted
+ordinary frame. Preserve the existing capture/admission/geometry checks and the separate
+elevated-visit rules. Verify the selected source against accepted temporal evidence before
+publication; a withdrawal still forbids its reuse. Never substitute a later frame or invent
+continuity through the disallowed interval. Missing retained payload keeps its explicit
+unavailable outcome. The user accepts the age of this otherwise valid historical image.
+
+In still_png::Worker::process, publication delay is session time after successful save
+minus the source frame timestamp. It includes historical age before the event, selection,
+readback, queue/proof waits and saving. Queue wait starts at job.offered_at; processing time
+measures one processing invocation. Their aggregate maxima need not belong to the same
+job and must not be added as an exact per-frame breakdown. Current maximum-delay counters
+do not identify the frame; NTFS timestamps may corroborate attribution but are not the
+QPC publication measurement. See SCREEN_FIX_VALIDATION_20261204.md for the observed case.

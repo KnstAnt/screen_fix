@@ -1,5 +1,11 @@
 # M1 remediation plan
 
+> Current status, 2026-12-04: the user-run 02:41 Windows matrix passed all 31 stages,
+> and the latest supplied recording completed with package validation. See
+> [current validation and accepted seen behavior](SCREEN_FIX_VALIDATION_20261204.md) for exact coverage and remaining limits.
+> Earlier execution-pending/failure statements below are dated historical checkpoints
+> and are superseded only for the checks explicitly confirmed in that report.
+
 Date: 2026-11-17 (Europe/Moscow)
 Project: screen_fix / Intercall Recorder, milestone M1
 Input: `review/M1_conformance_review_2026-11-17.md` (static conformance review) and the current working tree as the baseline.

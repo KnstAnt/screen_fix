@@ -1,5 +1,9 @@
 # M1 architecture addendum: stable foundations for M1-M6
 
+> Current execution evidence (2026-12-04): see [validation status](SCREEN_FIX_VALIDATION_20261204.md).
+> Dated execution-pending notes refer to their earlier checkpoints; confirmation is limited
+> to the scenarios and configuration listed in that report.
+
 Date: 2026-11-15 (Europe/Moscow)
 Project: screen_fix / Intercall Recorder
 The [elevated capture specification addendum](SCREEN_FIX_ELEVATED_COMPONENT_SPEC_ADDENDUM.md) defines the approved source selection, collector trust boundary and collector lifetime.
@@ -497,6 +501,32 @@ bundle generation, so a video handoff cannot dirty PNG history. Queues and journ
 remain authoritative; notifications may coalesce. Publish state before notification, clear
 the persistent latch before observing state, and retain changes arriving during native work.
 
+Registration handoff (A02 remediation, 2026-12-04): the existing video owners
+serialize writers through a private transfer gate; PNG observation, revision reads,
+the correction loop and closure never take that gate. The registration mutex
+protects counters, closure/failure and one in-flight reservation only. The current
+configuration admits at most 32 selected monitors; synchronous callers keep their
+existing bounded segment payloads, with one active preparation and no new queue.
+The transfer prechecks counter increments before durable publication, prepares
+existing media/sidecars outside the state mutex, then commits counters in a short
+infallible transition. Complete pending epoch JSON and READY are published with
+the existing write-through atomic move; CURRENT is flushed before READY exists.
+READY's future generation is ignored by passes observing an earlier committed
+generation. Readers never parse a partial epoch or READY descriptor.
+
+An epoch's complete atomic file can precede its revision commit. A proof observing
+the old revision remains dirty after commit; a proof observing the new revision
+necessarily follows durable replacement. The existing snapshot fence, monotonic
+epoch closure and authorization history retain their meaning. Same-epoch opens
+and closes remain serialized, including no-change updates. Closure rejects new
+reservations and accounts for the reserved owner until commit or abort; only the
+drained closure state may let the correction loop exit. Durable success commits
+even when closure/cancellation races afterward. A preparation error is converted
+and reported through the existing typed diagnostic boundary before reservation
+abort wakes the loop. Abort/unwind latches failed registration, forbids generation
+reuse and prevents final installation; a no-change completion is not an abort.
+No new thread, correction chain, pixel storage or publication owner is introduced.
+
 Each pending PNG job retains a bounded proof dependency and the revisions actually observed
 before proof. Its pacing timestamp remains separate. Queue selection and deadline selection
 share the same readiness predicate, including a newly available existing fast source proof.
@@ -580,3 +610,13 @@ Capture and PNG wait on published work or exact existing domain deadlines. The
 one-second GPU health check and out-of-scope controller/input/encoder qualification
 loops retain their original roles. See SCREEN_FIX_M1_EVENT_PIPELINE_E4.md for
 ownership, shutdown, failures and explicit Windows validation boundaries.
+
+
+## Current seen selection clarification (2026-12-04)
+
+C1.1 accepts an older permitted ordinary seen frame across a foreground exclusion gap.
+The existing still_time selector and sole PNG publisher remain unchanged. Preserve source
+identity/time and independent temporal validation; no stale-age cutoff, new retention pool
+or altered elevated-visit policy is introduced. Publication-delay counters include source
+age before selection and are not an encoder-latency measurement. Current test and session
+evidence is recorded in SCREEN_FIX_VALIDATION_20261204.md.

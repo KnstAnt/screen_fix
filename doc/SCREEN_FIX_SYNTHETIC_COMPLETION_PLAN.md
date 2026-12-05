@@ -1,5 +1,11 @@
 # Synthetic readiness completion plan
 
+> Current status, 2026-12-04: the user-run 02:41 Windows matrix passed all 31 stages,
+> and the latest supplied recording completed with package validation. See
+> [current validation and accepted seen behavior](SCREEN_FIX_VALIDATION_20261204.md) for exact coverage and remaining limits.
+> Earlier execution-pending/failure statements below are dated historical checkpoints
+> and are superseded only for the checks explicitly confirmed in that report.
+
 Date: 2026-12-03. Scope: the final event-pipeline readiness audit. Original PDF and domain algorithms remain unchanged. Each item requires independent critic acceptance. Author/critic validation is static; Windows execution remains user-run.
 
 1. Reliable validation evidence. Preserve the existing runner stages, capture native stdout/stderr completely with explicit stage/exit markers, include retained targeted hardware regressions, and correct feature-specific warnings without removing diagnostics.

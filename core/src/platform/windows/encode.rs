@@ -194,6 +194,8 @@ pub(super) fn record(
         let mut imports = Vec::new();
         let active = Arc::new(AtomicUsize::new(0));
         loop {
+            #[cfg(feature = "dev-log")]
+            crate::platform::windows::video_diagnostics::owner_poll();
             if owner.observe_admission()? {
                 stream.resume();
             }
@@ -246,7 +248,10 @@ pub(super) fn record(
                     Output::Empty if stream.outstanding != 0 => {
                         // The encoder holds pictures but has none ready: wait
                         // for it instead of polling it in a tight loop.
-                        thread::sleep(POLL);
+                        {
+        #[cfg(feature = "dev-log")]
+        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CodecPark, [0; 3]);
+thread::sleep(POLL); }
                         continue;
                     }
                     Output::Empty | Output::NeedInput => {}
@@ -279,7 +284,9 @@ pub(super) fn record(
                 if force_idr {
                     codec_value(&codec, &CODECAPI_AVEncVideoForceKeyFrame, 1, "Request a boundary IDR")?;
                 }
-                stage(unsafe { encoder.ProcessInput(0, &sample, 0) }, "Submit an NV12 frame to the encoder")?;
+                crate::platform::windows::trace_result!(MftInput, [0; 3], {
+                    stage(unsafe { encoder.ProcessInput(0, &sample, 0) }, "Submit an NV12 frame to the encoder")
+                })?;
                 stream.submitted += 1;
                 stream.outstanding += 1;
                 peaks.outstanding = peaks.outstanding.max(stream.outstanding);
@@ -287,7 +294,10 @@ pub(super) fn record(
                 stream.activity = Instant::now();
                 continue;
             }
-            thread::sleep(POLL);
+            {
+        #[cfg(feature = "dev-log")]
+        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CodecPark, [0; 3]);
+thread::sleep(POLL); }
         }
         Ok(stream.submitted)
     })();
@@ -421,6 +431,7 @@ enum Output {
 fn read_output(
     encoder: &IMFTransform, output_buffer: &mut Option<(IMFSample, IMFMediaBuffer)>, peaks: &mut ResourcePeaks,
 ) -> Result<Output, ProbeError> {
+        crate::platform::windows::trace_result!(MftOutput, [0; 3], {
     // The sync software MFT writes into caller buffers. Use a fresh sample
     // because the previous one may still be retained by the MP4 sink.
     let mut output = MFT_OUTPUT_DATA_BUFFER::default();
@@ -451,4 +462,6 @@ fn read_output(
         *output_buffer = Some(allocate_sample(info.cbSize, info.cbAlignment.saturating_sub(1))?);
     }
     Ok(Output::Sample(sample))
-}
+
+        })
+    }

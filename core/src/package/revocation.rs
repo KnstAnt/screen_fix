@@ -1,7 +1,7 @@
 //! Accepted-event evidence and final temporal decisions for ordinary media.
 pub(crate) mod timeline;
 pub(crate) mod journal;
-mod index;
+pub(crate) mod index;
 mod reconcile;
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) use reconcile::{Observation, ObservationKind};

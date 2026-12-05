@@ -1,5 +1,9 @@
 # M1 specification addendum and implementation scope
 
+> Current execution evidence (2026-12-04): see [validation status](SCREEN_FIX_VALIDATION_20261204.md).
+> Dated execution-pending notes refer to their earlier checkpoints; confirmation is limited
+> to the scenarios and configuration listed in that report.
+
 Date: 2026-11-15 (Europe/Moscow)
 Project: screen_fix / Intercall Recorder
 Baseline: Intercall Recorder technical spec v1 Windows.pdf, especially section 17.
@@ -189,7 +193,7 @@ An H.264 media-type rejection does not establish that the GPU cannot encode the 
 
 The manifest and development log record negotiation steps and native errors, including a selection that fails before its first segment. Diagnostic storage is bounded and counts omitted entries. Implementation completion does not establish AMD or Intel hardware acceptance: repeat a recording and package verification on the affected machine, checking actual FPS, selected mode and negotiation history (A1).
 
-**A7.12 Isolated still burst (user decision revised 2026-12-02; implemented, Windows acceptance pending).** The [still-burst amendment](SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md) sets the target of saving 20 unique eligible images of an isolated one-second burst with original times and event links, subject to the later explicit shared-buffer overflow policy in §7. Delay is allowed; overlapping bursts may lose images under the existing priority/accounting rules. Sustained 20 images/s is not required. That amendment overrides conflicting six-image rejection, pending-capacity and ordinary still-drain rules, and the 2-second p95 acceptance deadline only for this burst. Privacy, trigger selection, actual-failure handling and video behavior remain in force. Its latest §7 requires four retained GPU history frames and one shared twenty-image RAM buffer for unresolved and selected work; unresolved images are evicted first, and an unconfirmed arrival cannot evict a selected image. This supersedes conflicting unconditional retention claims under shared-buffer overflow. The earlier GPU3-extra/RAM20 implementation is only the baseline. See SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md for implementation/review status and amendment §9 for actual ownership. No intermediate compression is used.
+**A7.12 Isolated still burst (user decision revised 2026-12-02; implemented, user Windows matrix passed 2026-12-04; see validation report for coverage).** The [still-burst amendment](SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md) sets the target of saving 20 unique eligible images of an isolated one-second burst with original times and event links, subject to the later explicit shared-buffer overflow policy in §7. Delay is allowed; overlapping bursts may lose images under the existing priority/accounting rules. Sustained 20 images/s is not required. That amendment overrides conflicting six-image rejection, pending-capacity and ordinary still-drain rules, and the 2-second p95 acceptance deadline only for this burst. Privacy, trigger selection, actual-failure handling and video behavior remain in force. Its latest §7 requires four retained GPU history frames and one shared twenty-image RAM buffer for unresolved and selected work; unresolved images are evicted first, and an unconfirmed arrival cannot evict a selected image. This supersedes conflicting unconditional retention claims under shared-buffer overflow. The earlier GPU3-extra/RAM20 implementation is only the baseline. See SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md for implementation/review status and amendment §9 for actual ownership. No intermediate compression is used.
 
 ## 3. Implementation contracts
 
@@ -198,6 +202,20 @@ The manifest and development log record negotiation steps and native errors, inc
 Use the PDF single QPC timebase and retain receipt time, source time when available, and frame capture time separately. Missing source time remains unknown.
 
 Apply the PDF before/seen selection rules with an identified calibration when available. A p99.9 correction is statistical, not an absolute guarantee about physical actuation. Missing calibration or a missing eligible frame is explicitly uncertain. Never substitute a later image and label it a verified pre-action image.
+
+**C1.1 Older permitted seen frame (user decision, 2026-12-04).** For ordinary
+capture, retain the latest eligible permitted frame satisfying the existing seen time
+boundary even if it predates an intervening disallowed-window interval. An older valid
+image is preferable to no image. Age or a changed ordinary approval generation alone
+is not a reason to discard it. Keep its original capture time, frame identity and event
+link; do not present it as a new capture or as evidence of the intervening forbidden
+screen. The frame itself must pass temporal authorization and withdrawal checks. This
+does not relax geometry/capture/admission epoch restrictions, elevated visit isolation,
+missing-payload handling or the prohibition on displaying repeats through disallowed
+video time. No maximum-age cutoff or selector change is introduced.
+
+The PNG publication-delay metric includes the age of the source frame before it was
+requested for an event. It is not a measurement of PNG encoding or queue residence alone.
 
 ### C2. Capture buffers and pacing
 
@@ -250,7 +268,7 @@ If Complete publication was authorized before the deadline, the UI stays respons
 An admitted protected-source failure retains the first substantive cause and bounded cleanup evidence. Unpublished still and media work must fit the exact visit and exclusive cutoff. Keep previously verified artifacts in the retained failed package when publication succeeds. The UI identifies that package only after confirmation. Pause and Stop settle only the certified retired prefix under their existing bounds. The terminal collector acknowledgement establishes host cleanup. The independently received input and context progress establishes how far the prefix can extend. Retain any staging loss with its original first-uncovered QPC and producer gap ranges, including on Stop while paused.
 
 
-**C6.1 Post-Stop revocation repair (user decision, 2026-12-03; implemented, execution pending).**
+**C6.1 Post-Stop revocation repair (user decision, 2026-12-03; implemented, current Windows evidence recorded 2026-12-04).**
 
 - Ordinary Stop ends capture promptly under its existing bounds. If revocation requires correction of recorded data, the recorder may then enter an explicit, responsive `Repairing recording` state. This is post-capture processing, not continued recording.
 - Required video re-encoding, correction of still references and affected package metadata, verification and final publication may continue beyond the ordinary Stop deadline. The elapsed ordinary Stop deadline alone must not fail this authorized repair or prevent subsequent Complete authorization. No replacement fixed repair time limit is introduced by this amendment.
@@ -285,7 +303,7 @@ When a frame is doubtful, remove the whole frame; false-positive removal of an o
 Preserve absolute session time and explicit gaps; do not concatenate time across removed frames. Container rounding is acceptable only inside the allowed domain. Check actual output timing before committing the package, retain the original capture provenance, and write actual media timing to the frame mapping. Existing C6.1/C6.2 closure, resource and OS limits remain in force. The original PDF is unchanged.
 
 
-**C6.5 Event-triggered correction during recording (user decision, 2026-12-03; implemented, execution pending).**
+**C6.5 Event-triggered correction during recording (user decision, 2026-12-03; implemented, current Windows evidence recorded 2026-12-04).**
 
 Apply each accepted foreground event promptly. Remove already-known disallowed frames
 from pending media work and stop disallowed repeats before further encoding. For media

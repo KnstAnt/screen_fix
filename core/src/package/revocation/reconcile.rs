@@ -51,13 +51,24 @@ pub(crate) enum Invalid {
 #[derive(Debug)]
 pub(crate) enum Error<E> { Invalid(Invalid), Output(E) }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Group { start: SessionTimeUs, end: SessionTimeUs, count: u64, blocked: bool }
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Claim { snapshot: Evidence, start: SessionTimeUs, whole_transition: bool }
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Pending { evidence: Evidence, group: Group, confirmed_by: Option<Claim>, resolved: bool }
 
-fn accept<E>(waiting: &mut Pending, emit: &mut impl FnMut(Evidence) -> Result<(), E>) -> Result<(), Error<E>> {
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(super) struct Inference {
+    pub group_start: SessionTimeUs, pub support_end: SessionTimeUs, pub effect_start: SessionTimeUs,
+    pub original_revision: u64, pub settling_revision: u64,
+}
+fn accept<E>(waiting: &mut Pending, emit: &mut impl FnMut(Evidence) -> Result<(), E>,
+    dependencies: &mut impl FnMut(Inference) -> Result<(), E>) -> Result<(), Error<E>> {
     let Some(claim) = waiting.confirmed_by.take() else { return Ok(()); };
+    dependencies(Inference { group_start: waiting.group.start, support_end: claim.snapshot.bounds.latest,
+        effect_start: if claim.whole_transition { waiting.evidence.bounds.earliest } else { claim.start },
+        original_revision: waiting.evidence.revision, settling_revision: claim.snapshot.revision }).map_err(Error::Output)?;
     if claim.whole_transition {
         waiting.evidence.eligibility = Eligibility::Allowed;
     } else {
@@ -85,56 +96,68 @@ fn accept<E>(waiting: &mut Pending, emit: &mut impl FnMut(Evidence) -> Result<()
 /// a separate settled-state constraint. Uncertainty is never resolved by
 /// delivery order. The observation's whole read bracket must follow the group,
 /// precede every later possible transition and fit the finite ordinary grant.
-pub(crate) fn resolve<E>(admission: u64, seal: u64, input: impl IntoIterator<Item = Observation>,
-    mut emit: impl FnMut(Evidence) -> Result<(), E>) -> Result<(), Error<E>> {
-    let mut previous = None;
-    let mut barrier_end: Option<SessionTimeUs> = None;
-    let mut group: Option<Group> = None;
-    let mut transition_upper: Option<SessionTimeUs> = None;
-    let mut pending: Option<Pending> = None;
-    let mut last_known_snapshot: Option<Evidence> = None;
-    for item in input {
+/// The original reconciliation state, resumable only before EOF acceptance.
+/// A checkpoint owns the pending claim and its original evidence, including a
+/// transition whose source key precedes the checkpoint's consumed input key.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct State {
+    previous: Option<(SessionTimeUs, SessionTimeUs, u64)>,
+    barrier_end: Option<SessionTimeUs>,
+    group: Option<Group>,
+    transition_upper: Option<SessionTimeUs>,
+    pending: Option<Pending>,
+    last_known_snapshot: Option<Evidence>,
+}
+impl State {
+    pub(super) fn previous(&self) -> Option<(SessionTimeUs, SessionTimeUs, u64)> { self.previous }
+    pub(super) fn push<E>(&mut self, admission: u64, seal: u64, item: Observation,
+        emit: &mut impl FnMut(Evidence) -> Result<(), E>) -> Result<(), Error<E>> {
+        self.push_with_dependencies(admission, seal, item, emit, &mut |_| Ok(()))
+    }
+    pub(super) fn push_with_dependencies<E>(&mut self, admission: u64, seal: u64, item: Observation,
+        emit: &mut impl FnMut(Evidence) -> Result<(), E>, dependencies: &mut impl FnMut(Inference) -> Result<(), E>) -> Result<(), Error<E>> {
+        let Self { previous, barrier_end, group, transition_upper, pending, last_known_snapshot } = self;
         let evidence = item.evidence;
         let key = (evidence.bounds.earliest, evidence.bounds.latest, evidence.revision);
         if previous.is_some_and(|prior| prior > key) { return Err(Error::Invalid(Invalid::Order)); }
-        previous = Some(key);
+        *previous = Some(key);
         if !evidence.scope.valid() || !evidence.scope.applies(admission) { return Err(Error::Invalid(Invalid::Scope)); }
         if evidence.bounds.earliest > evidence.bounds.latest { return Err(Error::Invalid(Invalid::Bounds)); }
         if evidence.revision == 0 || evidence.revision > seal || evidence.settled_by.is_some() {
             return Err(Error::Invalid(Invalid::Revision));
         }
         if !item.valid_shape() { return Err(Error::Invalid(Invalid::Permission)); }
-        if let Some(waiting) = &mut pending && waiting.confirmed_by.as_ref().is_some_and(|claim|
+        if let Some(waiting) = pending.as_mut() && waiting.confirmed_by.as_ref().is_some_and(|claim|
             evidence.bounds.earliest > claim.snapshot.bounds.latest) {
             // The input watermark now excludes an unseen transition inside
             // this observation bracket. It is still not a Windows delivery
             // guarantee; the caller supplied the already sealed accepted set.
-            accept(waiting, &mut emit)?;
+            accept(waiting, emit, dependencies)?;
         }
         match item.observation {
             ObservationKind::Foreground => {
-                transition_upper = Some(transition_upper.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
+                *transition_upper = Some(transition_upper.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
                 if let Some(waiting) = pending.take() { emit(waiting.evidence).map_err(Error::Output)?; }
-                let next_group = match group {
-                    Some(mut previous) if evidence.bounds.earliest <= previous.end => {
-                        previous.end = previous.end.max(evidence.bounds.latest);
-                        previous.count = previous.count.checked_add(1).ok_or(Error::Invalid(Invalid::Bounds))?;
-                        previous
+                let next_group = match *group {
+                    Some(mut prior_group) if evidence.bounds.earliest <= prior_group.end => {
+                        prior_group.end = prior_group.end.max(evidence.bounds.latest);
+                        prior_group.count = prior_group.count.checked_add(1).ok_or(Error::Invalid(Invalid::Bounds))?;
+                        prior_group
                     }
                     _ => Group { start: evidence.bounds.earliest, end: evidence.bounds.latest, count: 1,
                         blocked: barrier_end.is_some_and(|end| end >= evidence.bounds.earliest) },
                 };
-                group = Some(next_group);
-                pending = Some(Pending { evidence, group: next_group, confirmed_by: None, resolved: false });
-                last_known_snapshot = None;
+                *group = Some(next_group);
+                *pending = Some(Pending { evidence, group: next_group, confirmed_by: None, resolved: false });
+                *last_known_snapshot = None;
             }
             ObservationKind::Barrier => {
                 if evidence.eligibility != Eligibility::Unknown { return Err(Error::Invalid(Invalid::Permission)); }
                 if let Some(waiting) = pending.take() { emit(waiting.evidence).map_err(Error::Output)?; }
-                barrier_end = Some(barrier_end.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
-                transition_upper = Some(transition_upper.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
-                group = None;
-                last_known_snapshot = None;
+                *barrier_end = Some(barrier_end.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
+                *transition_upper = Some(transition_upper.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
+                *group = None;
+                *last_known_snapshot = None;
                 emit(evidence).map_err(Error::Output)?;
             }
             ObservationKind::Snapshot { ordinary_permission } => {
@@ -152,8 +175,8 @@ pub(crate) fn resolve<E>(admission: u64, seal: u64, input: impl IntoIterator<Ite
                     // the caller must keep the staged result unpublishable.
                     return Err(Error::Invalid(Invalid::InconsistentSnapshots));
                 }
-                if evidence.eligibility != Eligibility::Unknown { last_known_snapshot = Some(evidence); }
-                if let Some(waiting) = &mut pending {
+                if evidence.eligibility != Eligibility::Unknown { *last_known_snapshot = Some(evidence); }
+                if let Some(waiting) = pending.as_mut() {
                     if waiting.group.count == 1 && waiting.group.end < evidence.bounds.earliest
                         && waiting.evidence.eligibility != Eligibility::Unknown && evidence.eligibility != Eligibility::Unknown
                         && waiting.evidence.eligibility != evidence.eligibility {
@@ -179,12 +202,28 @@ pub(crate) fn resolve<E>(admission: u64, seal: u64, input: impl IntoIterator<Ite
                 emit(evidence).map_err(Error::Output)?;
             }
         }
+        Ok(())
     }
-    if let Some(mut waiting) = pending {
-        accept(&mut waiting, &mut emit)?;
-        emit(waiting.evidence).map_err(Error::Output)?;
+    /// Consume a CLONE at provisional EOF. Never persist this accepted state as
+    /// an append checkpoint: a later source insertion can invalidate its claim.
+    pub(super) fn finish<E>(self, emit: impl FnMut(Evidence) -> Result<(), E>) -> Result<(), Error<E>> {
+        self.finish_with_dependencies(emit, |_| Ok(()))
     }
-    Ok(())
+    pub(super) fn finish_with_dependencies<E>(self, mut emit: impl FnMut(Evidence) -> Result<(), E>,
+        mut dependencies: impl FnMut(Inference) -> Result<(), E>) -> Result<(), Error<E>> {
+        if let Some(mut waiting) = self.pending {
+            accept(&mut waiting, &mut emit, &mut dependencies)?;
+            emit(waiting.evidence).map_err(Error::Output)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn resolve<E>(admission: u64, seal: u64, input: impl IntoIterator<Item = Observation>,
+    mut emit: impl FnMut(Evidence) -> Result<(), E>) -> Result<(), Error<E>> {
+    let mut state = State::default();
+    for item in input { state.push(admission, seal, item, &mut emit)?; }
+    state.finish(emit)
 }
 
 #[cfg(test)]

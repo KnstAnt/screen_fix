@@ -1,5 +1,11 @@
 # GPU4 / shared RAM20 implementation plan
 
+> Current status, 2026-12-04: the user-run 02:41 Windows matrix passed all 31 stages,
+> and the latest supplied recording completed with package validation. See
+> [current validation and accepted seen behavior](SCREEN_FIX_VALIDATION_20261204.md) for exact coverage and remaining limits.
+> Earlier execution-pending/failure statements below are dated historical checkpoints
+> and are superseded only for the checks explicitly confirmed in that report.
+
 Date: 2026-12-02. Status: B1–B5 implemented; B6 static review accepted, Windows acceptance pending.
 Authority: `SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md` §7, latest user decisions.
 Baseline: delivered `screen_fix_still_burst_ram20_delta_20261202.zip` atop encoder

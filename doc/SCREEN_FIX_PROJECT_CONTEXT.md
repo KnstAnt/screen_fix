@@ -29,3 +29,14 @@ M1 maintains the timeline through admitted capture, pauses, source changes and e
 - Читай и пиши файлы прямыми последовательными операциями по одному файлу. При статической проверке прослеживай фактический путь от захвата до сохранённых кадров и событий.
 - Разделяй статическую проверку, компиляцию и исполнение. Без отдельного разрешения не запускай сборку, typecheck, formatter, тесты или приложение. При изменениях API сохраняй исходные инварианты существующих тестов.
 - Сохраняй результаты в соответствующем разделе `/screen_fix`, документацию — в `/screen_fix/doc`. При упаковке выставляй актуальные метки времени всем записям, указывай единую часовую зону, учитывай точность ZIP и проверяй метаданные архива.
+
+
+## Current continuation point — 2026-12-04
+
+Live correction and E1–E5 event/deadline scheduling are implemented and independently
+reviewed. The user's 02:41 Windows matrix passed 31 stages; the latest supplied recording
+completed and validated. See SCREEN_FIX_VALIDATION_20261204.md for scope and remaining
+limits. C1.1 explicitly accepts the existing older permitted ordinary seen frame across a
+foreground exclusion gap; preserve its original source time and authorization. Source age
+in publication_delay is not PNG-worker latency. No selector change is required. This
+snapshot changes documentation only; the original PDF and tested Rust code are unchanged.

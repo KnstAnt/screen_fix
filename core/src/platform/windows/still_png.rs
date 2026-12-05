@@ -65,7 +65,15 @@ pub(super) enum Outcome {
     Failed { operation: &'static str, native_code: Option<i32> },
 }
 
+#[cfg(feature = "dev-log")]
+#[derive(Default)]
+struct JobTrace { attempts: u64, permission_pending: u64, rate_pending: u64, processing_us: u128 }
+
 struct Job {
+    #[cfg(feature = "dev-log")]
+    trace_id: u64,
+    #[cfg(feature = "dev-log")]
+    trace: JobTrace,
     offered_at: Instant,
     pixels: Pixels,
     policy: Arc<Mutex<Policy>>,
@@ -142,7 +150,7 @@ impl Inbox {
 
     pub fn request(&self, pixels: Pixels, priority: Priority, exempt: bool, coverage: Option<StillCoverage>) -> Result<Ticket, Dropped> {
         let offered_at = Instant::now();
-        self.0.offered.fetch_add(1, Ordering::Relaxed);
+        let _request = self.0.offered.fetch_add(1, Ordering::Relaxed);
         let (reply, result) = sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         // The worker holds the lock only to pop a job, so this wait is short.
@@ -162,7 +170,10 @@ impl Inbox {
             }
         }
         let policy = Arc::new(Mutex::new(Policy { coverage, priority, exempt }));
-        jobs.push_back(Job { offered_at, pixels, policy: Arc::clone(&policy), not_before: offered_at, permission_wait: None,
+        jobs.push_back(Job {
+            #[cfg(feature = "dev-log")] trace_id: _request,
+            #[cfg(feature = "dev-log")] trace: JobTrace::default(),
+            offered_at, pixels, policy: Arc::clone(&policy), not_before: offered_at, permission_wait: None,
             digest: None, reply, cancelled: Arc::clone(&cancelled) });
         self.0.peak.fetch_max(jobs.len(), Ordering::Relaxed);
         drop(jobs);
@@ -240,6 +251,7 @@ impl RateWindow {
 pub(super) struct Worker {
     live_policy: Option<super::context::FramePolicy>,
     live_checked: Option<super::live_repair::Revisions>,
+    image_progress: super::live_repair::ImageProgress,
     live_wait: super::live_repair::WaitFor,
     #[cfg(test)]
     fixture_gate: Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>, super::pipeline::Notify)>,
@@ -272,7 +284,7 @@ impl Worker {
         let (rows, journal) = StillJournal::new(lanes);
         (Inbox(Arc::clone(&input)), rows, Self {
             input, rows: journal, rate: RateWindow::default(), failing: None, encoder_lost: false, images: Vec::new(), provenance: None, provenance_sequence: 0,
-            revoked: HashSet::new(), live_policy: None, live_checked: None, live_wait: super::live_repair::WaitFor::default(),
+            revoked: HashSet::new(), live_policy: None, live_checked: None, image_progress: Default::default(), live_wait: super::live_repair::WaitFor::default(),
             #[cfg(test)] fixture_gate: None,
             #[cfg(test)] fixture_iteration: None,
         })
@@ -286,6 +298,7 @@ impl Worker {
     }
 
     fn correct_live_images(&mut self, session: &WorkerSession) -> Result<(), ProbeError> {
+        crate::platform::windows::trace_result!(PngCorrection, [0; 3], {
         // Stop transfers correction to the package owner, while ordinary PNG
         // requests and journal rows drain under their original limits.
         if session.stop_requested() { self.live_wait = Default::default(); return Ok(()); }
@@ -293,8 +306,10 @@ impl Worker {
         if let Some(policy) = &self.live_policy && let Some(live) = policy.live() {
             let observation = live.observe(policy).map_err(|error| live.failure(error))?;
             if self.live_wait.pending() { live.check_wait().map_err(|error| live.failure(error))?; }
-            if self.live_checked != Some(observation.revisions) || self.live_wait.reached(observation.time) {
-                self.live_wait = match live.correct_images(&mut self.images).map_err(|error| live.failure(error))? {
+            if self.live_checked != Some(observation.revisions) || self.live_wait.reached(observation.time)
+                || self.image_progress.sequence() != self.provenance_sequence
+                || live.images_dirty().map_err(|error| live.failure(error))? {
+                self.live_wait = match live.correct_images(&mut self.images, &mut self.image_progress, self.provenance_sequence).map_err(|error| live.failure(error))? {
                     super::live_repair::ImageCorrection::Complete => Default::default(),
                     super::live_repair::ImageCorrection::Pending(wait) => wait,
                     super::live_repair::ImageCorrection::Stopped => { self.live_wait = Default::default(); return Ok(()); },
@@ -304,6 +319,8 @@ impl Worker {
             }
         }
         Ok(())
+    
+        })
     }
 
     fn job_permission_ready(&self, job: &Job, observation: Option<super::live_repair::Observation>) -> bool {
@@ -346,8 +363,11 @@ impl Worker {
     pub fn run(mut self, layout: &AttemptLayout, journal: JournalIngress, session: &WorkerSession)
         -> (PngCounters, Vec<ImageFile>, Result<(), ProbeError>)
     {
+    #[cfg(feature = "dev-log")]
+    let _diagnostics = crate::platform::windows::video_diagnostics::OwnerSession::start();
         let mut counters = PngCounters::default();
         let result = self.drain(layout, journal, session, &mut counters);
+        self.image_progress.report_operations();
         counters.unreferenced_images = self.unreferenced_images(layout);
         counters.jobs_offered = self.input.offered.load(Ordering::Relaxed);
         counters.jobs_rejected = self.input.rejected.load(Ordering::Relaxed);
@@ -356,6 +376,14 @@ impl Worker {
         counters.jobs_accepted = counters.jobs_offered.saturating_sub(counters.jobs_rejected);
         counters.pending_at_exit = self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner).len();
         (counters, self.images, result)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_provenance_sequence(&mut self, sequence: u64) { self.provenance_sequence = sequence; }
+
+    #[cfg(test)]
+    pub(super) fn fixture_correct_images(&mut self, session: &WorkerSession) -> Result<u64, ProbeError> {
+        self.correct_live_images(session)?; Ok(self.image_progress.sequence())
     }
 
     /// One real queue/encode/publication step for capture integration fixtures.
@@ -387,6 +415,8 @@ impl Worker {
         self.rows.open(session);
         let frequency = clock::frequency()?;
         loop {
+            #[cfg(feature = "dev-log")]
+            crate::platform::windows::video_diagnostics::owner_poll();
             self.input.wake.take();
             self.correct_live_images(session)?;
             #[cfg(test)]
@@ -395,7 +425,12 @@ impl Worker {
                 let _ = entered.send(());
                 let _ = resume.recv();
             }
-            self.rows.service(&mut journal, session, frequency)?;
+            {
+
+        #[cfg(feature = "dev-log")]
+        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::PngRows, [0; 3]);
+                self.rows.service(&mut journal, session, frequency)?;
+            }
             let permission_pending = self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner)
                 .iter().any(|job| job.permission_wait.is_some());
             if permission_pending && !session.stop_requested()
@@ -429,7 +464,11 @@ impl Worker {
                     .chain(live_deadline)
                     .chain(session.media_repair_wait_deadline().filter(|_| self.live_wait.pending() || permission_pending))
                     .chain(session.finalization_deadline().filter(|_| queued)).min();
-                self.input.wake.wait(deadline);
+                {
+        #[cfg(feature = "dev-log")]
+        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::PngPark, [0; 3]);
+                    self.input.wake.wait(deadline);
+                }
             }
         }
         self.rows.finish(&mut journal)
@@ -446,13 +485,63 @@ impl Worker {
             notify.publish(super::pipeline::Event::Png);
             release.recv_timeout(Duration::from_secs(8)).expect("PNG fixture release");
         }
+
+
         let started = Instant::now();
         let waited = u64::try_from(started.duration_since(job.offered_at).as_micros()).unwrap_or(u64::MAX);
         counters.queue_wait_max_us = counters.queue_wait_max_us.max(waited);
-        let outcome = self.encode(layout, job, session)?;
-        if let Outcome::Saved { reused, .. } = &outcome
-            && let Some(delay) = session.session_time().and_then(|now| now.0.checked_sub(job.pixels.metadata.source_t_us.0))
+        let outcome = {
+        #[cfg(feature = "dev-log")]
+        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::PngAttempt, [job.pixels.metadata.id.monitor.0 as u64, job.pixels.metadata.id.epoch.0 as u64, job.trace_id]);
+            self.encode(layout, job, session)
+        };
+        let publication_delay = if matches!(&outcome, Some(Outcome::Saved { .. })) {
+            session.session_time().and_then(|now| now.0.checked_sub(job.pixels.metadata.source_t_us.0))
                 .and_then(|delay| u64::try_from(delay).ok())
+        } else { None };
+        let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        counters.processing_max_us = counters.processing_max_us.max(elapsed);
+        #[cfg(feature = "dev-log")]
+        {
+            use super::video_diagnostics::{owner_record, Stage};
+            let id = [job.pixels.metadata.id.monitor.0 as u64, job.pixels.metadata.id.epoch.0 as u64, job.trace_id];
+            owner_record(Stage::PngQueueAge, started.duration_since(job.offered_at), id);
+            let stage = match &outcome {
+                None if job.permission_wait.is_some() => Stage::PngPendingPermission,
+                None => Stage::PngPendingRate,
+                Some(Outcome::Saved { reused: true, .. }) => Stage::PngReused,
+                Some(Outcome::Saved { .. }) => Stage::PngSaved,
+                Some(Outcome::Dropped(_)) => Stage::PngDropped,
+                Some(Outcome::Failed { .. }) => Stage::PngFailed,
+            };
+            owner_record(stage, started.elapsed(), id);
+            job.trace.attempts += 1;
+            job.trace.processing_us += started.elapsed().as_micros();
+            if outcome.is_none() {
+                if job.permission_wait.is_some() { job.trace.permission_pending += 1; } else { job.trace.rate_pending += 1; }
+            } else {
+                let (status, reason) = match &outcome {
+                    Some(Outcome::Saved { reused: true, .. }) => ("reused", String::new()),
+                    Some(Outcome::Saved { .. }) => ("saved", String::new()),
+                    Some(Outcome::Dropped(reason)) => ("dropped", format!("{reason:?}")),
+                    Some(Outcome::Failed { operation, native_code }) => ("failed", format!("{operation}:{native_code:?}")),
+                    None => unreachable!(),
+                };
+                // One terminal line per processed job, never one line per retry.
+                crate::devlog::devlog!("png_job", "job={} frame={},{},{} status={status} reason={reason} age_us={} attempts={} permission_pending={} rate_pending={} processing_us={} source_us={} receipt_us={}",
+                    job.trace_id, job.pixels.metadata.id.monitor.0, job.pixels.metadata.id.epoch.0, job.pixels.metadata.id.sequence.0,
+                    job.offered_at.elapsed().as_micros(), job.trace.attempts, job.trace.permission_pending, job.trace.rate_pending,
+                    job.trace.processing_us, job.pixels.metadata.source_t_us.0, job.pixels.metadata.recv_t_us.0);
+            }
+            if matches!(&outcome, Some(Outcome::Saved { .. })) {
+                if let Some(age) = publication_delay {
+                    owner_record(Stage::PngSourceAge, Duration::from_micros(age), id);
+                }
+            }
+        }
+        let outcome = outcome?;
+        if let Outcome::Saved { reused, .. } = &outcome
+            && let Some(delay) = publication_delay
         {
             if *reused {
                 counters.publication_delay_reused_max_us = counters.publication_delay_reused_max_us.max(delay);
@@ -463,8 +552,7 @@ impl Worker {
                 counters.publication_delay_new_histogram[bucket] += 1;
             }
         }
-        let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        counters.processing_max_us = counters.processing_max_us.max(elapsed);
+
         match &outcome {
             Outcome::Saved { reused: false, .. } => counters.new_images += 1,
             Outcome::Saved { reused: true, .. } => counters.deduplicated_jobs += 1,
@@ -506,10 +594,19 @@ impl Worker {
         let index = jobs.iter().enumerate().filter_map(|(index, job)| {
             let policy = job.policy.lock().unwrap_or_else(PoisonError::into_inner);
             let permission_ready = self.job_permission_ready(job, observation);
-            (finish.is_some_and(|at| now >= at) || job.cancelled.load(Ordering::Acquire)
+            let runnable = finish.is_some_and(|at| now >= at) || job.cancelled.load(Ordering::Acquire)
                 || (stopping && job.permission_wait.is_some())
-                || (permission_ready && (policy.exempt || now >= job.not_before)))
-                .then_some((index, policy.priority))
+                || (permission_ready && (policy.exempt || now >= job.not_before));
+            #[cfg(feature = "dev-log")]
+            {
+                use super::video_diagnostics::{owner_record, Stage};
+                let id = [job.pixels.metadata.id.monitor.0 as u64, job.pixels.metadata.id.epoch.0 as u64, job.trace_id];
+                owner_record(Stage::PngQueued, now.duration_since(job.offered_at), id);
+                let reason = if runnable { Stage::PngReady } else if !permission_ready { Stage::PngBlockedPermission }
+                    else if !policy.exempt && now < job.not_before { Stage::PngBlockedRate } else { Stage::PngReady };
+                owner_record(reason, now.duration_since(job.offered_at), id);
+            }
+            runnable.then_some((index, policy.priority))
         }).max_by_key(|(index, priority)| (*priority, std::cmp::Reverse(*index))).map(|(index, _)| index);
         let index = index?;
         jobs.remove(index)
@@ -536,6 +633,7 @@ impl Worker {
 
     fn prove_publication(&mut self, layout: &AttemptLayout, reference: &ArtifactRef,
         metadata: &crate::capture::frame::FrameMetadata, session: &WorkerSession, published: bool) -> io::Result<()> {
+        crate::platform::windows::trace_result!(PngProvenance, [metadata.id.monitor.0 as u64, metadata.id.epoch.0 as u64, metadata.id.sequence.0], {
         let result: io::Result<()> = (|| {
             if self.provenance.is_none() {
                 self.provenance = Some(File::create_new(layout.root().join("raw/image_provenance.jsonl"))?);
@@ -558,6 +656,8 @@ impl Worker {
             session.report_fault(FaultReport::attempt(&failure));
         }
         result
+    
+        })
     }
 
     fn save(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession) -> Option<Outcome> {
@@ -573,6 +673,9 @@ impl Worker {
         if metadata.coverage.is_none() && let Some(foreground) = &live_policy && let Some(live) = foreground.live() {
             let observed = live.revisions(foreground);
             let permission = (|| -> io::Result<super::live_repair::Permission> {
+        #[cfg(feature = "dev-log")]
+        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::PngPermission, [metadata.id.monitor.0 as u64, metadata.id.epoch.0 as u64, job.trace_id]);
+
                 if live.image_withdrawn(metadata.id)? { return Ok(super::live_repair::Permission::Decided(false)); }
                 let bounds = super::repair::capture_bounds(metadata.source_t_us, metadata.source_uncertainty_us)?;
                 if bounds.latest <= metadata.recv_t_us && foreground.current_source(metadata.admission, bounds).unwrap_or(false) {
@@ -584,6 +687,8 @@ impl Worker {
                 Ok(super::live_repair::Permission::Decided(true)) => {},
                 Ok(super::live_repair::Permission::Decided(false)) => return Some(Outcome::Dropped(Dropped::ApprovalSuppressed)),
                 Ok(super::live_repair::Permission::Pending(wait)) => {
+                    #[cfg(feature = "dev-log")]
+                    super::video_diagnostics::observe_wait(wait, [metadata.id.monitor.0 as u64, metadata.id.epoch.0 as u64, job.trace_id]);
                     job.permission_wait = Some(super::live_repair::PendingProof { observed, wait });
                     return None;
                 },
@@ -594,7 +699,11 @@ impl Worker {
         let authorized = || metadata.covered() && coverage.as_ref().is_none_or(StillCoverage::allows)
             && (metadata.coverage.is_some() || live_policy.as_ref().is_none_or(|policy| Some(policy.repair_revision()) == revision));
         if !authorized() { return Some(Outcome::Dropped(Dropped::ApprovalSuppressed)); }
-        let digest = *job.digest.get_or_insert_with(|| digest(&job.pixels));
+        let digest = *job.digest.get_or_insert_with(|| {
+        #[cfg(feature = "dev-log")]
+        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::PngHash, [metadata.id.monitor.0 as u64, metadata.id.epoch.0 as u64, job.trace_id]);
+            digest(&job.pixels)
+        });
         let kind = ArtifactKind::StillImage(digest);
         let image = layout.path(kind);
         let reference = ArtifactRef { attempt: layout.id().clone(), kind };
@@ -693,6 +802,7 @@ fn digest(pixels: &Pixels) -> ImageDigest {
 /// return its size. The pixels are converted to RGBA in place; the file is
 /// closed on return.
 fn write_png(mut file: File, pixels: &mut Pixels, progress: &Queue) -> Result<u64, Outcome> {
+        crate::platform::windows::trace_result!(PngWrite, [pixels.metadata.id.monitor.0 as u64, pixels.metadata.id.epoch.0 as u64, pixels.metadata.id.sequence.0], {
     let (width, height) = (pixels.metadata.extent.width.get(), pixels.metadata.extent.height.get());
     for pixel in pixels.bgra_mut().chunks_exact_mut(4) {
         pixel.swap(0, 2);
@@ -704,9 +814,15 @@ fn write_png(mut file: File, pixels: &mut Pixels, progress: &Queue) -> Result<u6
     let mut writer = encoder.write_header().map_err(|_| png_failure())?;
     writer.write_image_data(pixels.bgra()).map_err(|_| png_failure())?;
     writer.finish().map_err(|_| png_failure())?;
+    {
+        #[cfg(feature = "dev-log")]
+        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::PngSync, [pixels.metadata.id.monitor.0 as u64, pixels.metadata.id.epoch.0 as u64, pixels.metadata.id.sequence.0 as u64]);
     file.sync_all().map_err(|error| failed("flush_image", error))?;
+    }
     file.metadata().map(|meta| meta.len()).map_err(|error| failed("inspect_image", error))
-}
+
+        })
+    }
 
 /// Successful output writes are useful progress even during a slow encode.
 struct ProgressWriter<'a> { file: &'a mut File, progress: &'a Queue }
@@ -740,6 +856,34 @@ mod burst_tests {
 
     /// Production queue, pacing, hashing, PNG encoding, sync and publication.
     /// GPU capture and real event admission are covered by the Windows T22 run.
+    #[cfg(feature = "dev-log")]
+    #[test]
+    fn pending_rate_attempt_is_measured_without_publishing_or_dropping() {
+        let root = std::env::temp_dir().join(format!("screen-fix-png-trace-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(root.join("raw/images")).unwrap();
+        let layout = AttemptLayout::still_fixture(root.clone());
+        let session = WorkerSession::still_fixture(root.clone());
+        let log = crate::devlog::capture_fixture(|| {
+            let _diagnostics = super::super::video_diagnostics::OwnerSession::start();
+            let (inbox, _rows, mut worker) = Worker::new(1);
+            let _ticket = inbox.request(fixture_pixels(100), Priority::Next, false, None).unwrap();
+            let mut job = worker.take_job(None, None, false).unwrap();
+            for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1)); }
+            let mut counters = PngCounters::default();
+            assert!(worker.process(&layout, &mut job, &session, &mut counters).is_none());
+            assert!(job.not_before > job.offered_at);
+            assert_eq!(job.trace.attempts, 1);
+            assert_eq!(job.trace.rate_pending, 1);
+            assert_eq!(job.trace.permission_pending, 0);
+            assert_eq!(counters.new_images + counters.failed_jobs + counters.dropped_at_processing, 0);
+            assert_eq!(fs::read_dir(root.join("raw/images")).unwrap().count(), 0);
+        });
+        assert!(log.contains("png_pending_rate=1/"));
+        assert!(log.contains("png_attempt=1/"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn isolated_twenty_image_burst_drains_without_rate_loss() {
         let root = std::env::temp_dir().join(format!("screen-fix-burst-{}-{}", std::process::id(),
@@ -833,10 +977,10 @@ mod burst_tests {
         use crate::protocol::SessionTimeUs;
         let (inbox, _rows, worker) = Worker::new(1);
         let blocked = inbox.request(fixture_pixels(1), Priority::BeforeSeen, true, None).unwrap();
-        let revisions = Revisions { registration: 1, policy: 2, capture: 3 };
+        let revisions = Revisions { registration: 1, policy: 2, capture: 3, history: 0 };
         let at = |time| Some(Observation { revisions, time: Some(SessionTimeUs(time)) });
         inbox.0.jobs.lock().unwrap().front_mut().unwrap().permission_wait = Some(PendingProof {
-            observed: revisions, wait: WaitFor { epoch_registration: false, fence: Some(SessionTimeUs(100)) },
+            observed: revisions, wait: WaitFor { epoch_registration: false, history: false, fence: Some(SessionTimeUs(100)) },
         });
         // Both the rate timestamp and priority would previously make this job
         // immediately eligible, even without any new proof evidence.
@@ -855,14 +999,30 @@ mod burst_tests {
     }
 
     #[test]
+    fn history_publication_alone_releases_the_real_pending_png_queue() {
+        use super::super::live_repair::{Observation, PendingProof, Revisions, WaitFor};
+        let (inbox, _rows, worker) = Worker::new(1);
+        let _ticket = inbox.request(fixture_pixels(1), Priority::BeforeSeen, true, None).unwrap();
+        let revisions = Revisions { registration: 1, policy: 2, capture: 3, history: 4 };
+        let observation = Some(Observation { revisions, time: None });
+        inbox.0.jobs.lock().unwrap().front_mut().unwrap().permission_wait = Some(PendingProof {
+            observed: revisions, wait: WaitFor { epoch_registration: false, history: true, fence: None },
+        });
+        assert!(worker.take_job(None, observation, false).is_none());
+        assert_eq!(worker.next_job_deadline(observation).unwrap_or_else(|error| panic!("{error}")), None);
+        let published = Some(Observation { revisions: Revisions { history: 5, ..revisions }, time: None });
+        assert!(worker.take_job(None, published, false).is_some());
+    }
+
+    #[test]
     fn pending_permission_has_no_expired_rate_wake_and_drains_at_stop() {
         use super::super::live_repair::{Observation, PendingProof, Revisions, WaitFor};
         let (inbox, _rows, worker) = Worker::new(1);
         let _ticket = inbox.request(fixture_pixels(1), Priority::BeforeSeen, true, None).unwrap();
-        let revisions = Revisions { registration: 1, policy: 2, capture: 3 };
+        let revisions = Revisions { registration: 1, policy: 2, capture: 3, history: 0 };
         let observation = Some(Observation { revisions, time: None });
         inbox.0.jobs.lock().unwrap().front_mut().unwrap().permission_wait = Some(PendingProof {
-            observed: revisions, wait: WaitFor { epoch_registration: true, fence: None },
+            observed: revisions, wait: WaitFor { epoch_registration: true, history: false, fence: None },
         });
         assert!(worker.take_job(None, observation, false).is_none());
         assert_eq!(worker.next_job_deadline(observation).unwrap_or_else(|error| panic!("{error}")), None);
