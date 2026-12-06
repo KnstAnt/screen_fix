@@ -1,10 +1,13 @@
 # M1 architecture addendum: stable foundations for M1-M6
 
-> Current execution evidence (2026-12-04): see [validation status](SCREEN_FIX_VALIDATION_20261204.md).
+> Historical execution evidence (2026-12-04): see [validation status](SCREEN_FIX_VALIDATION_20261204.md).
 > Dated execution-pending notes refer to their earlier checkpoints; confirmation is limited
 > to the scenarios and configuration listed in that report.
 
-Date: 2026-11-15 (Europe/Moscow)
+Original date: 2026-11-15 (Europe/Moscow). Navigation reconciled: 2026-12-06.
+The [consolidated current architecture](SCREEN_FIX_ARCHITECTURE.md) is the entry point
+for implemented ownership, Stop/repair lifecycle, optimizations and current validation limits.
+Dated subsections below retain their checkpoint context; current R2 execution is pending.
 Project: screen_fix / Intercall Recorder
 The [elevated capture specification addendum](SCREEN_FIX_ELEVATED_COMPONENT_SPEC_ADDENDUM.md) defines the approved source selection, collector trust boundary and collector lifetime.
 
@@ -26,7 +29,7 @@ The session controller runs on a dedicated thread as required by PDF section 2. 
 
 No build, test, benchmark or source migration has been performed as part of this document.
 
-### Planned event-driven capture follow-up (2026-12-02)
+### Historical event-driven capture checkpoint (2026-12-02)
 
 [SCREEN_FIX_M1_EVENT_PIPELINE_PLAN.md](SCREEN_FIX_M1_EVENT_PIPELINE_PLAN.md)
 defines the accepted direction and implementation stages for one lightweight
@@ -188,7 +191,7 @@ Use standard Rust threads and bounded channels for these native workloads. No as
 - Native producers run the required Raw Input and hook loops. Callbacks copy bounded evidence; matching stays on the Recorder Receiver.
 - Context has its main hidden-window loop, separate location-change callback loop and UIA worker. Optional clipboard reading has its own isolated worker; delayed rendering never runs in the journal writer.
 - Journal IO uses one writer per logical stream, not one writer per producer/monitor. The frames stream merges per-monitor record values without carrying GPU data.
-- A catalog worker owns redb writes. It is never on the per-frame/per-key path.
+- When catalog persistence is introduced, its worker owns redb writes. It is never on the per-frame/per-key path.
 - File service adds the PDF two workers in M2; the adapter hub adds its own IO owner.
 - Post-Stop package processing, verifiers and upload use bounded jobs independent of capture owners.
 

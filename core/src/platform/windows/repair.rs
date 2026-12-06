@@ -3,7 +3,7 @@
 use crate::package::diagnostics::cause::technical_error;
 
 use std::{fs, io, path::Path};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use crate::{package::{ArtifactKind, metadata::{MediaFragment, MonitorVideo, SegmentSummary, SelectedSourceKind},
     revocation::{history::History, mapping::Mapping, rows::Rows, timeline::{Bounds, Span}}},
     protocol::{AdmissionEpoch, FrameId, GeometryEpoch, MonitorId, SegmentId, SessionTimeUs, StreamId, UncertaintyUs}};
@@ -13,7 +13,7 @@ use super::{controller::WorkerSession, repair_video::{self, Piece, Pictures}, mp
 // joining adjacent samples whose separately rounded duration leaves one tick.
 const REPAIR_GUARD_100NS: i64 = mp4::TIMING_TOLERANCE_100NS as i64 + 1;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Frame {
     seq: u64, monitor: MonitorId, encoded: bool, segment: Option<SegmentId>,
     frame_in_segment: Option<u64>, pts_100ns: Option<i64>, duration_100ns: Option<i64>,
@@ -69,11 +69,15 @@ pub(super) fn withdraw_invalid_captures(root: &Path, history: &mut History,
     Ok(())
 }
 
+#[path = "repair_groups.rs"]
+mod groups;
+
 pub(super) fn stage_video(root: &Path, stage: &Path, video: &mut [MonitorVideo], history: &mut History,
     mapping: &mut Mapping, worker: &WorkerSession, reserved: &[MonitorVideo], withdrawals: &Path) -> io::Result<()> {
     let _apartment = super::com_apartment().map_err(|error| io::Error::other(error.to_error(super::FailureComponent::Video)))?;
     let _runtime = super::mf::Runtime::initialize().map_err(|error| io::Error::other(error.to_error(super::FailureComponent::Video)))?;
     let check = || worker.check_media_repair();
+    let mut groups = groups::FrameGroups::build(root, stage, if root == withdrawals { "final_global" } else { "live_bundle" }, &check)?;
     for monitor in video {
         check()?;
         fs::create_dir_all(stage.join(ArtifactKind::video_dir(monitor.monitor)))?;
@@ -84,16 +88,7 @@ pub(super) fn stage_video(root: &Path, stage: &Path, video: &mut [MonitorVideo],
         for original in originals {
             check()?;
             let encoding = original.encoding.as_ref().ok_or_else(invalid)?;
-            let mut rows = Rows::open(&path(root, ArtifactKind::Journal(StreamId::Frames)))?;
-            let mut frames = Vec::new();
-            while let Some(row) = rows.next(&check)? {
-                let frame: Frame = serde_json::from_value(row).map_err(io::Error::other)?;
-                if frame.monitor != monitor.monitor || !frame.encoded || frame.segment != Some(original.segment) { continue; }
-                if frames.len() as u64 >= encoding.capacity.segment_pictures || frame.frame_in_segment != Some(frames.len() as u64)
-                    || frame.admission_epoch != encoding.admission_epoch { return Err(invalid()); }
-                frames.push(frame);
-            }
-            if frames.len() as u64 != original.frame_count { return Err(invalid()); }
+            let frames = groups.segment(monitor.monitor, &original, &check)?;
             let expected = frames.iter().map(|frame| Ok((frame.pts_100ns.ok_or_else(invalid)?,
                 frame.duration_100ns.filter(|duration| *duration > 0).ok_or_else(invalid)?))).collect::<io::Result<Vec<_>>>()?;
             let original_path = path(root, ArtifactKind::VideoSegment { monitor: monitor.monitor, segment: original.segment });
@@ -155,6 +150,7 @@ pub(super) fn stage_video(root: &Path, stage: &Path, video: &mut [MonitorVideo],
         monitor.repaired_samples = Some(monitor.segments.iter().try_fold(0_u64, |sum, segment|
             sum.checked_add(segment.frame_count).ok_or_else(invalid))?);
     }
+    groups.finish(&check)?;
     check()
 }
 fn display(frame: &Frame, segment: &SegmentSummary) -> io::Result<(i64, i64)> {
@@ -706,7 +702,8 @@ mod tests {
         }
     }
     impl Drop for Directory { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
-    fn history(directory: &Path) -> History {
+    fn history(directory: &Path) -> History { history_with_exclusion(directory, true) }
+    fn history_with_exclusion(directory: &Path, excluded: bool) -> History {
         use crate::package::{metadata::AttemptClock, revocation::{journal::Owner,
             Observation, ObservationKind, timeline::{Evidence, Scope, Eligibility}}};
         use serde_json::json;
@@ -722,7 +719,7 @@ mod tests {
         let domains = crate::package::revocation::domains::Domains::build(&context, &clock,
             &directory.join("domains"), &|| Ok(())).unwrap();
         let owner = Owner::<Observation>::start(directory.join("evidence.jsonl"), |_| {}).unwrap();
-        for (at, allowed) in [(0, true), (10000, false), (20000, true)] {
+        for (at, allowed) in [(0, true), (10000, !excluded), (20000, true)] {
             let bounds = Bounds::new(SessionTimeUs(at), SessionTimeUs(at)).unwrap();
             assert!(owner.recorder().append(Observation { evidence: Evidence { revision: 0,
                 scope: if allowed { Scope::Admission(1) } else { Scope::Attempt }, bounds,
@@ -784,6 +781,32 @@ mod tests {
         assert!(display_span(i64::MAX-1,i64::MAX,REPAIR_GUARD_100NS).is_err());
     }
     #[test]
+    fn grouped_frame_is_rechecked_against_changed_final_evidence() {
+        let earlier = Directory::new();
+        let closed = Directory::new();
+        let input = Directory::new();
+        let mut earlier_history = history_with_exclusion(&earlier.0, false);
+        let mut sealed_history = history(&closed.0);
+        fs::create_dir_all(input.0.join("raw")).unwrap();
+        fs::create_dir_all(input.0.join("stage/work")).unwrap();
+        let original = frame(250000,280000,15000);
+        let mut bytes = serde_json::to_vec(&original).unwrap(); bytes.push(b'\n');
+        fs::write(path(&input.0,ArtifactKind::Journal(StreamId::Frames)),bytes).unwrap();
+        let mut segment = segment();
+        segment.encoding = Some(serde_json::from_value(serde_json::json!({
+            "admission_epoch":1,"first_frame":{"monitor":0,"epoch":1,"sequence":1},"first_geometry":1,
+            "fps":30,"software":true,"configured_peak_bitrate":100000,"configured_mean_bitrate":100000,
+            "capacity":{"segment_pictures":1,"staged_slots":2}
+        })).unwrap());
+        let mut grouped = groups::FrameGroups::build(&input.0,&input.0.join("stage"),"final_global",&|| Ok(())).unwrap();
+        let frames = grouped.segment(MonitorId(0),&segment,&|| Ok(())).unwrap();
+        let bounds = (250000,280000);
+        assert_eq!(retained(&frames[0],&segment,bounds,&mut earlier_history,&|| Ok(())).unwrap(),Some(bounds));
+        assert_eq!(retained(&frames[0],&segment,bounds,&mut sealed_history,&|| Ok(())).unwrap(),None);
+        assert_eq!(retained(&original,&segment,bounds,&mut sealed_history,&|| Ok(())).unwrap(),None);
+        grouped.finish(&|| Ok(())).unwrap();
+    }
+    #[test]
     fn final_install_preserves_shared_digest_and_removes_revoked_pending_copy() {
         let dir = Directory::new();
         let root = dir.0.join("recording");
@@ -826,3 +849,4 @@ mod tests {
         assert_eq!(unreferenced_inventory(&dir.0, &dir.0.join("refs"), &images, &|| Ok(())).unwrap(), 1);
     }
 }
+

@@ -257,6 +257,8 @@ pub(super) struct Worker {
     fixture_gate: Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>, super::pipeline::Notify)>,
     #[cfg(test)]
     fixture_iteration: Option<(SyncSender<()>, Receiver<()>)>,
+    #[cfg(test)] fixture_synthetic_source_clock: bool,
+    #[cfg(all(test, feature = "dev-log"))] fixture_measurement_phases: bool,
     input: Arc<Queue>,
     rows: StillJournal,
     rate: RateWindow,
@@ -287,6 +289,8 @@ impl Worker {
             revoked: HashSet::new(), live_policy: None, live_checked: None, image_progress: Default::default(), live_wait: super::live_repair::WaitFor::default(),
             #[cfg(test)] fixture_gate: None,
             #[cfg(test)] fixture_iteration: None,
+            #[cfg(test)] fixture_synthetic_source_clock: false,
+            #[cfg(all(test, feature = "dev-log"))] fixture_measurement_phases: false,
         })
     }
 
@@ -309,7 +313,9 @@ impl Worker {
             if self.live_checked != Some(observation.revisions) || self.live_wait.reached(observation.time)
                 || self.image_progress.sequence() != self.provenance_sequence
                 || live.images_dirty().map_err(|error| live.failure(error))? {
-                self.live_wait = match live.correct_images(&mut self.images, &mut self.image_progress, self.provenance_sequence).map_err(|error| live.failure(error))? {
+                self.live_wait = match crate::platform::windows::trace_result!(PngCorrectionActive, [0, 0, self.provenance_sequence], {
+                    live.correct_images(&mut self.images, &mut self.image_progress, self.provenance_sequence)
+                }).map_err(|error| live.failure(error))? {
                     super::live_repair::ImageCorrection::Complete => Default::default(),
                     super::live_repair::ImageCorrection::Pending(wait) => wait,
                     super::live_repair::ImageCorrection::Stopped => { self.live_wait = Default::default(); return Ok(()); },
@@ -355,6 +361,12 @@ impl Worker {
         self.fixture_iteration = Some((entered, resume));
     }
 
+    #[cfg(all(test, feature = "dev-log"))]
+    pub(super) fn fixture_measurement_phases(&mut self) {
+        self.fixture_measurement_phases = true;
+        self.fixture_synthetic_source_clock = true;
+    }
+
     #[cfg(test)]
     pub(super) fn fixture_gate(&mut self, entered: std::sync::mpsc::SyncSender<()>, release: std::sync::mpsc::Receiver<()>, notify: super::pipeline::Notify) {
         self.fixture_gate = Some((entered, release, notify));
@@ -380,6 +392,48 @@ impl Worker {
 
     #[cfg(test)]
     pub(super) fn fixture_provenance_sequence(&mut self, sequence: u64) { self.provenance_sequence = sequence; }
+
+    /// Resume a fully committed fixture journal; never invent a cursor.
+    #[cfg(all(test, feature = "dev-log"))]
+    pub(super) fn fixture_resume_provenance(&mut self, root: &Path, sequence: u64, images: Vec<ImageFile>) -> io::Result<()> {
+        let path = root.join("raw/image_provenance.jsonl");
+        let mut rows = crate::package::revocation::rows::Rows::open(&path)?;
+        let mut actual = 0;
+        let mut published = HashSet::new();
+        while let Some(row) = rows.next(&|| Ok(()))? {
+            actual += 1;
+            if row["published"] == true {
+                published.insert(row["file"].as_str().ok_or_else(|| io::Error::other("Fixture provenance file missing"))?.to_owned());
+            }
+        }
+        let file = OpenOptions::new().append(true).open(&path)?;
+        if actual != sequence || rows.position()? != file.metadata()?.len() {
+            return Err(io::Error::other("Fixture provenance sequence/offset mismatch"));
+        }
+        for image in &images {
+            if raw_relative(&image.file).is_none() || !published.remove(&image.file)
+                || fs::metadata(root.join(&image.file))?.len() != image.bytes {
+                return Err(io::Error::other("Fixture inventory/provenance mismatch"));
+            }
+        }
+        if !published.is_empty() { return Err(io::Error::other("Fixture inventory is incomplete")); }
+        self.provenance = Some(file); self.provenance_sequence = sequence; self.images = images;
+        Ok(())
+    }
+
+    #[cfg(feature = "dev-log")]
+    fn trace_correction_queue(&self, after: bool) {
+        // Bounded by the existing queue capacity. Release its lock before
+        // touching the owner-local diagnostic aggregate; never write a log here.
+        let sample = {
+            let jobs = self.input.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+            jobs.iter().map(|job| job.offered_at).min().map(|oldest| (jobs.len(), oldest.elapsed()))
+        };
+        if let Some((depth, age)) = sample {
+            super::video_diagnostics::owner_record(super::video_diagnostics::Stage::PngCorrectionQueueAge,
+                age, [depth as u64, self.provenance_sequence, u64::from(after)]);
+        }
+    }
 
     #[cfg(test)]
     pub(super) fn fixture_correct_images(&mut self, session: &WorkerSession) -> Result<u64, ProbeError> {
@@ -414,16 +468,25 @@ impl Worker {
         let _ = self.input.notifications.set(notify);
         self.rows.open(session);
         let frequency = clock::frequency()?;
+        #[cfg(all(test, feature = "dev-log"))]
+        let mut fixture_iterations = 0;
         loop {
             #[cfg(feature = "dev-log")]
             crate::platform::windows::video_diagnostics::owner_poll();
             self.input.wake.take();
+            #[cfg(feature = "dev-log")] self.trace_correction_queue(false);
             self.correct_live_images(session)?;
+            #[cfg(feature = "dev-log")] self.trace_correction_queue(true);
             #[cfg(test)]
             if let Some((entered, resume)) = &self.fixture_iteration {
                 // Disconnection releases the worker during fixture unwinding.
                 let _ = entered.send(());
                 let _ = resume.recv();
+                #[cfg(all(test, feature = "dev-log"))]
+                if self.fixture_measurement_phases {
+                    fixture_iterations += 1;
+                    super::video_diagnostics::fixture_phase(if fixture_iterations == 1 { "update" } else { "steady" });
+                }
             }
             {
 
@@ -499,6 +562,10 @@ impl Worker {
             session.session_time().and_then(|now| now.0.checked_sub(job.pixels.metadata.source_t_us.0))
                 .and_then(|delay| u64::try_from(delay).ok())
         } else { None };
+        // This fixture uses artificial source/evidence timestamps. They are
+        // valid for policy proofs, but cannot be subtracted from the live QPC.
+        #[cfg(test)]
+        let publication_delay = if self.fixture_synthetic_source_clock { None } else { publication_delay };
         let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         counters.processing_max_us = counters.processing_max_us.max(elapsed);
         #[cfg(feature = "dev-log")]

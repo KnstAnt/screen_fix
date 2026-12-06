@@ -145,6 +145,10 @@ struct Shared {
     registration_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     registration_observe: Mutex<Option<std::sync::mpsc::SyncSender<(u64, bool, bool, bool)>>>,
+    #[cfg(test)] snapshot_directories: AtomicU64,
+    #[cfg(test)] epoch_reads: AtomicU64,
+    #[cfg(test)] epoch_reuses: AtomicU64,
+    #[cfg(test)] epoch_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     cancel: AtomicBool,
     wake: Arc<super::pipeline::Wake>,
     snapshot_number: AtomicU64,
@@ -220,6 +224,10 @@ impl Drop for Owner {
     }
 }
 impl Handle {
+    #[cfg(test)]
+    pub fn fixture_create(root: &Path, worker: &WorkerSession, evidence: Recorder<Raw>) -> io::Result<Self> {
+        Self::create(root, worker, evidence)
+    }
     fn create(root: &Path, worker: &WorkerSession, evidence: Recorder<Raw>) -> io::Result<Self> {
         let directory = root.join("live_repair");
         fs::create_dir(&directory)?;
@@ -232,6 +240,10 @@ impl Handle {
             registration_commit: Mutex::new(None),
             #[cfg(test)]
             registration_observe: Mutex::new(None),
+            #[cfg(test)] snapshot_directories: AtomicU64::new(0),
+            #[cfg(test)] epoch_reads: AtomicU64::new(0),
+            #[cfg(test)] epoch_reuses: AtomicU64::new(0),
+            #[cfg(test)] epoch_lookup: Mutex::new(None),
             cancel: AtomicBool::new(false), wake: Arc::new(super::pipeline::Wake::default()), snapshot_number: AtomicU64::new(0), capture_revision: AtomicU64::new(0), history: cache::Control::default() })))
     }
 
@@ -335,23 +347,61 @@ impl Handle {
         state
     }
     fn read_epoch(&self, epoch: AdmissionEpoch) -> io::Result<Epoch> {
-        let value: Epoch = read_json(&self.0.root.join("epochs").join(format!("{}.json", epoch.0)))?;
+        self.check_snapshot(false)?;
+        let clock = self.0.worker.attempt_clock().ok_or_else(invalid)?.origin;
+        // Do not nest the registration and history mutexes. A transfer may
+        // replace the epoch file before committing its generation, so both
+        // observations must exclude in-flight and closed registration.
+        let generation = self.reusable_registration()?;
+        if let Some(generation) = generation {
+            if let Some(value) = self.0.history.registered_epoch(epoch, generation, clock)? {
+                #[cfg(test)]
+                {
+                    let hook = self.0.epoch_lookup.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    if let Some(hook) = hook { hook(); }
+                }
+                self.check_snapshot(false)?;
+                if self.reusable_registration()? == Some(generation) {
+                    #[cfg(test)] self.0.epoch_reuses.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "dev-log")]
+                    super::video_diagnostics::owner_record(super::video_diagnostics::Stage::HistoryEpochReuse,
+                        Duration::ZERO, [0, epoch.0, generation]);
+                    return Ok(value);
+                }
+            }
+        }
+        #[cfg(test)] self.0.epoch_reads.fetch_add(1, Ordering::Relaxed);
+        let value: Epoch = crate::platform::windows::trace_result!(HistoryEpochRead, [0, epoch.0, 0], {
+            read_json(&self.0.root.join("epochs").join(format!("{}.json", epoch.0)))
+        })?;
         if value.epoch != epoch { return Err(invalid()); }
+        self.check_snapshot(false)?;
+        if let Some(generation) = generation {
+            if self.reusable_registration()? == Some(generation) {
+                self.0.history.remember_epoch(value, generation, clock)?;
+            }
+        }
         Ok(value)
     }
+    fn reusable_registration(&self) -> io::Result<Option<u64>> {
+        let registry = self.0.registration.lock().unwrap_or_else(PoisonError::into_inner);
+        if registry.failed { return Err(invalid()); }
+        Ok((!registry.in_flight && !registry.closed).then_some(registry.generation))
+    }
     fn snapshot(&self, stop_sensitive: bool) -> io::Result<Snapshot> {
+        crate::platform::windows::trace_result!(HistorySnapshot, [0; 3], {
         let check = || self.check_snapshot(stop_sensitive);
         check()?;
         let lease = self.0.worker.media_repair_scope()?;
         let number = self.0.snapshot_number.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| invalid())?;
         let directory = self.0.root.join("snapshots").join(number.to_string());
-        fs::create_dir(&directory)?;
         let clock = self.0.worker.attempt_clock().ok_or_else(invalid)?.origin;
         let (generation, _) = self.registration_state()?;
         let prefix = self.0.evidence.snapshot(&|| check())?;
         let fence = clock.time(super::clock::qpc().map_err(repair::video_error)?).map_err(|_| invalid())?;
-        Ok(Snapshot { directory, fence, prefix, generation, number, clock, _lease: lease, owner: self.clone(), stop_sensitive })
+        Ok(Snapshot { directory, directory_created: false, fence, prefix, generation, number, clock, _lease: lease, owner: self.clone(), stop_sensitive })
+        })
     }
     fn run(&self, policy: &FramePolicy) -> io::Result<()> {
     #[cfg(feature = "dev-log")]
@@ -396,9 +446,23 @@ impl Handle {
         }
     }
 }
-struct Snapshot { directory: PathBuf, fence: SessionTimeUs, prefix: Provisional<Raw>, generation: u64, number: u64, clock: ClockOrigin,
+struct Snapshot { directory: PathBuf, directory_created: bool, fence: SessionTimeUs, prefix: Provisional<Raw>, generation: u64, number: u64, clock: ClockOrigin,
     _lease: super::controller::MediaRepairLease, owner: Handle, stop_sensitive: bool }
 impl Snapshot {
+    // Only the PNG occurrence reduction needs snapshot-local files. Preserve
+    // unique naming without creating or removing a directory for read-only work.
+    fn prepare_directory(&mut self) -> io::Result<()> {
+        self.check()?;
+        if !self.directory_created {
+            crate::platform::windows::trace_result!(HistorySnapshotDirectory, [0, 0, self.number], {
+                fs::create_dir(&self.directory)
+            })?;
+            // Own cleanup only after successful creation, never on AlreadyExists.
+            self.directory_created = true;
+            #[cfg(test)] self.owner.0.snapshot_directories.fetch_add(1, Ordering::Relaxed);
+        }
+        self.check()
+    }
     fn prepare_history(&self) -> io::Result<WaitFor> {
         let mut refreshed: Option<Snapshot> = None;
         loop {
@@ -444,7 +508,7 @@ impl Drop for Snapshot {
     fn drop(&mut self) {
         // Metadata cleanup also transfers at Stop; do not make a producer wait
         // for removal of a partially built external-sort directory.
-        if !self.stop_sensitive || !self.owner.0.worker.stop_requested() {
+        if self.directory_created && (!self.stop_sensitive || !self.owner.0.worker.stop_requested()) {
             let _ = fs::remove_dir_all(&self.directory);
         }
     }
@@ -457,17 +521,54 @@ fn invalid() -> io::Error { technical_error(io::ErrorKind::Other, "Inconsistent 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     serde_json::from_reader(fs::File::open(path)?).map_err(io::Error::other)
 }
+// Keep the existing helpers and IO order. Only diagnostic span selection
+// depends on the fixed descriptor name; no paths or document contents are logged.
+#[cfg(feature = "dev-log")]
+#[derive(Clone, Copy)]
+enum JsonPhase { Create, Write, Sync, Replace }
+#[cfg(feature = "dev-log")]
+fn json_timing(path: &Path, phase: JsonPhase) -> super::video_diagnostics::Span {
+    use super::video_diagnostics::{owner_span, Stage};
+    use JsonPhase::*;
+    let stage = match (path.file_stem().and_then(|name| name.to_str()), phase) {
+        (Some("STATE"), Create) => Stage::StateJsonCreate,
+        (Some("STATE"), Write) => Stage::StateJsonWrite,
+        (Some("STATE"), Sync) => Stage::StateJsonSync,
+        (Some("STATE"), Replace) => Stage::StateJsonReplace,
+        (Some("DEPENDENCY"), Create) => Stage::DependencyJsonCreate,
+        (Some("DEPENDENCY"), Write) => Stage::DependencyJsonWrite,
+        (Some("DEPENDENCY"), Sync) => Stage::DependencyJsonSync,
+        (Some("DEPENDENCY"), Replace) => Stage::DependencyJsonReplace,
+        (_, Create) => Stage::RepairJsonCreate,
+        (_, Write) => Stage::RepairJsonWrite,
+        (_, Sync) => Stage::RepairJsonSync,
+        (_, Replace) => Stage::RepairJsonReplace,
+    };
+    owner_span(stage, [0; 3])
+}
+macro_rules! json_phase {
+    ($path:expr, $phase:ident, $body:block) => {{
+        #[cfg(feature = "dev-log")]
+        let mut trace = json_timing($path, JsonPhase::$phase);
+        let result = (|| $body)();
+        #[cfg(feature = "dev-log")]
+        trace.outcome(if result.is_ok() { 1 } else { 2 });
+        result
+    }};
+}
 fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     use std::io::Write;
-    let mut file = fs::File::create_new(path)?;
-    serde_json::to_writer(&mut file, value).map_err(io::Error::other)?;
-    file.write_all(b"\n")?;
-    file.sync_all()
+    let mut file = json_phase!(path, Create, { fs::File::create_new(path) })?;
+    json_phase!(path, Write, {
+        serde_json::to_writer(&mut file, value).map_err(io::Error::other)?;
+        file.write_all(b"\n")
+    })?;
+    json_phase!(path, Sync, { file.sync_all() })
 }
 fn replace_json(path: &Path, value: &impl Serialize, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     let temporary = path.with_extension("pending");
     write_json(&temporary, value)?;
-    super::replace_manifest(&temporary, path, check)
+    json_phase!(path, Replace, { super::replace_manifest(&temporary, path, check) })
 }
 
 #[cfg(test)]

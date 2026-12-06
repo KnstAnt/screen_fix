@@ -68,3 +68,8 @@ Author and independent Critic reviewed the complete source delta, feature gates,
 Full: screen_fix_audit_remediation_full_r6_20261205.zip.
 Delta against r5: screen_fix_performance_logging_delta_20261205.zip.
 Both carry the same modified source bytes and this guide. CRC and SHA-256 inventories are verified against the workspace. These are diagnostic changes, not a claimed performance fix.
+
+
+## Registration/correction measurement extension (2026-12-06)
+
+See [SCREEN_FIX_STALL_MEASUREMENTS_20261206.md](SCREEN_FIX_STALL_MEASUREMENTS_20261206.md) for phase intervals, queue correlation and the real live-owner workload. The extension adds instrumentation and authored manual tests, not an algorithm fix or an executed performance result.

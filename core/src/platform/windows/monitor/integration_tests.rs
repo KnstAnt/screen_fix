@@ -37,8 +37,24 @@ struct PngGate { observed: Receiver<()>, release: SyncSender<()> }
 impl Drop for PngGate { fn drop(&mut self) { let _ = self.release.try_send(()); } }
 
 fn with_owner(software: bool, gate_png: bool, test: impl FnOnce(CaptureOwner<'_>, Receipt, Receiver<video::Observation>, Receiver<()>, Option<PngGate>)) {
+    let _ = with_owner_options(software, gate_png, false, |owner, open, receive, controls, gate, _| test(owner, open, receive, controls, gate));
+}
+struct LiveFixture {
+    #[cfg(feature = "dev-log")] root: std::path::PathBuf,
+    #[cfg(feature = "dev-log")] handle: super::super::live_repair::Handle,
+    #[cfg(feature = "dev-log")] disk_gate: Arc<std::sync::Mutex<()>>,
+}
+struct OwnerResult {
+    #[cfg(feature = "dev-log")] counters: crate::package::metadata::PngCounters,
+    #[cfg(feature = "dev-log")] correction: Vec<(Instant, Instant)>,
+    #[cfg(feature = "dev-log")] phases: Vec<(&'static str, usize)>,
+}
+fn with_owner_options(software: bool, gate_png: bool, joint: bool,
+    test: impl FnOnce(CaptureOwner<'_>, Receipt, Receiver<video::Observation>, Receiver<()>, Option<PngGate>, Option<LiveFixture>)) -> OwnerResult {
     let _apartment = com_apartment().unwrap_or_else(|e| panic!("{e}"));
-    let root = std::env::temp_dir().join(format!("screen-fix-owner-{}-{}", std::process::id(),
+    let parent = if joint { std::env::var_os("SCREEN_FIX_PERF_ROOT").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir) } else { std::env::temp_dir() };
+    std::fs::create_dir_all(&parent).unwrap();
+    let root = parent.join(format!("screen-fix-owner-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     std::fs::create_dir_all(root.join("raw/images")).unwrap();
     let mut worker = WorkerSession::still_fixture(root.clone());
@@ -48,18 +64,31 @@ fn with_owner(software: bool, gate_png: bool, test: impl FnOnce(CaptureOwner<'_>
     // A controlled slow session clock keeps policy freshness independent of
     // driver/shader setup time. Wall-clock test deadlines remain real Instants.
     let frequency = clock::frequency().unwrap_or_else(|e| panic!("{e}"));
-    let ticks = frequency.0.get().checked_mul(1000).unwrap();
+    let ticks = frequency.0.get().checked_mul(if joint { 1 } else { 1000 }).unwrap();
     let clock = ClockOrigin { origin_qpc: QpcTick(clock::qpc().unwrap_or_else(|e| panic!("{e}")).0 - i64::try_from(ticks).unwrap()),
         qpc_frequency: crate::protocol::QpcFrequency(std::num::NonZeroU64::new(ticks).unwrap()) };
     let open = Receipt { clock, qpc: clock::qpc().unwrap_or_else(|e| panic!("{e}")), boundary: AdmissionBoundary {
         epoch: AdmissionEpoch(1), qpc: clock.origin_qpc, time: SessionTimeUs(0) }, tick_anchor: None };
     worker.fixture_boundary(open, false);
-    let policy = FramePolicy::with_notifications(dispatcher.pipeline.notifier());
-    policy.publish(Some(window()), SessionTimeUs(0), open.boundary, false);
+    let evidence = joint.then(|| crate::package::revocation::journal::Owner::<crate::package::revocation::raw::Raw>::start(root.join("raw/evidence.jsonl"), |_| {}).unwrap());
+    let policy = match &evidence {
+        Some(evidence) => FramePolicy::with_evidence(dispatcher.pipeline.notifier(), crate::package::revocation::raw::Capture { clock, recorder: evidence.recorder() }),
+        None => FramePolicy::with_notifications(dispatcher.pipeline.notifier()),
+    };
+    let disk_gate = Arc::new(std::sync::Mutex::new(()));
+    let _healthy = joint.then(|| super::super::live_repair::tests::HealthyDisk::for_worker(worker.clone(), disk_gate.clone()));
+    let live = evidence.as_ref().map(|evidence| {
+        let handle = super::super::live_repair::Handle::fixture_create(&root, &worker, evidence.recorder()).unwrap();
+        assert!(policy.attach_live(handle.clone()));
+        handle.epoch(open.boundary, crate::package::metadata::SelectedSourceKind::Ordinary, None).unwrap_or_else(|e| panic!("{e}"));
+        LiveFixture { #[cfg(feature = "dev-log")] root: root.clone(), #[cfg(feature = "dev-log")] handle, #[cfg(feature = "dev-log")] disk_gate: disk_gate.clone() }
+    });
+    if joint { joint_refresh(&policy, &worker, open, &disk_gate); }
+    else { policy.publish(Some(window()), SessionTimeUs(0), open.boundary, false); }
     // Keep the initial generation while refreshing its observed time.
     let device = super::super::event_api_tests::device();
     let encoding = gpu::Encoding { format: gpu::VideoFormat::fit([128, 64], 128, 30).unwrap_or_else(|e| panic!("{e}")), software };
-    let (send, receive) = sync_channel(16);
+    let (send, receive) = sync_channel(if joint { video::OBSERVATION_QUEUE } else { 16 });
     let (format_send, _format_receive) = sync_channel(1);
     let (_probe_send, probes) = sync_channel(1);
     let bounds = PhysicalRect::new(0, 0, 128, 64).unwrap();
@@ -85,6 +114,7 @@ fn with_owner(software: bool, gate_png: bool, test: impl FnOnce(CaptureOwner<'_>
         border_visible: true, cursor_in_pixels: false, video_connected: true, counters: Default::default(), unavailable: BTreeMap::new() };
     topology.capture(mode.clone());
     let (png, mut rows, mut writer) = still_png::Worker::new(1);
+    if joint { writer.attach_live(policy.clone()); joint_refresh(&policy, &worker, open, &disk_gate); }
     let (requests, observations) = stills::Stills::new(rows.remove(0), budget.clone());
     requests.connect_notifications(dispatcher.pipeline.notifier());
     let (ingress, journal) = crate::package::journal::JournalOwner::spawn(crate::protocol::StreamId::Stills,
@@ -95,11 +125,24 @@ fn with_owner(software: bool, gate_png: bool, test: impl FnOnce(CaptureOwner<'_>
         PngGate { observed, release }
     });
     let writer_session = worker.clone();
-    let layout = crate::package::metadata::AttemptLayout::still_fixture(root);
+    let layout = crate::package::metadata::AttemptLayout::still_fixture(root.clone());
     let (done, result) = sync_channel(1);
     let writer_thread = thread::spawn(move || {
-        let (_, _, outcome) = writer.run(&layout, ingress, &writer_session);
-        let _ = done.send(outcome.map_err(|e| e.to_string()));
+        #[cfg(feature = "dev-log")]
+        if joint { super::super::video_diagnostics::fixture_begin(); }
+        let (_counters, _, outcome) = writer.run(&layout, ingress, &writer_session);
+        #[cfg(feature = "dev-log")]
+        let (correction, phases) = if joint {
+            let intervals = super::super::video_diagnostics::fixture_intervals(super::super::video_diagnostics::Stage::PngCorrectionActive);
+            (intervals, super::super::video_diagnostics::fixture_end("joint_png", 600, 0))
+        } else { (Vec::new(), Vec::new()) };
+        #[cfg(feature = "dev-log")]
+        if joint {
+            eprintln!("PERF_JOINT_PNG_EXIT {}", serde_json::json!({"png":_counters,
+                "error":outcome.as_ref().err().map(|error| error.to_string())}));
+        }
+        let result = OwnerResult { #[cfg(feature = "dev-log")] counters: _counters, #[cfg(feature = "dev-log")] correction, #[cfg(feature = "dev-log")] phases };
+        let _ = done.send((outcome.map_err(|e| e.to_string()), result));
     });
     let mut converter = gpu::Converter::new(&device, encoding).unwrap_or_else(|e| panic!("{e}"));
     converter.completion = Some(completion.clone());
@@ -118,14 +161,36 @@ fn with_owner(software: bool, gate_png: bool, test: impl FnOnce(CaptureOwner<'_>
         selected: &selected, worker: &worker, frame_policy: &policy, topology: &topology, borderless: false,
         png: &png, counters: &mut counters, epochs: &mut epochs, reopen_after: None, reconfiguring: false, frozen_final: None, replacement_hook: None };
     let mut guard = super::super::event_api_tests::ProbeGuard(true);
-    test(owner, open, receive, controls, png_gate);
+    test(owner, open, receive, controls, png_gate, live);
     guard.0 = false;
     drop(requests); drop(png);
-    result.recv_timeout(Duration::from_secs(5)).expect("PNG worker exit notification").unwrap();
-    writer_thread.join().unwrap(); journal.finish().unwrap();
+    let (outcome, result) = result.recv_timeout(Duration::from_secs(if joint { 300 } else { 5 })).expect("PNG worker exit notification");
+    outcome.unwrap(); writer_thread.join().unwrap(); journal.finish().unwrap();
+    if let Some(evidence) = evidence {
+        evidence.seal().unwrap();
+        use std::io::BufRead;
+        let file = std::fs::File::open(root.join("raw/evidence.jsonl")).unwrap();
+        let snapshots = std::io::BufReader::new(file).lines().map(|line| {
+            let raw: crate::package::revocation::raw::Raw = serde_json::from_str(&line.unwrap()).unwrap();
+            u64::from(matches!(raw.source, crate::package::revocation::raw::Source::Snapshot { .. }))
+        }).sum::<u64>();
+        println!("PERF_EVIDENCE {}", serde_json::json!({"case":"joint","repeat":0,"accepted_snapshot_rows":snapshots,"setup_read_attempts":2}));
+    }
+    result
+}
+fn joint_refresh(policy: &FramePolicy, worker: &WorkerSession, open: Receipt, disk_gate: &std::sync::Mutex<()>) {
+    // Same test-only gate as HealthyDisk: a try-lock publication must not be
+    // lost merely because the fixture sampler renewed disk health concurrently.
+    let _disk = disk_gate.lock().unwrap();
+    let qpc = clock::qpc().unwrap_or_else(|e| panic!("{e}"));
+    policy.publish_observed_for_source(Some(window()), crate::package::revocation::raw::Read { clock: open.clock, before: qpc, after: qpc },
+        open.boundary, false, policy.event_revision(), worker.active_source(open.boundary.epoch));
 }
 
 fn image(owner: &CaptureOwner<'_>, open: Receipt, sequence: u64, age: i64) -> (Texture, FrameMetadata) {
+    try_image(owner, open, sequence, age).expect("native fixture slot")
+}
+fn try_image(owner: &CaptureOwner<'_>, open: Receipt, sequence: u64, age: i64) -> Option<(Texture, FrameMetadata)> {
     let source = pixels::texture(&owner.device, 128, 64, DXGI_FORMAT_B8G8R8A8_UNORM, 0, false).unwrap_or_else(|e| panic!("{e}"));
     let bytes = vec![sequence as u8; 128 * 64 * 4];
     unsafe { owner.images.native.context().UpdateSubresource(&source, 0, None, bytes.as_ptr().cast(), 128 * 4, 0); }
@@ -134,7 +199,7 @@ fn image(owner: &CaptureOwner<'_>, open: Receipt, sequence: u64, age: i64) -> (T
     metadata.source_t_us = SessionTimeUs(current(open).0 - age); metadata.recv_t_us = metadata.source_t_us;
     let approval = owner.frame_policy.current(open.boundary.epoch, current(open)).expect("fixture policy");
     metadata.approval_generation = approval.generation; metadata.coverage = approval.coverage.clone();
-    (owner.images.native.copy(&source, None).unwrap_or_else(|e| panic!("{e}")).expect("native fixture slot"), metadata)
+    Some((owner.images.native.copy(&source, None).unwrap_or_else(|e| panic!("{e}"))?, metadata))
 }
 fn wait_gpu(owner: &CaptureOwner<'_>) {
     let until = Instant::now() + Duration::from_secs(5);
@@ -582,3 +647,8 @@ fn e5_history_selection_diagnostics() {
         owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
     });
 }
+
+
+#[cfg(feature = "dev-log")]
+#[path = "integration_tests/joint.rs"]
+pub(super) mod joint;

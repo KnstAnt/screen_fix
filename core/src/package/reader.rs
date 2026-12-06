@@ -686,6 +686,10 @@ struct Finding {
 #[derive(Default)]
 struct Gates {
     pauses: Vec<PauseInterval>,
+    /// Sorted cutoffs with prefix maximum resume, built once after Context.
+    /// Original pauses retain their order and endpoints for gate 3 consumers.
+    pause_lookup: Vec<PauseInterval>,
+    #[cfg(test)] pause_comparisons: std::cell::Cell<usize>,
     /// Whether the context journal is between a pause row and its resume row.
     paused: bool,
     /// Gate 3 excluded intervals: pause, blind, gap, discontinuity and suppression.
@@ -706,7 +710,11 @@ impl Gates {
     }
 
     fn paused_at(&self, at: SessionTimeUs) -> bool {
-        self.pauses.iter().any(|pause| pause.contains(at))
+        let end = self.pause_lookup.partition_point(|pause| {
+            #[cfg(test)] self.pause_comparisons.set(self.pause_comparisons.get() + 1);
+            pause.cutoff < at
+        });
+        end != 0 && self.pause_lookup[end - 1].contains(at)
     }
 
     fn row(&mut self, stream: StreamId, seq: u64, at: SessionTimeUs, kind: Option<RowKind>, value: &Value) -> PackageResult<()> {
@@ -795,6 +803,15 @@ impl Gates {
             StreamId::Context => {
                 let end = SessionTimeUs(i64::MAX);
                 self.excluded.extend(self.pauses.iter().map(|pause| (pause.cutoff, pause.resume.unwrap_or(end))));
+                self.pause_lookup.clone_from(&self.pauses);
+                self.pause_lookup.sort_unstable_by_key(|pause| pause.cutoff);
+                for index in 1..self.pause_lookup.len() {
+                    // None is an open end, not the finite i64::MAX timestamp.
+                    self.pause_lookup[index].resume = match (self.pause_lookup[index - 1].resume, self.pause_lookup[index].resume) {
+                        (Some(previous), Some(current)) => Some(previous.max(current)),
+                        _ => None,
+                    };
+                }
             }
             StreamId::Input => {
                 // A press opened before a pause cutoff that no later row passed (a Stop while paused).
@@ -831,6 +848,62 @@ impl Gates {
 mod provenance_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pause_lookup_matches_linear_for_overlaps_open_ends_and_arbitrary_order() {
+        for ranges in [
+            vec![(20, Some(25)), (2, Some(100)), (5, Some(6)), (100, Some(100)), (10, Some(5)), (-10, Some(-5))],
+            vec![(0, Some(i64::MAX)), (40, None), (40, Some(41)), (i64::MAX, None)],
+            vec![(0, Some(i64::MAX)), (i64::MIN, Some(-2))],
+            vec![],
+        ] {
+            let mut gates = Gates::default();
+            gates.pauses = ranges.iter().map(|(cutoff, resume)| PauseInterval {
+                cutoff: SessionTimeUs(*cutoff), resume: resume.map(SessionTimeUs),
+            }).collect();
+            gates.finish(StreamId::Context).unwrap();
+            let unchanged: Vec<_> = gates.pauses.iter().map(|pause| (pause.cutoff.0, pause.resume.map(|end| end.0))).collect();
+            assert_eq!(unchanged, ranges);
+            for at in (-12..145).rev().chain([i64::MIN, i64::MAX, 0, 100, -1, 25, 2]) {
+                let expected = gates.pauses.iter().any(|pause| pause.contains(SessionTimeUs(at)));
+                assert_eq!(gates.paused_at(SessionTimeUs(at)), expected, "at={at} ranges={ranges:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pause_lookup_is_ready_after_context_for_input_frames_and_stills() {
+        assert_eq!(STREAMS[0], StreamId::Context);
+        for at in [0, 1, 19, 20, 30, -1] {
+            for stream in [StreamId::Input, StreamId::Frames, StreamId::Stills] {
+                let mut gates = Gates::default();
+                gates.row(StreamId::Context, 1, SessionTimeUs(10), Some(RowKind::Pause), &json!({"cutoff_t_us": 0})).unwrap();
+                gates.row(StreamId::Context, 2, SessionTimeUs(20), Some(RowKind::Resume), &json!({})).unwrap();
+                gates.finish(StreamId::Context).unwrap();
+                let kind = match stream { StreamId::Input => Some(RowKind::KeyDown), StreamId::Stills => Some(RowKind::Still), _ => None };
+                let result = gates.row(stream, 1, SessionTimeUs(at), kind, &json!({"pts_us": at, "trigger_t_us": at, "vk": 42}));
+                assert_eq!(result.is_err(), at > 0 && at < 20, "{stream:?} at={at}");
+            }
+        }
+        let gates = Gates::default();
+        assert!(!gates.paused_at(SessionTimeUs(1)), "missing/empty Context has no pauses");
+    }
+
+    #[test]
+    fn pause_lookup_many_pauses_keeps_logarithmic_comparison_count() {
+        let mut gates = Gates::default();
+        gates.pauses = (0..4096).map(|index| PauseInterval {
+            cutoff: SessionTimeUs(index * 4), resume: Some(SessionTimeUs(index * 4 + 2)),
+        }).collect();
+        gates.finish(StreamId::Context).unwrap();
+        for at in (0..16386).rev() {
+            gates.pause_comparisons.set(0);
+            let expected = gates.pauses.iter().any(|pause| pause.contains(SessionTimeUs(at)));
+            assert_eq!(gates.paused_at(SessionTimeUs(at)), expected);
+            assert!(gates.pause_comparisons.get() <= 14, "at={at}: {} comparisons", gates.pause_comparisons.get());
+        }
+        assert_eq!(gates.pause_lookup.len(), gates.pauses.len());
+    }
 
     #[test]
     fn video_provenance_accepts_legacy_and_requires_capture_identity_when_present() {

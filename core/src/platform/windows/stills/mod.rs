@@ -704,15 +704,19 @@ mod scheduling_tests {
 #[cfg(test)]
 impl Stills {
     pub(super) fn fixture_select(&mut self, images: &super::native::NativeImages, metadata: &FrameMetadata) {
+        assert!(self.fixture_try_select(images, metadata));
+    }
+    pub(super) fn fixture_try_select(&mut self, images: &super::native::NativeImages, metadata: &FrameMetadata) -> bool {
         let interval = super::still_time::Interval { geometry: metadata.geometry.id, capture: metadata.id.epoch,
             admission: metadata.admission, approval: metadata.approval_generation, elevated_visit: metadata.elevated_visit() };
         let at = SessionTimeUs(metadata.source_t_us.0 - 1);
         let selected = self.select_next(images, interval, at);
-        assert!(matches!(selected, slot::Selected::Retained(_)));
+        let retained = matches!(selected, slot::Selected::Retained(_));
         let mut slot = slot::Public::new(slot::Trigger::Next, slot::Role::Image, at,
             metadata.geometry.id, metadata.admission, slot::State::Selected(selected));
         slot.interval = Some(interval);
         self.public.push_back(slot);
+        retained
     }
 }
 

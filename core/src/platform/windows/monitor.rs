@@ -1425,8 +1425,13 @@ impl VideoFeed<'_> {
         if let Some(input) = input {
             let frame = video::Observation { input, metadata: metadata.clone(), available, change: native.change(metadata.id) };
             match timed_video!(self.diagnostics, SendInput, self.target.send.try_send(frame)) {
-                Ok(()) => {}
+                Ok(()) => {
+                    #[cfg(all(test, feature = "dev-log"))]
+                    integration_tests::joint::send_outcome(0);
+                }
                 Err(TrySendError::Full(_)) => {
+                    #[cfg(all(test, feature = "dev-log"))]
+                    integration_tests::joint::send_outcome(1);
                     self.pressure.queue_full.note(|| format!("source_t_us={}", metadata.source_t_us.0));
                     counters.video_pressure = counters.video_pressure.saturating_add(1);
                     if let Some(timeline) = timeline {
@@ -1434,6 +1439,8 @@ impl VideoFeed<'_> {
                     }
                 }
                 Err(TrySendError::Disconnected(_)) => {
+                    #[cfg(all(test, feature = "dev-log"))]
+                    integration_tests::joint::send_outcome(2);
                     counters.video_discarded = counters.video_discarded.saturating_add(1);
                 }
             }

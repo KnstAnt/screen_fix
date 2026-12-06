@@ -1,6 +1,7 @@
 # M1 still burst: specification amendment and implementation plan
 
-Date: 2026-12-02. Status: GPU4/shared-RAM20 implemented and statically reviewed; Windows acceptance pending.
+Date: 2026-12-02. Historical checkpoint status: GPU4/shared-RAM20 implemented and statically reviewed; Windows acceptance was pending.
+Latest execution evidence (2026-12-05): the user r8 Windows matrix passed 32 stages with zero failures/skips. Its tested PNG cases include 27 isolated peaks saving 20/20 and nine 6-FPS runs saving 60/60. This qualifies those r8 fixtures only, not every PDF hardware scenario, later changes or real-recording performance. See SCREEN_FIX_HISTORY_IO_FIX_20261205.md and SCREEN_FIX_PERFORMANCE_TESTS_20261205.md for scope; untested acceptance remains pending.
 Baseline: M1_test fbb7168 plus the delivered adaptive encoder negotiation changes.
 The original PDF is unchanged. The latest decisions in §7 supersede conflicting earlier buffer/overflow requirements in this document. The previously delivered GPU3-extra/RAM20 implementation is a baseline, not conformance to the revised contract.
 

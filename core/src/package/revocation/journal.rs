@@ -7,6 +7,8 @@ use std::{
     sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering}},
     marker::PhantomData,
 };
+#[cfg(windows)]
+use std::io::{Seek, SeekFrom};
 use crate::protocol::{SessionTimeUs, StreamId};
 use crate::package::journal::{JournalError, JournalIngress, JournalLimits, JournalOwner, Submit, Flush, FlushRequest};
 use super::timeline::{self, Evidence, Span};
@@ -399,13 +401,19 @@ fn write_row(writer: &mut impl Write, value: &impl serde::Serialize) -> io::Resu
 
 /// Errors remain observable after iterator exhaustion: callers check them
 /// before accepting the staged result. Each allocation is bounded per record.
-struct Records<'a, T: serde::de::DeserializeOwned = Evidence> { checkpoint: &'a dyn Fn() -> io::Result<()>, reader: BufReader<File>, error: Option<io::Error>, _record: PhantomData<T> }
+pub(crate) struct Records<'a, T: serde::de::DeserializeOwned = Evidence> { checkpoint: &'a dyn Fn() -> io::Result<()>, reader: BufReader<File>, error: Option<io::Error>, _record: PhantomData<T> }
 impl<'a, T: serde::de::DeserializeOwned> Records<'a, T> {
     #[cfg(test)]
     fn open(path: &Path) -> io::Result<Self> { Self::open_checked(path, &|| Ok(())) }
-    fn open_checked(path: &Path, checkpoint: &'a dyn Fn() -> io::Result<()>) -> io::Result<Self> { checkpoint()?; Ok(Self { checkpoint, reader: BufReader::with_capacity(RECORD_BYTES as usize, File::open(path)?), error: None, _record: PhantomData }) }
+    pub(crate) fn open_checked(path: &Path, checkpoint: &'a dyn Fn() -> io::Result<()>) -> io::Result<Self> { checkpoint()?; Ok(Self { checkpoint, reader: BufReader::with_capacity(RECORD_BYTES as usize, File::open(path)?), error: None, _record: PhantomData }) }
     fn check(&mut self) -> io::Result<()> { self.error.take().map_or(Ok(()), Err) }
-    fn read(&mut self) -> io::Result<Option<T>> {
+    #[cfg(windows)]
+    pub(crate) fn position(&mut self) -> io::Result<u64> { self.reader.stream_position() }
+    #[cfg(windows)]
+    pub(crate) fn seek(&mut self, offset: u64) -> io::Result<()> {
+        (self.checkpoint)()?; self.reader.seek(SeekFrom::Start(offset))?; Ok(())
+    }
+    pub(crate) fn read(&mut self) -> io::Result<Option<T>> {
         (self.checkpoint)()?;
         let mut bytes = Vec::new();
         let read = (&mut self.reader).take(RECORD_BYTES + 1).read_until(b'\n', &mut bytes)?;
@@ -457,7 +465,7 @@ fn sort<T: Record>(source: &Path, directory: &Path, label: &str, by_end: bool, v
         }, &mut || Ok(()), check)
 }
 /// The same bounded disk sorter, with a private metadata key and validator.
-fn sort_keyed<T: serde::Serialize + serde::de::DeserializeOwned, K: Ord + Copy>(source: &Path,
+pub(crate) fn sort_keyed<T: serde::Serialize + serde::de::DeserializeOwned, K: Ord + Copy>(source: &Path,
     directory: &Path, label: &str, expected: u64, order: &dyn Fn(&T) -> K,
     validate: &mut dyn FnMut(&T, u64) -> io::Result<()>, read: &mut dyn FnMut() -> io::Result<()>, check: &dyn Fn() -> io::Result<()>) -> io::Result<PathBuf> {
     let mut input = Records::<T>::open_checked(source, check)?;

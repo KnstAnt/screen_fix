@@ -133,3 +133,106 @@ Signal, event registration, Flush and callback disarm/drain separately. Existing
 Map/row-copy/Unmap, BGRA/NV12, thumbnail, PNG and WGC timing stages remain. Router
 reason bits additionally identify GPU and PNG readiness. No pixel payload, title,
 input text, document path or private candidate identity is added to diagnostics.
+
+## Algorithm-remediation measurements (P0, 2026-12-05)
+
+P0 extends the existing fixed-size owner timing table; it adds no recorder queue,
+worker or source read. These measurements exist only with `dev-log`. An absent
+stage means no recorded operation in that window, not a measured zero-duration
+operation; absence of the feature, active sink, complete owner tail or this source
+version makes the measurement unavailable. A failed/incomplete scan is partial
+evidence, never a successful zero-row scan.
+
+Owner stages use the existing `n/total_us/max_us@monitor,epoch,item:plain,ok,error,unwind`
+format. `n` counts invocations, including failures; `ok` counts completed successful
+operations. Times are inclusive wall-clock intervals, not additive CPU costs.
+`history_change` is a zero-duration event counter for each revision-validated
+normalized change entering the unchanged scope handler. Head metrics are:
+
+| Stage | Meaning |
+| --- | --- |
+| `head_prepare` | One requested Head update; since P1 a same-epoch hit mutates the working value without load/spill. A switch includes the preceding Head spill and new resolution. |
+| `head_load` | One resolution attempt on working-epoch change: latest private Head if present, otherwise committed epoch state or an empty initial Head. This is not a count of physical filesystem reads. |
+| `head_mutation` | Existing mutation closure; successful completion only increments `ok`. |
+| `head_spill` | Since P1: private create/truncate, buffered serialization, newline and explicit flush/close, without OS sync. `ok` means bytes are available to the next owned load, not durability. P0 included per-spill sync and has different timing semantics. |
+| `head_delta_sync` | Since P1: successful final sync of the dispatch Head delta before the same ROOT publication; failed attempts remain errors. Each changed epoch is synced once per transaction, even if it spilled multiple times. |
+| `head_finish` | Full final Head/reference/catalog preparation before ROOT publication, including all nested final writes. |
+| `head_durable_write` | One final epoch-state write and its sync; catalog/reference writes are separate from this count. |
+| `head_catalog` | Existing final catalog construction, including its IO/sync, nested inside `head_finish`. |
+| `history_publish` | Existing ROOT replacement call only; it is not the whole transaction's durability time. |
+
+Head IDs use epoch and old/new transaction where available; `history_change` item
+is raw evidence revision. Preparation and finalization must be read alongside
+`history_sync`, `history_ingest`, `history_prove`, `history_index` and `history_footprint`;
+subtracting or summing their inclusive totals does not establish exclusive CPU cost.
+
+`history_snapshot` covers snapshot setup including acknowledged-prefix acquisition;
+`history_snapshot_directory` counts actual directory-create attempts. `history_epoch_read`
+counts registration-file reads. `history_head_read` counts epoch-state resolver calls
+on permission/proof paths; `history_domain_read` counts prove-path domain lookup.
+These are named logical metadata operations, not individual low-level read syscalls.
+`history_positive_query` counts the cache's PositiveOnly `permits_capture` calls;
+`permission_capture_query` counts actual fallback image-permission/occurrence predicates.
+P2's `permission_capture_reuse` measures the current cancellation/health check and
+consumption of an identical positive query from its returned immutable history;
+it is not another interval query. Its success/error outcomes include cancellation. Exact,
+rebuilt, negative and changed-query paths have no unconditional positive result.
+They distinguish the repeated identical-query path from Exact/negative/Pending paths;
+they do not count unrelated final verifier or displayed-interval queries. Epoch and
+snapshot/transaction IDs retain the lookup identity; caller items are frame sequences.
+Withdrawal and pre/post-PNG publication checks remain unchanged.
+
+`repair_scan` emits one compact aggregate for each `stage_video` grouping lifecycle,
+never per frame. `scope=final_global` is the final path whose input root is also its
+withdrawal root; `scope=live_bundle` identifies bundle-local input. `raw_rows` counts
+JSON values returned by Rows, `parsed_rows` successful scalar Frame projections,
+and `encoded_frames` input frames routed into groups. `sort_reads` counts the initial
+private-sort input and every bounded merge-pass read; it excludes `index_reads`
+(the separate sorted scan building the disk index) and `segment_consumed` (frames
+in fully consumed groups). `groups` is the indexed group count. A successful group
+also emits `repair_segment_rows monitor=… segment=… consumed=…`, preserving its
+identity without per-frame logging. The original journal is ingested once; extra
+sort passes depend on frame count rather than the number of segments.
+
+A Rows read/JSON failure may precede the next raw_rows increment. Partially read
+failed groups do not increment segment_consumed. `outcome=incomplete` retains these
+limits; unwind is reported separately. `outcome=complete` requires successful
+full consumption accounting and the final cancellation check, not package commit.
+`total_us` is inclusive wall time for the grouping lifecycle, including the caller's
+interleaved copy/decode/encode work; it is not exclusive scan CPU cost and must not
+be added to those timings as independent work. The previous per-segment
+fetched/parsed/selected/scan_us format describes P0–P3b only.
+
+The manual history stress fixture now opens a real temporary file sink and flushes
+owner summaries at each labeled `history_probe` phase, then includes them in the
+native stage log. The unchanged production sink's `log_io` records lock/write wait, maxima and
+failed lines. The test-only sink lifetime isolates its statistics from previous
+fixtures, forces the final partial window before closing, restores the previous
+sink/statistics and preserves assertion failures and their diagnostics. No-sink
+or missing output is not zero overhead. The fixture file is not evidence about real-recorder sink contention.
+`-Stress` also runs the history fixture without dev-log; that run explicitly prints
+`counters=NA sink=disabled`. r8's old fixture did not open this sink, so its timings
+must not be treated as an identical logging configuration. Compare counts and the
+new paired runs, then qualify actual recording separately.
+
+The PowerShell matrix prints `SOURCE` and `SOURCE_END` fingerprints from actual file
+bytes: Cargo.toml/lock plus protocol/core/ui/tools/.cargo, excluding target/.git/fixes.
+It hashes ordinal-sorted UTF-8 `relative_path + NUL + lowercase_SHA256 + LF` entries.
+A changed fingerprint invalidates a single-source result. Each stage prints the
+requested `dev_log` mode and original command; stress inputs are retained separately.
+No test or PowerShell execution was performed for P0. The historical r8 PASS 32 result
+still refers only to the delivered r8 bytes; the added stress counterpart changes the
+future full matrix stage count. New diagnostic checks and all existing native/runtime
+acceptance remain for the user's authorized Windows run.
+
+P1 also exposes cumulative successful `head_loads`, `head_mutations`, `head_spills`
+and `head_delta_syncs` in `history_operations` and the test Metrics snapshot.
+They count completed work, not attempted operations, and are separate from inclusive
+stage timings. The history stress matrix prints those counts in both feature modes:
+one cold one-epoch transaction sequence has three loads/spills/delta syncs
+(registration, raw ingestion, proof) and N+2 mutations for N retained raw reads.
+No-change warm queries add none. Interleaved epochs may spill more than once;
+P1 promises bounded working state and consecutive-run reuse, not global grouping.
+`head_finish` starts after the last working spill; combine the two named stages
+without interpreting nested totals as exclusive CPU time. All new P1 timings and
+assertions remain unexecuted until the user's Windows run.

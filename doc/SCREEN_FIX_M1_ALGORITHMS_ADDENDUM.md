@@ -4,7 +4,7 @@
 > Dated execution-pending notes refer to their earlier checkpoints; confirmation is limited
 > to the scenarios and configuration listed in that report.
 
-**Latest still-buffer amendment (2026-12-02; implemented, Windows acceptance pending):** [§7 of the still-burst amendment](SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md) requires four retained GPU history frames and one shared twenty-image RAM buffer, including unresolved spill. Evict unresolved images before selected images; an unconfirmed arrival cannot evict selected work. Delayed events select across GPU/RAM with original temporal rules. [Implementation plan](SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md). The ownership map and actual verification limits are in amendment §9.
+**Latest still-buffer amendment (2026-12-02; implemented; r8 user Windows matrix passed 2026-12-05 within its tested scope):** [§7 of the still-burst amendment](SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md) requires four retained GPU history frames and one shared twenty-image RAM buffer, including unresolved spill. Evict unresolved images before selected images; an unconfirmed arrival cannot evict selected work. Delayed events select across GPU/RAM with original temporal rules. [Implementation plan](SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md). The ownership map and actual verification limits are in amendment §9.
 
 Date: 2026-11-15 (Europe/Moscow)
 Project: screen_fix / Intercall Recorder
@@ -311,7 +311,7 @@ Use one PNG worker initially, which serializes deduplication and avoids duplicat
 
 Use a rolling one-second window for the target six newly encoded non-exempt images per monitor. Only before images of pre_motion/pre_action are exempt; seen is high priority but not automatically exempt. Pixel-identical reuse is free.
 
-When scheduling or evicting pending jobs, highest priority is pre_motion/pre_action before and seen; then next, settled, checkpoint, start, final; pointer_rest/observe first to drop. Equal priority uses oldest request first. Already saved work is never retroactively removed just to admit a newer job. If the rate cap prevents a higher-priority non-exempt image after earlier work consumed the budget, report a drop; do not pretend the algorithm can predict future triggers.
+When scheduling or evicting pending jobs, highest priority is pre_motion/pre_action before and seen; then next, settled, checkpoint, start, final; pointer_rest/observe first to drop. Equal priority uses oldest request first. Already saved work is never retroactively removed just to admit a newer job. If the rate cap delays an admitted non-exempt image after earlier work consumed the budget, retain it for the next eligible deadline under step 7 and STILL_BURST §7. Rate pacing alone is not a drop; actual shared-buffer overflow, invalidation and failure keep their existing explicit outcomes.
 
 Every nonsensitive dropped logical observation gets a reason and references. Deduplication suppresses duplicate files, not event history. Cursor position and recording timestamps are not pixels/hash input; actual changes to visible clock text in the captured application remain pixel changes, not metadata.
 
@@ -372,20 +372,28 @@ Reports use a bounded diagnostic snapshot: component, operation, error/code, tim
 
 ### 10.2 Stop sequence
 
-1. Set state Stopping and a single Stop boundary/deadline (normal drain budget up to 10 s).
-2. Stop admitting new application input and future timers. Retain final pre-Stop frames immediately.
-3. Close published held inputs; close redacted visits; resolve pending classification conservatively.
-4. Ask producers to finish their admitted prefix and stop. Cancel unresolved future next/settled requests with explicit reasons; do not wait ten seconds merely for a new future image.
-5. Drain accepted image/video jobs within the deadline. Collect final overflow counters and drop outcomes.
-6. Finalize/release/flush/publish required video segments.
-7. Resolve ordered journal prefixes, append final outcomes and flush all journals.
-8. Reconcile the closed inventory and flush the staged manifest. Immediately before atomic Complete replacement, arbitrate authorization against the Stop deadline under the lifecycle lock, with the controller failure and admitted prefix checked. Release the lock before the Windows call. An incomplete disposition follows the existing failure and cancellation path.
+Current integration (2026-12-06): normal closure and active post-capture repair have
+separate lifetime rules. See §14 and the consolidated
+[architecture §7](SCREEN_FIX_ARCHITECTURE.md#7-stop-final-correction-and-complete).
+
+1. Fix Stop and the normal drain deadline (up to 10 s); close admission and retain the admitted prefix.
+2. Close held inputs/visits, cancel unresolved future observations, finish producers,
+   drain accepted image/video work, finalize segments and ordered journals within applicable closure bounds.
+3. Enter active repair, join live correction, reconcile closed inventory and stage provisional media.
+4. Finish the foreground observer after preliminary processing and its minimum post-Stop interval;
+   drain callbacks and seal accepted evidence. Compare final decisions, reusing equivalent staged media
+   and correcting affected content when necessary.
+5. Validate staged content, install under Incomplete, validate installed inventory and strict package
+   gates, and remove required superseded/work copies. Record the final approval revision.
+6. Authorize atomic Complete publication under lifecycle arbitration only after those gates succeed.
+   The ordinary Stop deadline does not expire active repair; session-end/suspend, failure,
+   cancellation and disk-health restrictions still apply. Live cache state is insufficient authority.
 
 A final-save settled observation is drained only if its quiet interval was already confirmed before the Stop boundary. Its image may finish encoding during drain. An unconfirmed watcher is cancelled at Stop with an explicit reason; no post-Stop capture window is introduced, and Stop itself does not initiate an application save.
 
-If the deadline expires before authorization, the controller reports timeout and the metadata owner never submits the Complete replacement. Preserve the incomplete manifest and diagnose the failure. Owners of blocking IO keep their resources until they return.
+If the applicable closure deadline expires before entering active repair, the controller reports timeout and the metadata owner never submits the Complete replacement. The ordinary Stop deadline does not impose that timeout on active repair. Preserve the incomplete manifest and diagnose the failure. Owners of blocking IO keep their resources until they return.
 
-If Complete publication is authorized before expiry, keep the attempt active and show final publication pending when the waiting budget expires. Use the Windows outcome for the final status. The UI remains responsive and the recording lease stays with the existing owner through its exit. Pending publication uses the same single replacement call, with no retry, compensating manifest or automatic repair.
+If Complete publication is authorized, keep the attempt active and show final publication pending when the waiting budget expires. Use the Windows outcome for the final status. The UI remains responsive and the recording lease stays with the existing owner through its exit. Pending publication uses the same single replacement call, with no retry, compensating manifest or automatic repair.
 
 Shutdown and suspend retain the shorter PDF budgets for their existing operations. Apply a shortened Stop deadline to admission when the session-end timestamp is visible, even before the controller processes its wake. An already authorized Complete replacement retains its Windows outcome. The native session-end handler continues to use its bounded wait and can return while the recording owner still holds the attempt. Preserve unfinished parts when required work cannot finish. Ordinary rotation/sharing-violation publication retries must be bounded by the relevant finish deadline, never an infinite retry.
 
@@ -424,7 +432,7 @@ Verify timing, GPU-memory budgets and Windows scenarios against the [M1 acceptan
 
 ## 13. Remediation algorithms (2026-11-17)
 
-This section records the algorithms of the M1 remediation plan (`SCREEN_FIX_M1_REMEDIATION_PLAN.md`) and the user decisions D-2 to D-10. Where it differs from an earlier section, this section applies. Journal field names change with the schema stage (D-1 A) and are documented separately with it. The behaviour below was implemented and reviewed statically. It has not been compiled or executed.
+This section records the algorithms of the M1 remediation plan (`SCREEN_FIX_M1_REMEDIATION_PLAN.md`) and the user decisions D-2 to D-10. Where it differs from an earlier section, this section applies. Journal field names change with the schema stage (D-1 A) and are documented separately with it. At that historical checkpoint the behaviour below was implemented and reviewed statically, but not yet compiled or executed. Later execution evidence is version-scoped: the r8 user Windows matrix (2026-12-05) passed 32 stages, with core 277/287 tests without/with dev-log. This does not qualify every PDF hardware scenario or untested real-recording workload; later code changes require their own verification.
 
 ### 13.1 Terminal outcomes and the loss ledger
 
@@ -701,7 +709,18 @@ Event/deadline scheduling (2026-12-04):
    pinned artifacts survive eviction until their last reader releases them. Late source events
    replay their conservatively affected domains with boundary context, not arrival-order guesses.
    Global loss/unknown evidence can require broader invalidation; final verification rebuilds
-   the complete sealed reference. Cache eviction alone neither changes authority nor wakes work.
+   the complete sealed reference. Within each history transaction (P1, 2026-12-05),
+   one working Head combines consecutive mutations of the same epoch. Registration,
+   raw ingestion, global/attempt invalidation and proof/replay retirement use that
+   same transaction-local mutation path. A switch spills the latest value before
+   another epoch is loaded; returning to an epoch reads its latest private spill.
+   Stable updates cannot clear Dirty or its minimum impact. Private spills flush
+   buffered bytes and close immediately; they do not individually OS-sync. Before
+   ROOT publication, the final pass syncs each changed Head delta used by post-commit
+   dirty dispatch, writes/syncs the final epoch states and reference/catalog files,
+   then uses the existing ROOT barrier. The working Head owns no live writer and
+   has no flushing destructor; interruption drops it before Store rollback/cleanup.
+   No accepted raw record is discarded or reordered. Cache eviction alone neither changes authority nor wakes work.
    Use real admission starts/ends clipped to a finite snapshot fence. A source/display
    envelope newer than that fence waits rather than being irrevocably withdrawn.
    Registration uses one bounded reservation held by the existing producer owner.
@@ -752,7 +771,16 @@ Event/deadline scheduling (2026-12-04):
    already-repaired current version. Metadata scans remain necessary; unconditional second
    decoding/re-encoding is removed. Neither a quiet second nor an empty queue proves full
    Windows delivery. C6.2 continues to limit the guarantee to accepted evidence.
-5. Keep unaffected MP4 bytes after whole-frame checks. Decode each affected source
+5. For each video repair invocation, ingest its frozen frame journal once. Validate
+   and account for every row, then externally order the fixed-size scalar frame
+   projection by monitor, segment and original sequence with bounded chunks/fan-in.
+   Use a disk group index to retain manifest traversal and replacement-ID order;
+   require exact manifest counts, admission identity, frame order and complete group
+   consumption. Keep one segment within its existing picture capacity. The original
+   JSON journal remains authoritative for mapping/rewrite and final validation.
+   Close private handles before cleanup on all exits. This grouping never caches
+   eligibility or replaces the independent sealed-evidence pass.
+   Keep unaffected MP4 bytes after whole-frame checks. Decode each affected source
    segment once, monotonically from its verified IDR. Encode whole retained runs using
    the existing software encoder/no-B-frame scheduler, at most three outstanding pictures
    and three input leases. Finalize each run to a staged part; keep only O(N) part/timing
@@ -809,3 +837,84 @@ measures one processing invocation. Their aggregate maxima need not belong to th
 job and must not be added as an exact per-frame breakdown. Current maximum-delay counters
 do not identify the frame; NTFS timestamps may corroborate attribution but are not the
 QPC publication measurement. See SCREEN_FIX_VALIDATION_20261204.md for the observed case.
+
+### Query-bound positive capture reuse — P2, 2026-12-05
+
+A PositiveOnly retained-index lookup may return its successful capture predicate
+with the same owned immutable History. The proof names the exact admission epoch,
+selected source and inclusive capture bounds; it cannot be detached or assigned to
+another History. PNG permission and occurrence correction can consume that result
+instead of querying the same interval again, after their current lifecycle/health
+check. Different query identity uses the existing History predicate and errors.
+Exact or newly rebuilt history has no precomputed positive decision; a failed
+PositiveOnly predicate follows the existing rebuild/fallback path. Bundle repair
+consumes the wrapper into its ordinary History, discarding any proof, and keeps all
+source/display checks. Snapshot refresh, authority publication, withdrawal markers,
+PNG pre/post-IO authorization and full sealed verification are unchanged.
+
+This describes the P2 implementation under static review. Compilation, authored
+regressions and real-recording qualification remain pending; no timing improvement
+is claimed from source inspection.
+
+P3a resident metadata reuse (2026-12-05; static implementation, runtime qualification pending):
+
+The existing bounded resident index entry also owns its immutable Head descriptor,
+keyed by ROOT transaction, durable raw revision, registration generation and clock.
+Epoch/source/domain and artifact revision remain checked before use. A matching
+resident history request bypasses the Head file read; the current ROOT/failure
+recheck still precedes the interval decision. Replacement and eviction retain the
+existing artifact leases and perform filesystem cleanup outside the state mutex.
+
+An exact registered Epoch, including its original optional end, can accompany
+that same resident entry after a validated epoch-file read. Metadata reuse requires
+a matching published registration generation/clock and two short registration
+observations around lookup, both open and without an in-flight transfer. Failed
+ownership and cancellation remain errors. A ROOT/raw advance at the same registration
+generation cannot change Epoch metadata: only a registration transfer can do that.
+Epoch metadata is not a permission proof. The image caller uses it for readiness,
+then Snapshot::history checks its acknowledged raw prefix and current ROOT before
+using the immutable interval history. Registration-only changes, closure and
+in-flight publication take the original complete-file read path. No mutex is held
+during filesystem IO and the registration/history mutexes are never nested.
+
+The cache stores the exact `Option<SessionTimeUs>` end; a closed `Some(MAX)` is not
+reconstructed as an open epoch. A metadata hit cannot acknowledge new raw evidence,
+remove withdrawal/publication checks, or replace complete final sealed verification.
+P3a alone still creates temporary snapshot directories; the separately reviewed
+P3b transition below changes only their materialization and cleanup ownership.
+
+P3b lazy snapshot work directory (2026-12-05; static implementation):
+
+Snapshot acquisition reserves a unique sequence/path and the existing media lease,
+registration generation, clock, finite fence and acknowledged raw prefix without
+creating a filesystem directory. Permission, history preparation/refresh and bundle
+correction do not use that path. PNG occurrence reduction creates it immediately
+before its existing ImageDecisions stores, with cancellation checks before and after.
+Only successful creation establishes cleanup ownership; an AlreadyExists error
+never grants permission to delete the foreign path. On ordinary exit/error the
+Snapshot removes its owned directory after its local stores have dropped. Existing
+Stop-sensitive deferred cleanup remains unchanged. No directory IO is introduced
+under a common state mutex, and no authority or durability check is skipped.
+
+`history_snapshot_directory` measures actual create attempts, including failures;
+its absence means no attempt was made, not zero-duration filesystem work. The test
+counter counts successful creates and the warm-history fixture reports that count
+separately from metadata reads. The unchanged read-only path has no private create
+or remove operation by control-flow inspection. Compilation and execution remain
+prohibited; numerical latency improvements are not claimed.
+
+P5 read-only package pause lookup (2026-12-05; static implementation):
+
+After the Context journal finishes, package gate validation builds a separate
+sorted pause descriptor array with prefix maximum resume endpoints. A binary
+lookup preserves strict membership (`cutoff < time < resume`), including open
+ends without substituting a finite maximum timestamp. Query order is unrestricted.
+The original pause list remains unchanged for synthetic-release and exclusion
+consumers. Preparation is O(P log P), lookup O(log P), and additional storage O(P)
+for P pauses. This is not a constant-memory claim or a measured speedup.
+
+The external decode verifier still retains all expected timing, including fragment
+mappings. Its conditional bounded-memory replacement is explicitly deferred because
+P4's private capture projection/writable repair stage is not a compatible read-only
+verifier scratch lifecycle. Full comparison remains intact; see
+SCREEN_FIX_ALGORITHM_P5_20261205.md for cost, reopening criteria and authored tests.

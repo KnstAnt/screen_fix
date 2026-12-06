@@ -12,7 +12,7 @@ pub(super) struct ProbeGuard(pub bool);
 impl Drop for ProbeGuard {
     fn drop(&mut self) {
         if self.0 {
-            eprintln!("GPU API probe unresolved: terminating test process without resource unwinding");
+            eprintln!("Native test callback did not complete: aborting without resource unwinding; see preceding failure (not a GPU fault diagnosis)");
             std::process::abort();
         }
     }

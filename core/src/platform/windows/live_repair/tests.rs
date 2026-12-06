@@ -10,9 +10,16 @@ use std::num::{NonZeroU32, NonZeroU64};
 struct Fixture { root: PathBuf, journal: Option<Journal<Raw>>, handle: Handle, policy: FramePolicy, receipt: Receipt, disk_gate: Arc<Mutex<()>> }
 impl Fixture {
     fn new() -> Self { Self::with_start(true) }
-    fn with_start(started: bool) -> Self {
+    fn with_start(started: bool) -> Self { Self::with_root(started, std::env::temp_dir()) }
+    #[cfg(feature = "dev-log")]
+    fn performance() -> Self {
+        let parent = std::env::var_os("SCREEN_FIX_PERF_ROOT").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&parent).unwrap();
+        Self::with_root(true, parent)
+    }
+    fn with_root(started: bool, parent: PathBuf) -> Self {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("screen-fix-live-{}-{nonce}", std::process::id()));
+        let root = parent.join(format!("screen-fix-live-{}-{nonce}", std::process::id()));
         fs::create_dir(&root).unwrap(); fs::create_dir(root.join("raw")).unwrap();
         let journal = Journal::<Raw>::start(root.join("raw/evidence.jsonl"), |_| {}).unwrap();
         let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(NonZeroU64::new(1_000_000).unwrap()) };
@@ -48,18 +55,17 @@ impl Drop for Fixture {
 // Long metadata fixtures have no controller disk sampler. Supply healthy
 // samples through the existing fixture path without weakening the real 3 s
 // expiry or renewal checks. Drop joins the test-only sampler on success/unwind.
-struct HealthyDisk {
+pub(in crate::platform::windows) struct HealthyDisk {
     stop: std::sync::mpsc::Sender<()>,
     join: Option<thread::JoinHandle<()>>,
 }
 impl HealthyDisk {
-    fn start(fixture: &Fixture) -> Self {
+    fn start(fixture: &Fixture) -> Self { Self::for_worker(fixture.handle.0.worker.clone(), fixture.disk_gate.clone()) }
+    pub(in crate::platform::windows) fn for_worker(worker: WorkerSession, disk_gate: Arc<Mutex<()>>) -> Self {
         {
-            let _disk = fixture.disk_gate.lock().unwrap();
-            fixture.handle.0.worker.fixture_repair_disk();
+            let _disk = disk_gate.lock().unwrap();
+            worker.fixture_repair_disk();
         }
-        let worker = fixture.handle.0.worker.clone();
-        let disk_gate = fixture.disk_gate.clone();
         let (stop, receiver) = std::sync::mpsc::channel();
         let join = thread::spawn(move || {
             while matches!(receiver.recv_timeout(Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
@@ -126,7 +132,9 @@ fn semantic_revision_keeps_raw_reads_and_marks_unknown_or_overlapping_reads() {
 #[test]
 fn stop_transfers_png_work_without_marking_an_unexamined_source() {
     let f = Fixture::new(); f.read(0, 0, true);
-    let snapshot = f.handle.snapshot(true).unwrap();
+    let mut snapshot = f.handle.snapshot(true).unwrap();
+    // Exercise the existing transfer of actual sort work, not an unused path.
+    snapshot.prepare_directory().unwrap();
     let directory = snapshot.directory.clone();
     let stop = Receipt { qpc: QpcTick(1000), boundary: AdmissionBoundary { time: SessionTimeUs(1000), qpc: QpcTick(1000), ..f.receipt.boundary }, ..f.receipt };
     // The boundary fixture does not latch the request observed by live PNG work.
@@ -1086,7 +1094,7 @@ fn original_history_failure_is_reported_before_a_concurrent_abort_observer() {
 }
 
 #[test]
-fn committed_catalog_record_and_selected_head_loss_fail_closed() {
+fn resident_history_uses_owned_metadata_without_rereading_catalog_or_head() {
     let f = Fixture::new(); f.read(0, 0, true);
     let snapshot = f.handle.snapshot(false).unwrap();
     drop(snapshot.history(&f.handle, AdmissionEpoch(1), snapshot.fence, None).unwrap().ready().unwrap());
@@ -1094,17 +1102,55 @@ fn committed_catalog_record_and_selected_head_loss_fail_closed() {
     let authority: serde_json::Value = read_json(&root.join("ROOT.json")).unwrap();
     let catalog = root.join(authority["authority"]["heads"][0].as_str().unwrap());
     let original = fs::read(&catalog).unwrap();
-    for lost in [8, 16] {
-        fs::write(&catalog, &original[..original.len()-lost]).unwrap();
-        assert!(snapshot.history(&f.handle, AdmissionEpoch(1), snapshot.fence, None).is_err(),
-            "RootT-owned count detects partial and whole committed slot truncation");
-        fs::write(&catalog, &original).unwrap();
-    }
     let transaction = u64::from_le_bytes(original[24..32].try_into().unwrap());
     let leaf = root.join("transactions").join(transaction.to_string()).join("head-1.json");
-    let saved = fs::read(&leaf).unwrap(); fs::remove_file(&leaf).unwrap();
-    assert!(snapshot.history(&f.handle, AdmissionEpoch(1), snapshot.fence, None).is_err());
-    fs::write(&leaf, saved).unwrap();
+    let before = f.handle.0.history.metadata_counts();
+    // These are already validated, immutable descriptors, not live files read
+    // on every query. A disk loss is checked when that metadata is needed again.
+    fs::write(&catalog, &original[..original.len()-16]).unwrap();
+    fs::remove_file(&leaf).unwrap();
+    let mut history = snapshot.history(&f.handle, AdmissionEpoch(1), snapshot.fence, None).unwrap().ready().unwrap();
+    assert!(history.permits_capture(1, SelectedSourceKind::Ordinary,
+        Bounds::new(SessionTimeUs(0), SessionTimeUs(0)).unwrap(), &|| snapshot.check()).unwrap());
+    let after = f.handle.0.history.metadata_counts();
+    assert_eq!(after.0, before.0, "matching resident metadata requires no Head/catalog read");
+    assert!(after.1 > before.1, "the real resident lookup must serve the query");
+}
+
+#[test]
+fn committed_catalog_record_and_selected_head_loss_fail_closed_after_eviction() {
+    // Each fault has a fresh owner so one failure cannot make later cases pass
+    // merely because an earlier request already failed the session.
+    for lost in [8, 16, 0] {
+        let f = Fixture::new(); f.read(0, 0, true);
+        let snapshot = f.handle.snapshot(false).unwrap();
+        drop(snapshot.history(&f.handle, AdmissionEpoch(1), snapshot.fence, None).unwrap().ready().unwrap());
+        let indexes = f.handle.0.history.metrics().indexes;
+        f.handle.0.history.fixture_evict();
+        let before = f.handle.0.history.metadata_counts().0;
+        drop(snapshot.history(&f.handle, AdmissionEpoch(1), snapshot.fence, None).unwrap().ready().unwrap());
+        assert!(f.handle.0.history.metadata_counts().0 > before, "healthy cold lookup reads committed metadata");
+        assert_eq!(f.handle.0.history.metrics().indexes, indexes, "eviction reopens, not reconstructs, a valid index");
+
+        let root = f.handle.0.root.join("history-cache");
+        let authority: serde_json::Value = read_json(&root.join("ROOT.json")).unwrap();
+        let catalog = root.join(authority["authority"]["heads"][0].as_str().unwrap());
+        let original = fs::read(&catalog).unwrap();
+        if lost == 0 {
+            let transaction = u64::from_le_bytes(original[24..32].try_into().unwrap());
+            fs::remove_file(root.join("transactions").join(transaction.to_string()).join("head-1.json")).unwrap();
+        } else {
+            fs::write(&catalog, &original[..original.len()-lost]).unwrap();
+        }
+        f.handle.0.history.fixture_evict();
+        let before = f.handle.0.history.metadata_counts().0;
+        let candidate = frame(1, 0);
+        assert!(f.handle.image_permission(&candidate).is_err(),
+            "required disk metadata must fail closed: lost catalog bytes={lost} (0 means missing Head)");
+        assert!(!f.handle.image_withdrawn(candidate.id).unwrap(), "an I/O failure is not a proven temporal withdrawal");
+        assert!(f.handle.0.history.metadata_counts().0 > before, "the fault must reach the disk lookup");
+        assert_eq!(f.handle.0.history.metrics().indexes, indexes, "corruption must not be hidden by rebuilding");
+    }
 }
 
 #[test]
@@ -1251,6 +1297,10 @@ fn png_suffix_keeps_later_shared_protector_then_removes_digest_after_all_withdra
     append_png_provenance(&f,png_occurrence(1,&file,50));
     let mut progress = ImageProgress::default(); let mut inventory = Vec::new();
     f.handle.correct_images(&mut inventory,&mut progress,1).unwrap();
+    assert_eq!(f.handle.0.snapshot_directories.load(Ordering::Relaxed), 1,
+        "actual occurrence reduction creates exactly one private directory");
+    assert!(fs::read_dir(f.handle.0.root.join("snapshots")).unwrap().next().is_none(),
+        "successful occurrence reduction drops its owned directory");
     assert_eq!(progress.sequence(),1);
     // Same digest, new occurrence without any change to admission revisions.
     let revisions = f.handle.revisions(&f.policy);
@@ -1542,6 +1592,11 @@ fn old_snapshot_refreshes_after_lifecycle_only_change_before_lookup_or_reservati
 // Wall-clock samples are separate from synthetic evidence timestamps. All
 // measurements include real journal/index IO; fixture construction is excluded.
 fn performance_samples(phase: &str, size: usize, samples: &mut [u128]) {
+    #[cfg(feature = "dev-log")]
+    {
+        crate::devlog::devlog!("history_probe", "phase={phase} history={size} sink=fixture_file");
+        super::super::video_diagnostics::fixture_flush();
+    }
     samples.sort_unstable();
     let n = samples.len(); assert!(n > 0);
     eprintln!("PERF phase={phase} history={size} n={n} total_us={} p50_us={} p95_us={} max_us={}",
@@ -1551,6 +1606,27 @@ fn performance_samples(phase: &str, size: usize, samples: &mut [u128]) {
 #[test]
 #[ignore = "manual disk history performance matrix; enable -Stress"]
 fn history_performance_stress_matrix() {
+    #[cfg(feature = "dev-log")]
+    {
+        let mut outcome = Ok(());
+        let log = crate::devlog::capture_fixture(|| {
+            let _diagnostics = super::super::video_diagnostics::OwnerSession::start();
+            // Restore/read the sink and retain partial diagnostics even when a
+            // correctness assertion fails; do not turn that failure into PASS.
+            outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(history_performance_samples));
+        });
+        // Include the bounded owner summaries and real fixture-file log_io in
+        // the user's native stage log, not just an otherwise discarded TLS sample.
+        eprintln!("{log}");
+        if let Err(payload) = outcome { std::panic::resume_unwind(payload); }
+    }
+    #[cfg(not(feature = "dev-log"))]
+    history_performance_samples();
+}
+fn history_performance_samples() {
+    eprintln!("PERF history_diagnostics dev_log={} sink={} counters={}", cfg!(feature = "dev-log"),
+        if cfg!(feature = "dev-log") { "fixture_file" } else { "disabled" },
+        if cfg!(feature = "dev-log") { "owner_timing" } else { "NA" });
     for size in [10_usize, 100, 1000, 5000] {
         let mut f = Fixture::new();
         let _disk = HealthyDisk::start(&f);
@@ -1563,9 +1639,20 @@ fn history_performance_stress_matrix() {
         let warm = f.handle.0.history.metrics();
         let ops = f.handle.0.history.operation_counts();
         let recorder = f.journal.as_ref().unwrap().recorder();
-        let flush_warm = recorder.snapshot_counts();
         assert_eq!(warm.normalized, size as u64);
         assert_eq!(ops.delta_file_opens, 1, "same-partition batch reuses its open writer");
+        assert_eq!((warm.head_loads, warm.head_spills, warm.head_delta_syncs), (3, 3, 3),
+            "one registration, one ordered ingestion and one proof; not one spill per raw read");
+        assert_eq!(warm.head_mutations, size as u64 + 2, "every raw change still mutates its Head");
+        eprintln!("PERF history={size} head_loads={} head_mutations={} head_spills={} head_delta_syncs={}",
+            warm.head_loads, warm.head_mutations, warm.head_spills, warm.head_delta_syncs);
+        // Attach the exact epoch descriptor after the cold index becomes resident.
+        assert_eq!(f.handle.image_permission(&frame(1999, 10)).unwrap(), Permission::Decided(true));
+        let flush_warm = recorder.snapshot_counts();
+        let metadata_warm = f.handle.0.history.metadata_counts();
+        let epoch_reads_warm = f.handle.0.epoch_reads.load(Ordering::Relaxed);
+        let epoch_reuses_warm = f.handle.0.epoch_reuses.load(Ordering::Relaxed);
+        let directories_warm = f.handle.0.snapshot_directories.load(Ordering::Relaxed);
         let mut samples = Vec::with_capacity(1000);
         for seq in 2..1002 {
             let started = Instant::now();
@@ -1583,9 +1670,23 @@ fn history_performance_stress_matrix() {
             samples.push(started.elapsed().as_micros());
         }
         performance_samples("warm_history_permission", size, &mut samples);
+        let metadata_after = f.handle.0.history.metadata_counts();
+        let epoch_reads_after = f.handle.0.epoch_reads.load(Ordering::Relaxed);
+        let epoch_reuses_after = f.handle.0.epoch_reuses.load(Ordering::Relaxed);
+        assert_eq!(metadata_after.0, metadata_warm.0, "resident same-ROOT queries do not read Head files");
+        assert_eq!(epoch_reads_after, epoch_reads_warm, "stable registration queries do not read epoch files");
+        assert_eq!(f.handle.0.snapshot_directories.load(Ordering::Relaxed), directories_warm,
+            "read-only permission snapshots do not create private directories");
+        eprintln!("PERF history={size} warm_snapshot_directories={}",
+            f.handle.0.snapshot_directories.load(Ordering::Relaxed) - directories_warm);
+        eprintln!("PERF history={size} warm_head_reads={} warm_head_reuses={} warm_epoch_reads={} warm_epoch_reuses={}",
+            metadata_after.0 - metadata_warm.0, metadata_after.1 - metadata_warm.1,
+            epoch_reads_after - epoch_reads_warm, epoch_reuses_after - epoch_reuses_warm);
         let unchanged = f.handle.0.history.metrics();
         assert_eq!(unchanged.normalized, warm.normalized);
         assert_eq!(unchanged.indexes, warm.indexes);
+        assert_eq!((unchanged.head_loads, unchanged.head_mutations, unchanged.head_spills, unchanged.head_delta_syncs),
+            (warm.head_loads, warm.head_mutations, warm.head_spills, warm.head_delta_syncs));
         let after = f.handle.0.history.operation_counts();
         assert_eq!(after.source_read, ops.source_read);
         assert_eq!(after.replayed, ops.replayed);
@@ -1627,3 +1728,425 @@ fn history_performance_stress_matrix() {
         performance_samples("full_reference_check", size, &mut [started.elapsed().as_micros()]);
     }
 }
+
+#[cfg(feature = "dev-log")]
+#[test]
+fn history_diagnostics_report_real_operations_without_changing_permission() {
+    let log = crate::devlog::capture_fixture(|| {
+        let _diagnostics = super::super::video_diagnostics::OwnerSession::start();
+        let f = Fixture::new();
+        let _disk = HealthyDisk::start(&f);
+        f.read(0, 0, true); f.read(100, 100, true);
+        assert_eq!(f.handle.image_permission(&frame(1, 10)).unwrap(), Permission::Decided(true));
+        f.read(200, 200, true);
+        assert_eq!(f.handle.image_permission(&frame(2, 10)).unwrap(), Permission::Decided(true));
+        assert_eq!(f.handle.0.history.metrics().normalized, 3);
+    });
+    assert!(log.contains("history_change=3/0/0"));
+    assert!(!log.contains("history_snapshot_directory="), "read-only history does not create snapshot work");
+    for stage in ["head_prepare=", "head_load=", "head_mutation=", "head_spill=", "head_finish=",
+        "head_delta_sync=", "head_durable_write=", "head_catalog=", "history_epoch_read=",
+        "history_head_read=", "history_domain_read=", "history_positive_query=", "permission_capture_query="] {
+        assert!(log.contains(stage), "missing observed stage {stage}: {log}");
+    }
+}
+
+#[test]
+fn one_epoch_raw_batch_retains_every_read_with_constant_head_spills() {
+    for count in [1_u64, 32, 256] {
+        let f = Fixture::new(); let _disk = HealthyDisk::start(&f);
+        for revision in 0..count { let at = revision as i64 * 100; f.read(at, at, true); }
+        assert_eq!(f.handle.image_permission(&frame(1, 10)).unwrap(), Permission::Decided(true));
+        let counts = f.handle.0.history.metrics();
+        assert_eq!(counts.normalized, count);
+        assert_eq!(counts.head_mutations, count + 2);
+        assert_eq!((counts.head_loads, counts.head_spills, counts.head_delta_syncs), (3, 3, 3));
+    }
+}
+
+#[test]
+fn interleaved_epochs_global_loss_and_unknown_timing_match_sealed_reference() {
+    let mut f = Fixture::new(); let _disk = HealthyDisk::start(&f);
+    let second = AdmissionBoundary { epoch: AdmissionEpoch(2), time: SessionTimeUs(100), qpc: QpcTick(100) };
+    f.handle.epoch(f.receipt.boundary, SelectedSourceKind::Ordinary, Some(SessionTimeUs(100))).unwrap_or_else(|e| panic!("{e}"));
+    f.handle.epoch(second, SelectedSourceKind::Ordinary, None).unwrap_or_else(|e| panic!("{e}"));
+    let capture = Capture { clock: f.receipt.clock, recorder: f.journal.as_ref().unwrap().recorder() };
+    let read = |epoch: u64, at: i64, start: i64| capture.append(QpcTick(at), Source::Snapshot {
+        read: Read { clock: f.receipt.clock, before: QpcTick(at), after: QpcTick(at) }, admission: epoch,
+        permission: Some(Bounds::new(SessionTimeUs(start), SessionTimeUs(at)).unwrap()), generation: Some(epoch),
+    });
+    read(1, 0, 0); read(2, 100, 100);
+    let initial = f.handle.snapshot(false).unwrap();
+    for epoch in [1, 2] { drop(initial.history(&f.handle, AdmissionEpoch(epoch), SessionTimeUs(200), None).unwrap().ready().unwrap()); }
+    // Alternate target epochs within one new raw suffix, then invalidate both
+    // using the real footprint/domain routing. Later stable reads cannot undo it.
+    read(1, 110, 0); read(2, 120, 100); read(1, 130, 0);
+    capture.append(QpcTick(140), Source::Loss { first: QpcTick(10), count: 2 });
+    read(1, 150, 0); read(2, 160, 100);
+    capture.append(QpcTick(170), Source::Transition { foreground: true, source_tick: None, anchor: None, bounds: None });
+    read(2, 180, 100); read(1, 190, 0);
+    capture.append(QpcTick(200), Source::Transition { foreground: true, source_tick: None, anchor: None,
+        bounds: Some((QpcTick(50), QpcTick(50))) });
+    read(2, 210, 100);
+    f.handle.epoch(second, SelectedSourceKind::Ordinary, Some(SessionTimeUs(300))).unwrap_or_else(|e| panic!("{e}"));
+    let snapshot = f.handle.snapshot(false).unwrap();
+    let mut live = Vec::new();
+    for epoch in [1, 2] { live.push(snapshot.history(&f.handle, AdmissionEpoch(epoch), SessionTimeUs(300), None).unwrap().ready().unwrap()); }
+    assert_eq!(f.handle.0.history.metrics().normalized, 13);
+    let seal = f.journal.take().unwrap().seal().unwrap();
+    let normalized = seal.normalize(f.receipt.clock, &f.root.join("interleaved-reference.jsonl"), || Ok(())).unwrap();
+    let source = normalized.sources_checked(&f.root.join("interleaved-source"), &|| Ok(())).unwrap();
+    for (offset, (epoch, start, end)) in [(1_u64, 0, 100), (2, 100, 300)].into_iter().enumerate() {
+        let ordered = source.resolve_checked(epoch, &f.root.join(format!("interleaved-order-{epoch}")), &|| Ok(())).unwrap();
+        let span = Span::new(SessionTimeUs(start), SessionTimeUs(end)).unwrap();
+        let mut reference = ordered.build_index_checked(epoch, span, &f.root.join(format!("interleaved-{epoch}.idx")), &|| Ok(())).unwrap();
+        assert!(live[offset].fixture_matches_index(epoch, &mut reference, span, &|| Ok(())).unwrap());
+    }
+}
+
+#[test]
+fn positive_capture_result_is_bound_to_query_and_checks_current_lifecycle() {
+    let f = Fixture::new(); let _disk = HealthyDisk::start(&f);
+    f.read(0, 0, true); f.read(100, 100, true);
+    let initial = f.handle.snapshot(false).unwrap();
+    drop(initial.history(&f.handle, AdmissionEpoch(1), initial.fence, None).unwrap().ready().unwrap());
+    f.read(200, 200, true); // Retained Exact index becomes PositiveOnly.
+    let snapshot = f.handle.snapshot(true).unwrap();
+    let bounds = Bounds::new(SessionTimeUs(10), SessionTimeUs(10)).unwrap();
+    let cache::Lookup::Ready(mut history) = snapshot.history(&f.handle, AdmissionEpoch(1), snapshot.fence, Some(bounds)).unwrap()
+        else { panic!("stable retained permission must be ready"); };
+    let id = frame(1, 10).id;
+    assert!(history.permits_capture(1, SelectedSourceKind::Ordinary, bounds, id, &|| snapshot.check()).unwrap());
+    // These are the old History outcomes, not a wildcard positive shortcut.
+    let outside = Bounds::new(SessionTimeUs(-1), SessionTimeUs(10)).unwrap();
+    assert!(!history.permits_capture(1, SelectedSourceKind::Ordinary, outside, id, &|| snapshot.check()).unwrap());
+    assert!(history.permits_capture(2, SelectedSourceKind::Ordinary, bounds, id, &|| snapshot.check()).is_err());
+    assert!(history.permits_capture(1, SelectedSourceKind::Elevated, bounds, id, &|| snapshot.check()).is_err());
+    assert!(history.permits_capture(1, SelectedSourceKind::Ordinary,
+        Bounds { earliest: SessionTimeUs(11), latest: SessionTimeUs(10) }, id, &|| snapshot.check()).is_err());
+    assert_eq!(history.permits_capture(1, SelectedSourceKind::Ordinary, bounds, id,
+        &|| Err(io::Error::new(io::ErrorKind::Interrupted, "cancel after positive proof"))).unwrap_err().kind(), io::ErrorKind::Interrupted);
+    f.handle.0.cancel.store(true, Ordering::Release);
+    assert!(history.permits_capture(1, SelectedSourceKind::Ordinary, bounds, id, &|| snapshot.check()).is_err());
+    f.handle.0.cancel.store(false, Ordering::Release);
+    f.handle.0.worker.request_stop();
+    assert_eq!(history.permits_capture(1, SelectedSourceKind::Ordinary, bounds, id,
+        &|| snapshot.check()).unwrap_err().kind(), io::ErrorKind::Interrupted);
+}
+
+#[test]
+fn late_event_settled_by_an_accepted_read_keeps_capture_allowed() {
+    // The source-10 transition precedes the accepted read at 100, whose
+    // continuous grant starts at 0. That read settles the transition as Allowed.
+    late_capture_result_matches_sealed_reference(10, 20, true);
+}
+
+#[test]
+fn positive_capture_result_does_not_authorize_a_new_late_evidence_history() {
+    // Source 110 follows the last allowed read at 100. The first later read is
+    // Unknown, so neither that read nor the new grant starting at 300 can
+    // authorize source 120. This genuinely invalidates an earlier positive view.
+    late_capture_result_matches_sealed_reference(110, 120, false);
+}
+
+fn late_capture_result_matches_sealed_reference(event_source: i64, capture_source: i64, allowed: bool) {
+    let mut f = Fixture::new(); let _disk = HealthyDisk::start(&f);
+    f.read(0, 0, true);
+    assert_eq!(f.handle.image_permission(&frame(1, capture_source)).unwrap(), Permission::Decided(true));
+    f.read(100, 100, true);
+    assert_eq!(f.handle.image_permission(&frame(2, capture_source)).unwrap(), Permission::Decided(true));
+    f.event(event_source, 200); f.read(210, 210, false); f.read(300, 300, true);
+    let changed = frame(3, capture_source);
+    assert_eq!(f.handle.image_permission(&changed).unwrap(), Permission::Decided(allowed));
+    assert_eq!(f.handle.image_withdrawn(changed.id).unwrap(), !allowed);
+    f.read(400, 400, true);
+    // A stable suffix cannot restore a denied source; for the allowed case it
+    // must not invent a withdrawal either. Exercise both fresh and reused IDs.
+    assert_eq!(f.handle.image_permission(&frame(4, capture_source)).unwrap(), Permission::Decided(allowed));
+    assert_eq!(f.handle.image_permission(&changed).unwrap(), Permission::Decided(allowed));
+    assert_eq!(f.handle.image_withdrawn(changed.id).unwrap(), !allowed);
+    let end = SessionTimeUs(500);
+    f.handle.epoch(f.receipt.boundary, SelectedSourceKind::Ordinary, Some(end)).unwrap_or_else(|error| panic!("{error}"));
+    let snapshot = f.handle.snapshot(false).unwrap();
+    let mut live = snapshot.history(&f.handle, AdmissionEpoch(1), end, None).unwrap().ready().unwrap();
+    let seal = f.journal.take().unwrap().seal().unwrap();
+    let normalized = seal.normalize(f.receipt.clock, &f.root.join("capture-proof-reference.jsonl"), || Ok(())).unwrap();
+    let source = normalized.sources_checked(&f.root.join("capture-proof-source"), &|| Ok(())).unwrap();
+    let ordered = source.resolve_checked(1, &f.root.join("capture-proof-order"), &|| Ok(())).unwrap();
+    let span = Span::new(SessionTimeUs(0), end).unwrap();
+    let mut reference = ordered.build_index_checked(1, span, &f.root.join("capture-proof-reference.idx"), &|| Ok(())).unwrap();
+    let bounds = Bounds::new(SessionTimeUs(capture_source), SessionTimeUs(capture_source)).unwrap();
+    assert_eq!(reference.permits_capture(bounds).unwrap(), allowed, "complete sealed evidence determines the expected decision");
+    assert_eq!(live.permits_capture(1, SelectedSourceKind::Ordinary, bounds, &|| Ok(())).unwrap(), allowed);
+    assert!(live.fixture_matches_index(1, &mut reference, span, &|| Ok(())).unwrap());
+}
+
+#[cfg(feature = "dev-log")]
+#[test]
+fn positive_capture_query_executes_once_on_builder_and_resident_paths() {
+    // Do not attribute an earlier test's unowned TLS tail to this fixture.
+    super::super::video_diagnostics::fixture_flush();
+    fn count(log: &str, stage: &str) -> u64 {
+        let prefix = format!("{stage}=");
+        log.split_whitespace().filter_map(|word| word.strip_prefix(prefix.as_str()))
+            .map(|value| value.split('/').next().unwrap().parse::<u64>().unwrap()).sum()
+    }
+    let f = Fixture::new(); let _disk = HealthyDisk::start(&f);
+    f.read(0, 0, true); f.read(100, 100, true);
+    let initial = crate::devlog::capture_fixture(|| {
+        let _diagnostics = super::super::video_diagnostics::OwnerSession::start();
+        assert_eq!(f.handle.image_permission(&frame(1, 10)).unwrap(), Permission::Decided(true));
+    });
+    assert_eq!(count(&initial, "history_positive_query"), 0);
+    assert_eq!(count(&initial, "permission_capture_query"), 1, "rebuilt history has no positive proof");
+    f.read(200, 200, true);
+    let positive = crate::devlog::capture_fixture(|| {
+        let _diagnostics = super::super::video_diagnostics::OwnerSession::start();
+        assert_eq!(f.handle.image_permission(&frame(2, 10)).unwrap(), Permission::Decided(true));
+        assert_eq!(f.handle.image_permission(&frame(3, 10)).unwrap(), Permission::Decided(true));
+    });
+    assert_eq!(count(&positive, "history_positive_query"), 2, "one builder query and one resident query");
+    assert_eq!(count(&positive, "permission_capture_query"), 0, "callers consume the identical query proof");
+    assert_eq!(count(&positive, "permission_capture_reuse"), 2);
+    let cancellation = crate::devlog::capture_fixture(|| {
+        let _diagnostics = super::super::video_diagnostics::OwnerSession::start();
+        let snapshot = f.handle.snapshot(false).unwrap();
+        let bounds = Bounds::new(SessionTimeUs(10), SessionTimeUs(10)).unwrap();
+        let cache::Lookup::Ready(mut history) = snapshot.history(&f.handle, AdmissionEpoch(1), snapshot.fence, Some(bounds)).unwrap()
+            else { panic!("stable positive proof must be ready"); };
+        let cancel = || Err(io::Error::new(io::ErrorKind::Interrupted, "fixture consumer cancellation"));
+        assert_eq!(history.permits_capture(1, SelectedSourceKind::Ordinary, bounds, frame(5, 10).id, &cancel)
+            .unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let different = Bounds::new(SessionTimeUs(11), SessionTimeUs(11)).unwrap();
+        assert_eq!(history.permits_capture(1, SelectedSourceKind::Ordinary, different, frame(6, 11).id, &cancel)
+            .unwrap_err().kind(), io::ErrorKind::Interrupted);
+    });
+    for stage in ["permission_capture_reuse", "permission_capture_query"] {
+        let prefix = format!("{stage}=");
+        let metric = cancellation.split_whitespace().find_map(|word| word.strip_prefix(prefix.as_str())).unwrap();
+        let (sample, interval) = metric.split_once('~').expect("maximum sample interval");
+        assert_eq!(sample.rsplit(':').next().unwrap(), "0,0,1,0", "cancellation remains an error outcome: {cancellation}");
+        let (begin, end) = interval.split_once(',').unwrap();
+        assert!(begin.parse::<i128>().unwrap() <= end.parse::<i128>().unwrap());
+    }
+    // A request without a positive bound creates no proof even on a resident hit.
+    let exact = crate::devlog::capture_fixture(|| {
+        let _diagnostics = super::super::video_diagnostics::OwnerSession::start();
+        let snapshot = f.handle.snapshot(false).unwrap();
+        drop(snapshot.history(&f.handle, AdmissionEpoch(1), snapshot.fence, None).unwrap().ready().unwrap());
+        assert_eq!(f.handle.image_permission(&frame(4, 10)).unwrap(), Permission::Decided(true));
+    });
+    assert_eq!(count(&exact, "permission_capture_reuse"), 0);
+    assert_eq!(count(&exact, "permission_capture_query"), 1, "Exact retained history still checks its requested bounds");
+    f.read(300, 300, true);
+    let file = format!("raw/images/{}.png", "a".repeat(64));
+    fs::create_dir(f.root.join("raw/images")).unwrap(); fs::write(f.root.join(&file), b"fixture").unwrap();
+    append_png_provenance(&f, png_occurrence(1, &file, 10));
+    let occurrence = crate::devlog::capture_fixture(|| {
+        let _diagnostics = super::super::video_diagnostics::OwnerSession::start();
+        assert_eq!(f.handle.correct_images(&mut Vec::new(), &mut ImageProgress::default(), 1).unwrap(), ImageCorrection::Complete);
+    });
+    assert!(f.root.join(&file).exists());
+    assert_eq!(count(&occurrence, "history_positive_query"), 1);
+    assert_eq!(count(&occurrence, "permission_capture_query"), 0);
+    assert_eq!(count(&occurrence, "permission_capture_reuse"), 1, "PNG occurrence consumes the same proven query");
+}
+
+#[test]
+fn resident_metadata_avoids_repeated_reads_but_keeps_raw_durability_and_withdrawal() {
+    let f = Fixture::new(); f.read(0, 0, true);
+    for sequence in 1..=2 {
+        assert_eq!(f.handle.image_permission(&frame(sequence, 10)).unwrap(), Permission::Decided(true));
+    }
+    let heads = f.handle.0.history.metadata_counts();
+    let epochs = f.handle.0.epoch_reads.load(Ordering::Relaxed);
+    let reused = f.handle.0.epoch_reuses.load(Ordering::Relaxed);
+    let recorder = f.journal.as_ref().unwrap().recorder();
+    let flushes = recorder.snapshot_counts();
+    for sequence in 3..=12 {
+        assert_eq!(f.handle.image_permission(&frame(sequence, 10)).unwrap(), Permission::Decided(true));
+    }
+    assert_eq!(f.handle.0.history.metadata_counts().0, heads.0);
+    assert!(f.handle.0.history.metadata_counts().1 > heads.1);
+    assert_eq!(f.handle.0.epoch_reads.load(Ordering::Relaxed), epochs);
+    assert!(f.handle.0.epoch_reuses.load(Ordering::Relaxed) > reused);
+    assert_eq!(recorder.snapshot_counts().0, flushes.0);
+    f.event(5, 50); f.read(60, 60, false);
+    assert_eq!(f.handle.image_permission(&frame(13, 10)).unwrap(), Permission::Decided(false));
+    assert!(recorder.snapshot_counts().0 > flushes.0, "metadata is never a durable-prefix acknowledgement");
+    assert!(f.handle.image_withdrawn(frame(13, 10).id).unwrap());
+    f.read(100, 100, true);
+    assert_eq!(f.handle.image_permission(&frame(13, 10)).unwrap(), Permission::Decided(false));
+}
+
+#[test]
+fn resident_epoch_refreshes_on_registration_commit_and_keeps_exact_closed_max() {
+    let f = Fixture::new(); f.read(0, 0, true);
+    for sequence in 1..=2 { assert_eq!(f.handle.image_permission(&frame(sequence, 10)).unwrap(), Permission::Decided(true)); }
+    assert!(f.handle.read_epoch(AdmissionEpoch(1)).unwrap().end.is_none());
+    let before = f.handle.0.history.metrics();
+    let heads_before = f.handle.0.history.metadata_counts();
+    let durable_before = f.journal.as_ref().unwrap().recorder().snapshot_counts();
+    let generation_before = f.handle.registration_state().unwrap().0;
+    let reader = f.handle.clone(); let boundary = f.receipt.boundary;
+    *f.handle.0.epoch_lookup.lock().unwrap() = Some(Box::new(move || {
+        reader.epoch(boundary, SelectedSourceKind::Ordinary, Some(SessionTimeUs(i64::MAX))).unwrap_or_else(|e| panic!("{e}"));
+    }));
+    let reused = f.handle.0.epoch_reuses.load(Ordering::Relaxed);
+    assert_eq!(f.handle.read_epoch(AdmissionEpoch(1)).unwrap().end, Some(SessionTimeUs(i64::MAX)));
+    assert_eq!(f.handle.0.epoch_reuses.load(Ordering::Relaxed), reused, "changed registration rejects selected old metadata");
+    assert_eq!(f.handle.registration_state().unwrap().0, generation_before + 1);
+    assert_eq!(f.handle.image_permission(&frame(3, 10)).unwrap(), Permission::Decided(true));
+    assert_eq!(f.handle.0.history.metrics().normalized, before.normalized, "registration-only change adds no raw evidence");
+    assert_eq!(f.journal.as_ref().unwrap().recorder().snapshot_counts().0, durable_before.0,
+        "unchanged raw prefix remains durably acknowledged");
+    assert!(f.handle.0.history.metadata_counts().0 > heads_before.0,
+        "old ROOT metadata must not bypass registration adoption and Head lookup");
+    // The index span uses MAX for open and closed bounds; metadata must not.
+    f.handle.read_epoch(AdmissionEpoch(1)).unwrap();
+    let reads = f.handle.0.epoch_reads.load(Ordering::Relaxed);
+    assert_eq!(f.handle.read_epoch(AdmissionEpoch(1)).unwrap().end, Some(SessionTimeUs(i64::MAX)));
+    assert_eq!(f.handle.0.epoch_reads.load(Ordering::Relaxed), reads);
+    let heads = f.handle.0.history.metadata_counts();
+    assert_eq!(f.handle.image_permission(&frame(4, 10)).unwrap(), Permission::Decided(true));
+    assert_eq!(f.handle.0.history.metadata_counts().0, heads.0, "new ROOT is reusable after adoption");
+    assert_eq!(f.handle.0.epoch_reads.load(Ordering::Relaxed), reads);
+}
+
+#[test]
+fn resident_epoch_does_not_hide_transfer_closure_failure_or_cancellation() {
+    for mode in 0..4 {
+        let f = Fixture::new(); f.read(0, 0, true);
+        for sequence in 1..=2 { assert_eq!(f.handle.image_permission(&frame(sequence, 10)).unwrap(), Permission::Decided(true)); }
+        let reader = f.handle.clone();
+        *f.handle.0.epoch_lookup.lock().unwrap() = Some(Box::new(move || {
+            match mode {
+                0 => reader.0.registration.lock().unwrap().in_flight = true,
+                1 => reader.0.registration.lock().unwrap().closed = true,
+                2 => reader.0.registration.lock().unwrap().failed = true,
+                _ => reader.0.cancel.store(true, Ordering::Release),
+            }
+        }));
+        let reads = f.handle.0.epoch_reads.load(Ordering::Relaxed);
+        let reuses = f.handle.0.epoch_reuses.load(Ordering::Relaxed);
+        let result = f.handle.read_epoch(AdmissionEpoch(1));
+        if mode < 2 { assert!(result.is_ok()); assert_eq!(f.handle.0.epoch_reads.load(Ordering::Relaxed), reads + 1); }
+        else { assert!(result.is_err()); }
+        assert_eq!(f.handle.0.epoch_reuses.load(Ordering::Relaxed), reuses);
+    }
+}
+
+#[test]
+fn resident_epoch_is_bound_to_registration_clock_domain_and_resident_lifetime() {
+    let f = Fixture::new(); f.read(0, 0, true);
+    for sequence in 1..=2 { assert_eq!(f.handle.image_permission(&frame(sequence, 10)).unwrap(), Permission::Decided(true)); }
+    let generation = f.handle.registration_state().unwrap().0;
+    let clock = f.receipt.clock;
+    let epoch = f.handle.read_epoch(AdmissionEpoch(1)).unwrap();
+    assert!(f.handle.0.history.registered_epoch(epoch.epoch, generation, clock).unwrap().is_some());
+    assert!(f.handle.0.history.registered_epoch(epoch.epoch, generation + 1, clock).unwrap().is_none());
+    assert!(f.handle.0.history.registered_epoch(epoch.epoch, generation, ClockOrigin { origin_qpc: QpcTick(1), ..clock }).unwrap().is_none());
+    assert!(f.handle.0.history.registered_epoch(AdmissionEpoch(2), generation, clock).unwrap().is_none());
+    // An incompatible caller cannot replace the original exact registration.
+    f.handle.0.history.remember_epoch(Epoch { source: SelectedSourceKind::Elevated, ..epoch }, generation, clock).unwrap();
+    f.handle.0.history.remember_epoch(Epoch { start: SessionTimeUs(1), ..epoch }, generation, clock).unwrap();
+    assert_eq!(f.handle.0.history.registered_epoch(epoch.epoch, generation, clock).unwrap().unwrap().source, epoch.source);
+    let snapshot = f.handle.snapshot(false).unwrap();
+    let mut pinned = snapshot.history(&f.handle, epoch.epoch, snapshot.fence, None).unwrap().ready().unwrap();
+    f.handle.0.history.fixture_evict();
+    assert!(f.handle.0.history.registered_epoch(epoch.epoch, generation, clock).unwrap().is_none());
+    assert!(pinned.permits_capture(1, SelectedSourceKind::Ordinary,
+        Bounds::new(SessionTimeUs(10), SessionTimeUs(10)).unwrap(), &|| Ok(())).unwrap());
+    assert_eq!(f.handle.image_permission(&frame(3, 10)).unwrap(), Permission::Decided(true));
+}
+
+#[test]
+fn resident_head_rechecks_root_after_concurrent_late_publication() {
+    let f = Fixture::new(); f.read(0, 0, true);
+    for sequence in 1..=2 { assert_eq!(f.handle.image_permission(&frame(sequence, 10)).unwrap(), Permission::Decided(true)); }
+    let handle = f.handle.clone(); let clock = f.receipt.clock;
+    f.handle.0.history.fixture_metadata_recheck(move || {
+        Capture { clock, recorder: handle.0.evidence.clone() }.append(QpcTick(50),
+            Source::Transition { foreground: true, source_tick: None, anchor: None,
+                bounds: Some((QpcTick(5), QpcTick(5))) });
+        assert_eq!(handle.image_permission(&frame(3, 10)).unwrap(), Permission::Decided(false));
+    });
+    assert_eq!(f.handle.image_permission(&frame(4, 10)).unwrap(), Permission::Decided(false));
+    assert!(f.handle.image_withdrawn(frame(4, 10).id).unwrap(), "selected old metadata is not permission after ROOT changed");
+}
+
+#[test]
+fn permission_and_history_snapshots_allocate_no_unused_directory() {
+    let f = Fixture::new(); f.read(0, 0, true);
+    for sequence in 1..=4 { assert_eq!(f.handle.image_permission(&frame(sequence, 10)).unwrap(), Permission::Decided(true)); }
+    let snapshot = f.handle.snapshot(false).unwrap();
+    let number = snapshot.number;
+    assert!(!snapshot.directory.exists());
+    drop(snapshot.history(&f.handle, AdmissionEpoch(1), snapshot.fence, None).unwrap().ready().unwrap());
+    assert!(!snapshot.directory.exists());
+    drop(snapshot);
+    let next = f.handle.snapshot(true).unwrap();
+    assert!(next.number > number, "unused path numbers still have unique ownership");
+    let unused = next.directory.clone();
+    f.handle.0.worker.request_stop();
+    drop(next);
+    assert!(!unused.exists(), "Stop does not materialize unused work");
+    assert_eq!(f.handle.0.snapshot_directories.load(Ordering::Relaxed), 0);
+    assert!(fs::read_dir(f.handle.0.root.join("snapshots")).unwrap().next().is_none());
+}
+
+#[test]
+fn snapshot_directory_owns_only_successful_creation_and_cleans_partial_work() {
+    let f = Fixture::new();
+    let mut snapshot = f.handle.snapshot(false).unwrap();
+    let foreign = snapshot.directory.clone();
+    fs::create_dir(&foreign).unwrap(); fs::write(foreign.join("keep"), b"not owned").unwrap();
+    assert_eq!(snapshot.prepare_directory().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    drop(snapshot);
+    assert_eq!(fs::read(foreign.join("keep")).unwrap(), b"not owned");
+    assert_eq!(f.handle.0.snapshot_directories.load(Ordering::Relaxed), 0);
+    let mut snapshot = f.handle.snapshot(false).unwrap();
+    let owned = snapshot.directory.clone();
+    snapshot.prepare_directory().unwrap(); snapshot.prepare_directory().unwrap();
+    assert_eq!(f.handle.0.snapshot_directories.load(Ordering::Relaxed), 1);
+    let decisions = repair::ImageDecisions::create(&owned.join("image-decisions")).unwrap();
+    assert!(repair::ImageDecisions::create(&owned.join("image-decisions")).is_err());
+    drop(decisions);
+    // Cancellation after actual creation keeps the existing non-Stop cleanup.
+    f.handle.0.cancel.store(true, Ordering::Release);
+    assert!(snapshot.prepare_directory().is_err());
+    drop(snapshot);
+    assert!(!owned.exists());
+}
+
+#[test]
+fn occurrence_reduction_error_removes_its_created_snapshot_work() {
+    let f = Fixture::new(); f.read(0, 0, true);
+    let file = format!("raw/images/{}.png", "a".repeat(64));
+    append_png_provenance(&f, png_occurrence(1, &file, 10));
+    // The reduction discovers a missing digest dependency only after creating
+    // its actual work directories. Its error must not strand those directories.
+    fs::write(f.handle.0.root.join("touched-png/missing.png"), b"").unwrap();
+    let error = f.handle.correct_images(&mut Vec::new(), &mut ImageProgress::default(), 1).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(f.handle.0.snapshot_directories.load(Ordering::Relaxed), 1);
+    assert!(fs::read_dir(f.handle.0.root.join("snapshots")).unwrap().next().is_none());
+}
+
+#[cfg(feature = "dev-log")]
+#[test]
+fn occurrence_diagnostics_report_actual_snapshot_directory_creation() {
+    let log = crate::devlog::capture_fixture(|| {
+        let _diagnostics = super::super::video_diagnostics::OwnerSession::start();
+        let f = Fixture::new(); f.read(0, 0, true);
+        let file = format!("raw/images/{}.png", "a".repeat(64));
+        append_png_provenance(&f, png_occurrence(1, &file, 10));
+        f.handle.correct_images(&mut Vec::new(), &mut ImageProgress::default(), 1).unwrap();
+        assert_eq!(f.handle.0.snapshot_directories.load(Ordering::Relaxed), 1);
+    });
+    assert!(log.contains("history_snapshot_directory=1/"));
+}
+
+#[cfg(feature = "dev-log")]
+#[path = "tests/performance.rs"]
+mod performance;

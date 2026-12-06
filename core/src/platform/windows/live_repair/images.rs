@@ -64,7 +64,8 @@ impl Handle {
             cache::Lookup::Ready(history) => history,
             cache::Lookup::Pending(wait) => return Ok(Permission::Pending(wait)),
         };
-        let allowed = history.permits_capture(metadata.admission.0, SelectedSourceKind::Ordinary, bounds, &|| snapshot.check())?;
+        let allowed = history.permits_capture(metadata.admission.0, SelectedSourceKind::Ordinary, bounds,
+            metadata.id, &|| snapshot.check())?;
         if !allowed { withdraw(self, metadata.id)?; }
         Ok(Permission::Decided(allowed))
     }

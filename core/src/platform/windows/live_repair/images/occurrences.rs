@@ -35,7 +35,7 @@ fn sequence(name: &str) -> io::Result<u64> {
 }
 fn mark(path: &Path) -> io::Result<()> {
     match fs::File::create_new(path) {
-        Ok(file) => file.sync_all(),
+        Ok(file) => crate::platform::windows::trace_result!(CorrectionMarkSync, [0; 3], { file.sync_all() }),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
     }
@@ -78,7 +78,7 @@ pub(super) fn dirty_frame(owner: &Handle, id: FrameId) -> io::Result<()> {
     Ok(())
 }
 fn link(directory: &Path, name: &str) -> io::Result<()> {
-    fs::create_dir_all(directory)?; mark(&directory.join(name))
+    crate::platform::windows::trace_result!(CorrectionLink, [0; 3], { fs::create_dir_all(directory)?; mark(&directory.join(name)) })
 }
 fn ingest(owner: &Handle, progress: &mut Progress, committed: u64) -> io::Result<()> {
     if committed < progress.sequence { return Err(invalid()); }
@@ -92,8 +92,8 @@ fn ingest(owner: &Handle, progress: &mut Progress, committed: u64) -> io::Result
         let name = next.to_string();
         let directory = owner.0.root.join("png-occurrences").join(&name);
         fs::create_dir(&directory)?;
-        write_json(&directory.join("DEPENDENCY.json"), &row)?;
-        write_json(&directory.join("STATE.json"), &Disposition::Pending)?;
+        crate::platform::windows::trace_result!(CorrectionDependency, [0, 0, next], { write_json(&directory.join("DEPENDENCY.json"), &row) })?;
+        crate::platform::windows::trace_result!(CorrectionInitialState, [0, 0, next], { write_json(&directory.join("STATE.json"), &Disposition::Pending) })?;
         link(&owner.0.root.join("digest-png").join(digest(&row.file)?), &name)?;
         if let ImageEvidence::Ordinary { id, admission, .. } = row.evidence {
             link(&owner.0.root.join("epoch-png").join(admission.0.to_string()), &name)?;
@@ -138,7 +138,7 @@ fn evaluate(owner: &Handle, snapshot: &Snapshot, row: &ImageProvenance, state: &
         cache::Lookup::Ready(history) => history,
         cache::Lookup::Pending(wait) => return Ok((Disposition::Pending, wait)),
     };
-    let allowed = history.permits_capture(admission.0, SelectedSourceKind::Ordinary, bounds, &|| snapshot.check())?;
+    let allowed = history.permits_capture(admission.0, SelectedSourceKind::Ordinary, bounds, id, &|| snapshot.check())?;
     let state = if allowed {
         let identity = owner.0.history.proof_identity(admission.0, Some(history.revision()))?;
         Disposition::Allowed { decision: identity.map(|identity| identity.0), end: epoch.end }
@@ -151,14 +151,16 @@ fn authority(owner: &Handle) -> io::Result<(u64, u64, u64)> {
 pub(super) fn correct(owner: &Handle, images: &mut Vec<ImageFile>, progress: &mut Progress,
     committed: u64) -> io::Result<ImageCorrection> {
     owner.check_snapshot(true)?;
-    ingest(owner, progress, committed)?;
+    crate::platform::windows::trace_result!(CorrectionIngest, [0, 0, committed], { ingest(owner, progress, committed) })?;
     if committed == 0 { return Ok(ImageCorrection::Complete); }
-    let snapshot = owner.snapshot(true)?;
-    let wait = snapshot.prepare_history()?;
+    let mut snapshot = owner.snapshot(true)?;
+    let wait = crate::platform::windows::trace_result!(CorrectionPrepare, [0, 0, committed], { snapshot.prepare_history() })?;
     if wait.pending() { return Ok(ImageCorrection::Pending(wait)); }
     let observed = authority(owner)?;
     let registration = owner.registration_revision();
     let mut waiting = progress.wait;
+    #[cfg(feature = "dev-log")]
+    let pending_timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CorrectionPending, [0, 0, committed]);
     if waiting.reached(Some(snapshot.fence))
         || waiting.epoch_registration && progress.registration != registration
         || waiting.history && progress.history != observed.2 {
@@ -177,6 +179,9 @@ pub(super) fn correct(owner: &Handle, images: &mut Vec<ImageFile>, progress: &mu
             } else { waiting.merge(pending.wait); }
         }
     }
+    #[cfg(feature = "dev-log")] drop(pending_timing);
+    #[cfg(feature = "dev-log")]
+    let dirty_timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CorrectionDirty, [0, 0, committed]);
     // Observe before evaluation: a publication during it must remain ready.
     progress.registration = registration;
     progress.history = observed.2;
@@ -195,8 +200,8 @@ pub(super) fn correct(owner: &Handle, images: &mut Vec<ImageFile>, progress: &mu
         let previous: Disposition = read_json(&path)?;
         let before = (owner.registration_revision(), owner.history_revision());
         #[cfg(any(test, feature = "dev-log"))] { progress.evaluated = progress.evaluated.saturating_add(1); }
-        let (state, wait) = evaluate(owner, &snapshot, &row, &previous)?;
-        replace_json(&path, &state, &|| snapshot.check())?;
+        let (state, wait) = crate::platform::windows::trace_result!(CorrectionEvaluate, [0, 0, committed], { evaluate(owner, &snapshot, &row, &previous) })?;
+        crate::platform::windows::trace_result!(CorrectionState, [0, 0, committed], { replace_json(&path, &state, &|| snapshot.check()) })?;
         mark(&owner.0.root.join("touched-png").join(digest(&row.file)?))?;
         let pending = owner.0.root.join("pending-png").join(&name);
         if pending.try_exists()? { fs::remove_file(&pending)?; pending_removed = true; }
@@ -206,7 +211,11 @@ pub(super) fn correct(owner: &Handle, images: &mut Vec<ImageFile>, progress: &mu
             fs::remove_file(&claim)?;
         }
     }
+    #[cfg(feature = "dev-log")] drop(dirty_timing);
+    #[cfg(feature = "dev-log")]
+    let digest_timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CorrectionDigest, [0, 0, committed]);
     // A fresh reduction per pass; an old allowed bit is never retained.
+    snapshot.prepare_directory()?;
     let decisions = repair::ImageDecisions::create(&snapshot.directory.join("image-decisions"))?;
     let deleted = repair::ImageDecisions::create(&snapshot.directory.join("image-deleted"))?;
     let mut removed = false;
@@ -265,6 +274,9 @@ pub(super) fn correct(owner: &Handle, images: &mut Vec<ImageFile>, progress: &mu
         return Err(error);
     }
     if let Some(error) = inventory_failure { return Err(error); }
+    #[cfg(feature = "dev-log")] drop(digest_timing);
+    #[cfg(feature = "dev-log")]
+    let _cleanup_timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CorrectionCleanup, [0, 0, committed]);
     let current = authority(owner)? == observed;
     for entry in fs::read_dir(owner.0.root.join("work-png"))? {
         snapshot.check()?;

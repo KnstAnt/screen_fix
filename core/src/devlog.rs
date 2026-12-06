@@ -67,6 +67,29 @@ mod sink {
             stats.failed_lines += 1;
         }
     }
+    // Tests temporarily own both the file and its accounting window. Restoring
+    // only SINK would attribute a previous fixture's unflushed tail to this one.
+    #[cfg(test)]
+    pub(super) struct FixtureSink { previous: Option<LineWriter<File>>, stats: Stats }
+    #[cfg(test)]
+    impl FixtureSink {
+        pub(super) fn new(file: File) -> Self {
+            let mut sink = SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut stats = STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self { previous: sink.replace(LineWriter::new(file)), stats: std::mem::take(&mut *stats) }
+        }
+    }
+    #[cfg(test)]
+    impl Drop for FixtureSink {
+        fn drop(&mut self) {
+            let mut sink = SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(file) = sink.as_mut() { stats(file, true); }
+            let current = std::mem::replace(&mut *sink, self.previous.take());
+            *STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(&mut self.stats);
+            drop(sink);
+            drop(current);
+        }
+    }
     /// The session clock origin; a zero frequency means no origin yet.
     pub(super) static ORIGIN_QPC: AtomicI64 = AtomicI64::new(0);
     pub(super) static FREQUENCY: AtomicU64 = AtomicU64::new(0);
@@ -284,11 +307,38 @@ pub(crate) fn capture_fixture(run: impl FnOnce()) -> String {
     let path = std::env::temp_dir().join(format!("screen-fix-devlog-test-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     let file = std::fs::File::create(&path).unwrap();
-    let previous = sink::SINK.lock().unwrap().replace(std::io::LineWriter::new(file));
-    run();
-    let current = std::mem::replace(&mut *sink::SINK.lock().unwrap(), previous);
-    drop(current);
+    let active = sink::FixtureSink::new(file);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    drop(active); // Force the final partial window before restoring the old sink.
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
+    drop(_serial); // An asserted failure must not poison later independent fixtures.
+    if let Err(payload) = outcome {
+        eprintln!("{text}");
+        std::panic::resume_unwind(payload);
+    }
     text
 }
+
+#[cfg(all(test, feature = "dev-log"))]
+#[test]
+fn fixture_sink_isolates_accounting_and_flushes_short_and_failed_runs() {
+    fn calls(text: &str) -> u64 {
+        text.lines().filter_map(|line| line.split("log_io: calls=").nth(1))
+            .map(|fields| fields.split_whitespace().next().unwrap().parse::<u64>().unwrap()).sum()
+    }
+    let first = capture_fixture(|| { write("fixture", format_args!("first")); });
+    assert_eq!(calls(&first), 1, "{first}");
+    let failed = std::panic::catch_unwind(|| capture_fixture(|| {
+        write("fixture", format_args!("before assertion"));
+        panic!("fixture assertion");
+    }));
+    assert!(failed.is_err());
+    let next = capture_fixture(|| {
+        write("fixture", format_args!("next 1"));
+        write("fixture", format_args!("next 2"));
+    });
+    assert_eq!(calls(&next), 2, "{next}");
+    assert!(!next.contains("before assertion"));
+}
+

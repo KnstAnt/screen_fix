@@ -1,4 +1,4 @@
-> r8 update: r7 passed the supplied Windows matrix (32 stages, zero failures/skips). r8 adds durable-prefix and buffered-normalization regressions and diagnostic counts; its execution is pending. See `SCREEN_FIX_HISTORY_IO_FIX_20261205.md`.
+> Versioned status: the supplied r8 Windows matrix passed 32 stages with zero failures/skips/warnings (core 277/287 without/with dev-log). This qualifies r8 only. P0–P7 algorithm changes and authored checks remain unexecuted under the user prohibition. See `SCREEN_FIX_ALGORITHM_RESULT_20261205.md`.
 
 # Performance localization tests — r7, 2026-12-05
 
@@ -50,7 +50,20 @@ The full runner retains a summary `event-pipeline-*.log` and per-stage native lo
 
 ## Reading results
 
+P5 adds regular reader tests for pause membership against the original linear
+predicate, including arbitrary order/open/overlapping ranges and actual cross-stream
+gate entry points. The 4096-pause fixture counts comparisons in the actual lookup
+and asserts at most 14 per query; this is an authored assertion, not an executed
+measurement. The external verifier timing-map memory optimization remains deferred;
+its required measurements and read-only scratch obstacle are documented in
+SCREEN_FIX_ALGORITHM_P5_20261205.md. No new standalone benchmark runner is added.
+
 - Growth in cold/tail history time accompanied by source-read/replay/merge counts identifies history work; a failed unchanged-work assertion is a regression, not acceptable hardware variance.
 - Rising bundle registration time with stable pending-row counts points to handoff/IO rather than repeated pending scanning. Confirm precise IO phases with real-recording owner diagnostics.
 - Rising generation/service time and missed source slots identifies the fixture producer/readback side. Rising processing/worker-step time with relatively stable source cost identifies PNG work. High queue/source age with modest processing can reflect pacing or readiness; use the existing readiness fixtures and real-recording wait diagnostics to distinguish them.
 - If isolated tests are healthy but real recording is slow, investigate shared IO, ownership waits, correction and codec stages in the recording log. Do not infer the final bottleneck from one maximum or from a clean synthetic run.
+
+
+## Registration/correction measurement extension (2026-12-06)
+
+See [SCREEN_FIX_STALL_MEASUREMENTS_20261206.md](SCREEN_FIX_STALL_MEASUREMENTS_20261206.md) for phase intervals, queue correlation and the real live-owner workload. The extension adds instrumentation and authored manual tests, not an algorithm fix or an executed performance result.

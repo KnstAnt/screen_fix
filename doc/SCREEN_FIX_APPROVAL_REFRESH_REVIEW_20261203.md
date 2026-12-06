@@ -1,6 +1,13 @@
-# Ordinary frame approval refresh: authority and diagnostics
+# Historical ordinary frame approval refresh review (2026-12-03)
 
-## Authority
+> Historical incident analysis, not current ordinary media admission policy.
+> The later accepted SPEC A7.8 and ALG §13.14 supersede this document's ordinary
+> 50-ms expiry/generation-reset descriptions and the old boundary-test expectations.
+> Ordinary approval does not expire through observation age alone. Elevated
+> visit/certificate freshness and all explicit invalidation rules remain in force.
+> The old evidence below is retained to explain that incident, not to restore its policy.
+
+## Authority at the reviewed checkpoint
 
 The original PDF PRIV-1/PRIV-2 specifies approved processes and response to an
 unapproved foreground, lock/desktop changes and sleep. PRIV-2 gives a 200 ms target
@@ -17,7 +24,7 @@ in context/frame_policy.rs is an implementation choice, not a PDF requirement.
 This review records provenance; it neither changes that policy nor retroactively
 claims an explicit user decision on the numeric threshold.
 
-## Current mechanism and observed incident
+## Mechanism at the reviewed checkpoint and observed incident
 
 Context::poll runs on the input/context owner. It drains notices, reads foreground,
 checks interruption evidence, then publishes frame approval. Ordinary publication

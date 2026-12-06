@@ -21,8 +21,13 @@ fn parse_identity(name: &str) -> io::Result<(MonitorId,SegmentId)> {
     if identity(value.0,value.1) != name || segment == 0 { return Err(invalid()); } Ok(value)
 }
 fn mark(path: &Path) -> io::Result<()> {
-    match fs::File::create_new(path) { Ok(file) => file.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()), Err(error) => Err(error) }
+    match crate::platform::windows::trace_result!(BundleMarkCreate, [0; 3], { fs::File::create_new(path) }) {
+        Ok(file) => crate::platform::windows::trace_result!(BundleMarkSync, [0; 3], { file.sync_all() }),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            #[cfg(feature = "dev-log")]
+            crate::platform::windows::video_diagnostics::owner_record(crate::platform::windows::video_diagnostics::Stage::BundleMarkExisting, std::time::Duration::ZERO, [0; 3]);
+            Ok(())
+        }, Err(error) => Err(error) }
 }
 pub(super) fn dirty(owner: &Handle, name: &str, withdrawal: bool) -> io::Result<()> {
     parse_identity(name)?;
@@ -56,6 +61,8 @@ fn publish_dependencies(owner: &Handle, root: &Path, monitor: MonitorId, segment
     let epoch_links = owner.0.root.join("epoch-video").join(epoch.0.to_string()); fs::create_dir_all(&epoch_links)?;
     mark(&epoch_links.join(&name))?;
     for row in rows {
+        #[cfg(feature = "dev-log")]
+        let _link_timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::RegisterFrameLink, [monitor.0 as u64, epoch.0, segment.0 as u64]);
         owner.check()?;
         let id = row.frame_id.ok_or_else(invalid)?;
         let links = frame_links(owner,id).join("video"); fs::create_dir_all(&links)?;
@@ -84,13 +91,14 @@ impl Handle {
         if index.is_empty() || index.len() as u64 != summary.frame_count
             || index.iter().any(|row| !row.encoded || row.capture_source != Some(SelectedSourceKind::Ordinary)
                 || row.admission_epoch != epoch) { return Err(self.failure(invalid())); }
-        let transfer = self.reserve(false).map_err(|error| self.failure(error))?;
+        let transfer = crate::platform::windows::trace_result!(RegisterReserve, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { self.reserve(false) }).map_err(|error| self.failure(error))?;
         let prepared = (|| -> io::Result<bool> {
             let generation = transfer.generation;
             let root = bundle(self, summary.monitor, summary.segment);
             let version = root.join("0");
             fs::create_dir_all(version.join(ArtifactKind::video_dir(summary.monitor)))?;
             let mut writer = Writer::create(&frames(&version))?;
+            crate::platform::windows::trace_result!(RegisterRows, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], {
             for (sequence, row) in index.iter().enumerate() {
                 self.check()?;
                 let mut value = serde_json::to_value(row).map_err(io::Error::other)?;
@@ -99,7 +107,9 @@ impl Handle {
                 value["decision_grace_us"] = Value::from(grace.unsigned_abs());
                 writer.row(&value)?;
             }
-            writer.finish(&|| self.check())?;
+            Ok::<(), io::Error>(())
+            })?;
+            crate::platform::windows::trace_result!(RegisterRowsFinish, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { writer.finish(&|| self.check()) })?;
             let video = MonitorVideo { monitor: summary.monitor, fps: summary.encoding.as_ref().ok_or_else(invalid)?.fps,
                 degraded: summary.encoding.as_ref().ok_or_else(invalid)?.software, slots: index.len() as u64,
                 encoded: index.len() as u64, repaired_samples: None, approval_suppressed: 0, unavailable: false,
@@ -107,17 +117,17 @@ impl Handle {
                 short_intervals_without_video: 0, open_interval: None };
             // The verifier already released/flushed this file. Ready is published
             // only after it has moved and CURRENT plus all sidecars are durable.
-            fs::rename(media(self.root(), summary.monitor, summary.segment), media(&version, summary.monitor, summary.segment))?;
-            write_json(&root.join("CURRENT.json"), &Current { version: 0, fence: None, video })?;
-            publish_dependencies(self,&root,summary.monitor,summary.segment,generation,epoch,index)?;
+            crate::platform::windows::trace_result!(RegisterMediaMove, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { fs::rename(media(self.root(), summary.monitor, summary.segment), media(&version, summary.monitor, summary.segment)) })?;
+            crate::platform::windows::trace_result!(RegisterCurrent, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { write_json(&root.join("CURRENT.json"), &Current { version: 0, fence: None, video }) })?;
+            crate::platform::windows::trace_result!(RegisterDependencies, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { publish_dependencies(self,&root,summary.monitor,summary.segment,generation,epoch,index) })?;
             // process reads READY before its generation filter, so publish the
             // complete descriptor atomically even while its generation is future.
-            self.publish_registration(&root.join("READY.json"), &Ready { generation, epoch })?;
-            write_json(&self.0.root.join("registrations").join(format!("{generation}.json")),
-                &Registered::Bundle { monitor: summary.monitor, segment: summary.segment })?;
+            crate::platform::windows::trace_result!(RegisterReady, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { self.publish_registration(&root.join("READY.json"), &Ready { generation, epoch }) })?;
+            crate::platform::windows::trace_result!(RegisterDescriptor, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { write_json(&self.0.root.join("registrations").join(format!("{generation}.json")),
+                &Registered::Bundle { monitor: summary.monitor, segment: summary.segment }) })?;
             Ok(true)
         })();
-        transfer.finish(prepared)?;
+        crate::platform::windows::trace_result!(RegisterCommit, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { transfer.finish(prepared) })?;
         Ok(())
     
         })
@@ -263,7 +273,7 @@ fn process_one(owner: &Handle, snapshot: &Snapshot, root: &Path, ready: Ready, w
         fs::create_dir_all(stage.join("raw/video"))?;
         fs::create_dir(stage.join("work"))?;
         let mut history = match snapshot.history(owner, ready.epoch, fence, None)? {
-            cache::Lookup::Ready(history) => history,
+            cache::Lookup::Ready(history) => history.into_history(),
             cache::Lookup::Pending(wait) => { fs::remove_dir_all(&stage)?; return Ok(wait); },
         };
         let proof_identity = owner.0.history.proof_identity(ready.epoch.0,Some(history.revision()))?;
