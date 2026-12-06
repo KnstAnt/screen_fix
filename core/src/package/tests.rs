@@ -28,10 +28,10 @@ use super::{
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// A scratch attempt directory, removed when dropped.
-struct Scratch(PathBuf);
+pub(super) struct Scratch(pub(super) PathBuf);
 
 impl Scratch {
-    fn new(name: &str) -> std::io::Result<Self> {
+    pub(super) fn new(name: &str) -> std::io::Result<Self> {
         let root = std::env::temp_dir().join(format!("screen-fix-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("raw"))?;
@@ -97,6 +97,7 @@ fn synthetic_attempt(root: &Path) -> TestResult {
     }, finals)?;
     let streams: BTreeMap<_, _> = [(StreamId::Context, context), (StreamId::Input, input)].into();
     let manifest = AttemptManifest {
+                approval_revision: None,        encoder_negotiation: None,
         version: MANIFEST_VERSION, attempt_id: AttemptId::new("synthetic")?, state: PackageState::Incomplete,
         capture: CaptureDisposition::StoppedBeforeFirstFrame, selected_displays: vec![MonitorId(1)], profile: None,
         clock: None, os: None, monitor_capture: Vec::new(), monitor_epochs: Vec::new(), failed_step: None,
@@ -173,7 +174,7 @@ fn image_digest() -> String {
 /// inventoried PNG. The segment files are placeholders of their listed size:
 /// `validate_gates` checks only their size, and the decode part of gate 2
 /// (`verify_attempt`) is not run on this attempt.
-fn complete_attempt(root: &Path) -> TestResult {
+pub(super) fn complete_attempt(root: &Path) -> TestResult {
     let context = journal(root, StreamId::Context, |context| {
         context.try_submit(at(100), json!({ "kind": "foreground", "approved": true, "window": 1 }))?;
         context.submit_boundary(at(200), [json!({
@@ -273,6 +274,7 @@ fn complete_attempt(root: &Path) -> TestResult {
     let streams: BTreeMap<_, _> =
         [(StreamId::Context, context), (StreamId::Input, input), (StreamId::Frames, frames), (StreamId::Stills, stills)].into();
     let manifest = AttemptManifest {
+                approval_revision: None,        encoder_negotiation: None,
         version: MANIFEST_VERSION, attempt_id: AttemptId::new("complete")?, state: PackageState::Complete,
         capture: CaptureDisposition::Recorded, selected_displays: vec![MonitorId(1)],
         profile: Some(parse(json!({
@@ -395,5 +397,98 @@ fn gate_4_pause() -> TestResult {
     assert!(matches!(error, PackageError::GateViolation {
         gate: 4, stream: StreamId::Frames, row: 4, reason: "a frames row for a paused slot",
     }), "{error}");
+    Ok(())
+}
+
+/// Capability-probe failures are diagnostic metadata, including on a package
+/// without video. They round-trip without changing its gate/disposition result.
+#[test]
+fn encoder_negotiation_history() -> TestResult {
+    use super::manifest::{EncoderAttempt, EncoderNegotiation, EncoderStrategy};
+    let scratch = Scratch::new("encoder-negotiation")?;
+    synthetic_attempt(&scratch.0)?;
+    PackageReader::open(&scratch.0)?.validate_gates()?;
+    let path = scratch.0.join("manifest.json");
+    let mut manifest: AttemptManifest = serde_json::from_slice(&fs::read(&path)?)?;
+    // Older v6 manifests have no negotiation block.
+    assert!(manifest.encoder_negotiation.is_none());
+    let mut history = EncoderNegotiation::default();
+    let failure = EncoderAttempt {
+        name: Some("Hardware H.264".into()), software: false,
+        source: [3200, 2000], size: [3200, 2000], fps: 30,
+        strategy: EncoderStrategy::Full, type_index: None, qualified: false,
+        cause: Some("Negotiate H.264 output".into()), native_code: Some(0xC00D36B4_u32 as i32),
+    };
+    history.push(MonitorId(1), failure.clone());
+    history.push(MonitorId(1), EncoderAttempt {
+        strategy: EncoderStrategy::EncoderType, type_index: Some(2),
+        qualified: true, cause: None, native_code: None, ..failure.clone()
+    });
+    manifest.encoder_negotiation = Some(history);
+    fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
+    PackageReader::open(&scratch.0)?.validate_gates()?;
+    let decoded: AttemptManifest = serde_json::from_slice(&fs::read(&path)?)?;
+    let history = decoded.encoder_negotiation.as_ref().unwrap();
+    assert_eq!(history.attempts[0].attempt.native_code, Some(0xC00D36B4_u32 as i32));
+    assert_eq!(history.attempts[1].attempt.strategy, EncoderStrategy::EncoderType);
+    assert_eq!(history.attempts[1].attempt.type_index, Some(2));
+    assert!(history.attempts[1].attempt.qualified);
+    assert_eq!(decoded.capture, manifest.capture);
+    let mut history = decoded.encoder_negotiation.unwrap();
+    // Repeated topology selections cannot grow diagnostic memory indefinitely.
+    for _ in 0..4095 { history.push(MonitorId(1), failure.clone()); }
+    assert_eq!(history.attempts.len(), 4096);
+    assert_eq!(history.omitted, 1);
+    assert!(history.attempts[1].attempt.qualified);
+    Ok(())
+}
+
+/// One logical slot can retain two physical samples separated by a forbidden
+/// interval. Legacy readers must not silently interpret only half the mapping.
+#[test]
+fn repaired_fragments_count_physical_samples_separately_and_require_v7() -> TestResult {
+    let scratch = Scratch::new("repair-fragments")?;
+    complete_attempt(&scratch.0)?;
+    let manifest_path = scratch.0.join("manifest.json");
+    let mut manifest: AttemptManifest = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+    let path = scratch.0.join(journal_file(StreamId::Frames));
+    let mut rows = fs::read_to_string(&path)?.lines().map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = &mut rows[1];
+    for key in ["segment", "frame_in_segment", "pts_100ns", "duration_100ns"] { first.as_object_mut().unwrap().remove(key); }
+    first["media_fragments"] = json!([
+        {"segment":1,"frame_in_segment":0,"pts_100ns":0,"duration_100ns":200},
+        {"segment":1,"frame_in_segment":1,"pts_100ns":300,"duration_100ns":200}
+    ]);
+    rows[2]["frame_in_segment"] = json!(2);
+    fs::write(&path, rows.iter().map(|row| row.to_string()+"\n").collect::<String>())?;
+    manifest.monitor_video[0].segments[0].frame_count = 3;
+    manifest.monitor_video[0].repaired_samples = Some(4);
+    manifest.approval_revision = Some(12);
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    PackageReader::open(&scratch.0)?.validate_gates()?;
+    manifest.version = 6;
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    assert!(PackageReader::open(&scratch.0).is_err());
+    manifest.version = MANIFEST_VERSION;
+    fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+    rows[1]["media_fragments"][1]["pts_100ns"] = json!(100);
+    fs::write(&path, rows.iter().map(|row| row.to_string()+"\n").collect::<String>())?;
+    assert!(PackageReader::open(&scratch.0)?.validate_gates().is_err(), "overlapping fragments must fail");
+    Ok(())
+}
+
+#[test]
+fn strict_repair_scan_accepts_a_lawful_zero_slot_monitor() -> TestResult {
+    let scratch = Scratch::new("repair-empty-slots")?;
+    complete_attempt(&scratch.0)?;
+    let mut manifest: AttemptManifest = serde_json::from_slice(&fs::read(scratch.0.join("manifest.json"))?)?;
+    fs::remove_file(scratch.0.join(journal_file(StreamId::Frames)))?;
+    let summary = journal(&scratch.0, StreamId::Frames, |_| Ok(()), Vec::new())?;
+    manifest.streams.insert(StreamId::Frames, summary);
+    let video = &mut manifest.monitor_video[0];
+    video.slots = 0; video.encoded = 0; video.repaired_samples = Some(0);
+    video.segments.clear(); video.counters = Default::default();
+    PackageReader::for_repair(&scratch.0, manifest).validate_gates()?;
     Ok(())
 }

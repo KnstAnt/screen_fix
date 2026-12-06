@@ -1,0 +1,160 @@
+//! Manual sustained-load measurement plus a zero-loss full-resolution burst gate.
+use super::*;
+
+fn collect(f: &mut Fixture, saved: &mut u64, dropped: &mut u64, latency: &mut u128) {
+    f.stills.public.retain(|slot| {
+        let State::Work(frame) = &slot.state else { return true; };
+        let Some((outcome, withdrawn)) = frame.work.borrow().outcome() else { return true; };
+        assert!(!withdrawn);
+        let id = frame.metadata.id.sequence.0;
+        let expected = f.expected.remove(&id).expect("one terminal result per frame");
+        assert_eq!(frame.metadata.source_t_us.0, expected.source);
+        assert_eq!(frame.metadata.recv_t_us.0, expected.receipt);
+        match outcome {
+            SlotOutcome::Saved { deduplicated: false, .. } => {
+                *saved += 1;
+                *latency = (*latency).max(f.origin.elapsed().as_micros().saturating_sub((expected.source - 100_000) as u128));
+            }
+            SlotOutcome::Dropped { .. } => *dropped += 1,
+            other => panic!("unexpected stress outcome: {}", serde_json::to_string(&other).unwrap()),
+        }
+        false
+    });
+    // Audit handles are useful to acceptance tests, but must not retain an
+    // unbounded history during a sustained measurement.
+    f.audit.clear();
+}
+
+#[test]
+#[ignore = "manual Windows GPU/PNG stress matrix; minutes, up to ~1 GiB RAM and substantial disk writes"]
+fn large_frame_stress_matrix() {
+    let _apartment = com_apartment().unwrap_or_else(|e| panic!("{e}"));
+    let seconds: u32 = std::env::var("SCREEN_FIX_STRESS_SECONDS").map(|s| s.parse().expect("integer seconds")).unwrap_or(10);
+    assert!((1..=120).contains(&seconds), "duration must be 1..120 seconds per mode");
+    let repeats: u32 = std::env::var("SCREEN_FIX_STRESS_REPEATS").map(|s| s.parse().expect("integer repeats")).unwrap_or(1);
+    assert!((1..=5).contains(&repeats), "repeats must be 1..5");
+    let report = std::env::temp_dir().join(format!("screen-fix-stress-{}-{}.csv", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let mut csv = fs::File::create(&report).unwrap();
+    let header = "mode,base_fps,width,height,target_fps,scheduled,generated,missed_source_slots,saved,dropped,feed_seconds,drain_seconds,actual_source_fps,saved_total_fps,png_mib,write_mib_s,ram_peak,readbacks,readback_max_us,map_copy_max_us,save_latency_max_ms,repeat,queue_wait_max_us,processing_max_us,publication_age_max_us,processing_drops,failed_jobs,worker_steps,worker_step_total_us,worker_step_max_us,generate_total_us,generate_max_us,service_total_us,service_max_us";
+    writeln!(csv, "{header}").unwrap();
+    eprintln!("Stress CSV: {}\n{header}", report.display());
+    for repeat in 1..=repeats {
+    for (width, height) in [(1920, 1080), (3000, 2000), (3840, 2160)] {
+        for base_fps in [6u32, 20, 60] {
+          for peak in [true, false] {
+            // A fresh pipeline for each run: no queue or pacing state leaks from
+            // the preceding sustained-load case into the isolated burst.
+            let (fps, run_seconds, mode) = if peak { (20, 1, "peak") } else { (base_fps, seconds, "sustained") };
+            eprintln!("Starting {mode} (base {base_fps} FPS): {width}x{height} @ {fps} FPS, {run_seconds}s; noisy unique images, normal PNG pacing");
+            let mut f = Fixture::sized("stress", width, height, true);
+            let (_, _, dummy) = still_png::Worker::new(1);
+            let mut worker = std::mem::replace(&mut f.worker, dummy);
+            let root = f.root.clone();
+            let (mut saved, mut dropped, mut latency) = (0, 0, 0);
+            let (mut generated, mut missed) = (0u64, 0u64);
+            let scheduled = u64::from(run_seconds) * u64::from(fps);
+            let (mut generate_total, mut generate_max, mut service_total, mut service_max) = (0u128, 0u128, 0u128, 0u128);
+            let start = Instant::now();
+            let (feed, drain, counters, steps, step_total, step_max) = thread::scope(|scope| {
+                let (stop, receiver) = std::sync::mpsc::channel::<()>();
+                let writer = scope.spawn(move || {
+                    let layout = AttemptLayout::still_fixture(root.clone());
+                    let session = WorkerSession::still_fixture(root);
+                    let mut counters = PngCounters::default();
+                    let (mut steps, mut total, mut max) = (0u64, 0u128, 0u128);
+                    // Sender disconnection also ends the thread when the source panics.
+                    while matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                        let started = Instant::now();
+                        worker.fixture_step(&layout, &session, &mut counters);
+                        let elapsed = started.elapsed().as_micros();
+                        steps += 1; total += elapsed; max = max.max(elapsed);
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    (counters, steps, total, max)
+                });
+                let mut next = 0u64;
+                while start.elapsed() < Duration::from_secs(u64::from(run_seconds)) {
+                    let started = Instant::now();
+                    f.service(false);
+                    let elapsed = started.elapsed().as_micros();
+                    service_total += elapsed; service_max = service_max.max(elapsed);
+                    collect(&mut f, &mut saved, &mut dropped, &mut latency);
+                    let slot = (start.elapsed().as_secs_f64() * f64::from(fps)) as u64;
+                    if slot >= scheduled { break; }
+                    if slot >= next {
+                        missed += slot - next;
+                        let started = Instant::now();
+                        f.generate(slot, true);
+                        let elapsed = started.elapsed().as_micros();
+                        generate_total += elapsed; generate_max = generate_max.max(elapsed);
+                        if peak {
+                            assert!(start.elapsed() < Duration::from_secs(1),
+                                "peak generation exceeded one second; {}", f.root.display());
+                        }
+                        generated += 1;
+                        next = slot + 1;
+                    } else { thread::sleep(Duration::from_millis(1)); }
+                }
+                missed += scheduled - next;
+                let feed = start.elapsed();
+                let drain_start = Instant::now();
+                // Peak source window is [start, start+1s); its write deadline is
+                // start+6s, never five seconds after an accidentally slow feed.
+                let deadline = if peak { start + Duration::from_secs(6) }
+                    else { drain_start + Duration::from_secs(120) };
+                while !f.stills.public.is_empty() {
+                    let started = Instant::now();
+                    f.service(false);
+                    let elapsed = started.elapsed().as_micros();
+                    service_total += elapsed; service_max = service_max.max(elapsed);
+                    collect(&mut f, &mut saved, &mut dropped, &mut latency);
+                    assert!(Instant::now() < deadline,
+                        "{mode} write deadline exceeded: saved={saved}, dropped={dropped}, generated={generated}; {}", f.root.display());
+                    thread::sleep(Duration::from_millis(1));
+                }
+                drop(stop);
+                let drain = drain_start.elapsed();
+                let (counters, steps, total, max) = writer.join().expect("PNG worker panicked");
+                (feed, drain, counters, steps, total, max)
+            });
+            assert_eq!(generated + missed, scheduled);
+            assert_eq!(saved + dropped, generated);
+            assert_eq!(counters.new_images, saved);
+            assert_eq!(counters.failed_jobs, 0, "PNG IO/encoding failed");
+            assert!(f.expected.is_empty(), "every generated frame needs a terminal result");
+            assert!(saved > 0, "no PNG output at all");
+            let files: Vec<_> = fs::read_dir(f.root.join("raw/images")).unwrap().map(Result::unwrap).collect();
+            assert_eq!(files.len() as u64, saved);
+            let bytes: u64 = files.iter().map(|p| p.metadata().unwrap().len()).sum();
+            let (readbacks, readback_us, map_us) = f.budget.statistics();
+            let total = feed.as_secs_f64() + drain.as_secs_f64();
+            let line = format!("{mode},{base_fps},{width},{height},{fps},{scheduled},{generated},{missed},{saved},{dropped},{:.3},{:.3},{:.2},{:.2},{:.2},{:.2},{},{readbacks},{readback_us},{map_us},{:.2}",
+                feed.as_secs_f64(), drain.as_secs_f64(), generated as f64 / feed.as_secs_f64(), saved as f64 / total,
+                bytes as f64 / 1048576.0, bytes as f64 / 1048576.0 / total, f.stills.counters.ram_peak, latency as f64 / 1000.0);
+            // queue_wait is observed job age, publication_age is source age;
+            // neither is an exclusive CPU stage. Worker steps include idle polls.
+            // No session clock is configured here: source age is unavailable, not zero.
+            let line = format!("{line},{repeat},{},{},{},{},{},{steps},{step_total},{step_max},{generate_total},{generate_max},{service_total},{service_max}",
+                counters.queue_wait_max_us, counters.processing_max_us, "NA",
+                counters.dropped_at_processing, counters.failed_jobs);
+            eprintln!("{line}");
+            writeln!(csv, "{line}").unwrap();
+            csv.sync_all().unwrap();
+            if peak {
+                assert_eq!(generated, 20, "peak source failed to supply 20 frames in its one-second window");
+                assert_eq!(missed, 0, "peak source missed scheduled frames");
+                assert_eq!(dropped, 0, "isolated peak lost selected frames");
+                assert_eq!(saved, 20, "all 20 peak frames must be written");
+                assert!(f.expected.is_empty(), "peak frame has no terminal result");
+                assert!(feed + drain <= Duration::from_secs(6), "peak exceeded its 1+5 second budget");
+            }
+            let root = f.root.clone();
+            drop(f);
+            fs::remove_dir_all(root).unwrap();
+          }
+        }
+    }
+    }
+    eprintln!("Stress complete; CSV retained: {}", report.display());
+}

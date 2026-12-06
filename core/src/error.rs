@@ -69,6 +69,11 @@ impl CaptureError {
         Self::new(Failure::new(component, operation, native_code), message)
     }
 
+    pub(crate) fn with_io(mut self, detail: crate::package::diagnostics::cause::IoFailure) -> Self {
+        self.cause.failure = self.cause.failure.with_io(detail);
+        self
+    }
+
     pub(crate) fn with_raw_input_registration(
         mut self, mismatch: Option<crate::protocol::ipc::RawInputRegistrationMismatch>,
     ) -> Self {
@@ -78,7 +83,14 @@ impl CaptureError {
 
     pub(crate) fn journal(operation: &'static str, error: &crate::package::journal::JournalError) -> Self {
         let native_code = error.source.as_ref().and_then(std::io::Error::raw_os_error);
-        Self::new(Failure::journal(operation, error.stream, native_code), error.to_string())
+        let mut failure = Failure::journal(operation, error.stream, native_code);
+        let mut message = error.to_string();
+        if let Some(source) = &error.source {
+            let detail = crate::package::diagnostics::cause::IoFailure::new(source);
+            failure = failure.with_io(detail);
+            message.push_str(&format!(" {detail}"));
+        }
+        Self::new(failure, message)
     }
 
     pub(crate) fn elevated(failure: crate::session::SourceFailure) -> Self {
@@ -175,7 +187,7 @@ impl CaptureError {
     }
 
     pub fn into_diagnostic(self) -> DiagnosticSnapshot {
-        let snapshot = DiagnosticSnapshot::new(self.cause.failure);
+        let snapshot = DiagnosticSnapshot::new(self.cause.failure).with_additional_failures(self.additional_failures);
         if let Some(context) = self.context {
             snapshot.with_context(*context)
         } else {

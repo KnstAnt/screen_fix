@@ -1,7 +1,7 @@
-//! Streaming inspection of closed v6 evidence. Inspection never modifies an attempt.
+//! Streaming inspection of closed v6/v7 evidence. Inspection never modifies an attempt.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
@@ -47,12 +47,31 @@ struct FrameRow {
     admission_epoch: AdmissionEpoch,
     segment: Option<SegmentId>,
     frame_in_segment: Option<u64>,
+    media_fragments: Option<Vec<super::manifest::MediaFragment>>,
     pts_100ns: Option<i64>,
     duration_100ns: Option<i64>,
     frame_id: Option<FrameId>,
+    /// Optional for older v6 recordings; new video rows retain capture provenance.
+    approval_generation: Option<u64>,
+    capture_source: Option<SelectedSourceKind>,
+    source_t_us: Option<SessionTimeUs>,
+    capture_recv_t_us: Option<SessionTimeUs>,
+    source_uncertainty_us: Option<crate::protocol::UncertaintyUs>,
     geometry_version: Option<GeometryEpoch>,
     geometry: Option<crate::capture::frame::MonitorGeometry>,
     reason: Option<MissingVideoSlot>,
+}
+
+impl FrameRow {
+    fn valid_capture_provenance(&self) -> bool {
+        if self.approval_generation == Some(0) { return false; }
+        if self.capture_source.is_some() && self.approval_generation.is_none() { return false; }
+        // Both additions are optional for older v6 rows. When supplied, they
+        // must describe an actual capture, never a row without source identity.
+        if self.approval_generation.is_some() || self.source_uncertainty_us.is_some() || self.capture_source.is_some() {
+            self.frame_id.is_some() && self.source_t_us.is_some() && self.capture_recv_t_us.is_some()
+        } else { true }
+    }
 }
 
 /// A monitor's slot range that a resume row names as paused.
@@ -69,6 +88,7 @@ struct MonitorSlots {
     /// The next slot: contiguous except across a paused range.
     next: u64,
     rows: u64,
+    encoded: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -167,10 +187,13 @@ impl PackageReader {
         struct Version { version: u16 }
         let decode_error = |error: serde_json::Error| PackageError::io(PackageOperation::ReadManifest, error.into());
         let version = serde_json::from_slice::<Version>(&bytes).map_err(decode_error)?.version;
-        if version != MANIFEST_VERSION {
+        if version != 6 && version != MANIFEST_VERSION {
             return Err(PackageError::UnsupportedVersion(version));
         }
         let manifest: AttemptManifest = serde_json::from_slice(&bytes).map_err(decode_error)?;
+        if manifest.version == 6 && manifest.monitor_video.iter().any(|video| video.repaired_samples.is_some()) {
+            return Err(PackageError::InvalidManifest);
+        }
         if manifest.selected_displays.is_empty()
             || manifest.selected_displays.len() > crate::config::MAX_SELECTED_MONITORS
             || manifest.selected_displays.iter().enumerate().any(|(index, id)| manifest.selected_displays[..index].contains(id))
@@ -196,6 +219,11 @@ impl PackageReader {
         }
         let layout = AttemptLayout::new(manifest.attempt_id.clone(), root.to_owned());
         Ok(Self { layout, manifest })
+    }
+
+    pub(crate) fn for_repair(root: &Path, mut manifest: AttemptManifest) -> Self {
+        manifest.state = PackageState::Complete;
+        Self { layout: AttemptLayout::new(manifest.attempt_id.clone(), root.to_owned()), manifest }
     }
 
     pub fn manifest(&self) -> &AttemptManifest {
@@ -254,7 +282,11 @@ impl PackageReader {
     /// Gates 1–4 of M1-10 are checked in the same single pass over each journal;
     /// the first failing rule is returned with its gate, stream and row.
     pub fn validate_gates(&self) -> PackageResult<()> {
-        let mut scan = JournalScan::new(self)?;
+        self.validate_gates_checked(&|| Ok(()))
+    }
+
+    pub(crate) fn validate_gates_checked(&self, check: &dyn Fn() -> io::Result<()>) -> PackageResult<()> {
+        let mut scan = JournalScan::new(self, check)?;
         for stream in STREAMS {
             let Some(summary) = self.manifest.streams.get(&stream) else {
                 if scan.strict { return Err(PackageError::InvalidManifest); }
@@ -320,6 +352,7 @@ struct SegmentProgress<'a> {
 
 /// The single pass over an attempt's journals (M1-10 gates 1–4).
 struct JournalScan<'a> {
+    check: &'a dyn Fn() -> io::Result<()>,
     reader: &'a PackageReader,
     /// A complete attempt with a profile: every inventory rule applies.
     strict: bool,
@@ -329,15 +362,20 @@ struct JournalScan<'a> {
     /// context journal's resume rows, which are read before the frames.
     paused_slots: BTreeMap<MonitorId, BTreeMap<u64, u64>>,
     gates: Gates,
+    // Closed artifacts, shared only within this journal scan. FIFO eviction
+    // changes IO cost, never which row/type/dimension checks run.
+    images: VecDeque<(ArtifactKind, [u32; 2])>,
+    #[cfg(test)] image_reads: usize,
 }
 
 impl<'a> JournalScan<'a> {
     /// Every inventoried segment is a nonempty file of its listed size.
-    fn new(reader: &'a PackageReader) -> PackageResult<Self> {
+    fn new(reader: &'a PackageReader, check: &'a dyn Fn() -> io::Result<()>) -> PackageResult<Self> {
         let manifest = &reader.manifest;
         let mut segments = BTreeMap::new();
         for video in &manifest.monitor_video {
             for segment in &video.segments {
+                check().map_err(|error| PackageError::io(PackageOperation::ReadArtifact, error))?;
                 let artifact = ArtifactRef {
                     attempt: manifest.attempt_id.clone(),
                     kind: ArtifactKind::VideoSegment { monitor: video.monitor, segment: segment.segment },
@@ -355,8 +393,10 @@ impl<'a> JournalScan<'a> {
             }
         }
         Ok(Self {
-            reader, strict: manifest.state == PackageState::Complete && manifest.profile.is_some(),
+            check, reader, strict: manifest.state == PackageState::Complete && manifest.profile.is_some(),
             segments, monitor_slots: BTreeMap::new(), paused_slots: BTreeMap::new(), gates: Gates::default(),
+            images: VecDeque::new(),
+            #[cfg(test)] image_reads: 0,
         })
     }
 
@@ -373,6 +413,7 @@ impl<'a> JournalScan<'a> {
         let mut counts = RowCounts::default();
         let mut line = Vec::new();
         loop {
+            (self.check)().map_err(|error| PackageError::io(PackageOperation::ReadArtifact, error))?;
             let error = || PackageError::InvalidJournal { stream, row: count.saturating_add(1) };
             line.clear();
             let bytes = (&mut file).take((MAX_ROW_BYTES + 32) as u64).read_until(b'\n', &mut line)
@@ -443,7 +484,8 @@ impl<'a> JournalScan<'a> {
     /// next frame of its listed segment.
     fn check_frame_row(&mut self, value: &Value, error: impl Fn() -> PackageError + Copy) -> PackageResult<()> {
         let row = FrameRow::deserialize(value).map_err(|_| error())?;
-        if !self.reader.manifest.selected_displays.contains(&row.monitor)
+        if !row.valid_capture_provenance()
+            || !self.reader.manifest.selected_displays.contains(&row.monitor)
             || row.frame_id.is_some_and(|frame| frame.monitor != row.monitor)
             || row.geometry.is_some_and(|geometry| geometry.id.monitor != row.monitor
                 || Some(geometry.id.epoch) != row.geometry_version)
@@ -457,20 +499,37 @@ impl<'a> JournalScan<'a> {
         }
         slots.next = row.slot.checked_add(1).ok_or_else(error)?;
         slots.rows += 1;
+        slots.encoded += u64::from(row.encoded);
         if !row.encoded {
             if row.reason.is_none() || row.segment.is_some() || row.frame_in_segment.is_some()
-                || row.pts_100ns.is_some() || row.duration_100ns.is_some()
+                || row.pts_100ns.is_some() || row.duration_100ns.is_some() || row.media_fragments.is_some()
             {
                 return Err(error());
             }
             return Ok(());
         }
-        let id = row.segment.ok_or_else(error)?;
+        let scalar;
+        let fragments = if let Some(fragments) = row.media_fragments.as_deref() {
+            if self.reader.manifest.version < 7 || fragments.is_empty() || row.segment.is_some()
+                || row.frame_in_segment.is_some() || row.pts_100ns.is_some() || row.duration_100ns.is_some() {
+                return Err(error());
+            }
+            fragments
+        } else {
+            scalar = [super::manifest::MediaFragment { segment: row.segment.ok_or_else(error)?,
+                frame_in_segment: row.frame_in_segment.ok_or_else(error)?, pts_100ns: row.pts_100ns.ok_or_else(error)?,
+                duration_100ns: row.duration_100ns.ok_or_else(error)? }];
+            &scalar
+        };
+        let mut prior_end = None;
+        for fragment in fragments {
+        let id = fragment.segment;
         let progress = self.segments.get_mut(&(row.monitor, id)).ok_or_else(error)?;
-        let pts = row.pts_100ns.ok_or_else(error)?;
-        let duration = row.duration_100ns.filter(|value| *value > 0).ok_or_else(error)?;
+        let pts = fragment.pts_100ns;
+        let duration = fragment.duration_100ns;
+        if duration <= 0 { return Err(error()); }
         let first = progress.frames == 0;
-        if row.reason.is_some() || row.frame_id.is_none() || row.frame_in_segment != Some(progress.frames)
+        if row.reason.is_some() || row.frame_id.is_none() || fragment.frame_in_segment != progress.frames
             || (first && pts.unsigned_abs() > 10_000)
             || progress.last_pts.is_some_and(|previous| pts <= previous)
         {
@@ -489,13 +548,33 @@ impl<'a> JournalScan<'a> {
         if progress.frames > progress.summary.frame_count {
             return Err(error());
         }
+        let absolute = progress.summary.common_start_us.0.checked_mul(10).and_then(|start| start.checked_add(pts)).ok_or_else(error)?;
+        if prior_end.is_some_and(|end| absolute < end) { return Err(error()); }
+        prior_end = Some(absolute.checked_add(duration).ok_or_else(error)?);
+        }
         Ok(())
+    }
+
+    fn image(&mut self, artifact: Option<ArtifactRef>, still: bool,
+        row_error: impl Fn() -> PackageError) -> PackageResult<[u32; 2]> {
+        let artifact = artifact.ok_or_else(&row_error)?;
+        if !matches!((artifact.kind, still), (ArtifactKind::StillImage(_), true) | (ArtifactKind::CursorImage(_), false)) {
+            return Err(row_error());
+        }
+        if artifact.attempt != *self.reader.layout.id() { return Err(PackageError::WrongAttempt); }
+        if let Some((_, size)) = self.images.iter().find(|(kind, _)| *kind == artifact.kind) { return Ok(*size); }
+        #[cfg(test)] { self.image_reads += 1; }
+        let kind = artifact.kind;
+        let size = self.reader.validate_image(Some(artifact), still, row_error)?;
+        if self.images.len() == 32 { self.images.pop_front(); }
+        self.images.push_back((kind, size));
+        Ok(size)
     }
 
     /// A still or dropped-still row at `seq`: its event reference names an
     /// input action row (gate 2), and the images it names are inventoried.
     fn check_still_row(
-        &self, kind: RowKind, value: &Value, seq: u64, error: impl Fn() -> PackageError + Copy,
+        &mut self, kind: RowKind, value: &Value, seq: u64, error: impl Fn() -> PackageError + Copy,
     ) -> PackageResult<()> {
         let reader = self.reader;
         let manifest = &reader.manifest;
@@ -522,7 +601,7 @@ impl<'a> JournalScan<'a> {
             if frame.monitor != geometry.monitor || !manifest.selected_displays.contains(&frame.monitor) {
                 return Err(error());
             }
-            let size = reader.validate_image(journal_image(file.ok_or_else(error)?), true, error)?;
+            let size = self.image(journal_image(file.ok_or_else(error)?), true, error)?;
             if value["width"].as_u64() != Some(u64::from(size[0]))
                 || value["height"].as_u64() != Some(u64::from(size[1]))
             {
@@ -530,23 +609,28 @@ impl<'a> JournalScan<'a> {
             }
         }
         // IMG-2: a seen image is named only when it differs from the row's image.
+        for field in ["frame", "seen_frame"] {
+            if let Some(source) = value[field].get("capture_source") {
+                SelectedSourceKind::deserialize(source).map_err(|_| error())?;
+            }
+        }
         if let Some(seen) = value.get("seen_file") {
             let seen = seen.as_str().filter(|seen| Some(*seen) != file).ok_or_else(error)?;
-            reader.validate_image(journal_image(seen), true, error)?;
+            self.image(journal_image(seen), true, error)?;
         }
         Ok(())
     }
 
     /// A cursor asset row: an available asset names inventoried cursor images
     /// of one size; an unavailable one names none.
-    fn check_cursor_asset(&self, value: &Value, error: impl Fn() -> PackageError + Copy) -> PackageResult<()> {
+    fn check_cursor_asset(&mut self, value: &Value, error: impl Fn() -> PackageError + Copy) -> PackageResult<()> {
         let reader = self.reader;
         let image = &value["image"];
         match (value["available"].as_bool(), image["png"].as_str()) {
             (Some(true), Some(png)) => {
-                let size = reader.validate_image(reader.artifact_for_uri(png), false, error)?;
+                let size = self.image(reader.artifact_for_uri(png), false, error)?;
                 if let Some(mask) = image["xor_mask"].as_str() {
-                    if reader.validate_image(reader.artifact_for_uri(mask), false, error)? != size {
+                    if self.image(reader.artifact_for_uri(mask), false, error)? != size {
                         return Err(error());
                     }
                 } else if !image["xor_mask"].is_null() {
@@ -561,10 +645,13 @@ impl<'a> JournalScan<'a> {
 
     /// Every listed segment and monitor slot of a complete attempt was journaled.
     fn finish(self) -> PackageResult<()> {
+        (self.check)().map_err(|error| PackageError::io(PackageOperation::ReadArtifact, error))?;
         if self.strict && (self.segments.values().any(|progress| {
             progress.frames != progress.summary.frame_count || progress.end_100ns != progress.summary.local_end_100ns
         }) || self.reader.manifest.monitor_video.iter().any(|video| {
-            self.monitor_slots.get(&video.monitor).map(|slots| slots.rows) != Some(video.slots)
+            self.monitor_slots.get(&video.monitor).map_or((0, 0), |slots| (slots.rows, slots.encoded)) != (video.slots, video.encoded)
+                || video.segments.iter().try_fold(0_u64, |sum, segment| sum.checked_add(segment.frame_count))
+                    != Some(video.repaired_samples.unwrap_or(video.encoded))
         })) {
             return Err(PackageError::InvalidJournal { stream: StreamId::Frames, row: 0 });
         }
@@ -599,6 +686,10 @@ struct Finding {
 #[derive(Default)]
 struct Gates {
     pauses: Vec<PauseInterval>,
+    /// Sorted cutoffs with prefix maximum resume, built once after Context.
+    /// Original pauses retain their order and endpoints for gate 3 consumers.
+    pause_lookup: Vec<PauseInterval>,
+    #[cfg(test)] pause_comparisons: std::cell::Cell<usize>,
     /// Whether the context journal is between a pause row and its resume row.
     paused: bool,
     /// Gate 3 excluded intervals: pause, blind, gap, discontinuity and suppression.
@@ -619,7 +710,11 @@ impl Gates {
     }
 
     fn paused_at(&self, at: SessionTimeUs) -> bool {
-        self.pauses.iter().any(|pause| pause.contains(at))
+        let end = self.pause_lookup.partition_point(|pause| {
+            #[cfg(test)] self.pause_comparisons.set(self.pause_comparisons.get() + 1);
+            pause.cutoff < at
+        });
+        end != 0 && self.pause_lookup[end - 1].contains(at)
     }
 
     fn row(&mut self, stream: StreamId, seq: u64, at: SessionTimeUs, kind: Option<RowKind>, value: &Value) -> PackageResult<()> {
@@ -708,6 +803,15 @@ impl Gates {
             StreamId::Context => {
                 let end = SessionTimeUs(i64::MAX);
                 self.excluded.extend(self.pauses.iter().map(|pause| (pause.cutoff, pause.resume.unwrap_or(end))));
+                self.pause_lookup.clone_from(&self.pauses);
+                self.pause_lookup.sort_unstable_by_key(|pause| pause.cutoff);
+                for index in 1..self.pause_lookup.len() {
+                    // None is an open end, not the finite i64::MAX timestamp.
+                    self.pause_lookup[index].resume = match (self.pause_lookup[index - 1].resume, self.pause_lookup[index].resume) {
+                        (Some(previous), Some(current)) => Some(previous.max(current)),
+                        _ => None,
+                    };
+                }
             }
             StreamId::Input => {
                 // A press opened before a pause cutoff that no later row passed (a Stop while paused).
@@ -719,7 +823,17 @@ impl Gates {
                 }));
                 self.findings.sort_unstable_by_key(|finding| finding.row);
                 // A finding is excused when an excluded interval overlaps the span in which its missing transition could lie.
-                let excluded = |from: SessionTimeUs, to: SessionTimeUs| self.excluded.iter().any(|(start, end)| *start <= to && from <= *end);
+                // All context and input exclusions are present now. Prefix
+                // maxima preserve nested/overlapping ranges and arbitrary
+                // finding order without a second interval collection.
+                self.excluded.sort_unstable_by_key(|(start, _)| *start);
+                for index in 1..self.excluded.len() {
+                    self.excluded[index].1 = self.excluded[index].1.max(self.excluded[index - 1].1);
+                }
+                let excluded = |from: SessionTimeUs, to: SessionTimeUs| {
+                    let end = self.excluded.partition_point(|(start, _)| *start <= to);
+                    end != 0 && from <= self.excluded[end - 1].1
+                };
                 if let Some(finding) = self.findings.iter().find(|finding| !excluded(finding.from, finding.to)) {
                     return Err(PackageError::GateViolation { gate: 3, stream, row: finding.row, reason: finding.reason });
                 }
@@ -727,5 +841,176 @@ impl Gates {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pause_lookup_matches_linear_for_overlaps_open_ends_and_arbitrary_order() {
+        for ranges in [
+            vec![(20, Some(25)), (2, Some(100)), (5, Some(6)), (100, Some(100)), (10, Some(5)), (-10, Some(-5))],
+            vec![(0, Some(i64::MAX)), (40, None), (40, Some(41)), (i64::MAX, None)],
+            vec![(0, Some(i64::MAX)), (i64::MIN, Some(-2))],
+            vec![],
+        ] {
+            let mut gates = Gates::default();
+            gates.pauses = ranges.iter().map(|(cutoff, resume)| PauseInterval {
+                cutoff: SessionTimeUs(*cutoff), resume: resume.map(SessionTimeUs),
+            }).collect();
+            gates.finish(StreamId::Context).unwrap();
+            let unchanged: Vec<_> = gates.pauses.iter().map(|pause| (pause.cutoff.0, pause.resume.map(|end| end.0))).collect();
+            assert_eq!(unchanged, ranges);
+            for at in (-12..145).rev().chain([i64::MIN, i64::MAX, 0, 100, -1, 25, 2]) {
+                let expected = gates.pauses.iter().any(|pause| pause.contains(SessionTimeUs(at)));
+                assert_eq!(gates.paused_at(SessionTimeUs(at)), expected, "at={at} ranges={ranges:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pause_lookup_is_ready_after_context_for_input_frames_and_stills() {
+        assert_eq!(STREAMS[0], StreamId::Context);
+        for at in [0, 1, 19, 20, 30, -1] {
+            for stream in [StreamId::Input, StreamId::Frames, StreamId::Stills] {
+                let mut gates = Gates::default();
+                gates.row(StreamId::Context, 1, SessionTimeUs(10), Some(RowKind::Pause), &json!({"cutoff_t_us": 0})).unwrap();
+                gates.row(StreamId::Context, 2, SessionTimeUs(20), Some(RowKind::Resume), &json!({})).unwrap();
+                gates.finish(StreamId::Context).unwrap();
+                let kind = match stream { StreamId::Input => Some(RowKind::KeyDown), StreamId::Stills => Some(RowKind::Still), _ => None };
+                let result = gates.row(stream, 1, SessionTimeUs(at), kind, &json!({"pts_us": at, "trigger_t_us": at, "vk": 42}));
+                assert_eq!(result.is_err(), at > 0 && at < 20, "{stream:?} at={at}");
+            }
+        }
+        let gates = Gates::default();
+        assert!(!gates.paused_at(SessionTimeUs(1)), "missing/empty Context has no pauses");
+    }
+
+    #[test]
+    fn pause_lookup_many_pauses_keeps_logarithmic_comparison_count() {
+        let mut gates = Gates::default();
+        gates.pauses = (0..4096).map(|index| PauseInterval {
+            cutoff: SessionTimeUs(index * 4), resume: Some(SessionTimeUs(index * 4 + 2)),
+        }).collect();
+        gates.finish(StreamId::Context).unwrap();
+        for at in (0..16386).rev() {
+            gates.pause_comparisons.set(0);
+            let expected = gates.pauses.iter().any(|pause| pause.contains(SessionTimeUs(at)));
+            assert_eq!(gates.paused_at(SessionTimeUs(at)), expected);
+            assert!(gates.pause_comparisons.get() <= 14, "at={at}: {} comparisons", gates.pause_comparisons.get());
+        }
+        assert_eq!(gates.pause_lookup.len(), gates.pauses.len());
+    }
+
+    #[test]
+    fn video_provenance_accepts_legacy_and_requires_capture_identity_when_present() {
+        let legacy = json!({ "monitor": 1, "slot": 0, "encoded": true, "admission_epoch": 1,
+            "segment": 1, "frame_in_segment": 0, "pts_100ns": 0, "duration_100ns": 100,
+            "frame_id": { "monitor": 1, "epoch": 1, "sequence": 1 }, "geometry_version": 1 });
+        let read = |value: &Value| FrameRow::deserialize(value).unwrap();
+        assert!(read(&legacy).valid_capture_provenance());
+        let mut current = legacy.clone();
+        current["approval_generation"] = json!(7);
+        current["capture_source"] = json!("ordinary");
+        current["source_t_us"] = json!(-10);
+        current["capture_recv_t_us"] = json!(20);
+        current["source_uncertainty_us"] = json!(4);
+        let parsed = read(&current);
+        assert!(parsed.valid_capture_provenance());
+        assert_eq!(parsed.approval_generation, Some(7));
+        assert_eq!(parsed.capture_source, Some(SelectedSourceKind::Ordinary));
+        assert_eq!(parsed.source_t_us, Some(SessionTimeUs(-10)));
+        assert_eq!(parsed.source_uncertainty_us, Some(crate::protocol::UncertaintyUs(4)));
+        for field in ["frame_id", "approval_generation", "source_t_us", "capture_recv_t_us"] {
+            let mut broken = current.clone(); broken[field] = Value::Null;
+            assert!(!read(&broken).valid_capture_provenance(), "missing {field}");
+        }
+        current["approval_generation"] = json!(0);
+        assert!(!read(&current).valid_capture_provenance());
+        current["approval_generation"] = json!(7);
+        current["source_uncertainty_us"] = Value::Null;
+        assert!(read(&current).valid_capture_provenance());
+        assert_eq!(read(&current).source_uncertainty_us, None, "no invented numeric uncertainty");
+        current["capture_source"] = json!("elevated");
+        assert_eq!(read(&current).capture_source, Some(SelectedSourceKind::Elevated));
+        current["capture_source"] = json!("unknown");
+        assert!(FrameRow::deserialize(&current).is_err());
+    }
+}
+
+#[cfg(test)]
+mod repeated_validation_tests {
+    use super::*;
+    use crate::package::tests::{complete_attempt, Scratch};
+
+    #[test]
+    fn png_cache_reuses_headers_but_preserves_row_dimensions_type_and_pass_lifetime() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = Scratch::new("png-pass-cache")?;
+        complete_attempt(&scratch.0)?;
+        let reader = PackageReader::open(&scratch.0)?;
+        let text = fs::read_to_string(scratch.0.join("raw/stills.jsonl"))?;
+        let mut row: Value = serde_json::from_str(text.lines().next().unwrap())?;
+        let error = || PackageError::InvalidJournal { stream: StreamId::Stills, row: 1 };
+        let mut scan = JournalScan::new(&reader, &|| Ok(()))?;
+        for stream in [StreamId::Context, StreamId::Input] {
+            scan.journal(stream, &reader.manifest.streams[&stream])?;
+        }
+        for _ in 0..1000 { scan.check_still_row(RowKind::Still, &row, 1, error)?; }
+        assert_eq!(scan.image_reads, 1);
+        let artifact = reader.artifact_for_uri(&format!("raw/{}", row["file"].as_str().unwrap()));
+        assert!(matches!(scan.image(artifact, false, error), Err(PackageError::InvalidJournal { .. })));
+        row["width"] = Value::from(3);
+        assert!(matches!(scan.check_still_row(RowKind::Still, &row, 1, error), Err(PackageError::InvalidJournal { .. })));
+        drop(scan);
+        fs::remove_file(scratch.0.join("raw").join(row["file"].as_str().unwrap()))?;
+        row["width"] = Value::from(2);
+        let mut new_scan = JournalScan::new(&reader, &|| Ok(()))?;
+        for stream in [StreamId::Context, StreamId::Input] {
+            new_scan.journal(stream, &reader.manifest.streams[&stream])?;
+        }
+        assert!(new_scan.check_still_row(RowKind::Still, &row, 1, error).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn png_cache_eviction_revalidates_and_never_grows_past_32() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = Scratch::new("png-cache-eviction")?;
+        complete_attempt(&scratch.0)?;
+        let mut reader = PackageReader::open(&scratch.0)?;
+        let original = reader.manifest.images.as_ref().unwrap()[0].clone();
+        let mut artifacts = Vec::new();
+        for index in 0..33 {
+            let file = format!("raw/images/{index:064x}.png");
+            fs::copy(scratch.0.join(&original.file), scratch.0.join(&file))?;
+            reader.manifest.images.as_mut().unwrap().push(ImageFile { file: file.clone(), ..original.clone() });
+            artifacts.push(reader.artifact_for_uri(&file).unwrap());
+        }
+        reader.manifest.images.as_mut().unwrap().sort_by(|left, right| left.file.cmp(&right.file));
+        let mut scan = JournalScan::new(&reader, &|| Ok(()))?;
+        let error = || PackageError::InvalidManifest;
+        for artifact in &artifacts { scan.image(Some(artifact.clone()), true, error)?; assert!(scan.images.len() <= 32); }
+        assert_eq!(scan.image_reads, 33);
+        fs::remove_file(reader.artifact_path(&artifacts[0])?)?;
+        assert!(scan.image(Some(artifacts[0].clone()), true, error).is_err());
+        assert_eq!(scan.image_reads, 34);
+        assert_eq!(scan.images.len(), 32);
+        Ok(())
+    }
+
+    #[test]
+    fn gate3_exclusion_lookup_matches_linear_overlap_for_nonmonotonic_findings() {
+        let intervals = [(20, 25), (2, 100), (5, 6), (130, 140), (100, 100), (-10, -5)];
+        for from in (-12..145).rev() {
+            for to in [from, from + 1, from + 20, 160] {
+                let expected = intervals.iter().any(|(start, end)| *start <= to && from <= *end);
+                let mut gates = Gates::default();
+                gates.excluded = intervals.iter().map(|(start, end)| (SessionTimeUs(*start), SessionTimeUs(*end))).collect();
+                gates.findings.push(Finding { row: 1, from: SessionTimeUs(from), to: SessionTimeUs(to), reason: "fixture" });
+                assert_eq!(gates.finish(StreamId::Input).is_ok(), expected, "{from}..{to}");
+            }
+        }
     }
 }

@@ -1,5 +1,7 @@
 //! The metadata owner is the only live publisher of an attempt manifest.
 
+use crate::package::diagnostics::cause::technical_error;
+
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -31,6 +33,11 @@ pub(crate) struct AttemptLayout {
 }
 
 impl AttemptLayout {
+    #[cfg(test)]
+    pub(crate) fn still_fixture(root: PathBuf) -> Self {
+        Self::new(AttemptId::new("still-burst-fixture").expect("valid fixture id"), root)
+    }
+
     pub(super) fn new(id: AttemptId, root: PathBuf) -> Self {
         Self { id, root }
     }
@@ -90,10 +97,11 @@ impl MetadataOwner {
             }
         }
         let layout = layout.ok_or_else(|| PackageError::io(
-            PackageOperation::CreateAttempt, io::Error::new(io::ErrorKind::AlreadyExists, "Attempt IDs are already in use"),
+            PackageOperation::CreateAttempt, technical_error(io::ErrorKind::AlreadyExists, "Attempt IDs are already in use"),
         ))?;
         let owner = Self {
             manifest: AttemptManifest {
+                approval_revision: None,                encoder_negotiation: None,
                 version: MANIFEST_VERSION, attempt_id: layout.id.clone(),
                 state: PackageState::Incomplete, capture: CaptureDisposition::Pending,
                 selected_displays: config.monitors().iter().map(|selected| selected.id).collect(),
@@ -127,6 +135,10 @@ impl MetadataOwner {
         &self.layout
     }
 
+    pub(crate) fn set_encoder_negotiation(&mut self, history: super::manifest::EncoderNegotiation) {
+        self.manifest.encoder_negotiation = Some(history);
+    }
+
     pub(crate) fn set_clock(&mut self, clock: Option<AttemptClock>) {
         self.manifest.clock = clock;
     }
@@ -149,6 +161,34 @@ impl MetadataOwner {
         };
         self.manifest.images = images.map(sorted);
         self.manifest.cursors = cursors.map(sorted);
+    }
+
+    /// Call after all PNG, cursor, video and verifier owners have ended. Reuse
+    /// this check after repair, before publishing the final manifest.
+    pub(crate) fn reconcile_closed_media(&self, video: &[MonitorVideo], check: impl Fn() -> io::Result<()>) -> io::Result<()> {
+        super::frozen::reconcile(&self.layout, video, self.manifest.images.as_deref(), self.manifest.cursors.as_deref(), check)
+    }
+
+    pub(crate) fn repair_images(&self) -> io::Result<(Vec<ImageFile>, Vec<ImageFile>)> {
+        Ok((self.manifest.images.clone().ok_or_else(|| technical_error(io::ErrorKind::Other, "Missing closed image inventory"))?,
+            self.manifest.cursors.clone().ok_or_else(|| technical_error(io::ErrorKind::Other, "Missing closed cursor inventory"))?))
+    }
+
+    /// Check a staged revision with the existing strict reader, without ever
+    /// publishing a provisional Complete manifest on disk.
+    pub(crate) fn validate_repair(&self, root: &Path, streams: &BTreeMap<StreamId, StreamSummary>,
+        video: &[MonitorVideo], images: &[ImageFile], check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        check()?;
+        let mut candidate: AttemptManifest = serde_json::from_value(serde_json::to_value(&self.manifest)
+            .map_err(io::Error::other)?).map_err(io::Error::other)?;
+        candidate.streams = streams.clone(); candidate.monitor_video = video.to_vec(); candidate.images = Some(images.to_vec());
+        candidate.health = None;
+        super::reader::PackageReader::for_repair(root, candidate).validate_gates_checked(check).map_err(io::Error::other)?;
+        check()
+    }
+
+    pub(crate) fn set_approval_revision(&mut self, revision: u64) {
+        self.manifest.approval_revision = Some(revision);
     }
 
     pub(crate) fn set_source_evidence(&mut self, evidence: Option<SourceEvidence>) {
@@ -174,7 +214,7 @@ impl MetadataOwner {
     ) -> PackageResult<()> {
         let faults = AttemptFaults { failed_step, activity_losses: Vec::new(), omitted_health: 0, undelivered_frames: Vec::new() };
         self.finish_recording(faults, streams, video, || None, || {
-            Err(io::Error::other("Complete publication requires authorization"))
+            Err(technical_error(io::ErrorKind::Other, "Complete publication requires authorization"))
         }).map(|_| ())
     }
 
@@ -224,7 +264,13 @@ impl MetadataOwner {
             CaptureDisposition::StoppedBeforeFirstFrame
         };
         let validation = if self.manifest.capture == CaptureDisposition::Recorded {
-            self.manifest.validate_recorded_inventory()
+            self.manifest.validate_recorded_inventory().and_then(|()| {
+                self.reconcile_closed_media(&self.manifest.monitor_video, || {
+                    if deadline().is_some_and(|limit| Instant::now() >= limit) {
+                        Err(technical_error(io::ErrorKind::TimedOut, "The closed media reconciliation deadline expired"))
+                    } else { Ok(()) }
+                }).map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error))
+            })
         } else {
             Ok(())
         };
@@ -241,7 +287,7 @@ impl MetadataOwner {
         } else {
             let check_deadline = || {
                 if deadline().is_some_and(|limit| Instant::now() >= limit) {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "The recording deadline expired"));
+                    return Err(technical_error(io::ErrorKind::TimedOut, "The recording deadline expired"));
                 }
                 Ok(())
             };
@@ -271,7 +317,7 @@ impl MetadataOwner {
         file.write_all(b"\n").map_err(|e| PackageError::io(PackageOperation::EncodeManifest, e))?;
         if file.metadata().map_err(|e| PackageError::io(PackageOperation::EncodeManifest, e))?.len() > MAX_MANIFEST_BYTES {
             return Err(PackageError::io(PackageOperation::EncodeManifest,
-                io::Error::new(io::ErrorKind::InvalidData, "The recording inventory exceeds the manifest size limit")));
+                technical_error(io::ErrorKind::InvalidData, "The recording inventory exceeds the manifest size limit")));
         }
         file.sync_all().map_err(|e| PackageError::io(PackageOperation::FlushManifest, e))
     }

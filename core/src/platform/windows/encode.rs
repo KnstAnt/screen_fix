@@ -70,12 +70,19 @@ pub(super) fn codec_value(codec: &ICodecAPI, key: &GUID, value: u32, operation: 
     stage(result.ok(), operation)
 }
 
-pub(super) fn set_properties(encoder: &IMFTransform, fps: u32, cap: u32) -> Result<(), ProbeError> {
+/// VID-5 requires this control before SetOutputType, even when other codec
+/// properties are applied after media-type negotiation.
+pub(super) fn disable_b_frames(encoder: &IMFTransform) -> Result<(), ProbeError> {
     let codec: ICodecAPI = stage(encoder.cast(), "Get the H.264 encoder controls")?;
     let supported = unsafe { (codec.vtable().IsSupported)(codec.as_raw(), &CODECAPI_AVEncMPVDefaultBPictureCount) };
     if supported == windows::Win32::Foundation::S_OK {
         codec_value(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0, "Disable H.264 B-frames")?;
     }
+    Ok(())
+}
+
+pub(super) fn set_properties(encoder: &IMFTransform, fps: u32, cap: u32) -> Result<(), ProbeError> {
+    let codec: ICodecAPI = stage(encoder.cast(), "Get the H.264 encoder controls")?;
     let latency = unsafe { (codec.vtable().IsSupported)(codec.as_raw(), &CODECAPI_AVLowLatencyMode) };
     if latency == windows::Win32::Foundation::S_OK {
         // This property expects VT_BOOL, unlike the bitrate and GOP controls.
@@ -141,11 +148,24 @@ impl Stream {
     }
 }
 
+/// Observations at allocation/submission, not an estimate of native codec RAM.
+#[derive(Default)]
+struct ResourcePeaks {
+    leases: usize, outstanding: usize, input_bytes: u32, output_capacity: u32, output_bytes: u32,
+}
+impl Drop for ResourcePeaks {
+    fn drop(&mut self) {
+        crate::devlog::devlog!("encoder_resources", "lease_peak={} outstanding_peak={} input_bytes_peak={} output_capacity_peak={} output_bytes_peak={}",
+            self.leases, self.outstanding, self.input_bytes, self.output_capacity, self.output_bytes);
+    }
+}
+
 pub(super) fn record(
     encoder: &IMFTransform,
     device: Option<&ID3D11Device>,
     owner: &mut impl EncodeOwner,
 ) -> Result<usize, ProbeError> {
+    let mut peaks = ResourcePeaks::default();
     let asynchronous = unsafe { encoder.GetAttributes() }.ok()
         .and_then(|attributes| unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.ok())
         .is_some_and(|enabled| enabled != 0);
@@ -161,7 +181,7 @@ pub(super) fn record(
         if info.cbSize == 0 || info.cbSize > MAX_OUTPUT_BUFFER_BYTES {
             return Err(unavailable("The H.264 output buffer contract is outside the supported bounds"));
         }
-        Some(allocate_sample(info.cbSize, info.cbAlignment.saturating_sub(1))?)
+        { peaks.output_capacity = peaks.output_capacity.max(info.cbSize); Some(allocate_sample(info.cbSize, info.cbAlignment.saturating_sub(1))?) }
     };
     message(encoder, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
     message(encoder, MFT_MESSAGE_NOTIFY_START_OF_STREAM)?;
@@ -174,6 +194,8 @@ pub(super) fn record(
         let mut imports = Vec::new();
         let active = Arc::new(AtomicUsize::new(0));
         loop {
+            #[cfg(feature = "dev-log")]
+            crate::platform::windows::video_diagnostics::owner_poll();
             if owner.observe_admission()? {
                 stream.resume();
             }
@@ -195,7 +217,7 @@ pub(super) fn record(
                                 .filter(|value| *value <= MAX_INPUT_REQUESTS)
                                 .ok_or_else(|| unavailable("The encoder issued too many outstanding input requests"))?;
                         } else if kind == METransformHaveOutput.0 as u32 {
-                            if let Output::Sample(sample) = read_output(encoder, &mut output_buffer)? {
+                            if let Output::Sample(sample) = read_output(encoder, &mut output_buffer, &mut peaks)? {
                                 stream.retire(owner, encoder, &sample)?;
                             }
                             // Work in output order before taking another input request.
@@ -210,7 +232,7 @@ pub(super) fn record(
                     }
                 }
             } else {
-                match read_output(encoder, &mut output_buffer)? {
+                match read_output(encoder, &mut output_buffer, &mut peaks)? {
                     Output::Sample(sample) => {
                         stream.retire(owner, encoder, &sample)?;
                         continue;
@@ -226,7 +248,10 @@ pub(super) fn record(
                     Output::Empty if stream.outstanding != 0 => {
                         // The encoder holds pictures but has none ready: wait
                         // for it instead of polling it in a tight loop.
-                        thread::sleep(POLL);
+                        {
+        #[cfg(feature = "dev-log")]
+        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CodecPark, [0; 3]);
+thread::sleep(POLL); }
                         continue;
                     }
                     Output::Empty | Output::NeedInput => {}
@@ -255,18 +280,24 @@ pub(super) fn record(
                 && active.load(Ordering::Acquire) < MAX_INPUTS
                 && let Some((Picture { input, pts, duration, force_idr }, _)) = stream.pending.take()
             {
-                let sample = input_sample(input, pts, duration, device, &mut imports, &active)?;
+                let sample = input_sample(input, pts, duration, device, &mut imports, &active, &mut peaks)?;
                 if force_idr {
                     codec_value(&codec, &CODECAPI_AVEncVideoForceKeyFrame, 1, "Request a boundary IDR")?;
                 }
-                stage(unsafe { encoder.ProcessInput(0, &sample, 0) }, "Submit an NV12 frame to the encoder")?;
+                crate::platform::windows::trace_result!(MftInput, [0; 3], {
+                    stage(unsafe { encoder.ProcessInput(0, &sample, 0) }, "Submit an NV12 frame to the encoder")
+                })?;
                 stream.submitted += 1;
                 stream.outstanding += 1;
+                peaks.outstanding = peaks.outstanding.max(stream.outstanding);
                 stream.requested = stream.requested.saturating_sub(1);
                 stream.activity = Instant::now();
                 continue;
             }
-            thread::sleep(POLL);
+            {
+        #[cfg(feature = "dev-log")]
+        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CodecPark, [0; 3]);
+thread::sleep(POLL); }
         }
         Ok(stream.submitted)
     })();
@@ -279,7 +310,7 @@ pub(super) fn record(
 
 fn input_sample(
     input: Input, pts: i64, duration: i64, device: Option<&ID3D11Device>,
-    imports: &mut Vec<(Weak<ID3D11Texture2D>, ID3D11Texture2D)>, active: &Arc<AtomicUsize>,
+    imports: &mut Vec<(Weak<ID3D11Texture2D>, ID3D11Texture2D)>, active: &Arc<AtomicUsize>, peaks: &mut ResourcePeaks,
 ) -> Result<IMFSample, ProbeError> {
     let buffer = match &input {
         Input::Texture(texture) => {
@@ -289,10 +320,12 @@ fn input_sample(
             let layout: IMF2DBuffer = stage(buffer.cast(), "Get the NV12 surface layout")?;
             let length = stage(unsafe { layout.GetContiguousLength() }, "Read the NV12 surface size")?;
             stage(unsafe { buffer.SetCurrentLength(length) }, "Set the NV12 surface size")?;
+            peaks.input_bytes = peaks.input_bytes.max(length);
             buffer
         }
         Input::Memory(bytes) => {
             let length = u32::try_from(bytes.len()).map_err(|_| unavailable("The NV12 input is too large"))?;
+            peaks.input_bytes = peaks.input_bytes.max(length);
             let buffer = mf::buffer(length, 0)?;
             write_buffer(&buffer, length, |memory| memory.copy_from_slice(bytes))?;
             buffer
@@ -303,7 +336,8 @@ fn input_sample(
     stage(unsafe { sample.AddBuffer(&buffer) }, "Attach the NV12 buffer to the sample")?;
     stage(unsafe { sample.SetSampleTime(pts) }, "Set the sample timestamp")?;
     stage(unsafe { sample.SetSampleDuration(duration) }, "Set the sample duration")?;
-    active.fetch_add(1, Ordering::AcqRel);
+    let held = active.fetch_add(1, Ordering::AcqRel) + 1;
+    peaks.leases = peaks.leases.max(held);
     let release: IMFAsyncCallback = ReleaseInput {
         held: Mutex::new(Some(SampleLease { _input: input, active: Arc::clone(active) })),
     }.into();
@@ -395,8 +429,9 @@ enum Output {
 }
 
 fn read_output(
-    encoder: &IMFTransform, output_buffer: &mut Option<(IMFSample, IMFMediaBuffer)>,
+    encoder: &IMFTransform, output_buffer: &mut Option<(IMFSample, IMFMediaBuffer)>, peaks: &mut ResourcePeaks,
 ) -> Result<Output, ProbeError> {
+        crate::platform::windows::trace_result!(MftOutput, [0; 3], {
     // The sync software MFT writes into caller buffers. Use a fresh sample
     // because the previous one may still be retained by the MP4 sink.
     let mut output = MFT_OUTPUT_DATA_BUFFER::default();
@@ -414,12 +449,19 @@ fn read_output(
     }
     let Some(sample) = sample else { return Ok(Output::Empty) };
     let length = stage(unsafe { sample.GetTotalLength() }, "Read the H.264 sample size")?;
+    peaks.output_bytes = peaks.output_bytes.max(length);
     if length == 0 {
         return Ok(Output::Empty);
     }
     if output_buffer.is_some() {
         let info = stage(unsafe { encoder.GetOutputStreamInfo(0) }, "Read the H.264 output buffer contract")?;
+        if info.cbSize == 0 || info.cbSize > MAX_OUTPUT_BUFFER_BYTES {
+            return Err(unavailable("The H.264 output buffer contract is outside the supported bounds"));
+        }
+        peaks.output_capacity = peaks.output_capacity.max(info.cbSize);
         *output_buffer = Some(allocate_sample(info.cbSize, info.cbAlignment.saturating_sub(1))?);
     }
     Ok(Output::Sample(sample))
-}
+
+        })
+    }

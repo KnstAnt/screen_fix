@@ -1,0 +1,300 @@
+//! Real capture-side conversion/queue/PNG owners plus released-file handoff.
+//! No WGC acquisition, Video::run, MFT, verifier or final video-slot verdicts.
+use super::*;
+use crate::package::{ArtifactKind, metadata::{SegmentSummary, SegmentEncoding, Geometry}};
+use crate::protocol::{SegmentId, UncertaintyUs};
+use super::super::super::video_diagnostics::{self as timing, Stage};
+use std::{cell::RefCell, fs, sync::mpsc};
+
+thread_local! { static SENDS: RefCell<Option<[u64; 3]>> = const { RefCell::new(None) }; }
+pub(in crate::platform::windows::monitor) fn send_outcome(outcome: usize) {
+    SENDS.with(|value| { if let Some(counts) = value.borrow_mut().as_mut() { counts[outcome] += 1; } });
+}
+struct StopConsumer(Option<mpsc::Sender<()>>);
+impl Drop for StopConsumer { fn drop(&mut self) { if let Some(sender) = self.0.take() { let _ = sender.send(()); } } }
+
+/// Workload contract: 60 fixed offer windows over a 600-slot feed. Offer at
+/// the first available frame in each window; never replay expired windows in a
+/// burst. Missing windows remain visible instead of extending the workload.
+#[derive(Default)]
+struct PngSchedule {
+    last_window: Option<u64>,
+    offered: [u64; 4],
+    retained: [u64; 4],
+}
+impl PngSchedule {
+    fn offer(&mut self, slot: u64) -> Option<usize> {
+        if slot >= 600 { return None; }
+        let window = slot / 10;
+        if self.last_window.is_some_and(|last| window <= last) { return None; }
+        self.last_window = Some(window);
+        let quarter = (slot / 150) as usize;
+        self.offered[quarter] += 1;
+        Some(quarter)
+    }
+}
+/// One bounded diagnostic record survives ordinary Rust failures before the
+/// outer native-resource guard aborts. Never claim that this guard drains GPU work.
+#[derive(Default)]
+struct FeedDiagnostic {
+    phase: &'static str,
+    generated: u64,
+    missed: u64,
+    native_missed: u64,
+    reads: u64,
+    schedule: PngSchedule,
+    // count, total_us, max_us; feed service / feed refresh / image / publication / drain refresh.
+    work: [[u64; 3]; 5],
+}
+impl FeedDiagnostic {
+    fn elapsed(&mut self, stage: usize, began: Instant) {
+        let us = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let row = &mut self.work[stage]; row[0] += 1; row[1] += us; row[2] = row[2].max(us);
+    }
+}
+impl Drop for FeedDiagnostic {
+    fn drop(&mut self) {
+        eprintln!("PERF_JOINT_FEED {}", serde_json::json!({"phase":self.phase,
+            "panicking":std::thread::panicking(),"generated":self.generated,"missed_source_slots":self.missed,
+            "native_missed":self.native_missed,"observed_read_attempts":self.reads,
+            "png_offered_quarters":self.schedule.offered,"png_retained_quarters":self.schedule.retained,
+            "png_planned_windows":60,"png_unoffered_windows":60-self.schedule.offered.iter().sum::<u64>(),
+            "work_columns":["count","total_us","max_us"],"service":self.work[0],
+            "feed_policy_refresh":self.work[1],"image":self.work[2],"publication":self.work[3],"drain_policy_refresh":self.work[4]}));
+    }
+}
+
+fn register(live: &LiveFixture, segment: u32, frames: &[FrameMetadata]) {
+    assert!(!frames.is_empty());
+    let rows: Vec<_> = frames.iter().enumerate().map(|(index, metadata)| {
+        // Handoff fixture rows preserve actual capture IDs/times. Slot numbering
+        // models the released fragment, not actual Video::run slot selection.
+        let slot = slots::Slot { index: index as u64, start: metadata.source_t_us,
+            end: SessionTimeUs(metadata.source_t_us.0 + 33_333) };
+        let mut row = slots::Row::pending(metadata.id.monitor, metadata.admission, slot,
+            metadata.recv_t_us, metadata.recv_t_us, Some(slots::Source { metadata, change: None, repeated: false }), Some(false));
+        row.verified(SegmentId(segment), index as u64, index as i64 * 333_333, 333_333);
+        row
+    }).collect();
+    let summary = SegmentSummary { monitor: MonitorId(1), segment: SegmentId(segment), frame_count: rows.len() as u64,
+        common_start_us: frames[0].source_t_us, local_end_100ns: rows.len() as i64 * 333_333, published_bytes: Some(8),
+        encoding: Some(SegmentEncoding { admission_epoch: frames[0].admission, first_frame: frames[0].id,
+            first_geometry: frames[0].geometry.id.epoch, fps: 30, software: false,
+            configured_peak_bitrate: 1_000_000, configured_mean_bitrate: 1_000_000,
+            capacity: video::capacity_for(30), slot_decision_grace_us: 0, rejected_encoders: Vec::new() }),
+        geometry: Geometry { display_id: "joint-fixture".into(), desktop_rect: [0,0,128,64], source_size: [128,64],
+            video_size: [128,64], content_rect: None, video_scale: None } };
+    let path = live.root.join(ArtifactKind::VideoSegment { monitor: MonitorId(1), segment: summary.segment }.relative_uri());
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // Same released-file premise as handoff_fixture: metadata IO only, no codec claim.
+    let mut file = fs::File::create_new(&path).unwrap();
+    use std::io::Write;
+    file.write_all(b"released").unwrap(); file.sync_all().unwrap(); drop(file);
+    live.handle.register_video(&summary, &rows, 0).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!path.exists());
+    assert!(live.root.join(format!("live_repair/bundles/1-{segment}/READY.json")).is_file());
+}
+
+#[test]
+#[ignore = "manual real VideoFeed/PNG/correction/registration load; codec and verifier excluded; enable -Stress"]
+fn joint_capture_registration_stress() {
+    const FPS: u64 = 60;
+    const SCHEDULED: u64 = 600;
+    const BATCH: usize = 128;
+    let mut registrations = Vec::new();
+    let mut selected = 0_u64;
+    let mut selection_rejected = 0_u64;
+    let mut violations: Vec<&str> = Vec::new();
+    let result = with_owner_options(false, false, true, |mut owner, open, receive, _, _, live| {
+        let live = live.unwrap();
+        let disk_gate = live.disk_gate.clone();
+        println!("PERF_ENV {}", serde_json::json!({"case":"joint","repeat":0,"fixture_root":live.root,
+            "fps":FPS,"scheduled":SCHEDULED,"registration_batch":BATCH,"queue_capacity":video::OBSERVATION_QUEUE,
+            "png_offer_window_slots":10,"png_planned_windows":60,"png_offer_policy":"first_available_frame_no_catchup","pixels":"128x64","pattern":"sequence_mod_256","clock":"live_qpc",
+            "codec":"excluded","verifier":"excluded","final_video_slot_verdicts":"excluded"}));
+        SENDS.with(|value| *value.borrow_mut() = Some([0; 3]));
+        let mut diag = FeedDiagnostic::default();
+        diag.phase = "feed";
+        let begin = Instant::now();
+        let (consumed, intervals, feed_end) = thread::scope(|scope| {
+            // Created inside the scope so panic drops the stop sender before join.
+            let (stop, ending) = mpsc::channel();
+            let stop = StopConsumer(Some(stop));
+            let consumer = scope.spawn(move || {
+                timing::fixture_begin();
+                let mut batch = Vec::with_capacity(BATCH); let mut segment = 0; let mut count = 0_u64;
+                let mut stopping = false;
+                loop {
+                    stopping |= !matches!(ending.try_recv(), Err(mpsc::TryRecvError::Empty));
+                    match receive.recv_timeout(Duration::from_millis(20)) {
+                        Ok(video::Observation { input, metadata, .. }) => {
+                            drop(input); // never retain native/GPU input across registration IO
+                            batch.push(metadata); count += 1;
+                            if batch.len() == BATCH { segment += 1; register(&live, segment, &batch); batch.clear(); }
+                        },
+                        Err(mpsc::RecvTimeoutError::Timeout) if !stopping => {},
+                        Err(_) => break,
+                    }
+                }
+                if !batch.is_empty() { segment += 1; register(&live, segment, &batch); }
+                let intervals = timing::fixture_intervals(Stage::VideoRegister);
+                let counts = timing::fixture_end("joint_register", SCHEDULED as usize, 0);
+                let _ = counts; // Timings are observations, not required implementation steps.
+                (count, intervals)
+            });
+            let mut next = 0;
+            while next < SCHEDULED {
+                let now = Instant::now();
+                let work_begin = Instant::now();
+                diag.phase = "feed_service";
+                // No driver completion wait in the feed: service what is ready,
+                // then account the schedule independently of consumer progress.
+                owner.pipeline.as_ref().unwrap().service();
+                owner.completion.service().unwrap_or_else(|e| panic!("{e}"));
+                owner.service_ready(open, SIZE, now, current(open)).unwrap_or_else(|e| panic!("{e}"));
+                diag.elapsed(0, work_begin);
+                // Ready-work service can consume an entire scheduled interval.
+                // Reobserve the schedule before refreshing policy or generating.
+                let due = (begin.elapsed().as_nanos() * u128::from(FPS) / 1_000_000_000) as u64;
+                if due >= SCHEDULED { diag.missed += SCHEDULED - next; break; }
+                if due >= next {
+                    let work_begin = Instant::now();
+                    diag.phase = "policy_refresh";
+                    joint_refresh(owner.frame_policy, owner.worker, open, &disk_gate); diag.reads += 1;
+                    diag.elapsed(1, work_begin);
+                    diag.missed += due - next; next = due + 1;
+                    let work_begin = Instant::now();
+                    diag.phase = "image";
+                    let image = try_image(&owner, open, due + 1, 0);
+                    diag.elapsed(2, work_begin);
+                    if let Some((texture, mut metadata)) = image {
+                        metadata.source_uncertainty_us = Some(UncertaintyUs(0));
+                        let timeline = owner.video.timeline(open.boundary.epoch);
+                        let work_begin = Instant::now();
+                        diag.phase = "publication";
+                        owner.images.publish(texture, metadata.clone(), &owner.painter, &mut owner.video,
+                            timeline, SIZE, Instant::now(), owner.counters, &open, owner.frame_policy).unwrap_or_else(|e| panic!("{e}"));
+                        diag.elapsed(3, work_begin);
+                        diag.generated += 1;
+                        // Attribute selection to actual wall time after potentially
+                        // expensive service/publication, never to a stale due slot.
+                        let png_slot = (begin.elapsed().as_nanos() * u128::from(FPS) / 1_000_000_000) as u64;
+                        if let Some(quarter) = diag.schedule.offer(png_slot) {
+                            if owner.observations.fixture_try_select(&owner.images.native, &metadata) {
+                                diag.schedule.retained[quarter] += 1;
+                            } else { selection_rejected += 1; }
+                            selected += 1;
+                        }
+                    } else { diag.missed += 1; diag.native_missed += 1; }
+                }
+                let deadline = begin + Duration::from_nanos(next * 1_000_000_000 / FPS);
+                owner.pipeline.as_ref().unwrap().wait(Some(deadline));
+            }
+            let feed_end = Instant::now();
+            diag.phase = "drain";
+            let watchdog = Instant::now() + Duration::from_secs(300);
+            let mut next_read = Instant::now();
+            while owner.video.pending.is_some() || owner.readbacks.has_pending() || !owner.observations.drained() {
+                diag.phase = "drain";
+                assert!(Instant::now() < watchdog, "joint drain watchdog, not a throughput threshold");
+                owner.pipeline.as_ref().unwrap().service();
+                owner.completion.service().unwrap_or_else(|e| panic!("{e}"));
+                if Instant::now() >= next_read {
+                    let work_begin = Instant::now();
+                    diag.phase = "policy_refresh";
+                    joint_refresh(owner.frame_policy, owner.worker, open, &disk_gate); diag.reads += 1;
+                    diag.elapsed(4, work_begin);
+                    next_read = Instant::now() + Duration::from_millis(100);
+                }
+                owner.service_ready(open, SIZE, Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
+                owner.pipeline.as_ref().unwrap().wait(Some((Instant::now() + Duration::from_millis(10)).min(watchdog)));
+            }
+            diag.phase = "consumer_join";
+            drop(stop);
+            let (consumed, intervals) = consumer.join().unwrap();
+            (consumed, intervals, feed_end)
+        });
+        registrations = intervals;
+        let sent = SENDS.with(|value| value.borrow_mut().take().unwrap());
+        // Collect contract failures; report all evidence and close owners before
+        // asserting. Workload coverage failures are distinct from data accounting.
+        if diag.generated + diag.missed != SCHEDULED { violations.push("source_accounting"); }
+        if consumed != sent[0] { violations.push("consumer_accounting"); }
+        if diag.generated != consumed + owner.counters.video_pressure + owner.counters.video_discarded
+            + owner.counters.video_software_paced + owner.counters.rejected_approval { violations.push("video_accounting"); }
+        if owner.counters.video_pressure < sent[1] { violations.push("queue_loss_accounting"); }
+        if sent[2] != 0 { violations.push("consumer_disconnected_before_drain"); }
+        if diag.schedule.offered.iter().any(|n| *n == 0) { violations.push("workload_png_offer_coverage"); }
+        if diag.schedule.retained.iter().any(|n| *n == 0) { violations.push("workload_png_retained_coverage"); }
+        if !registrations.iter().any(|(start, _)| *start < feed_end) { violations.push("workload_registration_outside_feed"); }
+        let latest = owner.video.timeline(open.boundary.epoch).unwrap().containing(current(open)).unwrap_or_else(|e| panic!("{e}"));
+        let first = latest.saturating_add(1).saturating_sub(owner.video.target.evidence.slots());
+        let mut pressure_slots = [0_u64; 2];
+        for slot in first..=latest {
+            match owner.video.target.evidence.pressure(slot) {
+                Some(slots::Missing::QueuePressure) => pressure_slots[0] += 1,
+                Some(slots::Missing::ConversionPressure) => pressure_slots[1] += 1,
+                _ => {},
+            }
+        }
+        println!("PERF_JOINT {}", serde_json::json!({"case":"joint","repeat":0,"scheduled":SCHEDULED,
+            "generated":diag.generated,"observed_read_attempts":diag.reads,"missed_source_slots":diag.missed,"native_missed":diag.native_missed,"consumed":consumed,
+            "send_ok":sent[0],"send_full":sent[1],"send_disconnected":sent[2],"capture":owner.counters,
+            "png_selection_offered":selected,"png_selection_rejected":selection_rejected,"png_offered_quarters":diag.schedule.offered,"png_retained_quarters":diag.schedule.retained,"violations":violations,"feed_us":feed_end.duration_since(begin).as_micros(),
+            "evidence_window_first":first,"evidence_window_last":latest,"evidence_queue_slots":pressure_slots[0],
+            "evidence_conversion_slots":pressure_slots[1],"evidence_scope":"current_ring_only_not_whole_run"}));
+        diag.phase = "owner_finish";
+        owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
+        diag.phase = "closed";
+    });
+    // Outcome contracts survive implementations that eliminate correction work.
+    // Do not require a particular internal phase or a minimum processing duration.
+    if result.counters.new_images + result.counters.deduplicated_jobs == 0 { violations.push("workload_no_published_png"); }
+    if result.counters.jobs_offered == 0 { violations.push("workload_no_png_jobs"); }
+    if result.counters.jobs_offered != result.counters.jobs_accepted + result.counters.jobs_rejected {
+        violations.push("png_admission_accounting");
+    }
+    if result.counters.jobs_accepted != result.counters.new_images + result.counters.deduplicated_jobs
+        + result.counters.dropped_at_processing + result.counters.failed_jobs + result.counters.jobs_evicted
+        + result.counters.pending_at_exit as u64 { violations.push("png_terminal_accounting"); }
+    if result.counters.pending_at_exit != 0 { violations.push("png_pending_after_drain"); }
+    if result.counters.failed_jobs != 0 { violations.push("png_failed_jobs"); }
+    let overlap = registrations.iter().flat_map(|(a,b)| result.correction.iter().map(move |(c,d)| {
+        b.min(d).saturating_duration_since(*a.max(c)).as_micros()
+    })).sum::<u128>();
+    println!("PERF_JOINT_RESULT {}", serde_json::json!({"case":"joint","repeat":0,"png":result.counters,
+        "register_calls":registrations.len(),"correction_calls":result.correction.len(),"observed_overlap_us":overlap,
+        "overlap_requirement":"observational_zero_allowed_after_optimization","png_selected":selected,"phase_counts":result.phases,"violations":violations}));
+    assert!(violations.is_empty(), "joint contracts failed: {} (see PERF_JOINT records)", violations.join(","));
+}
+
+#[test]
+fn png_schedule_survives_skipped_exact_slots_without_replaying_windows() {
+    let mut schedule = PngSchedule::default();
+    assert_eq!(schedule.offer(3), Some(0));
+    assert_eq!(schedule.offer(9), None);
+    assert_eq!(schedule.offer(27), Some(0));
+    assert_eq!(schedule.offered.iter().sum::<u64>(), 2); // window 10..20 remains missed
+    assert_eq!(schedule.offer(151), Some(1));
+    assert_eq!(schedule.offer(303), Some(2));
+    assert_eq!(schedule.offer(459), Some(3));
+    assert_eq!(schedule.offered, [2, 1, 1, 1]);
+}
+
+#[test]
+fn png_schedule_rejected_selection_does_not_certify_retained_coverage() {
+    let mut schedule = PngSchedule::default();
+    for slot in [1, 151, 301, 451] { assert!(schedule.offer(slot).is_some()); }
+    assert_eq!(schedule.offered, [1; 4]);
+    assert_eq!(schedule.retained, [0; 4]);
+    assert_eq!(schedule.offer(451), None); // rejection does not trigger an unbounded retry
+}
+
+#[test]
+fn png_schedule_has_fixed_horizon_and_at_most_sixty_offers() {
+    let mut schedule = PngSchedule::default();
+    for slot in 0..700 { let _ = schedule.offer(slot); }
+    assert_eq!(schedule.offered, [15; 4]);
+    assert_eq!(schedule.offer(599), None);
+    assert_eq!(schedule.offer(600), None);
+}

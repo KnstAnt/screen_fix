@@ -280,3 +280,45 @@ unsafe fn array_parts(array: &SAFEARRAY) -> Option<&[BSTR]> {
     // `count` BSTR elements at `pvData`.
     Some(unsafe { std::slice::from_raw_parts(array.pvData.cast::<BSTR>(), count) })
 }
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_batches_retain_fixed_slots_and_each_cause_count_and_receipt_bounds() {
+        for offered in [10_i64, 100, 10_000] {
+            let queue = Arc::new(Queue::new());
+            let handler = Handler { generation: FocusGeneration(1), focus_revision: 1,
+                desired: Arc::new(AtomicU64::new(1)), revision: Arc::new(AtomicU64::new(1)),
+                queue: queue.clone(), scope: None };
+            // Exercise the real callback storage while the owner refrains
+            // from draining. Receipt order deliberately runs backwards.
+            for receipt in (1..=offered).rev() {
+                handler.store(receipt, &[BSTR::from("x")]);
+                for reason in CommitLossReason::ALL { queue.lose(reason, receipt); }
+            }
+            assert_eq!(queue.slots.iter().filter(|slot| slot.state.load(Acquire) == READY).count(), CAPACITY);
+            assert_eq!(queue.lost.len(), 5);
+            let losses = queue.take_loss();
+            assert_eq!(losses.len(), 5);
+            for loss in losses {
+                let expected = offered as u64 + if loss.reason == CommitLossReason::Capacity {
+                    offered as u64 - CAPACITY as u64
+                } else { 0 };
+                assert_eq!(loss.span.count, expected);
+                assert_eq!((loss.span.first.0, loss.span.last.0), (1, offered));
+            }
+            assert!(queue.take_loss().is_empty());
+            let commits = queue.take();
+            assert_eq!(commits.len(), CAPACITY);
+            assert_eq!(commits.iter().map(|commit| commit.receipt.0).collect::<Vec<_>>(),
+                ((offered - CAPACITY as i64 + 1)..=offered).collect::<Vec<_>>());
+            assert!(commits.iter().all(|commit| commit.text == "x" && commit.generation == FocusGeneration(1)));
+            handler.store(offered + 1, &[BSTR::from("y")]);
+            let next = queue.take();
+            assert_eq!(next.len(), 1);
+            assert_eq!((next[0].receipt.0, next[0].text.as_str()), (offered + 1, "y"));
+        }
+    }
+}

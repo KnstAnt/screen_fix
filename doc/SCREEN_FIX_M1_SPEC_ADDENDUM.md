@@ -1,5 +1,9 @@
 # M1 specification addendum and implementation scope
 
+> Current execution evidence (2026-12-04): see [validation status](SCREEN_FIX_VALIDATION_20261204.md).
+> Dated execution-pending notes refer to their earlier checkpoints; confirmation is limited
+> to the scenarios and configuration listed in that report.
+
 Date: 2026-11-15 (Europe/Moscow)
 Project: screen_fix / Intercall Recorder
 Baseline: Intercall Recorder technical spec v1 Windows.pdf, especially section 17.
@@ -132,7 +136,7 @@ These amendments record the decisions taken during the round-2 refactor and the 
 - This supersedes the "unsupported capability" rule for other platforms in the [architecture addendum](SCREEN_FIX_M1_ARCHITECTURE_ADDENDUM.md#13-platform-boundary-and-dependencies). A later port reintroduces its own platform layer.
 
 **A7.5 Development log (`dev-log`).**
-- The `dev-log` cargo feature (`ui/Cargo.toml`, forwarded to `screen-fix-core/dev-log`) writes `dev.log` into each attempt directory. It is on by default for manual testing. The file is not listed in the manifest or the attempt inventory, and a failed write never affects the recording.
+- The `dev-log` cargo feature (`ui/Cargo.toml`, forwarded to `screen-fix-core/dev-log`) writes `dev.log` into each attempt directory. It is off by default and enabled explicitly with `--features dev-log` (user decision, 2026-12-02). The file is not listed in the manifest or the attempt inventory, and a failed write never affects the recording.
 - `compile_error!` in `ui/src/main.rs` rejects `dev-log` together with `elevated-release`. Release builds use `--no-default-features --features elevated-release` ([deployment instructions](../deploy/windows/README.md)).
 - The log records timing, counters, ids, reasons and error messages only: no window titles, text, key codes or paths. Only the class names of approved-process windows are logged. For a non-approved foreground the log records only the cause (`process_not_approved`, `foreground_unreadable` and so on); its class is never read (PDF CTX-2).
 - Logging policy (user decision, 2026-11-27): complete, without filler.
@@ -156,7 +160,7 @@ These amendments record the decisions taken during the round-2 refactor and the 
 
 **A7.8 Approval is per approved process instance (amends the window binding of ALG §4 and §13.4 and plan §6.4).**
 - An ordinary frame approval belongs to the approved application process instance, not to one window. Another top-level window of the same process continues it: the generation and `since` are kept, video is not cut, and the stills approval interval is kept (`FramePolicy::publish` in `core/src/platform/windows/context/frame_policy.rs`).
-- A foreground notice for another process or an unreadable window, a non-approved foreground, a desktop switch, a lost notice, a new admission epoch or a stale observation starts a new generation or clears the approval. A Ghost window's foreground notice also starts a new generation; a Ghost that verifiably replaced a hung approved window stays approved, an unresolved one does not.
+- A foreground notice for another process or an unreadable window, a non-approved foreground, a desktop switch, a lost notice, a new admission epoch, observer failure or lifecycle invalidation starts a new generation or clears the approval. Ordinary media approval does not expire solely through observation age; already admitted payload remains provisional until final temporal repair (C6.3). A Ghost window's foreground notice also starts a new generation; a Ghost that verifiably replaced a hung approved window stays approved, an unresolved one does not.
 - Elevated approvals stay bound to their visit and window.
 - Pointer and other non-key records need only the approved process in the foreground at receipt, also when they combine raw and hook evidence. A hook-only record still needs one window visit covering its 16 ms uncertainty interval (ALG §13.4). At a seam where the foreground passed between two ordinary visits of the same approved process instance in one sweep, with no other foreground in between, the record is focus-uncertain: a pointer record is attributed to the later visit's window, and a key is suppressed as `focus_uncertain` or joins the adjacent open redaction. The seam never joins an elevated visit. Keys stay strict: a key needs a known classified focus, password and unresolved fields are redacted, a key with an unknown focus is not published, and key privacy follows the actual focused window. Visits and focus generations stay window-level.
 - This matches the PDF's process-level approval (PRIV-1, PRIV-2); it amends only the window-level wording of the project addenda.
@@ -171,7 +175,7 @@ These amendments record the decisions taken during the round-2 refactor and the 
 - **Encoder selection (amends the "startup" wording of A2 and M1-04).** The encoder is selected at Start and again at a monitor format change (resolution or size), using the same capability probe. After a format change, the remaining attempt may continue on the software 15 fps path. This is capability selection, not encoder recovery: an encoder failure still loses that monitor's video for the attempt (§6.2 row 9, ALG §13.10).
 - **INP-6 stroke tools are deferred to M2.** M1 keeps every motion sample while a button is held. The "configured stroke tool is active" condition depends on app-pack profiles, which arrive in M2.
 - **Gate 3 does not check pen continuity.** The reader's gate 3 checks key and button press boundaries only, as the PDF defines it. Pen tip and contact transitions (`pen` rows, `contact_transition`) are not checked for open strokes at a pause or Stop (schema §8).
-- **IMG-3 queue limits are narrower.** M1 runs one PNG worker (within IMG-3's "at most 4 threads", C2) with a queue of 12 jobs and at most 6 new images per second (`core/src/platform/windows/still_png.rs`). This is stricter than IMG-3's target bounds of 256 MB and 256 jobs. Overflow drops the lowest IMG-7 priority and writes a `still_dropped` record, as IMG-3 requires.
+- **Historical IMG-3 queue narrowing; capacity superseded.** The earlier one-worker/12-job limit is superseded by A7.12 and STILL_BURST §7: four retained GPU frames and twenty shared physical RAM images per selected monitor, with the current confirmation-first/IMG-7 overflow policy. Logical consumers may share one physical image; a 12-job cap must not be reintroduced. One PNG worker and six new non-exempt images per rolling second remain; admitted rate-blocked work is deferred, deduplication is free, and actual overflow/failure retains explicit outcomes.
 - **REL-4 has no duration reserve.** M1 requires at least 20 GB free to start, pauses with `low_disk` below 5 GB, and resumes only on Resume with more than 6 GB free. The duration term of the pre-flight requirement (5 GB plus the task's expected hours × GB per monitor) needs the M2 task model, so the manifest records `disk_preflight.duration_reserve_bytes: null`.
 - **No "approved application running" pre-flight check** (user decision, 2026-11-28). M1 previously refused Start with "Open the approved application before starting the recording." when no approved process ran. The PDF has no such M1 requirement: FILE-2 ("Recording cannot start until the start file is open in the approved app", with `load_confirmed_by`) is an M2 task pre-flight check about the task's start file, and M1 has no tasks or start files. Pre-flight now only requires at least one approved executable (`preflight::validate_approved_list`); an application that is not yet running is covered by the start wait below. M2 adds FILE-2.
 - **Launcher executables and several approved executables** (user decision, 2026-11-28).
@@ -184,6 +188,13 @@ These amendments record the decisions taken during the round-2 refactor and the 
 - **INP-3 IME composition without an observed commit** (user decision, 2026-11-27): one `text_commit` `unknown` per uncommitted composition run, not per key and not by timeout alone; the rule is in [ALG §7.2](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md). This closes the case of a control without the TextEdit pattern or a failed TextEdit subscription without a new signal from native observation.
 - **INP-11 pen driver mode is not detected** (user decision, 2026-11-27). The PDF defines `driver_mode` ∈ {`windows_ink`, `wintab`, `unknown`} and `pen_pressure` ∈ {`captured`, `unavailable_wintab`, `unavailable_no_hid_collection`, `unavailable_vm_or_remote`, `unavailable_unknown`}, but no detection method. HID reports show the input path, not the driver mode (INP-8); `wintab32.dll` is installed in both Wacom modes; the Wacom mode is set per application. Inventing a value would break A1. M1 therefore always writes `driver_mode: unknown` and never `unavailable_wintab`; `pen_pressure` is derived from the observed HID evidence (`core/src/session/labels.rs` `pen_capture`). Detection, for example a tester-declared mode, is deferred.
 
+**A7.11 Adaptive hardware encoder negotiation (user decision, 2026-11-29).**
+An H.264 media-type rejection does not establish that the GPU cannot encode the required format. At Start and normal monitor-format selection, extend the existing capability check with `full → types_first → minimal_output → encoder_type` at each size before reducing that size. The first strategy preserves the existing setup; every alternative uses a fresh transform and must pass the existing 30-picture self-check. High profile (SPS profile_idc 100), 8-bit 4:2:0, no B-frames, required IDRs, peak-constrained VBR, bitrate/GOP requirements and the converter's color contract remain mandatory. No vendor-specific utility or GPU-name branch is added. The software fallback remains 15 fps. This is not recovery of a failed active encoder (A2).
+
+The manifest and development log record negotiation steps and native errors, including a selection that fails before its first segment. Diagnostic storage is bounded and counts omitted entries. Implementation completion does not establish AMD or Intel hardware acceptance: repeat a recording and package verification on the affected machine, checking actual FPS, selected mode and negotiation history (A1).
+
+**A7.12 Isolated still burst (user decision revised 2026-12-02; implemented, user Windows matrix passed 2026-12-04; see validation report for coverage).** The [still-burst amendment](SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md) sets the target of saving 20 unique eligible images of an isolated one-second burst with original times and event links, subject to the later explicit shared-buffer overflow policy in §7. Delay is allowed; overlapping bursts may lose images under the existing priority/accounting rules. Sustained 20 images/s is not required. That amendment overrides conflicting six-image rejection, pending-capacity and ordinary still-drain rules, and the 2-second p95 acceptance deadline only for this burst. Privacy, trigger selection, actual-failure handling and video behavior remain in force. Its latest §7 requires four retained GPU history frames and one shared twenty-image RAM buffer for unresolved and selected work; unresolved images are evicted first, and an unconfirmed arrival cannot evict a selected image. This supersedes conflicting unconditional retention claims under shared-buffer overflow. The earlier GPU3-extra/RAM20 implementation is only the baseline. See SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md for implementation/review status and amendment §9 for actual ownership. No intermediate compression is used.
+
 ## 3. Implementation contracts
 
 ### C1. Time and observations
@@ -191,6 +202,20 @@ These amendments record the decisions taken during the round-2 refactor and the 
 Use the PDF single QPC timebase and retain receipt time, source time when available, and frame capture time separately. Missing source time remains unknown.
 
 Apply the PDF before/seen selection rules with an identified calibration when available. A p99.9 correction is statistical, not an absolute guarantee about physical actuation. Missing calibration or a missing eligible frame is explicitly uncertain. Never substitute a later image and label it a verified pre-action image.
+
+**C1.1 Older permitted seen frame (user decision, 2026-12-04).** For ordinary
+capture, retain the latest eligible permitted frame satisfying the existing seen time
+boundary even if it predates an intervening disallowed-window interval. An older valid
+image is preferable to no image. Age or a changed ordinary approval generation alone
+is not a reason to discard it. Keep its original capture time, frame identity and event
+link; do not present it as a new capture or as evidence of the intervening forbidden
+screen. The frame itself must pass temporal authorization and withdrawal checks. This
+does not relax geometry/capture/admission epoch restrictions, elevated visit isolation,
+missing-payload handling or the prohibition on displaying repeats through disallowed
+video time. No maximum-age cutoff or selector change is introduced.
+
+The PNG publication-delay metric includes the age of the source frame before it was
+requested for an event. It is not a measurement of PNG encoding or queue residence alone.
 
 ### C2. Capture buffers and pacing
 
@@ -236,11 +261,103 @@ Separate file/package finalization status from data-quality gaps. A correctly fi
 
 Retain bounded queues, gap accounting and normal flush/finalization requirements. A flush interval alone does not bound the age of unwritten queued events. Do not claim an absolute loss window that excludes queue backlog or failed writes.
 
-Finalize the minimal manifest last. The metadata owner can begin atomic Complete publication only after required finalization and flushing have succeeded, the admitted prefix is certified, and the owner obtains authorization before the Stop deadline. Failure or deadline expiry before authorization leaves an incomplete result and diagnostics.
+Finalize the minimal manifest last. The metadata owner can begin atomic Complete publication only after required finalization and flushing have succeeded, the admitted prefix is certified, and the owner obtains authorization before the Stop deadline, except for the explicitly authorized post-Stop revocation repair below. Failure or deadline expiry before authorization leaves an incomplete result and diagnostics unless that exception applies.
 
-If Complete publication was authorized before the deadline, the UI stays responsive and reports final publication pending after that deadline. The same owner retains exclusive ownership until Windows returns. Windows success or failure determines the final result, with the native error included in diagnostics on failure. The shorter shutdown and suspend budgets still apply to their respective waits. Automatic repair is deferred.
+If Complete publication was authorized before the deadline, the UI stays responsive and reports final publication pending after that deadline. The same owner retains exclusive ownership until Windows returns. Windows success or failure determines the final result, with the native error included in diagnostics on failure. The shorter shutdown and suspend budgets still apply to their respective waits. General automatic recovery remains deferred; the user-authorized revocation repair below is a specific exception.
 
 An admitted protected-source failure retains the first substantive cause and bounded cleanup evidence. Unpublished still and media work must fit the exact visit and exclusive cutoff. Keep previously verified artifacts in the retained failed package when publication succeeds. The UI identifies that package only after confirmation. Pause and Stop settle only the certified retired prefix under their existing bounds. The terminal collector acknowledgement establishes host cleanup. The independently received input and context progress establishes how far the prefix can extend. Retain any staging loss with its original first-uncovered QPC and producer gap ranges, including on Stop while paused.
+
+
+**C6.1 Post-Stop revocation repair (user decision, 2026-12-03; implemented, current Windows evidence recorded 2026-12-04).**
+
+- Ordinary Stop ends capture promptly under its existing bounds. If revocation requires correction of recorded data, the recorder may then enter an explicit, responsive `Repairing recording` state. This is post-capture processing, not continued recording.
+- Required video re-encoding, correction of still references and affected package metadata, verification and final publication may continue beyond the ordinary Stop deadline. The elapsed ordinary Stop deadline alone must not fail this authorized repair or prevent subsequent Complete authorization. No replacement fixed repair time limit is introduced by this amendment.
+- The package must remain incomplete and unavailable for export/upload until repair, consistency checks, required flushing and final publication succeed. Publish the minimal Complete manifest last; elapsed time or completion of re-encoding alone is not success. Actual repair, verification or publication failures remain explicit failures under the existing reporting rules.
+- The owner retains exclusive control of the affected files and metadata throughout repair. The UI remains responsive and distinguishes capture stopped, repair pending and final publication pending from successful completion.
+- This exception does not extend capture draining, collector cleanup, or the existing Windows shutdown and suspend budgets. If those bounds prevent required repair from completing, do not claim Complete or bypass resource cleanup rules.
+- Existing bounded resource requirements remain in force. This amendment authorizes only the lifecycle extension necessary for late-event revocation; it does not authorize unlimited frame retention, automatic crash recovery, or unrelated M3 functionality. Ordinary Stop without required revocation repair keeps its existing behavior.
+
+This amendment overrides the ordinary Stop deadline for the named post-capture preparation and publication only. The original PDF is unchanged. The implementation and acceptance stages are recorded in SCREEN_FIX_EVENT_APPROVAL_REVOCATION_PLAN.md.
+
+
+**C6.2 Closure before foreground-change processing (user decision, 2026-12-03).**
+
+If the recorder closes before a foreground-window change event has been processed, exclusion of frames containing the unauthorized window is not guaranteed. This includes an event not yet delivered by Windows when the notification subscription closes, or an event that cannot be processed because the recorder terminates first. This is a physical/platform limitation that cannot be eliminated with the means available to this project: the recorder cannot act on a change notification it has not received or finish processing after termination. No documented finite delivery deadline or complete event-drain barrier is available. Waiting for a fixed time or observing an empty queue does not remove this limitation.
+
+For normal controlled completion, the implementation must still process every event already accepted into its internal journal, apply required revocations and finish the final repair and verification before reporting Complete. Keep observation active during repair; close the subscription on its owner, finish callback lifetime, drain accepted events, and repair any additional affected data before final publication. This limitation does not authorize discarding known pending events or reporting successful completion with known unfinished repair. Forced termination and shutdown/suspend budget exhaustion retain their existing incomplete-result behavior.
+
+The completion guarantee covers accepted and processed events, not undiscovered physical transitions whose notifications were not delivered before subscription closure. This explicitly qualifies the foreground-exclusion guarantee at closure for the event-driven revocation design. C6.1 and this clause specify required behavior; implementation has undergone static review, while Windows execution acceptance is separate. The original PDF is unchanged.
+
+**C6.3 Implementation scope of event-driven ordinary approval (2026-12-03).**
+
+Ordinary media approval uses event/lifecycle invalidation instead of A7.8's former stale-observation reset. Same-process ordinary window changes preserve the media approval interval; focus-sensitive input rules and elevated visit certificates remain unchanged. Current checked process/access evidence, event revision and active source epoch guard reopening. Polling for context enrichment and input certification is not removed. Captured payload is provisional until the final temporal decision; a changed generation alone cannot erase an allowed tail after delayed A-B-A events.
+
+Late-event corrections may affect unpublished work and already written media. Retain all eligible neighboring frames; do not discard an entire mixed segment as a shortcut. Re-encode affected video, preserve session time as gaps, and verify replacements with gate 2. Repair of related references and metadata is required before Complete. The accepted observation/closure limitation is C6.2. This narrowly brings automatic late-switch media repair into scope despite the earlier A6.2/C2 deferral; it does not claim delivery of all M3 review, content-wide redaction or recovery features.
+
+Use post-capture sequential software repair under C6.1, after live image owners are released, retaining the existing single-attempt lease. Capture GPU4/RAM20 limits are not enlarged. The application-owned repair sample and output-buffer budgets and ownership are specified in the R1 resource contract of SCREEN_FIX_EVENT_APPROVAL_REVOCATION_PLAN.md; codec-internal allocations are accounted separately.
+
+**C6.4 Conservative whole-frame exclusion (user decision, 2026-12-03).**
+
+When a frame is doubtful, remove the whole frame; false-positive removal of an otherwise permitted boundary frame is acceptable. Keep a frame only if its full capture-time uncertainty and full display interval are authorized. Do not retain a frame merely because its start or both endpoints are authorized: an excluded interval may lie inside it. This supersedes exact clipping/splitting and preservation of permitted pieces of a doubtful frame in earlier R5 descriptions. It does not permit discarding an entire mixed segment instead of evaluating its frames.
+
+Preserve absolute session time and explicit gaps; do not concatenate time across removed frames. Container rounding is acceptable only inside the allowed domain. Check actual output timing before committing the package, retain the original capture provenance, and write actual media timing to the frame mapping. Existing C6.1/C6.2 closure, resource and OS limits remain in force. The original PDF is unchanged.
+
+
+**C6.5 Event-triggered correction during recording (user decision, 2026-12-03; implemented, current Windows evidence recorded 2026-12-04).**
+
+Apply each accepted foreground event promptly. Remove already-known disallowed frames
+from pending media work and stop disallowed repeats before further encoding. For media
+already written, start correction of the affected time ranges during recording as soon
+as their owner can safely hand off the affected files; merely marking them for a full
+post-Stop repair does not satisfy this requirement. An affected open segment must
+promptly close and hand off its prefix; waiting for its normal rotation is insufficient. Reuse existing owners and codecs;
+keep the notification callback and UI responsive and retain bounded resources. The
+existing C6.4 whole-frame rejection rule still applies.
+
+**Event/deadline scheduling (user-approved refinement, 2026-12-04).** The existing
+PNG and live-video correction owners sleep until relevant state changes or a concrete
+proof/lifecycle deadline. Periodic 5 ms correction retries are removed. A new PNG request
+starts its normal queue work; an accepted authorization change can also require correction
+of an already published PNG. Pending proof is distinct from rejection and from PNG pacing:
+rate exemptions never bypass proof readiness. A newly sufficient fast source proof may
+release pending work without rebuilding history. Cancellation and Stop release blocked
+jobs for the existing terminal/permission checks, never grant permission themselves.
+Preserve the sole PNG writer, one serial live video repair chain, all existing resource
+limits and the Stop contract below. Necessary history/provenance scans remain; this
+refinement does not introduce incremental indexing or change authorization decisions.
+
+**Joint resource peak (explicit user approval, 2026-12-03).** Capture and live
+correction may coexist with a higher combined memory peak. Preserve the existing
+bounds of each pool: capture GPU4/RAM20 and the R1 repair codec/lease/output envelope.
+Admit at most one live software decode/encode correction chain per attempt. Account
+for capture plus that chain together; do not describe the old post-capture envelope
+as an unchanged process peak. Eight packed NV12 equivalents at 3840x2160 are
+99,532,800 bytes (about 95 MiB), before compressed/native codec buffers. Disk,
+progress, shutdown and suspend checks remain mandatory. No unbounded queue or
+whole-attempt pixel retention is authorized.
+
+Stop closes capture at its existing cutoff. Continue accepting foreground events until
+both (a) at least one second has elapsed since Stop and (b) synchronization and
+postprocessing, including correction already underway, have finished. The user explicitly
+selected “until the end of postprocessing, minimum 1 s”; this is not a one-second upper
+bound and is not a quiet-period timer restarted by each notification. Normal lifecycle
+waits must be interruptible; Windows shutdown/suspend limits retain precedence.
+If those limits prevent required closure or correction, preserve the existing
+incomplete outcome rather than claiming ordinary Complete.
+
+Then close the subscription on its owner and drain/seal every event accepted before
+closure. Correct any additional recorded ranges invalidated by that accepted tail before
+Complete. An event proven not to affect the recorded range requires no video correction.
+Use source occurrence bounds and dependencies, not receipt time alone; unknown
+timing and event loss remain conservative. Previously received
+events must not leave unstarted correction work deliberately deferred until Stop;
+ongoing work may finish after Stop. Do not perform unconditional preliminary/final full
+video rewrites. Revalidate final authorization and package consistency, reusing verified
+media whose retention decisions have not changed. The accepted-event limitation in C6.2
+remains: one second is an operational observation minimum, not a Windows delivery proof,
+and the accepted tail may contain multiple events. This clause supersedes the earlier
+post-capture-only repair ordering in C6.3 and the R1/R5 plan. The original PDF is unchanged.
+
 
 ## 4. Frame-memory planning reference
 
@@ -255,7 +372,7 @@ All values below are MiB (1,048,576 bytes). BGRA8 uses width * height * 4 bytes.
 | One staging resource + one CPU image | 15.82 | 28.13 | 63.28 |
 | Baseline image-buffer subtotal | 79.10 | 140.63 | 316.41 |
 
-This subtotal is not a peak memory limit. Each additional retained 4K BGRA frame adds 31.64 MiB. Pending-job retention must be included in the actual allocation limit. Staging placement must not be assumed to be entirely dedicated VRAM.
+This historical subtotal predates A7.12. The current GPU4/shared-RAM20 inventory is in the still-burst amendment §9; there is no extra settled texture allocation. This subtotal is not a current peak memory limit. Each additional retained 4K BGRA frame adds 31.64 MiB. Pending-job retention must be included in the actual allocation limit. Staging placement must not be assumed to be entirely dedicated VRAM.
 
 Three FP16 WGC frames instead of BGRA8 add 94.92 MiB at 4K, before extra tone-mapping workspace. One 4K NV12 encoder surface adds approximately 11.87 MiB. Each monitor's converter allocates up to nine on demand (three held by slot selection, two queued to the video worker, three encoder inputs in flight and one in conversion), approximately 106.8 MiB at 4K; encoder-internal surfaces are implementation-dependent.
 

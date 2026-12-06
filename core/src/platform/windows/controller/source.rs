@@ -66,6 +66,21 @@ pub(in crate::platform::windows) struct ActiveSourceProof {
 }
 
 impl ActiveSourceProof {
+    /// Apply a short admission update while the existing controller facts
+    /// still authorize this ordinary epoch. No IO or native calls in `update`.
+    /// A busy controller defers publication; it does not invalidate old media.
+    pub(in crate::platform::windows) fn with_ordinary<T>(&self, epoch: AdmissionEpoch,
+        update: impl FnOnce() -> T) -> Option<T> {
+        if self.epoch != epoch { return None; }
+        let lifecycle = self.lifecycle.upgrade()?;
+        if lifecycle.closing() { return None; }
+        let facts = lifecycle.facts.try_lock().ok()?;
+        if lifecycle.closing() || !source_epoch_active(&facts, epoch) || facts.source.elevated_epoch.is_some() {
+            return None;
+        }
+        Some(update())
+    }
+
     pub(in crate::platform::windows) fn current(&self) -> bool {
         let Some(lifecycle) = self.lifecycle.upgrade() else { return false; };
         if lifecycle.closing() { return false; }
@@ -415,4 +430,32 @@ pub(super) fn select_source(facts: &mut Facts, epoch: AdmissionEpoch, selected: 
     source.startup_target = None;
     source.cancel_preparation();
     source.change = false;
+}
+
+#[cfg(test)]
+mod ordinary_proof_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_source_contention_is_retryable_and_elevated_is_denied() {
+        use crate::protocol::{ClockOrigin, QpcFrequency};
+        use crate::session::AdmissionBoundary;
+        use super::super::worker::Receipt;
+        let worker = WorkerSession::still_fixture(std::env::temp_dir().join("screen-fix-source-control-fixture"));
+        let epoch = AdmissionEpoch(1);
+        let receipt = Receipt {
+            clock: ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(std::num::NonZeroU64::MIN) },
+            qpc: QpcTick(0), boundary: AdmissionBoundary { epoch, qpc: QpcTick(0), time: SessionTimeUs(0) }, tick_anchor: None,
+        };
+        worker.fixture_boundary(receipt, false);
+        let proof = worker.active_source(epoch);
+        assert_eq!(proof.with_ordinary(epoch, || true), Some(true));
+        let lifecycle = proof.lifecycle.upgrade().unwrap();
+        let mut locked = lifecycle.facts.lock().unwrap();
+        assert_eq!(proof.with_ordinary(epoch, || true), None);
+        locked.source.elevated_epoch = Some(epoch);
+        drop(locked);
+        assert_eq!(proof.with_ordinary(epoch, || true), None);
+        assert_eq!(proof.with_ordinary(AdmissionEpoch(2), || true), None);
+    }
 }

@@ -107,11 +107,15 @@ impl Route {
 #[derive(Default)]
 pub(in crate::platform::windows) struct Topology {
     snapshot: RwLock<Option<Arc<Snapshot>>>,
+    notifications: super::super::pipeline::Notify,
     routes: RwLock<BTreeMap<MonitorId, Route>>,
     routes_revision: AtomicU64,
 }
 
 impl Topology {
+    pub fn with_notifications(notifications: super::super::pipeline::Notify) -> Self {
+        Self { notifications, ..Self::default() }
+    }
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.snapshot.try_read().ok()?.clone()
     }
@@ -131,6 +135,7 @@ impl Topology {
     fn set_route(&self, monitor: MonitorId, route: Route) {
         self.routes.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(monitor, route);
         self.routes_revision.fetch_add(1, Ordering::Release);
+        self.notifications.publish(super::super::pipeline::Event::Topology);
     }
 
     pub fn revision(&self) -> u64 {
@@ -169,6 +174,7 @@ impl Topology {
                     if let Ok(received) = received {
                         let snapshot = Arc::new(Snapshot::new(received, surveyed));
                         *self.snapshot.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
+                        self.notifications.publish(super::super::pipeline::Event::Topology);
                     }
                     revision = observed;
                     next = Instant::now() + Duration::from_secs(1);

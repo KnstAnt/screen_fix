@@ -1,0 +1,1278 @@
+{
+  "layers": [
+    {
+      "archive": "screen_fix_encoder_negotiation_full_20261202.zip",
+      "sha256": "1e902cf2f4547a286f03b93f3fb33afcb7d81e80ca77e07c5fd6a01afb571d4b",
+      "files_applied": 269
+    },
+    {
+      "archive": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip",
+      "sha256": "6fee0dcd7af296145f31dc28852d64b088c5c3b60308c4cda88138cb5e381b3e",
+      "files_applied": 49
+    },
+    {
+      "archive": "screen_fix_stress_peak_only_delta_20261202.zip",
+      "sha256": "892896c18e54de3eedc3d0106d9e2482e73e640936e5f2c42c01d797a290f553",
+      "files_applied": 3
+    },
+    {
+      "archive": "screen_fix_video_timing_only_delta_20261202_repacked.zip",
+      "sha256": "125056e0e543b9324f81b3a14f8d4ee4cdf3789b9678bc3e2219c1d8c0ad7b29",
+      "files_applied": 6
+    },
+    {
+      "archive": "screen_fix_gpu_detail_only_delta_20261202.zip",
+      "sha256": "29b34ec816d83d87116ab49c403c3710acd16a599ec8df0eb072bdec79c9bbab",
+      "files_applied": 11
+    },
+    {
+      "archive": "screen_fix_gpu_diagnostics_build_fix_20261202.zip",
+      "sha256": "241c100acf67675786c1092c0d5480bb980cc543633589a21cd7b0c0faffeb15",
+      "files_applied": 2
+    },
+    {
+      "archive": "screen_fix_indicator_left_delta_20261202.zip",
+      "sha256": "d56462cedcda4ff5c746db611d1c28b76d19b8a45059b20813dee505e56c862a",
+      "files_applied": 2
+    },
+    {
+      "archive": "screen_fix_event_pipeline_plan_docs_delta_20261202.zip",
+      "sha256": "7078fc79e7e13c4141541962f5627c1fe436ec5f69102f911ba105f9a001f52b",
+      "files_applied": 4
+    },
+    {
+      "archive": "screen_fix_event_pipeline_e1_complete_delta_20261202.zip",
+      "sha256": "86e6d97367eee46929c46c04af8d89defc594ab791ede239c4deca15aeb724aa",
+      "files_applied": 7
+    },
+    {
+      "archive": "screen_fix_event_pipeline_e2_delta_20261202.zip",
+      "sha256": "210b0ba5b8e78f36382e836b89ba0592cb894c9e93dcd43177414fda93c41593",
+      "files_applied": 16
+    },
+    {
+      "archive": "screen_fix_e2_test_gate_fix_20261202.zip",
+      "sha256": "34ad11318c826f6ce8bb25403676fd74c10a2e85c3c7b87937cbda99175d3ffe",
+      "files_applied": 4
+    },
+    {
+      "archive": "screen_fix_event_pipeline_e3_delta_20261202.zip",
+      "sha256": "ca25721f508f2382bf83cbdbb0a99f236223ce35b71bd25809cf6104e6dc1b0f",
+      "files_applied": 12
+    }
+  ],
+  "files": {
+    "screen_fix/.gitignore": {
+      "sha256": "154c6500fed0faacd36f192bd19e87233a4940e4351d335e1b07250978503eda",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/Cargo.lock": {
+      "sha256": "8771e2cd249956e06e79d0133cc197837c1bedc14befeb6a6fc18edaba9f0cda",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/Cargo.toml": {
+      "sha256": "2a2050b9cb222a536909001e3076f3a186fd990bd619a5ba146b6dcbd5bb8e4d",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/README.md": {
+      "sha256": "cce369883bb5deda3754de8c75d1cf967d41cea98d64c304642ddb6f40bf637b",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/Cargo.toml": {
+      "sha256": "1ab20ede04082bcbc888529adb06a2ee0479cd2755dd8c504bad3f4b9334f92e",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/Cargo.toml": {
+      "sha256": "e02d9f36e971e39daea46f74828f61ffa3492298eeaa03c19eb2256684edb3c2",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/build.rs": {
+      "sha256": "434c9216704c2c11f8857a4e2d14a7d950570b30beefc37e19bf4f201d328f07",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/screen_fix_elevated.manifest": {
+      "sha256": "f36a325d52727edafd92443204e870ea5d2e0682314b728536c61d940d0a6aca",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/screen_fix_elevated.rc": {
+      "sha256": "1d9116363473f47aa66415bab765058305d2d389d75afc9f03e90884bac09f55",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/collector.rs": {
+      "sha256": "0e48c7d5f775cba4a1bebde16032e48a79a0efe5a9695ba781ede50fe47c5a33",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/deadline.rs": {
+      "sha256": "4401e3a4de59ae83cdd39f1b6ee4cd20847825da76391f4d43ffa3bdbfa037c2",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/lib.rs": {
+      "sha256": "cb8380bbce8cf2c00ae20e4ea9e3b276888e636f898a61e673473c0fae99d278",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/main.rs": {
+      "sha256": "cf01cbc5a6c7845b01407cf765b0cae5876efcdb4e05a86fe25bd227f8e35195",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/pipe.rs": {
+      "sha256": "68a87fbd5b7d78b41ec2a6b78e5b108c6e95793fb320780a2b49174c356d62ee",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/pipe/security.rs": {
+      "sha256": "97f1a8d947f3aab2201fa7cdab5c33f9da4f4976220cd8805cec779b017efaa3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/process.rs": {
+      "sha256": "23f6a9475bb2b5edbb0b41d73cdd824a1203acb59c41658dc3ec21c495b98946",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/recorder.rs": {
+      "sha256": "ed87b2e3e13a053085d00c2719a02ce4890ae22f9e04312d6ce81ca17f09f3ae",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime.rs": {
+      "sha256": "bf334f64f31dce6a4fb7e42dadb1b4bad202934cbdeebb2209e206429e47c9a2",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime/context.rs": {
+      "sha256": "febac73baf9c4703ab5bb604717b58c5b830175d25fa908337c5ba00c8034f4f",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime/egress.rs": {
+      "sha256": "4c9fe7d742b4afc95cec9be52ed6bdab601e0d78bb2ee9c6eeb33e3e59092be6",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime/grant.rs": {
+      "sha256": "e019beb04f420079a926588eb47f82af20cd1d2573134c2c68f36601584ad94b",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime/input.rs": {
+      "sha256": "8ba83d9147a74ffa94348d5ff1864194fb31a7a33420803e7d69b81801a0d59c",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime/lifetime.rs": {
+      "sha256": "91aca5752f356f38db313304fc0943287a1d8d018b77518d4a4ed582a65c56dc",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime/notices.rs": {
+      "sha256": "45533df41a770d79df12f485d113b23e2efcf82a32b82059926d72576d72bae9",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime/outbox.rs": {
+      "sha256": "e26cdb37bdf5c8f283d1723f3dc3e460bbaadeee3246eb623644570251d68fb0",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime/owner.rs": {
+      "sha256": "d2ab915fc747ca200039f337cd5631a0445de28713e968a0f96d05f00bdfb83e",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime/timing.rs": {
+      "sha256": "4b8377f520ad799e1e1a88a48109f299692f69faa4c4702f36f913cc3530b361",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/runtime/witness.rs": {
+      "sha256": "1ca4c8f0d86e235ce8fcf7aa852f88451048ac047b5c530f6bc15715de657da9",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/secret.rs": {
+      "sha256": "e2b1a0df58c08d37d9fbde506bf4a04df23447033d27cd0a87eb11737af05c87",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/trust.rs": {
+      "sha256": "ad4845272854ca317cd86fff24ba6c6422921fec7dacc8956ff3e5b1ef675549",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/trust/permissions.rs": {
+      "sha256": "c7f317c2d418f6b4f4c0cbf5e9d247bceb9f5651dc73eaa64fe892012329517a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/trust/signature.rs": {
+      "sha256": "86bf0e10370f24e752b54adc9f51f8dc70b17a903750cc95e4667279590a543a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/win.rs": {
+      "sha256": "c8e55da2b5443aab0b97441505aa7892e95c2a33368e12c9b8e7f03ccb069cf7",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/win/acl.rs": {
+      "sha256": "5dc5610aa7f339536522eedd77b0a8f8763913d0552a32274a41cef1e7f572c0",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/elevated/src/wire.rs": {
+      "sha256": "77a3f77962d4395c1713531bb745681f6ce27daad44a267f75a3587451000490",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/input/Cargo.toml": {
+      "sha256": "f975366a9e7500e13a362c63586c1be9767025466a3a73859c1009dbac78d41a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/input/build.rs": {
+      "sha256": "d6f851bda8683accaf89a967e30ca1c23586539d172d938a10db6953a931f0c2",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/input/screen_fix_input_helper.manifest": {
+      "sha256": "0a58a901b10de3fe3465858d63f538d12fa4e5b235f734c747f8225a7ef16531",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/input/screen_fix_input_helper.rc": {
+      "sha256": "70504d8360353f052f3699f3da12b7c6ee1f03dfb134a0ece45c58dbdab3b36e",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/input/src/lib.rs": {
+      "sha256": "7a0aaf1be28f38099aaebc6dc5103c41ae49b438f17fd8d105f71225b4009b1d",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/input/src/main.rs": {
+      "sha256": "ee0d6265058bebe2a9f57d1bf602c6dbd8940206d1b65582419b86a8a840cbe8",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/input/src/windows.rs": {
+      "sha256": "7f1e5b06e46b4af4b5b90f33690e3deefec21cf77ca14d4f8c18702f1b4268ce",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/Cargo.toml": {
+      "sha256": "87932e136d313818ebf1bf5cafdf54117070980c075291254718a5ad8b25655f",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/channel.rs": {
+      "sha256": "fd97a7b658fd158498d021fe0ded6dc3808cfb22311a4970d9da93073c7bbf3d",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/com.rs": {
+      "sha256": "d61bda9cb06151bd80ba2dc3a450a5e362992a472668e9e8dbac3dfffbbda296",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/events.rs": {
+      "sha256": "f26bff20d2b9abee3bbfc27b6405e707b90f6b887bf6b5fe968170ee183fddfd",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/focus.rs": {
+      "sha256": "93c6c41bf3fb71054a76b1faf8ee023542d1433b4100dff2f3e15d55ab15acc9",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/held.rs": {
+      "sha256": "9c55f096b4291fdb761636d67db6c54c9be9a5f2769fddcaeccc12ef05b2cc83",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/hung.rs": {
+      "sha256": "92a827f06b6d61e64e4e225986b8a054c1498fd31c9cf0f121c8fe78196ae1c2",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/identity.rs": {
+      "sha256": "3b84a3a288262d66f63df9f42c887d221f98cd5be324c88bceb3895b230b0387",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/ime.rs": {
+      "sha256": "04150beb5f161e6028b8e2f5b11a5921f074fc2e9409db2d98e8c47c2ecedca5",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/input.rs": {
+      "sha256": "7515fd33cadbb06b050858c7bae4d3b985f2ad76becd3a36640ace905cfd5c04",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/input/device.rs": {
+      "sha256": "e457ac249b6b9f79fab146c512e2c6471baa85036ef968e533502f377dcf8395",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/input/hid.rs": {
+      "sha256": "d76a63055e98cece74946ace6c53e9578ff6a1493551a0afdfff411197890986",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/input/hid/ndof.rs": {
+      "sha256": "96d00f28a4f8b8f4b3ddb93f028fc32b070c3218a1d1d1e3e10a55e73c48a7ad",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/input/hooks.rs": {
+      "sha256": "c9991b3ce1034762a0590e0c2c3b48083eea9ec4866c7a5440be3bf794fe8f2d",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/input/loss.rs": {
+      "sha256": "04f784d406902ff5c81b460828cc82e76a67ecb2dad53a7507f7fa28368ca777",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/input/raw.rs": {
+      "sha256": "bc4c8dfd22950d2dfb910a632f8f181a18e9f1b3c6e24223b2ae9a4f53b50df3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/input/raw_loop.rs": {
+      "sha256": "a621f183d432c15c7a6ee56c55b40b5cddd9febeebbe36ae3f7a31f76bd0add3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/lib.rs": {
+      "sha256": "45bac80ebc0e0bb3b5fb78d4a6509ef5019019ca071c3039ae3a6102eafb5b7f",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/owner.rs": {
+      "sha256": "3db430657b492cee6d104f1ce47a21da855a2db7ccd3c186517a67be9c8a5be3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/uia.rs": {
+      "sha256": "ec4f6c60a494ad1780f85145d8575c7dbb10f18687bb91fd9588fd6b618948de",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/uia_commits.rs": {
+      "sha256": "183d5d71d98b6748f3354cfe41b91ce0f856f20f2f62657900b600b944af35f4",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/wake.rs": {
+      "sha256": "3fad9f8129878957a568d39122b38888817fba7226f8bd4e2f7b6550c262fd25",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/capture/native-observation/src/windows.rs": {
+      "sha256": "ace14f45f2ce6495930829d3c8e94178a4463c10960681a5fb6dbe4894df170a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/examples/verify_attempt.rs": {
+      "sha256": "a669820f653ed621cb1604a762ee5af15ef5a04c6ead603d8f080c2451570d32",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/context.rs": {
+      "sha256": "af028750ada797f14329056dd7cd01c4d77646b7bdf2eebc1248c791e1f2cc9a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/frame.rs": {
+      "sha256": "cc20daa2f548dbda61451376ac0660aca9dbda00babfb24aa43a85539103aa90",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input.rs": {
+      "sha256": "6f494e0f8020333b571ec8cc8e3278823cc3e1680841e3cc26793d33f88286f9",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/blind.rs": {
+      "sha256": "e1d66db79ba81e99fd789b9957b7b6196b3c1b186321fd48b351b47527e1d0d6",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/control.rs": {
+      "sha256": "1a02336136fb37a668b26467b08fb66c94fc72bd7334a9ed6844293a36c8f55a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/devices.rs": {
+      "sha256": "821a02170f1518b60c0a9797c52d04abba5506b6851fe215c9d9224dabf07d45",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/evidence.rs": {
+      "sha256": "065a4e494ec551955d97e2b1a744c90eebfb4fe323b8febe3f2f346ae2e7d792",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/held.rs": {
+      "sha256": "80fab1ae9832f5cdce49cdfd18fb6d14dbc5b269868380661ea7053190d480f7",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/hid.rs": {
+      "sha256": "51863c96833d9921fe71eda72e0e4b4c9a514a657a47acf7b4a0e5bc1dda2180",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/hid/touchpad.rs": {
+      "sha256": "3e9fc824aed6eca53d08396fd64c27f369142b2358977bff4acaa091ff7e18c3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/hook_health.rs": {
+      "sha256": "429eca7f8f9709b6a930b4ea9dbe92d9c472d95c912c1316d08078b6ba556f7f",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/loss.rs": {
+      "sha256": "4d7c709eddedfb3198baed4e53e51ab6e8213d361d4cbf29a0ad5909ef3f7cd3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/matching.rs": {
+      "sha256": "3083c8dad5b22861749b50a2fe4977095337071316661bf1cd2a8db137fce1b1",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/normalize.rs": {
+      "sha256": "bbdf0e206502238ffa0e31d8f4245b243d3d09d3165a2f45d9a8288249bae3e1",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/pen.rs": {
+      "sha256": "801543d2b9e66f32b219baa1f615c579d3807b1a6b6d8541730ba63e1c263568",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/publication.rs": {
+      "sha256": "168b191c2c5bddd11b5ae973663c8111205585de79b187406cca0ade3bbe9b29",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/sampling.rs": {
+      "sha256": "4be624c7b3e87690130f8fd3df1df82a160c5bcc4a64c8f139395c9b61259c58",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/input/test_support.rs": {
+      "sha256": "2c4529d319832f4ad24b826c8e5262ab25b2764f92d71f7413b6fda3e01fae33",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/mod.rs": {
+      "sha256": "c31fe6018f53429572bf303222c11a1c6065f083002c790a52bd30b34ef2cd5b",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/observation.rs": {
+      "sha256": "f78e5c431cdec54f931e88c4f41e0cca3e7735e8c247fb46c92f51488bfeceda",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/capture/save.rs": {
+      "sha256": "273a148c34f1ee035cdc349dd287359210cc996c1a9f17193f6e7a3412ca7856",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/config.rs": {
+      "sha256": "389f745261b9450c86230f095c2cb3c618321e684f056ecaa71592a22556d9de",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/devlog.rs": {
+      "sha256": "b9d455967656add44cff9f1be4107c2201ea1e0bcdca755df9e7687496c47942",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/error.rs": {
+      "sha256": "af223761af2da299f497e8f3d568fb070dacea8f563509d9df74c3d717c59c9f",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/lib.rs": {
+      "sha256": "2cd2047b63062eda5c565ec6284ad87f9f5f7cee8809f7d00b064537d055368e",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package.rs": {
+      "sha256": "7c6c09e69540ca6cf74835c20a75e0c5065effe979d80949b4d6fd0e231cb493",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package/diagnostics.rs": {
+      "sha256": "da749dd6fd2c72e0a2ea3574199ff375080636bb0ac83ae59946140596ab8a5b",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package/error.rs": {
+      "sha256": "40252c636ac09eec74d1cbc5875c4ddd00c3584344e5ac7ebb3bb5c6f895ed0d",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package/finalize.rs": {
+      "sha256": "857955c86f0b1335f62fac0e5e3321f249bf0e6dcf7b57edbb1fd181ebdd239a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package/journal.rs": {
+      "sha256": "4b25c764865aaf47b1cee3deefcc8d36fde5de582cdb96c364d771d4dd3cab91",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package/manifest.rs": {
+      "sha256": "bc60eb77a23cdfdc7b369aca5aba5405e44336d243a56fb89b21de770f72858e",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/package/metadata.rs": {
+      "sha256": "ccea0205d65f971af512d1345d4666be4d1ecbfa922049cc8c9ffafc87dd26b7",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package/outcome.rs": {
+      "sha256": "800bfe8eee60f388f48461ea63ed5de9318a5f873e761f5f7a7a9d05f2cad892",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package/owner.rs": {
+      "sha256": "b35e226d24f522341b3bd87d14ad5fe39afe4808c5333d5d88c0ba8649360b06",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/package/reader.rs": {
+      "sha256": "c0b9bbe75b58bec624566691875fe14f81b849d7be0e911879e9dfb110f83bf8",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package/row.rs": {
+      "sha256": "0ff1b6ae228d58819bbd3eae009fa5dd1289fdf4be985a3b19e14b1bb6d59dd9",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package/source.rs": {
+      "sha256": "00b85456d308da5dc2ea08d8351c474373943d15b3c0ef1188cf7022849c9ed3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/package/tests.rs": {
+      "sha256": "c3b2775a228f50c5a7f0d21a17bc5ff86a04c13a5dccee1a864bc70b5c753c87",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/package/verify.rs": {
+      "sha256": "3f514a9565084d2413bb3dfa58b0dcc1a7a3ef51e803642c075f0b7be153f654",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/mod.rs": {
+      "sha256": "d02d272298c4dd1f47434fa59cc4dde3af29f0070944756c7011c924197f196a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows.rs": {
+      "sha256": "6aaba52e12450d11785727beaf0f74edc4ff286d40d3b2709393871b84d9464b",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/clipboard.rs": {
+      "sha256": "9286c4a485c07b5ad1282c8ef07b3e5cecbc26fabb970e230f0d3bb60e176252",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/clock.rs": {
+      "sha256": "98602f781ebe8161edc55e5fc9fd42e82321bd4305a58c08943e8c426957d67f",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context.rs": {
+      "sha256": "01f8ada45463d104f6f5fc9349896223e9d075bba821f2db68064af6858bc9be",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/busy.rs": {
+      "sha256": "16ccf9a0b1bd004952da78c85519f97767ae3d1917a20ab78566a98823e38ebb",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/clipboard_staging.rs": {
+      "sha256": "32f916757fdb87ce85efab511ee512eaad1858b542d04c30e645ea774bc876ea",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/cursor.rs": {
+      "sha256": "c4c9a25db47e75ea8e3f6dccdfc0de71f9635ed0527f680fe83e84b56ec900ad",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/elevated.rs": {
+      "sha256": "afea7cb24486acaa1dd5bd684c9240a86b361464ac79003c58f3174d9b81e9d4",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/events.rs": {
+      "sha256": "9f16717244175b375abfe2ae2f6a8168987c6af8ada6dc73fc059d80d8bb656a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/frame_policy.rs": {
+      "sha256": "2bb17b2c8159239af4a7830004976b6b6fd8a26de1c6a2d473b9374b0c188145",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/hung.rs": {
+      "sha256": "db7ffed76d586d9e74725728652fd6705f68ffb092b9a46ba544c764780ce39c",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/identity.rs": {
+      "sha256": "902be7058441c398f06d7e1d85201c283c03888a2fc59f3e01e0f3280382ab5c",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/ime.rs": {
+      "sha256": "d91c011a9b1a72a1a8f30697a90c24be2d3591ac757775fc900e868c66451ece",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/location.rs": {
+      "sha256": "e84f4b12b776098779d2b0e6a6a8edcdd97be1f59697f40bf862ec6cbffa80c8",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/queries.rs": {
+      "sha256": "17d272efff5d60822839902fe8623a41326f397b1b5cf044cc5dca0c50a01ff5",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/routes.rs": {
+      "sha256": "1796a4be24a7c3c42ed54dffd5935ae8e40f66b94ff6ebb76b31bffdd8605265",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/settings.rs": {
+      "sha256": "6a3cff13f3301260e9b848968077ca64ba5852e4e4a03553168b5a27221ef8f6",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/timeline.rs": {
+      "sha256": "304885bf56ee6a8c0aad524b5ece9558539b4dc321431452382d643fa84d28e5",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/uia.rs": {
+      "sha256": "9245eee932e5942d0b2ef1f3920f24829e72a0d69b7003738d2711e9def838de",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/uia_commits.rs": {
+      "sha256": "ad6468d70686441eac042c4e069060306dd97681d619fe0a95246ce5087c8e70",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/version.rs": {
+      "sha256": "8c3cae806abe803e3cc2c689df9c9c0d317ca4405467728bee3d701a335acc34",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/context/windows.rs": {
+      "sha256": "6fb895c0cefd8c355672fe1ad9c589c0d683b89431b0ab4e8b6c928f5ccb9927",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/controller.rs": {
+      "sha256": "c8936d15a6995b53d40255bf8228bbb6ab054eccaa287b2fcc2cb0cf5534eab8",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/controller/disk.rs": {
+      "sha256": "ad30f8e76ec73e08a9bd37d90fc842f5e7757c5040c54a555a3ef54ee9f7f207",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/controller/environment.rs": {
+      "sha256": "b90a4ab7508018c99aa193e16546db939c7a3a365dc048e90874e83b3842686a",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/controller/facts.rs": {
+      "sha256": "d0671ab9f9a323166424bbedde9fb19550589087c9b1dc6627e01b25c6c2ff6b",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/controller/lifecycle.rs": {
+      "sha256": "c717bee08a85980b1b66f0038677c49c89484b569eef5535365b9c5611d161ac",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/controller/source.rs": {
+      "sha256": "1a7fdd3d5056635d90c960d33c97e0344178fac17a134a66df776c075ba6b61f",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/controller/startup.rs": {
+      "sha256": "6e3082eba660df47fb4c21a31fcd8abde4a59177d51d26e3e2e6a1c88433aba3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/controller/transitions.rs": {
+      "sha256": "363e9fd2de2aeba5951f2422cef4028ed2bd0c5ce392373d6da57f02d4889c8d",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/controller/worker.rs": {
+      "sha256": "2ad877c7c026a9f6fa3897ca9789d48b727c209508d3acbfc3d6ab9d86ef070f",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/display.rs": {
+      "sha256": "6ecb2dabc0b27993aad680b7d7530baf1eb29e17bc5586534a418f929f0392cf",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/display/topology.rs": {
+      "sha256": "df4e6c8844966b512423d0eaffd3a742f9b2d2e99a7c8c8e37406818d91243f2",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/elevated/context_queue.rs": {
+      "sha256": "b821e81899c74aefe5a6819234c78bfa055ef122a40073b2d23c514414b85e38",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/elevated/ingress.rs": {
+      "sha256": "e1b4fa935a3ac99dfbe93886f1c9535f8a4a6f0df473312ac754750d45143ac4",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/elevated/launcher.rs": {
+      "sha256": "0494cf7503eb24f2d81617cb11495ae4160aee3fed42667a963d9689a05fe9e4",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/elevated/mod.rs": {
+      "sha256": "689b2b526549daa6a7cb2c0a36914badfbab409afc9c42eb33e45a79e49f554b",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/elevated/peer.rs": {
+      "sha256": "1925630779d6dc46c5a509b256861269b2518f1ebbd830c5b9efac6b844c91e2",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/elevated/selector.rs": {
+      "sha256": "11d07b9b6808e31252915ad02f4acd1d6523e724a0e655d233f8bb9f33ede307",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/elevated/visit.rs": {
+      "sha256": "42136f0043ca2f9f84f32109ebaf0c3d0f219d66a792913cd3501a4d629e18eb",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/encode.rs": {
+      "sha256": "0d459d5289a13db53ac2c505a5fc976c8ef7e039c1ae59486071eccb0025bbfe",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/encoder.rs": {
+      "sha256": "7503322e7b88f32dc6fca9f16b4fd17f4f1ec3932ee4a3b718c37b47fc1c545e",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/event_api_tests.rs": {
+      "sha256": "572af4f513cf39e33caa26b9760c202410ca12e86ea903e1410ed0a47d2f8efa",
+      "origin": "screen_fix_event_pipeline_e1_complete_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/gpu.rs": {
+      "sha256": "bc831b45ed1d6480e5b088a35426ad09966780d1371bcdc78aad79c7d710bdaf",
+      "origin": "screen_fix_gpu_detail_only_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/gpu_diagnostics.rs": {
+      "sha256": "598c8a24e827887b3b93d30c256c14b1097a621ad7447733394c24ea13caa54a",
+      "origin": "screen_fix_gpu_diagnostics_build_fix_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/h264.rs": {
+      "sha256": "3f5ba1bc758b3469d3d050dddf172bc1fadff635848db1fc08d416918020156c",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/hdr.rs": {
+      "sha256": "5f557922b8ebb65a3233ca151528579802ee8b520b0d18e716d871a618aa059b",
+      "origin": "screen_fix_gpu_detail_only_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/hotkeys.rs": {
+      "sha256": "fa74645e9309a7b5a908eac65c72af127d00307dca7d3298e2a51202efa36c88",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input.rs": {
+      "sha256": "2a16b67d7f4426646e47eef4074011cc40396bd109f4e5b3f60366760bdaf38f",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input/elevated_lane.rs": {
+      "sha256": "8d4509ea830919e77e4609c3f29255dad5c0e28652125ae2215298d6853f6e42",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input/gate.rs": {
+      "sha256": "2c6fe39b58aaaaa80faadb898e717e8b1c5dd1a3283d664184b4234cc7041b7c",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input/provisional.rs": {
+      "sha256": "85b7ae9a5cc5def2ff626e57ebf65ada884a5cb22d93d75c4b02bbc635f9ef29",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input/receiver.rs": {
+      "sha256": "107a0980fcb7b84c9d1f681163ca428f7ce3ba5990100af29472c5ce99311f18",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input/resync.rs": {
+      "sha256": "5bd9a25c20f75369e43a615f8e3971d198503f788b2885e82c456b2d6b4e40ab",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input/rows.rs": {
+      "sha256": "9f8f68bad52b672e203541b13718b3455bdcf6faa895591c2e0cf265fd6ef9a8",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input/saves.rs": {
+      "sha256": "d412240f58d01058f669f59e4d7e31f98da5ea3a2d44c534f9bbd373abd573c3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input/text.rs": {
+      "sha256": "6b7993d026c43ae30e78f63fc59a4f2a8436df7f1b2ee5b3645f7e4bc640457d",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input/writer.rs": {
+      "sha256": "e7bafd3a55c9126eed355d9af061122155b0b37e4bd03868bbaaccb5bfe94ed5",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/input_helper.rs": {
+      "sha256": "141ddd0c1198e50255fe20ce7409d23b0fbd4565d823b26d572688e438fd3bf3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/mf.rs": {
+      "sha256": "d87d5fde0375006328c9e5e79c8d86596afbf5a2ea1f7c0fd63543564521f7ad",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/monitor.rs": {
+      "sha256": "0833335b8dcd9d562eea949735298f65599f75f9149f961b353269d10c6f6121",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/mp4.rs": {
+      "sha256": "6028d658c2c713c7ffb49de6d68ecb024775e6f48ff30aa60db0c7320d46d4f2",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/native.rs": {
+      "sha256": "db2041cdc820568ea67d637154d004348faca56a01d390ab37d85fbc70b175b2",
+      "origin": "screen_fix_gpu_detail_only_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/os.rs": {
+      "sha256": "5c0768a0091f300a8b95c3f0b2fc341c08ea4f6ec8ff19232e5c68c3826407d8",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/pipeline.rs": {
+      "sha256": "db59993407327ea998290c042346e859354fff086e2b2329625195d818a6d5d1",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/pixels.rs": {
+      "sha256": "c0eeb5e944b0379d1172774a53bb7a0d213492737d2e5d77607bc327203d6638",
+      "origin": "screen_fix_gpu_detail_only_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/preflight.rs": {
+      "sha256": "3e1e5b6756a13701ef95b1d847f2874f1e29201348a747c97f3e6e1dc2560bb1",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/readback.rs": {
+      "sha256": "e193669292e28ce58e8d7abdb0e489292506799f6dfd1471923145b32aafe35a",
+      "origin": "screen_fix_gpu_detail_only_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/slots.rs": {
+      "sha256": "ae4d68de17278c413c6f0171ce8db147c166bc08512d58cdfd695d756e8f3a32",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/still_png.rs": {
+      "sha256": "52f4efaa2ab87c071ad977748d4eee92b968327cf6a3bed36a3146b175d8d87f",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/still_rows.rs": {
+      "sha256": "525cff4a4047dbdd83778dda56be8b2a77cd5cc0dec12c73dac9222f4bc364eb",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/still_time.rs": {
+      "sha256": "f6bf7ba67df5d6f627a5b78b45317928fe86528581a913482cc51193aed3f888",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/stills/burst_acceptance.rs": {
+      "sha256": "71d5a293323ca594ed346d497588f721d4e0ec30502cdf18ff0d826d1daf5555",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/stills/diagnostics.rs": {
+      "sha256": "2d369f3d729821fd4dfd78c817389796e21276e1f84812cb053f5d1aa2a89525",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/stills/mod.rs": {
+      "sha256": "aceb98a56b8bb4eb095dacc71b13508ca166fa43d185895ba7a0fb9ca38da0c7",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/stills/private.rs": {
+      "sha256": "5e8723d9baca2a903a961a13095bfa13fda952ae87ee1060ef9bd265d4470a6c",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/stills/scroll.rs": {
+      "sha256": "6214eeca01c04772fdd77132d90dac43bfd568b8210bbed465db9233cd998494",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/stills/settle.rs": {
+      "sha256": "1edbe456c78cc63808b89c2f1491e3ec470121e7a7bee84fd9b032fe0fa9a1c2",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/stills/slot.rs": {
+      "sha256": "0a6a7b51b0a9320090f07c1adf42a6f9d00f37ce9adc6765faa6a3b4abcf6f7a",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/stills/stress.rs": {
+      "sha256": "4eac98d64c684addd2af68bcc4f3f9882d2bfcf1fadc0d06bb5330a48dee7b62",
+      "origin": "screen_fix_stress_peak_only_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/stills/work.rs": {
+      "sha256": "9f2d02de867ffe3d9711ee3bf307d6b371d50eeb7494f432e36ff6ee963d0fc2",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/ui_window.rs": {
+      "sha256": "2b49c544cf5d9a38e0a496d820d353946fdbb94311e5aa7030c53e3bd19c5baf",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/ui_window/indicator.rs": {
+      "sha256": "596140e3daf9fb73865b82d427fc90e9f22cf3421a08bab7f91d3241bd4240e1",
+      "origin": "screen_fix_indicator_left_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/video.rs": {
+      "sha256": "b612e754c63878523c181bd96f74cfa1f5950617bd8be86f676c4c9e71003d5d",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/video/frames.rs": {
+      "sha256": "0ea599849897c1fb3ad78b513d5b0c220516b091895569f74d78c96e9c5e95ae",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/video/segment.rs": {
+      "sha256": "64b8d21dd545ee02e7b05d6ba9a020968be31bc70d43c6c95d159f255286ab40",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/video_diagnostics.rs": {
+      "sha256": "4bca9384f59fb2c48ad296785464048181d9973eaf1776bf195a09ed45cacd92",
+      "origin": "screen_fix_video_timing_only_delta_20261202_repacked.zip"
+    },
+    "screen_fix/core/src/platform/windows/wgc.rs": {
+      "sha256": "1d84c30e154680c40f8815e011693a6c406631d9d3329a54cbfcc99f2e1e9a5a",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/wgc/e1_tests.rs": {
+      "sha256": "ef5d036a3bd27a50043104767535a43c455b9afeb56d45ac3091dd76ea4348e5",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/wgc/intake.rs": {
+      "sha256": "17b6dcd4fc9da0b41dac18f9dbbd266497fab366df22f6e23fc8b46420e0ba4d",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/core/src/platform/windows/wgc/returns.rs": {
+      "sha256": "0ca08c988d0ed98ed84ebd934468b1bacf55df8fc02fafaf2f39b54fe218a5bd",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/core/src/session.rs": {
+      "sha256": "a43c396bcb37c753baa88b263ea8ec307a7d30fda4bde4fa15ac0730e817167e",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/session/fault.rs": {
+      "sha256": "4ffd25360992a80a11f13735a0841676340bab3b68a0b558c5168d97451ac5c5",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/session/hotkey.rs": {
+      "sha256": "1062e920c29d3abd168068b39ebbb869f72de8e92694a94997cb2b47ec37a020",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/session/labels.rs": {
+      "sha256": "d9b6f9841665362269db1089613c545a723b042dbea4150beb4634d3ed127015",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/core/src/util.rs": {
+      "sha256": "1c10490ec182f5218120b03091ef15d56b1cac88173870da4a37d1f186e011d2",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/deploy/windows/README.md": {
+      "sha256": "6e6f259c076080996913e81a4d01c309fdc524fc9bb6a7dfbc41c974ec5c16fb",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/deploy/windows/release_resource.rs": {
+      "sha256": "19fe7da4080b78089b1859756aaf4cd6a201c28d5b9c35a43f898e76d844ca05",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/deploy/windows/screen-fix.wxs": {
+      "sha256": "dba795cc805dfc76faecaefb2ec87c4c5ddb1eb710b02728f0328ee4e914ba74",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/Intercall Recorder technical spec v1 Windows.pdf": {
+      "sha256": "abc2b0a71296a113f4efaa25a54e2ba9e30c351de6b01774ee96beefc1d6955c",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_ARCHITECTURE.md": {
+      "sha256": "677a91b104316046c9bc6cc237f303aff8f45adb80b47be18046d474011e019b",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_ELEVATED_COMPONENT_SPEC_ADDENDUM.md": {
+      "sha256": "7c36f124ed961ba4d11a01407b8b54ad3167f86e7e169d74625a019f5656f73a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md": {
+      "sha256": "9da8845b73b5a3ed33d101fd523dec325053cd50fa91823dd534b2d2cf63b6b7",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_ARCHITECTURE_ADDENDUM.md": {
+      "sha256": "a8914e7c22013a82cb5e075301f8ac067ee041a533ec63ae08a8b89c0261e1ac",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_BURST_TESTS.md": {
+      "sha256": "d3602e8d45182420c60d0cc58489cc48519b19488b29632e9d600e5ee0daccd0",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_EVENT_PIPELINE_E1.md": {
+      "sha256": "04906e31a92226a7f8863b72d222c0414ec0e65adb91996c1a59668737e9c765",
+      "origin": "screen_fix_event_pipeline_e1_complete_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_EVENT_PIPELINE_E2.md": {
+      "sha256": "8dca3d9c7f90164d3891f8ec750ba23c126895dbd122fec3b21d5023db17e00d",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_EVENT_PIPELINE_E3.md": {
+      "sha256": "50997919fa0cfe7601c0b4de543656f8c6e78e286488e9a14d0245febde91fc2",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_EVENT_PIPELINE_PLAN.md": {
+      "sha256": "03d40a8ec171b3e4d6dbc223c8b94afdeeedbd6e238a7df571190d4054e79431",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_JOURNAL_SCHEMA.md": {
+      "sha256": "e205bf0c6548c5377008dafdb1b8efa92b476c8ddc50d761eaacbce2386d0c5d",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_LOGGING.md": {
+      "sha256": "826784b3abde510aeb5a6f8ab8d81617b7a34b134391bf7edd76083e1c4a7726",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_REMEDIATION_PLAN.md": {
+      "sha256": "da72de8ecd56be6bbc9a8bc3e0ba158a342c03c08b453660ce9f82ee102fbef0",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md": {
+      "sha256": "3224306d0721439b7db85867a497a9b25ace777c44b2186a7a0d1bcf05e2c528",
+      "origin": "screen_fix_event_pipeline_plan_docs_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_SPEC_ADDENDUM.md": {
+      "sha256": "6af6862382688c6ec31e41bc1c210462cc963aaa529e97f32c30c9c9d43ecc0e",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md": {
+      "sha256": "6752e3f9448729f7a8455f8c3c737a1546074f5bbd11987d113d03be119408a0",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_STRESS_TEST.md": {
+      "sha256": "d251e4783e55a7fbb2040c700d425cdf1598ac25b28c34ce7777dd8fc3844262",
+      "origin": "screen_fix_stress_peak_only_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_M1_VIDEO_TIMING.md": {
+      "sha256": "54ae28f4cee5ec120a2f3a550274f4d9af5879724ae741c6bb7c24415c02b4f8",
+      "origin": "screen_fix_gpu_detail_only_delta_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_PROJECT_CONTEXT.md": {
+      "sha256": "af06d6bdc71f0b5a73537fc7267ab46b9b1f3d093c540ea038bf864c23ce37a8",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/SCREEN_FIX_SPEC.md": {
+      "sha256": "05e68e2d4cc04a43b4d5bed76579479687a82ce138eaecf7bb95339616e5149e",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/interface/full.png": {
+      "sha256": "9274085decb799a8a335f657f5fa7b9a2df577942952becd71c31211e1ad11f8",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/interface/p1.png": {
+      "sha256": "4d06bc3cb7ee91b604724026a31be1d17e2b9ba235bf7307d13492050069eb98",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/interface/p2.png": {
+      "sha256": "5d7a948dda3deceafd1fa76b35a3f8dba5701a41dac8313975f75b0ed0bb0579",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/interface/p3.png": {
+      "sha256": "a09473b1d76d539f02d14ddb959989a5a3d7c56a4fc5ce147b7ce66372605198",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/interface/p4.png": {
+      "sha256": "8a1b222871bee87ec9fdaab56a1091597924e73ec468b628df7178d29d399484",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/interface/p5.png": {
+      "sha256": "65363da90ea8096cf465edd71856c9767fe96c86ab76a1c33f95e27c4345f8ad",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/interface/p6.png": {
+      "sha256": "8d02149a1db35e41c1e4089fd798823f02d54f3ecee3da01c5d947beefae85d5",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/interface/p7.png": {
+      "sha256": "4a6b286509d9dfbd98f4e5ecc7082760560705211a09628f8b24fd3c4a1a2311",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/interface/p8.png": {
+      "sha256": "ca898d033e4c4282a5520c663e7e31186476de037e1653008197395143859590",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/interface/p9.png": {
+      "sha256": "6d375b2ae7d8ccd6ce53f75d30178ed5104d3a9d983142622ea1ccaac64e9f7b",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/doc/target.txt": {
+      "sha256": "7cfaba5a50ede0f037dedf7fabf4acfaef0e550b59a02a2cbf9dfb5489d14bf3",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/prompts/architect.md": {
+      "sha256": "ffbbe31dfcff480606add1c635e947c9ea44cfabd2d348c1a40293028b69d66e",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/prompts/critic.md": {
+      "sha256": "836d1365b28597e9ff5135850b49c9e2dc3a73efdf033b2564cb317c46e32dae",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/prompts/developer.md": {
+      "sha256": "5686d5c8cf68858ee88476abbfd5ac8f55fcdede21ec585b4dfb4aac81322a9b",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/prompts/reviewer.md": {
+      "sha256": "f238a0ca575d6999ed73ad44dee240698724b6962848a8f87c5d94d3c86ffac6",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/prompts/tester.md": {
+      "sha256": "995e7c3327b1b62f8f2128f5feea1442da05a573c98abeb1e21fff5d3d5ae907",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/prompts/tree.md": {
+      "sha256": "aa6881a69080c3dfe7476a511dd0356aec2f148f9c0316fff3373aec21195c96",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/Cargo.toml": {
+      "sha256": "a0c4d52297e91ab0a52f8ecd8300aaf0f7212751efb4dda549fc8fa38c2e10a4",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/src/bounded.rs": {
+      "sha256": "92781c40abc93bee5a7ed1c1114ff0fc9be08ffce5219ef5fb44794db3f5cd15",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/src/evidence.rs": {
+      "sha256": "2a0654632189bb7b64a44c310c2a1fafa1ebcf553f37d33a4f5ad88c089ec930",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/src/exit.rs": {
+      "sha256": "dbee31137298aa796e147be70cd96c9e5f84d6aa40b5b1c4701f97d8a3707984",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/src/identity.rs": {
+      "sha256": "d65bc93228e29f6d32fb7709a056a7d59d2d52c03c817893ff9e469322c643ed",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/src/ipc.rs": {
+      "sha256": "ea6bc36df86c0a2e18e3a05b98d3e2777dc9eac6a4477530387d03ed488a6f09",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/src/ipc/elevated.rs": {
+      "sha256": "40f485fa0282335a3633e1112373dd9bbbeabed54aad644f7426db8e0e3f3293",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/src/ipc/elevated/attachment.rs": {
+      "sha256": "3d9d159d3d652d9c5511347de9cd50afc360e351a8a7f52bb1e9149e3f14f538",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/src/ipc/elevated/runtime.rs": {
+      "sha256": "ed53e710e6d310eff4673d2ce618ae02172bcbcc1870f42416e4d26d24c1503c",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/src/lib.rs": {
+      "sha256": "d744b37610e05a1b7b2ef8f50bb7ad1c2449f5fcc254f03db371f1fc76348728",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/protocol/src/time.rs": {
+      "sha256": "3ebc443baf01d319febf217a5c66a9f4c4d0994f0a7dde4530d24be80bfb33a8",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/BURST_ACCEPTANCE_TEST_REVIEW_20261202.md": {
+      "sha256": "16766ceb61416e6d21a783e8621918f9b9dd3135dacd3d064c76bdc93ae76fef",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/review/DEVELOPER_HANDOFF.md": {
+      "sha256": "457d09989fa00fae06b1fbb1eccad5ccfd017a051f464e065893820a3b533f29",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/ENCODER_NEGOTIATION_REVIEW_20261202.md": {
+      "sha256": "a4ae33f867db192ac06215c7c1f53ba2b1e5cfd7dc746c42f69d49063e41f422",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/review/EVENT_PIPELINE_E1_REVIEW_20261202.md": {
+      "sha256": "44b95adcbbd63d022b1228e634192cb14648d084b1a26f6ed32d3aba8d2cf5dc",
+      "origin": "screen_fix_event_pipeline_e1_complete_delta_20261202.zip"
+    },
+    "screen_fix/review/EVENT_PIPELINE_E2_GATE_FIX_REVIEW_20261202.md": {
+      "sha256": "cc7ada665680748d70c0e39999997c982d143d0b38602a421c28e14f2ce726f6",
+      "origin": "screen_fix_e2_test_gate_fix_20261202.zip"
+    },
+    "screen_fix/review/EVENT_PIPELINE_E2_REVIEW_20261202.md": {
+      "sha256": "7fce7b1c143f7ac92372fe6cc0b84e6195df4dc70b3da86abd519f6fefdcf3a6",
+      "origin": "screen_fix_event_pipeline_e2_delta_20261202.zip"
+    },
+    "screen_fix/review/EVENT_PIPELINE_E3_REVIEW_20261202.md": {
+      "sha256": "cd3e0fbaed499eb823e3a90d983ffdf9bfc560a853b4068d79cb15d276f36311",
+      "origin": "screen_fix_event_pipeline_e3_delta_20261202.zip"
+    },
+    "screen_fix/review/EVENT_PIPELINE_PLAN_REVIEW_20261202.md": {
+      "sha256": "1377f0eca3e2f40c762f88359e0429a7c691e2bc2cf1f778db151973d186969b",
+      "origin": "screen_fix_event_pipeline_plan_docs_delta_20261202.zip"
+    },
+    "screen_fix/review/GPU_DETAIL_REVIEW_20261202.md": {
+      "sha256": "8e940e701e5f59746ded8e311a10ba5fe924ec23c0290c23179fc1564056e07e",
+      "origin": "screen_fix_gpu_detail_only_delta_20261202.zip"
+    },
+    "screen_fix/review/LOGGING_REVIEW_20261202.md": {
+      "sha256": "fdb7dfb045f9dab0e570ed5e5e4d390018610619708b33987556653d461eac48",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/review/LOG_AND_INDICATOR_REVIEW_20261202_1716.md": {
+      "sha256": "500547d6b24608dbf5607b76c2d2dafbe80c09fb79907099914dfa56577cf7ee",
+      "origin": "screen_fix_indicator_left_delta_20261202.zip"
+    },
+    "screen_fix/review/M1_conformance_review_2026-11-17.md": {
+      "sha256": "05cb201bb3fcb5366232bae68d4abdf3598f5c38cdcc5fe7b63dbd66d1499934",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/R1_V6_FIELDS.md": {
+      "sha256": "6bfd7bbc76fc3f85aa4704d7c2503267e703bb3990e2f0e13c837c95b71445b7",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/REMEDIATION_PROGRESS.md": {
+      "sha256": "21b485f8acb598cc06305152155c92e378ca3b75a8457750bd3314614e1daeac",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/review/SHARED_BUFFER_REVIEW_20261202.md": {
+      "sha256": "f258930497c627e3dd18644bebdf09b6a6c13efd7795c0e2b8af94fa885ff3ec",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/review/STILL_BURST_RAM20_REVIEW_20261202.md": {
+      "sha256": "4c70661a5de5e32839c71f2a25be263f6a98f9ab69f26011bf70bc585b856362",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/review/STRESS_PEAK_REVIEW_20261202.md": {
+      "sha256": "03c5fc83822e307d3dd89b563445a1104ac7cb8414782ab90f133c17deb4c650",
+      "origin": "screen_fix_stress_peak_only_delta_20261202.zip"
+    },
+    "screen_fix/review/STRESS_TEST_REVIEW_20261202.md": {
+      "sha256": "d1b44a2576f12c01ed9107435314b41275a38b24ddf60d30556cfa6c2efc7d74",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/review/VIDEO_TIMING_REVIEW_20261202.md": {
+      "sha256": "4df5fab03577e6b556c1d3ccd2d5002bcb43322214a9a23e7df2670605da5ac9",
+      "origin": "screen_fix_video_timing_only_delta_20261202_repacked.zip"
+    },
+    "screen_fix/review/code_review/findings_A.md": {
+      "sha256": "8b74c10d9b818491d1f4226c8794f3bdf52a9986e54adec38541aece7f25096d",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review/findings_B.md": {
+      "sha256": "5e5b9dd08085e34076b49db8eb2f5a9899e5eee522472241eac172417a0c52f8",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review/findings_DF.md": {
+      "sha256": "779458a5ab61fe755f1e063cb459403ee80c46b7343d796505dcadb687bc8ea0",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review/findings_ECH.md": {
+      "sha256": "c3414d33832bde137259bb6763e8c3f523e121c30be158e7dc4c927b73f66f22",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review/findings_G.md": {
+      "sha256": "ccc8bbe55b1e3dc171ffa179e0bf0d3498d6a734514131714d910735d1db516c",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review/phase1_brief.md": {
+      "sha256": "40f771e586a17bca26e25718632751a64bd55e85f35d1ab806a9669902568d3e",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review/phase2_brief.md": {
+      "sha256": "2c5f84f00d05cbf124e0ea3077c43660ca02d247b2c7224bef760ff21e155d89",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review/phase2_cross_area.md": {
+      "sha256": "95c09eb96629083d03ef2762e3a8370d758eb950da081cc434bcf6729f5cdc53",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review/review_brief.md": {
+      "sha256": "2248eb3ad854cc59e7f729e85d4826b344d1b2503cb1b5eda472f801ff02414b",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/AUDIT_SUMMARY.md": {
+      "sha256": "571cf8f63876c5a3df12251fa256d7a045c03b12dff24c381489519e0ee807b6",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/audit_brief.md": {
+      "sha256": "9d5dccdd7db6c407ac70d71acc73d84c3d9cea070de82f547ea8e9875784acbc",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/devlog_audit.md": {
+      "sha256": "885bd0744b1ebfca0af234077ac0cba5c45c2cf0df7a18a088aead3fcf212f8a",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/execution_brief.md": {
+      "sha256": "a67d3e6e5094f8ec1632109917d544c3d1bd1da5010232d1de678143c1842cc1",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/findings_A.md": {
+      "sha256": "84cbaf4be851773a23929e65182d71aebc897de3199dc07773ab4bbaf8c1655c",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/findings_B.md": {
+      "sha256": "0e2f063f07237176536589fceee9b80ad2e4182520199a8d14c8a787b6f603de",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/findings_C.md": {
+      "sha256": "303d4a1c63eb251f8bfc1c247ef65d349bdde4d2fe3519dad9bd2b21eeb7a9f4",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/findings_D.md": {
+      "sha256": "2ca21e91ab3bedb12cc89704e967a8a2410e5ba173551aad5415a17fb1f6ac55",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/findings_E.md": {
+      "sha256": "31c9c94542f13e609ec594f6cde15353a5e8d5690bd4bd2a86ccf189016f04f7",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/findings_F.md": {
+      "sha256": "a96530f6b1f6151bf21546c081eed2cd03f822f96f8ae33a0089616008ac0347",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/findings_G.md": {
+      "sha256": "d0f1126f91006060585a0eb46e31b31a61b12383eaa9afe12af9b524d83616be",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/findings_H.md": {
+      "sha256": "4d494ac1fc0c5ca12c36d69e462e7258fd6cf445832522a77e382c965b3590a7",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/findings_X.md": {
+      "sha256": "38b1e214b21146a5ea53d762cf01ab78f28e7489705affcff566544e79091740",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/phase4_brief.md": {
+      "sha256": "1ea9365dcf989a89767be3532327ff21949e8e05884a21ffb791096ee0b8b8b1",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/phase5_brief.md": {
+      "sha256": "3f48911ef87efe5f82ef1d29f730f3ce07269888da1dc1f6c6ddda5ce8251e91",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/review/code_review2/test_coverage_audit.md": {
+      "sha256": "db7835090a510c8ffaba73563017c20c05f17850669adf61b5c8aad8abe54ef9",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/ui/Cargo.toml": {
+      "sha256": "58e9bd8f07623e371b32f111a61c28e4cc4ea60919370352c22e11ef588de9ec",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    },
+    "screen_fix/ui/build.rs": {
+      "sha256": "3576f12015c694961295dbe059c8a8403b93bb00e1de1cc90b115c42d7e0a91b",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/ui/screen_fix.manifest": {
+      "sha256": "0a58a901b10de3fe3465858d63f538d12fa4e5b235f734c747f8225a7ef16531",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/ui/screen_fix.rc": {
+      "sha256": "021d489ccb5fc2186e2429ad94060ed6823387136923d4177a6a1c52fec23171",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/ui/src/app.rs": {
+      "sha256": "140cb4b70f6e459749716c298d95a52241b66ec44a4df7b74ebb19dfb126154e",
+      "origin": "screen_fix_encoder_negotiation_full_20261202.zip"
+    },
+    "screen_fix/ui/src/main.rs": {
+      "sha256": "cb179373c3ca198677f70e87c9ef49ed711b45710dc945dd19ae36a371a55def",
+      "origin": "screen_fix_cumulative_gpu4_ram20_stress_delta_20261202.zip"
+    }
+  }
+}

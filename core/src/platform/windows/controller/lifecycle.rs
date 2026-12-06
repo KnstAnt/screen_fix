@@ -36,6 +36,7 @@ pub(in crate::platform::windows) type FramesOpening = SyncSender<(AdmissionBound
 #[derive(Default)]
 pub(super) struct Lifecycle {
     pub(super) facts: Mutex<Facts>,
+    pub(super) pipeline: OnceLock<Arc<super::super::pipeline::Pipeline>>,
     pub(super) changed: Condvar,
     stop: AtomicBool,
     pub(super) environment: Arc<EnvironmentSignals>,
@@ -48,6 +49,10 @@ pub(super) struct Lifecycle {
 impl Lifecycle {
     pub(super) fn new(hotkey_keys: [u16; 4]) -> Self {
         Self { hotkey_keys, ..Self::default() }
+    }
+
+    pub(super) fn pipeline_notify(&self) -> super::super::pipeline::Notify {
+        self.pipeline.get().map_or_else(Default::default, |pipeline| pipeline.notifier())
     }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, Facts> {
@@ -74,13 +79,28 @@ impl Lifecycle {
         if first {
             devlog!("session", "stop requested: {reason}");
         }
+        if first { self.pipeline_notify().publish(super::super::pipeline::Event::Control); }
         first
     }
 
     pub(super) fn apply_session_end_deadlines(&self, facts: &mut Facts) {
+        let guards = facts.repair.as_mut().map(|repair| (&mut repair.suspend_sequence, &mut repair.hard_deadline))
+            .into_iter().chain(facts.live_repair.as_mut().map(|repair| (&mut repair.suspend_sequence, &mut repair.hard_deadline)));
+        for (sequence, deadline) in guards {
+            let marks = self.environment.power.snapshot();
+            if marks.sequence != *sequence {
+                *sequence = marks.sequence;
+                let remaining = marks.suspend.zip(clock::qpc().ok()).zip(clock::frequency().ok())
+                    .and_then(|((at, now), frequency)| u64::try_from(now.0.checked_sub(at.0)?).ok()
+                        .map(|ticks| SUSPEND_BUDGET.saturating_sub(frequency.duration(ticks))))
+                    .unwrap_or_default();
+                keep_earlier(deadline, std::time::Instant::now() + remaining);
+            }
+        }
         if let Some(&started) = self.environment.session_end.get() {
             let before = (facts.stop_deadline, facts.segment_deadline);
             keep_earlier(&mut facts.stop_deadline, started + SESSION_END_CONTROLLER_BUDGET);
+            keep_earlier(&mut facts.session_end_deadline, started + SESSION_END_CONTROLLER_BUDGET);
             keep_earlier(&mut facts.segment_deadline, started + SUSPEND_BUDGET);
             // Workers waiting on `changed` re-read their deadline bound.
             if (facts.stop_deadline, facts.segment_deadline) != before {

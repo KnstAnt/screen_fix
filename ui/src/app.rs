@@ -887,6 +887,9 @@ fn status_panel(ui: &mut egui::Ui, status: &SessionStatus, stopping: bool) {
                 ui.label(pause_label(*reason));
             }
         }
+        StatusSummary::Stopping if status.repairing && !status.final_publication_pending => {
+            ui.label("Repairing recording…");
+        }
         StatusSummary::Stopping if status.final_publication_pending => {
             ui.label("Final publication pending. Waiting for Windows…");
         }
@@ -1028,4 +1031,19 @@ pub(crate) fn diagnostic(component: FailureComponent, operation: &'static str) -
 
 pub(crate) fn with_report(message: &str, report: ReportOutcome) -> String {
     format!("{message}\n{report}")
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_report_keeps_the_original_technical_error() {
+        let original = "Repair recording: I/O InvalidData: Invalid capture uncertainty";
+        for native_code in [None, Some(5)] {
+            let message = with_report(original, ReportOutcome::Unavailable { native_code });
+            assert_eq!(message.lines().next(), Some(original));
+            assert!(message.contains("Diagnostic report unavailable"));
+        }
+    }
 }

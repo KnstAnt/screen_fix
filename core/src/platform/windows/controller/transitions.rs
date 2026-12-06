@@ -70,6 +70,8 @@ impl Controller<'_> {
             devlog!("session", "phase Recording -> Paused closed={closed:?} reasons={:?}", facts.pause.reasons);
             lifecycle.changed.notify_all();
         }
+        drop(facts);
+        lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
         Ok(())
     }
 
@@ -112,6 +114,12 @@ impl Controller<'_> {
     pub(super) fn pause_overdue(&self) -> Result<bool, CaptureError> {
         let facts = self.lifecycle.lock();
         let now = controller_qpc()?;
+        let finished = &facts.pause.prefix.finished;
+        let unrelated_finished = finished.contains(&PauseProducer::Input)
+            && self.session.config().monitors().iter().all(|monitor| finished.contains(&PauseProducer::Video(monitor.id))
+                && (finished.contains(&PauseProducer::Capture(monitor.id))
+                    || facts.still_drains.get(&monitor.id).is_some_and(|until| Instant::now() < *until)));
+        if unrelated_finished && facts.still_drains.values().any(|until| Instant::now() < *until) { return Ok(false); }
         Ok(facts.pause.prefix.started.is_some_and(|started| matches!(
             self.session.suspend_marks().since(started, now, self.frequency),
             AwakeElapsed::Known(elapsed) if elapsed >= STOP_BUDGET)))
@@ -170,6 +178,8 @@ impl Controller<'_> {
         facts.status.countdown_seconds = None;
         devlog!("session", "phase Starting -> Recording opened={boundary:?} qpc_frequency={}", self.frequency.0);
         lifecycle.changed.notify_all();
+        drop(facts);
+        lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
         Ok(())
     }
 
@@ -213,6 +223,8 @@ impl Controller<'_> {
         facts.clock.tick_anchor = Some(tick_anchor);
         devlog!("session", "phase Paused -> Recording finished={finished:?} opened={reopened:?}");
         lifecycle.changed.notify_all();
+        drop(facts);
+        lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
         Ok(())
     }
 }
@@ -259,6 +271,8 @@ pub(super) fn stop(lifecycle: &Lifecycle) -> Result<(), CaptureError> {
     devlog!("session", "phase -> Stopping was_recording={was_recording} stop={:?} closed={:?} sampled={}",
         facts.bounds.stop, facts.bounds.closed, sampled.is_ok());
     lifecycle.changed.notify_all();
+    drop(facts);
+    lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
     sampled
 }
 

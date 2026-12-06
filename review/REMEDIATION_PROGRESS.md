@@ -732,3 +732,62 @@ Release пересобран. Нужен повторный ручной тес�
 - Ноутбук, Screen Fix от администратора (`attempt_18ec5a1f6d132d38-3558-0`): `elevated_target=false`, повышенный Photoshop одобрен обычным путём (унаследованные права) — работает. Запись Complete. Но сборка старая (до исправлений 2026-11-29): нет сводок коротких подавлений, 2313 строк suppressed interval NoForegroundProof, строк touchpad_report 0. Исправление тачпада и серии не проверены — нужна пересборка на ноутбуке.
 - `fetch_update` (deprecated) заменён на `try_update` во всех 11 местах (elevated, native-observation, journal, environment, readback, slots, still_rows); все cargo check чистые.
 - Ноутбук, новая сборка (`attempt_18ec5ac5d839ce18-2fbc-0`, Screen Fix от администратора, Photoshop, тачпад): verify PASS, Complete. Тачпад исправлен: 5124 строки touchpad_report (contact_frame, report_reference), 2008 строк с touchpad_contact_witness, подавлений NoForegroundProof нет. dev.log 109 строк за 72 с (серии работают: отброшенные скриншоты и pressure — первая строка + счётчики). elevated_target=false — унаследованные права работают.
+- Анализ энкодера ноутбука (запрос пользователя): аппаратный Intel Quick Sync отклонён на «Negotiate H.264 output» с 0xC00D36B4 (MF_E_INVALIDMEDIATYPE) для всех размеров бинарного поиска → программный MS H.264 15 fps, `degraded=true` (VID-6, допустимо). Ущерб в записи 72 с: 8 из 1087 слотов (0,7 %) conversion_pressure, 60 событий video_pressure, 662 software_paced; стиллы: 30 из 146 слотов отброшены (settled_deadline 24, settled_retention_pressure 6) ≈ 20 % — связь с энкодером вероятна, не доказана. Основная причина — отказ QSV, а не «медленный ПК». Варианты предложены пользователю.
+- Решение пользователя: встроенное адаптивное согласование формата энкодера (без утилиты на каждую модель): лестница full → types_first → minimal_output → encoder_type (GetOutputAvailableType), свежий transform на каждую попытку, VID-5 не ослабляется, самопроверка по SPS (profile_idc=100, 4:2:0 8 бит), шаги и коды в манифесте и dev.log. Запущен разработчик.
+
+
+## Продолжение согласования энкодера (2026-12-02)
+- База: `M1_test`, `fbb7168`; исходные две незакоммиченные записи от 2026-11-29 сохранены.
+- Реализовано расширение существующих `configure/qualify`: full → types_first → minimal_output → encoder_type на каждом размере, отдельный transform на попытку, прежняя самопроверка 30 кадров/SPS и software 15 fps. Лучший размер восстанавливается с проверенным способом/индексом. Ошибка освобождения завершает выбор.
+- История попыток передаётся через controller Reports в `manifest.encoder_negotiation`, в том числе при провале до первого сегмента; 4096 записей + omitted. В dev.log одна строка на попытку. Журнал потерь не используется для неудачных проб возможностей.
+- Обновлены A7.11, ALG §13.10, схема manifest и README. Существующий парсер SPS сохранён. API сверены с Microsoft Learn и bindings windows 0.62.2.
+- Первое независимое ревью: исправлен отказ до чтения advertised type — индекс больше не растёт без полученного типа, ложного limit reached нет. Добавлены тест классификации такого отказа и тест roundtrip/лимита диагностической истории с проверкой гейтов. Критик принял срез v2 статически. При дополнительной сверке PDF VID-5 автор выявил требование no-B до SetOutputType: существующий блок вынесен в общий helper и вызывается до типов во всех стратегиях; прочие controls у альтернатив после типов. Итоговый срез v3 принят независимым критиком после повторной сверки PDF VID-5; подтверждённых незакрытых замечаний и посторонних правок нет. SHA256 принятого diff: `661bbca569dc94b348b8263cc16f5103f7e6aa284a6a5807fc441e0c9f1920fa`. Сборка, тесты и аппаратные прогоны в этой работе не запускались.
+- Осталось: проверить сборку и тесты на Windows, запись на проблемных Intel/AMD, фактические FPS/mode и `verify_attempt`. Исправление не объявляет гарантированные 30 fps для любой видеокарты.
+
+
+## Одиночный всплеск скриншотов — документация и план (2026-12-02)
+- Прямое решение пользователя: сохранить все 20 уникальных кадров за секунду при одиночном всплеске; задержка допустима с исходными кадрами/временем/связями. При повторном всплеске до разгрузки потери допустимы. Постоянные 20 кадров/с не требуются.
+- Добавлен `doc/SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md`; ссылки A7.12 и ALG обозначают приоритет дополнения над прежними ограничениями. Исходный PDF не менялся.
+- Только анализ: код не изменён. Найдены узкие ограничения EXTRA_HOLDS=3, общий byte budget 256 MB, PNG queue12/rate rejection, expiry строки15s и drain3s/Stop; необходима согласованная ёмкость всего существующего тракта, а не только PNG queue.
+- Подтверждён late-before дефект: повышение priority/exempt общей работы не обновляет уже ожидающее PNG Job. Входит в план как локальное исправление.
+- Документация и план приняты независимым критиком после уточнения: ёмкость20 — обязанность принятой конфигурации, readiness проверяется до admission/нового размера и восстанавливается по фактической разгрузке, не по внешнему объявлению всплеска. Реализация и аппаратная проверка впереди. Предыдущие encoder-negotiation изменения сохранены без изменений.
+
+
+## Still burst implementation — 2026-12-02 (Windows acceptance pending)
+- User refined buffering: 20 raw images in RAM per monitor; at most 3 extra GPU leases awaiting transfer. Existing temporal history/video resources retained; no intermediate compression.
+- Private/quiet selections now transfer before causal approval; PNG publication remains approval-gated. Shared work preserves original metadata and one encode; late-before upgrades queued work.
+- Allocations precede readiness; pending work drains before ordinary pool replacement. PNG pacing defers instead of RateLimit loss. Healthy selected rows and normal Pause/Stop drain use separate liveness/useful-progress handling; video/input/forced OS bounds remain separate.
+- Added additive diagnostics and production PNG/component regression fixtures. Build/tests and real AMD/software/hardware T22 runs were not executed here.
+- Independent critic accepted implementation v4 statically; see STILL_BURST_RAM20_REVIEW_20261202.md. Encoder-negotiation changes and the original PDF are outside this delta.
+
+
+## Shared GPU4/RAM20 contract revision — 2026-12-02
+- Documentation only; code and original PDF unchanged in this revision.
+- Four retained GPU history frames; remove extra three holds. One shared RAM pool
+  of twenty raw images includes unresolved spill and selected images, no separate
+  reserve. On overflow discard unconfirmed work first; selected work may lose only
+  when no unconfirmed work remains. An unconfirmed newcomer cannot evict selected
+  work. Any live authorized save reference protects a shared physical image.
+- Safe late-event selection uses GPU/RAM records and certified input progress,
+  preserving lookback/calibration/privacy. Bounded shared capacity does not promise
+  unlimited survival of candidates before confirmation.
+- Added SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md (B1–B6, pending). Previous v4 static
+  acceptance applies to the earlier implementation only, not this new contract.
+- Independent critic accepted the documentation and B1–B6 plan statically; 203 baseline hashes confirmed unchanged. No implementation or Windows validation is claimed.
+
+
+## GPU4/shared RAM20 implementation — 2026-12-02
+- B1–B5 implemented using existing owners/work. Four native textures; one twenty-slot raw CPU pool including readback/private/selected/PNG. No intermediate compression or extra GPU holds.
+- Metadata-first selection spans GPU/RAM and retains explicit holes. Safe pre-copy spill, certified-progress retirement and real video Arc checks prevent unsafe reuse or wrong-time substitution.
+- Live authorization categories include approved scroll-next independently of PNG publication permission. Unconfirmed victims precede selected ones; actual owner release governs capacity. Existing role/newest-consumer rules remain.
+- Primary dispatch precedes cursor enrichment. Capture processes bounded batches; independent proof waits can be bypassed while dependent scroll/rest ordering stays intact.
+- Added aggregate schema/counters, production admission tests, and extended native tests for spill/late selection/real video aliases. Format replacement waits for old raw owners, with explicit retired-owner stall failure.
+- Critic rejected v1 with four findings; all resolved. Code v2 accepted statically (diff SHA256 `535201a6432a26c5dc22d96a299f53d5af5a24e4db093d567664d1537cad1f57`). Final delivery review includes the small retired-owner stall bound, documentation and cumulative archive.
+- Windows compilation/tests/hardware acceptance were not run by the assistant. B6 runtime matrix remains open, including AMD/software, multiple monitors, resize, revocation and immediate Pause/Stop. Original PDF unchanged; earlier encoder fixes retained.
+
+
+## Still logging completion — 2026-12-02
+- User requires an explicit compile-time switch. UI default features now exclude dev-log; `--features dev-log` enables the existing feature and sink.
+- Added bounded aggregate native/still/readback series, config/pause/final summaries, typed failure/cancellation stages and phase timing. No private trigger or frame IDs/payload added.
+- CPU pool tracks real allocation/category peaks, including reserved and active PNG bytes. Batched classifications prevent artificial intermediate peaks; stale allocation tokens cannot alter reused slots.
+- Independent critic accepted v2 after three fixes. Corrected stale default-on documentation/comments. Added feature-matrix and accounting tests; none were executed here. Existing T22 fixtures remain unchanged and are included in the cumulative delivery.

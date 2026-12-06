@@ -421,6 +421,13 @@ impl Worker {
             // A new focus read replaces the subscription; its pending commits
             // and losses are delivered or counted first (E3).
             self.commits(uia)?;
+            // Draining may itself have created pending gaps. Do not replace
+            // the subscription while its next native batch must stay queued.
+            if let Some(subscription) = uia.subscriber.current
+                && !self.send.commits_ready(&self.grant, subscription.read.visit)?
+            {
+                return send_error(ReadUnavailable::Unavailable);
+            }
         }
         let expected_revision = uia.revision.load(Acquire);
         let invalid = |_: uia::Request| {
@@ -595,6 +602,9 @@ impl Worker {
 
     fn commits(&self, uia: &mut Uia) -> Result<()> {
         let Some(Subscription { read, focus, revision }) = uia.subscriber.current else { return Ok(()) };
+        // Defer the whole bounded batch before taking counters or slots.
+        // A stale focus/revision is still gated if its exact visit is live.
+        if !self.send.commits_ready(&self.grant, read.visit)? { return Ok(()); }
         let now = qpc()?;
         // Commit losses reach the Recorder per reason (E3).
         let lose = |cause, span: LossSpan| match NonZeroU64::new(span.count) {

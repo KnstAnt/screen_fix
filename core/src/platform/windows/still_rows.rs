@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
         mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
     },
@@ -30,6 +30,7 @@ const WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 struct Budget {
+    wake: OnceLock<Arc<super::pipeline::Wake>>,
     slots: AtomicUsize,
     /// At most one pending omission per loss reason.
     omitted: Mutex<BTreeMap<LossReason, Omitted>>,
@@ -43,6 +44,7 @@ struct Omitted {
 }
 
 impl Budget {
+    fn notify(&self) { if let Some(wake) = self.wake.get() { wake.publish(); } }
     fn omit(&self, at: SessionTimeUs, reason: LossReason) {
         let mut pending = self.omitted.lock().unwrap_or_else(PoisonError::into_inner);
         pending.entry(reason).and_modify(|omitted| {
@@ -50,6 +52,8 @@ impl Budget {
             omitted.first = omitted.first.min(at);
             omitted.last = omitted.last.max(at);
         }).or_insert(Omitted { count: std::num::NonZeroU64::MIN, first: at, last: at });
+        drop(pending);
+        self.notify();
     }
 
     /// Omissions that every earlier still row has already passed, in ascending last receipt.
@@ -77,6 +81,7 @@ impl Drop for Charge {
 struct SharedSlot {
     fallback: Option<StillRow>,
     expired: bool,
+    active: [Option<Instant>; 2],
 }
 
 #[derive(Clone)]
@@ -107,23 +112,32 @@ impl Completed {
 /// A handle that finishes one half of its slot: the only half, or the
 /// before (0) or seen (1) half of a paired row.
 pub(super) struct Reservation {
-    result: SyncSender<(u8, Option<Completed>)>,
+    result: Option<SyncSender<(u8, Option<Completed>)>>,
+    budget: Arc<Budget>,
     shared: Arc<Mutex<SharedSlot>>,
     half: u8,
 }
 
 impl Reservation {
+    /// The actual still owner, not the journal, renews an admitted half.
+    pub fn keep_alive(&self) {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner).active[usize::from(self.half)] = Some(Instant::now());
+        self.budget.notify();
+    }
+
     /// Transition a private slot after the causal input has a durable EventRef.
     /// The producer owns the terminal row even if a monitor has stopped.
     pub fn approve(&self, fallback: StillRow) -> bool {
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.expired { return false; }
         shared.fallback = Some(fallback);
+        drop(shared);
+        self.budget.notify();
         true
     }
 
     pub fn suppress(self) {
-        let _ = self.result.try_send((self.half, None));
+        let _ = self.result.as_ref().expect("live row reservation").try_send((self.half, None));
     }
 
     pub fn finish(self, row: StillRow) {
@@ -131,7 +145,15 @@ impl Reservation {
     }
 
     pub fn finish_frame(self, row: StillRow, coverage: Option<StillCoverage>) {
-        let _ = self.result.try_send((self.half, Some(Completed { row, coverage })));
+        let _ = self.result.as_ref().expect("live row reservation").try_send((self.half, Some(Completed { row, coverage })));
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // Disconnect the last sender BEFORE notifying the merge owner.
+        drop(self.result.take());
+        self.budget.notify();
     }
 }
 
@@ -147,6 +169,13 @@ struct Slot {
 }
 
 impl Slot {
+    fn waiting_for_owner(&self, now: Instant) -> bool {
+        if now < self.deadline { return true; }
+        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.active.iter().enumerate().any(|(half, at)| self.halves[half].is_none()
+            && at.is_some_and(|at| now.saturating_duration_since(at) < WAIT))
+    }
+
     /// The slot's row once every half is in; none when it was suppressed.
     fn row(self) -> Option<StillRow> {
         let [row, seen] = self.halves;
@@ -163,17 +192,20 @@ struct Progress {
     before: AtomicI64,
     closed: AtomicBool,
     excluded: AtomicBool,
+    heartbeat: Mutex<Option<Instant>>,
 }
 
 struct Producer {
     progress: Arc<Progress>,
-    send: SyncSender<Slot>,
+    send: Option<SyncSender<Slot>>,
     budget: Arc<Budget>,
 }
 
 impl Drop for Producer {
     fn drop(&mut self) {
+        drop(self.send.take());
         self.progress.closed.store(true, Ordering::Release);
+        self.budget.notify();
     }
 }
 
@@ -181,6 +213,11 @@ impl Drop for Producer {
 pub(super) struct Rows(Arc<Producer>);
 
 impl Rows {
+    pub fn heartbeat(&self) {
+        *self.0.progress.heartbeat.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.0.budget.notify();
+    }
+
     /// A failed reservation reports why, so a public caller can account it with `note_loss`.
     pub fn reserve(&self, at: SessionTimeUs, fallback: Option<StillRow>) -> Result<Reservation, LossReason> {
         self.reserve_halves(at, fallback, 1)
@@ -195,7 +232,7 @@ impl Rows {
     /// and seen halves (IMG-2). Its fallback is set at approval.
     pub fn reserve_pair(&self, at: SessionTimeUs) -> Result<[Reservation; 2], LossReason> {
         let before = self.reserve_halves(at, None, 2)?;
-        let seen = Reservation { result: before.result.clone(), shared: Arc::clone(&before.shared), half: 1 };
+        let seen = Reservation { result: before.result.clone(), budget: Arc::clone(&before.budget), shared: Arc::clone(&before.shared), half: 1 };
         Ok([before, seen])
     }
 
@@ -212,17 +249,19 @@ impl Rows {
         }).map_err(|_| LossReason::StagingPressure)?;
         let charge = Charge(Arc::clone(&producer.budget));
         let (finish, result) = sync_channel(usize::from(halves));
-        let shared = Arc::new(Mutex::new(SharedSlot { fallback, expired: false }));
-        producer.send.try_send(Slot { at, deadline: Instant::now() + WAIT, result,
+        let shared = Arc::new(Mutex::new(SharedSlot { fallback, expired: false, active: [None, None] }));
+        producer.send.as_ref().expect("live row producer").try_send(Slot { at, deadline: Instant::now() + WAIT, result,
             shared: Arc::clone(&shared), owed: halves, halves: [None, None], _charge: charge })
             .map_err(|_| LossReason::StagingPressure)?;
-        Ok(Reservation { result: finish, shared, half: 0 })
+        producer.budget.notify();
+        Ok(Reservation { result: Some(finish), budget: Arc::clone(&producer.budget), shared, half: 0 })
     }
 
     /// Called only after offering every earlier logical row or accounting for
     /// an explicitly lost, approved receipt. Private losses are never counted here.
     pub fn advance(&self, before: SessionTimeUs) {
         self.0.progress.before.fetch_max(before.0, Ordering::Release);
+        self.0.budget.notify();
     }
 
     pub fn note_loss(&self, at: SessionTimeUs, reason: LossReason) {
@@ -236,6 +275,7 @@ struct Lane {
     /// The QPC time and suspend sequence at which `before` last changed.
     changed: Option<(QpcTick, u64)>,
     excluded: bool,
+    heartbeat_alive: bool,
 }
 
 /// QPC time for the lane-stall watch, which excludes sleep (S0).
@@ -257,13 +297,18 @@ pub(super) struct StillJournal {
     merge: Merge,
     flushed: Option<AdmissionBoundary>,
     revision: u64,
+    next: Option<Instant>,
 }
 
 impl StillJournal {
+    pub fn next_deadline(&self) -> Option<Instant> { self.next }
+    pub fn connect_wake(&self, wake: Arc<super::pipeline::Wake>) {
+        let _ = self.merge.budget.wake.set(wake);
+    }
     /// One producer lane per `count`.
     pub fn new(count: usize) -> (Vec<Rows>, Self) {
         let (rows, merge) = Merge::new(count);
-        (rows, Self { merge, flushed: None, revision: 0 })
+        (rows, Self { merge, flushed: None, revision: 0, next: None })
     }
 
     /// Take the controller's current journal flush revision as served.
@@ -278,7 +323,9 @@ impl StillJournal {
         -> Result<(), ProbeError>
     {
         let awake = Awake { now: clock::qpc()?, marks: session.suspend_marks(), frequency };
-        self.merge.publish(journal, Instant::now(), &awake)?;
+        let now = Instant::now();
+        self.merge.publish(journal, now, &awake)?;
+        self.next = self.merge.next_deadline(&awake, now);
         if let Some(pause) = session.paused_cutoff().filter(|pause| self.flushed != Some(*pause))
             && self.merge.includes(pause.time)
         {
@@ -325,8 +372,8 @@ impl Merge {
         let mut lanes = Vec::with_capacity(count);
         for _ in 0..count {
             let progress = Arc::new(Progress::default());
-            rows.push(Rows(Arc::new(Producer { progress: Arc::clone(&progress), send: send.clone(), budget: Arc::clone(&budget) })));
-            lanes.push(Lane { progress, before: SessionTimeUs(0), changed: None, excluded: false });
+            rows.push(Rows(Arc::new(Producer { progress: Arc::clone(&progress), send: Some(send.clone()), budget: Arc::clone(&budget) })));
+            lanes.push(Lane { progress, before: SessionTimeUs(0), changed: None, excluded: false, heartbeat_alive: false });
         }
         (rows, Self {
             receive, lanes, budget, ordered: BTreeMap::new(), ordinal: 0, last: SessionTimeUs(0),
@@ -395,7 +442,7 @@ impl Merge {
                         slot.owed -= 1;
                         slot.halves[usize::from(half)] = completed;
                     }
-                    Err(TryRecvError::Empty) if !finishing && now < slot.deadline => break,
+                    Err(TryRecvError::Empty) if !finishing && slot.waiting_for_owner(now) => break,
                     Err(error) => {
                         failed = Some(error);
                         break;
@@ -443,6 +490,31 @@ impl Merge {
         Ok(())
     }
 
+    fn next_deadline(&self, awake: &Awake, now: Instant) -> Option<Instant> {
+        if self.ordered.is_empty() && self.budget.omitted.lock().unwrap_or_else(PoisonError::into_inner).is_empty() { return None; }
+        let mut next = None;
+        let mut offer = |at: Instant| { if at > now { next = Some(next.map_or(at, |old: Instant| old.min(at))); } };
+        for lane in &self.lanes {
+            if lane.excluded || lane.progress.closed.load(Ordering::Acquire) { continue; }
+            if let Some(at) = *lane.progress.heartbeat.lock().unwrap_or_else(PoisonError::into_inner)
+                && at + WAIT > now {
+                offer(at + WAIT);
+            } else if let Some((since, sequence)) = lane.changed {
+                if let AwakeElapsed::Known(elapsed) = awake.marks.awake_elapsed(since, awake.now, sequence, awake.frequency)
+                    && elapsed < WAIT { offer(now + (WAIT - elapsed)); }
+            }
+        }
+        if let Some((key, slot)) = self.ordered.first_key_value()
+            && key.0 < self.certified_before {
+            offer(slot.deadline);
+            let shared = slot.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            for (half, at) in shared.active.iter().enumerate() {
+                if slot.halves[half].is_none() && let Some(at) = at { offer(*at + WAIT); }
+            }
+        }
+        next
+    }
+
     /// The certified receipt bound over the open lanes, and the number of
     /// lanes newly excluded because their progress stalled for `WAIT` of
     /// awake time. A sleep does not count; an interval that cannot be
@@ -452,11 +524,14 @@ impl Merge {
         // channel includes the producer's sends preceding each Release marker.
         let mut before = SessionTimeUs(i64::MAX);
         let mut stalled = 0;
-        let idle = self.ordered.is_empty();
+        let idle = self.ordered.is_empty() && self.budget.omitted.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
         for lane in &mut self.lanes {
             if lane.excluded || lane.progress.closed.load(Ordering::Acquire) { continue; }
             let stamp = SessionTimeUs(lane.progress.before.load(Ordering::Acquire));
-            if stamp != lane.before || idle || lane.changed.is_none() {
+            let alive = lane.progress.heartbeat.lock().unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(|at| at.elapsed() < WAIT);
+            let heartbeat_ended = std::mem::replace(&mut lane.heartbeat_alive, alive) && !alive;
+            if stamp != lane.before || idle || alive || heartbeat_ended || lane.changed.is_none() {
                 lane.before = stamp;
                 lane.changed = awake.map(Awake::mark);
             } else if let (Some(awake), Some((since, sequence))) = (awake, lane.changed) {
@@ -499,6 +574,85 @@ mod tests {
         let visit = FrameCoverage::new(visit, clock);
         visit.restrict(before);
         StillCoverage { visit: Arc::new(visit), last }
+    }
+
+    #[test]
+    fn selected_half_survives_old_slot_deadline_but_not_owner_stall() {
+        let (rows, merge) = Merge::new(1);
+        let [before, seen] = rows[0].reserve_pair(SessionTimeUs(100)).unwrap();
+        let mut slot = merge.receive.try_recv().unwrap();
+        let now = Instant::now();
+        slot.deadline = now - WAIT;
+        assert!(!slot.waiting_for_owner(now));
+        before.keep_alive();
+        assert!(slot.waiting_for_owner(Instant::now()));
+        assert_eq!(slot.at, SessionTimeUs(100));
+        slot.shared.lock().unwrap().active[0] = Some(now - WAIT - WAIT);
+        assert!(!slot.waiting_for_owner(now));
+        seen.keep_alive();
+        assert!(slot.waiting_for_owner(Instant::now()));
+        before.suppress();
+        seen.suppress();
+    }
+
+    #[test]
+    fn e4_row_disconnect_is_visible_before_notification() {
+        let (rows, journal) = StillJournal::new(1);
+        let wake = Arc::new(super::super::pipeline::Wake::default());
+        journal.connect_wake(wake.clone());
+        let reservation = rows[0].reserve(SessionTimeUs(10), None).unwrap();
+        let slot = journal.merge.receive.try_recv().unwrap();
+        assert!(wake.take());
+        drop(reservation);
+        assert!(wake.take());
+        assert_eq!(slot.result.try_recv().err(), Some(TryRecvError::Disconnected));
+        drop(rows);
+        assert!(wake.take());
+        assert!(journal.merge.lanes[0].progress.closed.load(Ordering::Acquire));
+        assert_eq!(journal.merge.receive.try_recv().err(), Some(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn e4_row_deadline_uses_service_snapshot_and_keeps_owner_extension() {
+        let (rows, mut merge) = Merge::new(1);
+        let reservation = rows[0].reserve(SessionTimeUs(10), None).unwrap();
+        let mut slot = merge.receive.try_recv().unwrap();
+        let now = Instant::now();
+        slot.deadline = now + Duration::from_micros(1);
+        merge.ordered.insert((SessionTimeUs(10), 1), slot);
+        merge.certified_before = SessionTimeUs(11);
+        drop(rows);
+        let awake = Awake { now: QpcTick(0), frequency: QpcFrequency(NonZeroU64::MIN),
+            marks: SuspendMarks { sequence: 0, suspend: None, resume: None } };
+        let at = merge.next_deadline(&awake, now).unwrap();
+        assert_eq!(at, now + Duration::from_micros(1));
+        // If actual time has passed at, the caller parks for ZERO and services
+        // again; it must not recalculate with a newer snapshot and lose it.
+        assert_eq!(at.saturating_duration_since(at + WAIT), Duration::ZERO);
+        let slot = merge.ordered.values_mut().next().unwrap();
+        slot.deadline = now - WAIT;
+        slot.shared.lock().unwrap().active[0] = Some(now);
+        assert_eq!(merge.next_deadline(&awake, now), Some(now + WAIT));
+        drop(reservation);
+    }
+
+    #[test]
+    fn e4_omission_only_lane_stall_expires_without_new_input() {
+        let (_rows, mut merge) = Merge::new(1); // keep the stalled producer open
+        merge.budget.omit(SessionTimeUs(100), LossReason::LateRow);
+        let marks = SuspendMarks { sequence: 0, suspend: None, resume: None };
+        let frequency = QpcFrequency(NonZeroU64::new(1_000_000).unwrap());
+        let first = Awake { now: QpcTick(0), marks, frequency };
+        assert_eq!(merge.watch_lanes(Some(&first)).1, 0);
+        let now = Instant::now();
+        assert_eq!(merge.next_deadline(&first, now), Some(now + WAIT));
+        let expired = Awake { now: QpcTick(WAIT.as_micros() as i64 + 1), marks, frequency };
+        let (before, stalled) = merge.watch_lanes(Some(&expired));
+        assert_eq!(stalled, 1, "an omission is pending work, not an idle lane");
+        assert!(merge.lanes[0].excluded);
+        let gaps = merge.budget.take_gaps(before, SessionTimeUs(i64::MAX));
+        assert_eq!(gaps.len(), 1, "the omission must pass the certified prefix");
+        assert_eq!(gaps[0].1.last, SessionTimeUs(100));
     }
 
     /// A still past its elevated visit's certified bound becomes a dropped row.

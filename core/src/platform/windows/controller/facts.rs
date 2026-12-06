@@ -85,8 +85,15 @@ pub(super) struct Facts {
     pub(super) next_save: u64,
     pub(super) disk: Option<disk::Sample>,
     pub(super) stop_deadline: Option<Instant>,
+    /// Useful-progress bounds for selected still work; separate from video/input.
+    pub(super) still_drains: BTreeMap<MonitorId, Instant>,
+    pub(super) still_finalization_until: Option<Instant>,
+    pub(super) session_end_deadline: Option<Instant>,
     pub(super) complete_publication: CompletePublication,
     pub(super) completed_prefix: Option<AdmissionBoundary>,
+    /// Only the joined recording worker enters repair; never reopens admission.
+    pub(super) repair: Option<Repair>,
+    pub(super) live_repair: Option<LiveRepair>,
     /// The Stop and session-end bound on segment finalization and
     /// verification. Suspend never sets it (D-5 A).
     pub(super) segment_deadline: Option<Instant>,
@@ -176,6 +183,7 @@ impl SourceFacts {
 /// Failures and health conditions for the attempt's report.
 #[derive(Default)]
 pub(super) struct Reports {
+    pub(super) encoder_negotiation: crate::package::metadata::EncoderNegotiation,
     pub(super) video_failures: Vec<VideoFailure>,
     /// Capture and video health conditions for the context stream, in report order.
     pub(super) health: Vec<HealthRecord>,
@@ -241,7 +249,31 @@ impl ControlPrefix {
     }
 }
 
+pub(super) struct LiveRepair {
+    pub(super) clients: u32,
+    pub(super) suspend_sequence: u64,
+    pub(super) hard_deadline: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Repair {
+    pub(super) suspend_sequence: u64,
+    pub(super) hard_deadline: Option<Instant>,
+    pub(super) verified_revision: Option<u64>,
+}
+
 impl Facts {
+    pub(super) fn finalization_deadline(&self) -> Option<Instant> {
+        if let Some(repair) = self.repair {
+            return repair.hard_deadline.into_iter().chain(self.session_end_deadline)
+                .chain(self.pause.suspend.cleanup).min();
+        }
+        self.stop_deadline.map(|stop| {
+            let normal = self.still_finalization_until.map_or(stop, |until| stop.max(until));
+            self.session_end_deadline.map_or(normal, |hard| normal.min(hard))
+        })
+    }
+
     /// The session time now; none before the clock exists or when a sample fails.
     pub(super) fn now(&self) -> Option<SessionTimeUs> {
         self.bounds.origin.and_then(|origin| origin.time(clock::qpc().ok()?).ok())
@@ -250,6 +282,7 @@ impl Facts {
     /// The UI status with the fields derived from the other facts.
     pub(super) fn status_view(&self) -> SessionStatus {
         let mut status = self.status.clone();
+        status.repairing = self.repair.is_some() && status.phase == SessionPhase::Stopping;
         status.pause_reasons = self.pause.reasons.iter().copied().collect();
         status.final_publication_pending = status.phase == SessionPhase::Stopping
             && self.complete_publication == CompletePublication::Authorized
@@ -288,5 +321,47 @@ impl Facts {
                 monitor.map(|monitor| monitor.0), at.0);
             self.reports.omitted_health = self.reports.omitted_health.saturating_add(1);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod still_burst_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn still_progress_extends_only_publication_and_never_shutdown() {
+        let stop = Instant::now();
+        let mut facts = Facts::default();
+        facts.stop_deadline = Some(stop);
+        facts.segment_deadline = Some(stop);
+        facts.still_finalization_until = Some(stop + Duration::from_secs(30));
+        assert_eq!(facts.finalization_deadline(), facts.still_finalization_until);
+        assert_eq!(facts.stop_deadline, Some(stop));
+        assert_eq!(facts.segment_deadline, Some(stop));
+        facts.session_end_deadline = Some(stop + Duration::from_secs(2));
+        assert_eq!(facts.finalization_deadline(), facts.session_end_deadline);
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+    use std::time::Duration;
+    #[test]
+    fn repair_ignores_only_the_ordinary_stop_deadline() {
+        let now = Instant::now();
+        let mut facts = Facts::default();
+        facts.stop_deadline = Some(now);
+        facts.repair = Some(Repair { suspend_sequence: 0, hard_deadline: None, verified_revision: None });
+        assert_eq!(facts.finalization_deadline(), None);
+        facts.session_end_deadline = Some(now + Duration::from_secs(2));
+        assert_eq!(facts.finalization_deadline(), facts.session_end_deadline);
+        facts.repair.as_mut().unwrap().hard_deadline = Some(now + Duration::from_secs(1));
+        assert_eq!(facts.finalization_deadline(), Some(now + Duration::from_secs(1)));
+        facts.pause.suspend.cleanup = Some(now);
+        assert_eq!(facts.finalization_deadline(), Some(now));
+        assert!(facts.repair.unwrap().verified_revision.is_none());
     }
 }

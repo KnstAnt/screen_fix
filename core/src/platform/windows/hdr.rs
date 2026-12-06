@@ -60,6 +60,7 @@ impl ToneMap {
         &self, painter: &Painter, context: &ID3D11DeviceContext, target: &ID3D11Texture2D, extent: FrameExtent,
     ) -> Result<(), ProbeError> {
         painter.draw(context, &self.shader, &self.scratch, target,
-            extent.width.get(), extent.height.get(), Some(&self.constants))
+            extent.width.get(), extent.height.get(), Some(&self.constants),
+            #[cfg(feature = "dev-log")] "hdr_draw")
     }
 }

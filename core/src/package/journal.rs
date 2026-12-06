@@ -9,6 +9,8 @@
 //! fails with [`JournalStep::Reserve`], distinct from a failed writer, and the
 //! pending gaps stay in the ledger.
 
+use crate::package::diagnostics::cause::technical_error;
+
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -677,7 +679,7 @@ struct RowBytes(Vec<u8>);
 impl Write for RowBytes {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > MAX_ROW_BYTES - self.0.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Journal row exceeds its byte limit"));
+            return Err(technical_error(io::ErrorKind::InvalidData, "Journal row exceeds its byte limit"));
         }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())

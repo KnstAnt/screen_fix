@@ -10,13 +10,15 @@ use windows::{
     core::{self, Interface},
 };
 
-use crate::package::metadata::RejectedEncoder;
+use crate::package::metadata::{EncoderAttempt, EncoderStrategy, RejectedEncoder};
 
 use super::{ProbeError, ProbeKind, capture_device, encode, gpu, h264, mf, monitor, pixels, stage, unavailable};
 
 const MICROSOFT_H264_ENCODER: core::GUID = core::GUID::from_u128(0x6ca50344_051a_4ded_9779_a43305165e35);
 const SELF_CHECK_PICTURES: u32 = 30;
 const SOFTWARE_FPS: u32 = 15;
+/// Bound a faulty driver's advertised-type enumeration; exhaustion is diagnosed.
+const MAX_OUTPUT_TYPES: u32 = 64;
 /// The poll interval while a self-check picture converts.
 const PROBE_POLL: Duration = Duration::from_millis(1);
 /// The self-check found a B-frame: no smaller shape of this encoder qualifies.
@@ -47,6 +49,16 @@ pub(super) struct Encoder {
     pub rejected: Vec<RejectedEncoder>,
 }
 
+/// Post-capture repair uses the existing software configuration at the original
+/// dimensions/rate. Every repaired output is checked for order, IDR/no-B and
+/// decoded before publication; no capture device or rescaling is involved.
+pub(super) fn for_repair(size: [u32; 2], fps: u32) -> Result<Encoder, ProbeError> {
+    if size.contains(&0) || size.iter().any(|side| side % 2 != 0) || fps == 0 {
+        return Err(unavailable("Invalid repair video format"));
+    }
+    configure(None, gpu::VideoFormat { source: size, content: size, encoded: size, fps }, EncoderStrategy::Full, None)
+}
+
 /// A request for one self-check picture of a candidate format. The capture
 /// owner converts it on its device, so the selecting video thread never uses
 /// that device's immediate context (VID-12).
@@ -70,7 +82,8 @@ impl Encoder {
 
     fn shutdown(&mut self) -> Result<(), ProbeError> {
         if let Some(activation) = self.activation.take() {
-            stage(unsafe { activation.ShutdownObject() }, "Release the H.264 encoder")?;
+            stage(unsafe { activation.ShutdownObject() }, "Release the H.264 encoder")
+                .map_err(|error| error.with_kind(ProbeKind::EncoderReleaseFailed))?;
         }
         Ok(())
     }
@@ -101,6 +114,7 @@ pub(super) fn min_effective_fps(requested_fps: u32) -> u32 {
 pub(super) fn select(
     adapter: &IDXGIAdapter1, luid: LUID, source: [u32; 2], requested_fps: u32,
     probe: &mut dyn FnMut(gpu::Encoding) -> Result<encode::Input, ProbeError>,
+    report: &mut dyn FnMut(EncoderAttempt),
 ) -> Result<Encoder, SelectError> {
     let filter = discovery_filter(luid).map_err(|last| SelectError { last, rejected: Vec::new() })?;
     let mut rejected = Vec::new();
@@ -126,19 +140,19 @@ pub(super) fn select(
     if !candidates.is_empty() {
         match capture_device(adapter) {
             Ok(device) => for candidate in &candidates {
-                match qualify(source, requested_fps, Some((candidate, &device)), probe) {
+                match qualify(source, requested_fps, Some((candidate, &device)), probe, report) {
                     Ok(mut encoder) => {
                         encoder.rejected = rejected;
                         return Ok(encoder);
                     }
-                    Err(error) if error.kind() == ProbeKind::ProbeInterrupted => return Err(SelectError { last: error, rejected }),
+                    Err(error) if matches!(error.kind(), ProbeKind::ProbeInterrupted | ProbeKind::EncoderReleaseFailed) => return Err(SelectError { last: error, rejected }),
                     Err(error) => rejected.push(reject(friendly_name(candidate), error)),
                 }
             },
             Err(error) => rejected.push(reject(None, error)),
         }
     }
-    match qualify(source, SOFTWARE_FPS, None, probe) {
+    match qualify(source, SOFTWARE_FPS, None, probe, report) {
         Ok(mut encoder) => {
             encoder.rejected = rejected;
             Ok(encoder)
@@ -169,6 +183,7 @@ fn friendly_name(candidate: &IMFActivate) -> Option<String> {
 fn qualify(
     source: [u32; 2], fps: u32, hardware: Option<(&IMFActivate, &ID3D11Device)>,
     probe: &mut dyn FnMut(gpu::Encoding) -> Result<encode::Input, ProbeError>,
+    report: &mut dyn FnMut(EncoderAttempt),
 ) -> Result<Encoder, ProbeError> {
     let native_limit = (source[0].max(source[1]).min(4096) + 1) & !1;
     let mut low = 2;
@@ -178,75 +193,204 @@ fn qualify(
     let mut last_error = unavailable("No H.264 encoder accepted the display format");
     while low <= high {
         let format = gpu::VideoFormat::fit(source, candidate, fps)?;
-        match configure(hardware, format) {
-            Ok(encoder) => {
-                let check = probe(encoder.encoding()).and_then(|input| self_check(&encoder, input));
-                match check {
-                    Ok(()) if candidate == native_limit => return Ok(encoder),
-                    Ok(()) => {
-                        // Drop the earlier successful instance before opening
-                        // another hardware encoder session on this adapter.
-                        best = Some(format);
-                        low = candidate + 2;
-                    }
-                    Err(error) => {
-                        if matches!(error.kind(), ProbeKind::BFrameFound | ProbeKind::ProbeInterrupted) {
-                            return Err(error);
-                        }
-                        last_error = error;
-                        high = candidate.saturating_sub(2);
-                    }
+        match try_format(hardware, format, probe, report) {
+            Ok((encoder, strategy, type_index)) => {
+                if candidate == native_limit { return Ok(encoder); }
+                best = Some((format, strategy, type_index));
+                // Release the successful probe before opening the next session.
+                if let Err(error) = encoder.finish() {
+                    report_attempt(hardware, format, strategy, type_index, Some(&error), report);
+                    return Err(error);
                 }
+                low = candidate + 2;
             }
             Err(error) => {
+                if terminal_probe(&error) { return Err(error); }
                 last_error = error;
                 high = candidate.saturating_sub(2);
             }
         }
         candidate = (low + (high.saturating_sub(low) / 2)) & !1;
     }
-    let format = best.ok_or(last_error)?;
-    let encoder = configure(hardware, format)?;
-    self_check(&encoder, probe(encoder.encoding())?)?;
-    Ok(encoder)
+    let (format, strategy, type_index) = best.ok_or(last_error)?;
+    check_configuration(hardware, format, strategy, type_index, probe, report)
+}
+
+fn terminal_probe(error: &ProbeError) -> bool {
+    matches!(error.kind(), ProbeKind::BFrameFound | ProbeKind::ProbeInterrupted | ProbeKind::EncoderReleaseFailed)
+}
+
+/// Try negotiation alternatives at one size before the existing size search
+/// reduces it. The software fallback retains its established configuration.
+fn try_format(
+    hardware: Option<(&IMFActivate, &ID3D11Device)>, format: gpu::VideoFormat,
+    probe: &mut dyn FnMut(gpu::Encoding) -> Result<encode::Input, ProbeError>,
+    report: &mut dyn FnMut(EncoderAttempt),
+) -> Result<(Encoder, EncoderStrategy, Option<u32>), ProbeError> {
+    let mut last = unavailable("No H.264 negotiation strategy qualified");
+    for strategy in [EncoderStrategy::Full, EncoderStrategy::TypesFirst,
+        EncoderStrategy::MinimalOutput, EncoderStrategy::EncoderType]
+    {
+        if hardware.is_none() && strategy != EncoderStrategy::Full { break; }
+        let count = if strategy == EncoderStrategy::EncoderType { MAX_OUTPUT_TYPES } else { 1 };
+        for index in 0..count {
+            let type_index = (strategy == EncoderStrategy::EncoderType).then_some(index);
+            match check_configuration(hardware, format, strategy, type_index, probe, report) {
+                Ok(encoder) => return Ok((encoder, strategy, type_index)),
+                Err(error) => {
+                    if terminal_probe(&error) { return Err(error); }
+                    let enumeration_ended = error.kind() == ProbeKind::EncoderTypesUnavailable;
+                    last = error;
+                    // Includes NO_MORE_TYPES, E_NOTIMPL and other enumeration
+                    // failures. Their original HRESULT is retained in the report.
+                    if enumeration_ended { break; }
+                    if strategy == EncoderStrategy::EncoderType && index + 1 == count {
+                        last = unavailable("The H.264 advertised output type limit was reached");
+                        report_attempt(hardware, format, strategy, type_index, Some(&last), report);
+                    }
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+fn report_attempt(
+    hardware: Option<(&IMFActivate, &ID3D11Device)>, format: gpu::VideoFormat,
+    strategy: EncoderStrategy, type_index: Option<u32>, error: Option<&ProbeError>,
+    report: &mut dyn FnMut(EncoderAttempt),
+) {
+    report(EncoderAttempt {
+        name: hardware.and_then(|(candidate, _)| friendly_name(candidate)),
+        software: hardware.is_none(), source: format.source, size: format.encoded, fps: format.fps,
+        strategy, type_index, qualified: error.is_none(),
+        cause: error.map(|error| Cow::Borrowed(error.stage)),
+        native_code: error.and_then(|error| error.source.as_ref().map(|source| source.code().0)),
+    });
+}
+
+fn check_configuration(
+    hardware: Option<(&IMFActivate, &ID3D11Device)>, format: gpu::VideoFormat,
+    strategy: EncoderStrategy, type_index: Option<u32>,
+    probe: &mut dyn FnMut(gpu::Encoding) -> Result<encode::Input, ProbeError>,
+    report: &mut dyn FnMut(EncoderAttempt),
+) -> Result<Encoder, ProbeError> {
+    let result = configure(hardware, format, strategy, type_index).and_then(|encoder| {
+        match probe(encoder.encoding()).and_then(|input| self_check(&encoder, input)) {
+            Ok(()) => Ok(encoder),
+            Err(error) => {
+                // ShutdownObject clears IMFActivate's cached instance. Never
+                // reuse a failed or partially configured transform.
+                encoder.finish()?;
+                Err(error)
+            }
+        }
+    });
+    report_attempt(hardware, format, strategy, type_index, result.as_ref().err(), report);
+    result
 }
 
 fn configure(
     hardware: Option<(&IMFActivate, &ID3D11Device)>, format: gpu::VideoFormat,
+    strategy: EncoderStrategy, type_index: Option<u32>,
 ) -> Result<Encoder, ProbeError> {
     let transform = match hardware {
-        Some((candidate, _)) => stage(unsafe { candidate.ActivateObject() }, "Activate the adapter H.264 encoder")?,
+        Some((candidate, _)) => stage(unsafe { candidate.ActivateObject() }, "Activate the adapter H.264 encoder"),
         None => stage(unsafe { CoCreateInstance(&MICROSOFT_H264_ENCODER, None, CLSCTX_INPROC_SERVER) },
-            "Activate the Microsoft software H.264 encoder")?,
-    };
+            "Activate the Microsoft software H.264 encoder"),
+    }.map_err(|error| type_setup_error(error, strategy, false))?;
     let mut encoder = Encoder {
         transform, format, activation: hardware.map(|(activation, _)| activation.clone()),
         _manager: None, device: hardware.map(|(_, device)| device.clone()), rejected: Vec::new(),
     };
-    if let Some((_, device)) = hardware {
-        let attributes = stage(unsafe { encoder.transform.GetAttributes() }, "Read the hardware H.264 encoder properties")?;
-        let asynchronous = unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0;
-        if asynchronous {
-            stage(unsafe { attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }, "Unlock the asynchronous encoder")?;
+    let mut advertised_read = false;
+    let configured = (|| {
+        if let Some((_, device)) = hardware {
+            let attributes = stage(unsafe { encoder.transform.GetAttributes() }, "Read the hardware H.264 encoder properties")?;
+            let asynchronous = unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0;
+            if asynchronous {
+                stage(unsafe { attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }, "Unlock the asynchronous encoder")?;
+            }
+            if unsafe { attributes.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0) == 0 {
+                return Err(unavailable("The adapter H.264 encoder cannot receive D3D11 surfaces"));
+            }
+            let (token, manager) = mf::device_manager()?;
+            stage(unsafe { manager.ResetDevice(device, token) }, "Attach the H.264 encoder D3D11 device")?;
+            stage(unsafe { encoder.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize) },
+                "Pass the D3D11 device to the adapter H.264 encoder")?;
+            encoder._manager = Some(manager);
         }
-        if unsafe { attributes.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0) == 0 {
-            return Err(unavailable("The adapter H.264 encoder cannot receive D3D11 surfaces"));
-        }
-        let (token, manager) = mf::device_manager()?;
-        stage(unsafe { manager.ResetDevice(device, token) }, "Attach the H.264 encoder D3D11 device")?;
-        stage(unsafe { encoder.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize) },
-            "Pass the D3D11 device to the adapter H.264 encoder")?;
-        encoder._manager = Some(manager);
-    }
 
-    encode::set_properties(&encoder.transform, format.fps, format.bitrate())?;
-    let output = video_type(&MFVideoFormat_H264, format)?;
+        configure_types(&encoder.transform, format, strategy, type_index, &mut advertised_read)
+    })();
+    if let Err(error) = configured {
+        encoder.finish()?;
+        return Err(type_setup_error(error, strategy, advertised_read));
+    }
+    Ok(encoder)
+}
+
+// An index is eligible to advance only after that advertised type was read.
+// Activation/device/input failures describe the whole strategy, not an index.
+fn type_setup_error(error: ProbeError, strategy: EncoderStrategy, advertised_read: bool) -> ProbeError {
+    if strategy == EncoderStrategy::EncoderType && !advertised_read {
+        error.with_kind(ProbeKind::EncoderTypesUnavailable)
+    } else {
+        error
+    }
+}
+
+fn configure_types(
+    transform: &IMFTransform, format: gpu::VideoFormat,
+    strategy: EncoderStrategy, type_index: Option<u32>, advertised_read: &mut bool,
+) -> Result<(), ProbeError> {
+    encode::disable_b_frames(transform)?;
+    if strategy == EncoderStrategy::Full {
+        encode::set_properties(transform, format.fps, format.bitrate())?;
+    }
+    let input = video_type(&MFVideoFormat_NV12, format)?;
+    let mut input_set = false;
+    let output = if strategy == EncoderStrategy::EncoderType {
+        // Encoder-provided types can depend on the input. Each index is tried
+        // on its own transform, so rejection cannot contaminate the next one.
+        match unsafe { transform.SetInputType(0, &input, 0) } {
+            Ok(()) => input_set = true,
+            // Output-first MFTs may still advertise types without an input.
+            Err(error) if error.code() == MF_E_TRANSFORM_TYPE_NOT_SET => {}
+            Err(error) => return stage(Err(error), "Negotiate NV12 input")
+                .map_err(|error| error.with_kind(ProbeKind::EncoderTypesUnavailable)),
+        }
+        let advertised = stage(unsafe { transform.GetOutputAvailableType(0, type_index.unwrap_or(0)) },
+            "Read an advertised H.264 output type")
+            .map_err(|error| error.with_kind(ProbeKind::EncoderTypesUnavailable))?;
+        *advertised_read = true;
+        if stage(unsafe { advertised.GetGUID(&MF_MT_MAJOR_TYPE) }, "Read the advertised major type")? != MFMediaType_Video
+            || stage(unsafe { advertised.GetGUID(&MF_MT_SUBTYPE) }, "Read the advertised subtype")? != MFVideoFormat_H264
+        {
+            return Err(unavailable("The advertised output type is not H.264 video"));
+        }
+        // Clone before editing even if a driver returns an internally held type.
+        let output = mf::media_type()?;
+        stage(unsafe { advertised.CopyAllItems(&output) }, "Copy the advertised H.264 output type")?;
+        set_video_shape(&output, &MFVideoFormat_H264, format)?;
+        output
+    } else if strategy == EncoderStrategy::MinimalOutput {
+        let output = mf::media_type()?;
+        set_video_shape(&output, &MFVideoFormat_H264, format)?;
+        output
+    } else {
+        video_type(&MFVideoFormat_H264, format)?
+    };
     stage(unsafe { output.SetUINT32(&MF_MT_AVG_BITRATE, format.mean_bitrate()) }, "Set the H.264 mean bitrate")?;
     stage(unsafe { output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32) }, "Set the H.264 High profile")?;
-    stage(unsafe { encoder.transform.SetOutputType(0, &output, 0) }, "Negotiate H.264 output")?;
-    let input = video_type(&MFVideoFormat_NV12, format)?;
-    stage(unsafe { encoder.transform.SetInputType(0, &input, 0) }, "Negotiate NV12 input")?;
-    Ok(encoder)
+    stage(unsafe { transform.SetOutputType(0, &output, 0) }, "Negotiate H.264 output")?;
+    if !input_set {
+        stage(unsafe { transform.SetInputType(0, &input, 0) }, "Negotiate NV12 input")?;
+    }
+    if strategy != EncoderStrategy::Full {
+        encode::set_properties(transform, format.fps, format.bitrate())?;
+    }
+    Ok(())
 }
 
 /// Convert one self-check picture of `format` on the capture device. Only the
@@ -358,18 +502,80 @@ fn self_check(encoder: &Encoder, input: encode::Input) -> Result<(), ProbeError>
 
 fn video_type(subtype: &core::GUID, format: gpu::VideoFormat) -> Result<IMFMediaType, ProbeError> {
     let media_type = mf::media_type()?;
+    set_video_shape(&media_type, subtype, format)?;
+    signal_color(&media_type)?;
+    Ok(media_type)
+}
+
+fn set_video_shape(media_type: &IMFMediaType, subtype: &core::GUID, format: gpu::VideoFormat) -> Result<(), ProbeError> {
     stage((|| unsafe {
         media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         media_type.SetGUID(&MF_MT_SUBTYPE, subtype)?;
         media_type.SetUINT64(&MF_MT_FRAME_SIZE, mf::pack(format.encoded[0], format.encoded[1]))?;
         media_type.SetUINT64(&MF_MT_FRAME_RATE, mf::pack(format.fps, 1))?;
         media_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, mf::pack(1, 1))?;
+        media_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+    })(), "Configure the native video format")
+}
+
+/// The converter's unchanged color contract also labels the MP4 media type
+/// when an encoder negotiates without optional color attributes. Explicit
+/// conflicting SPS VUI is rejected by Headers before any segment is opened.
+pub(super) fn signal_color(media_type: &IMFMediaType) -> Result<(), ProbeError> {
+    stage((|| unsafe {
         media_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
         media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_22.0 as u32)?;
         media_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
-        media_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
-    })(), "Configure the native video format")?;
-    Ok(media_type)
+        media_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
+    })(), "Set the video color metadata")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "manual Windows encoder qualification; automatic selection and forced software H.264"]
+    fn e5_encoder_selected_and_forced_software() {
+        let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
+        let _runtime = mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}"));
+        let device = super::super::event_api_tests::device();
+        let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice = device.cast().unwrap();
+        let adapter: IDXGIAdapter1 = unsafe { dxgi.GetAdapter() }.unwrap().cast().unwrap();
+        let desc = unsafe { adapter.GetDesc1() }.unwrap();
+        let started = Instant::now();
+        let selected = select(&adapter, desc.AdapterLuid, [1920, 1080], 30,
+            &mut |encoding| probe_input(&device, encoding), &mut |_| {})
+            .unwrap_or_else(|error| panic!("{}", error.last));
+        // select already performs the retained 30-picture H.264 self-check:
+        // order/PTS, negotiated shape/rate, no B slices and forced IDR.
+        println!("E5 encoder selected software={} size={:?} fps={} pictures={} selection_ms={}",
+            selected.software(), selected.format.encoded, selected.format.fps,
+            SELF_CHECK_PICTURES, started.elapsed().as_millis());
+        selected.finish().unwrap_or_else(|e| panic!("{e}"));
+
+        let format = gpu::VideoFormat::fit([1920, 1080], 1920, SOFTWARE_FPS).unwrap_or_else(|e| panic!("{e}"));
+        let software = configure(None, format, EncoderStrategy::Full, None).unwrap_or_else(|e| panic!("{e}"));
+        let input = probe_input(&device, software.encoding()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(&input, encode::Input::Memory(_)));
+        let started = Instant::now();
+        self_check(&software, input).unwrap_or_else(|e| panic!("{e}"));
+        println!("E5 encoder forced software size={:?} fps={} pictures={} encode_ms={}",
+            format.encoded, format.fps, SELF_CHECK_PICTURES, started.elapsed().as_millis());
+        software.finish().unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn advertised_type_setup_failure_ends_enumeration() {
+        let error = || stage::<()>(Err(core::Error::from_hresult(MF_E_INVALIDMEDIATYPE)),
+            "Negotiate H.264 output").unwrap_err();
+        let setup = type_setup_error(error(), EncoderStrategy::EncoderType, false);
+        assert_eq!(setup.kind(), ProbeKind::EncoderTypesUnavailable);
+        assert_eq!(setup.stage, "Negotiate H.264 output");
+        assert_eq!(setup.source.as_ref().map(|error| error.code()), Some(MF_E_INVALIDMEDIATYPE));
+        // A rejected type that actually was read permits the next index.
+        assert_eq!(type_setup_error(error(), EncoderStrategy::EncoderType, true).kind(), ProbeKind::Other);
+        // The original full strategy still participates in the size search.
+        assert_eq!(type_setup_error(error(), EncoderStrategy::Full, false).kind(), ProbeKind::Other);
+    }
+}
