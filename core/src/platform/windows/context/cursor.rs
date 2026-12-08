@@ -10,7 +10,6 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc, atomic::{AtomicBool, Ordering::{Acquire, Release}},
-        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -28,7 +27,8 @@ use windows_sys::Win32::{
 
 use crate::{package::{ArtifactKind, ArtifactRef, ImageDigest, metadata::{AttemptLayout, ImageFile}},
     protocol::{ClockOrigin, PhysicalPoint, QpcTick}};
-use super::super::{ProbeError, clock, io_error};
+use super::super::{ProbeError, clock, io_error, pipeline::channel};
+use concurrent_queue::PopError;
 
 const POLL: Duration = Duration::from_millis(50);
 const MAX_EDGE: usize = 256;
@@ -46,9 +46,9 @@ pub(super) struct Tracker {
     previous: Option<State>,
     standards: Vec<(usize, &'static str)>,
     next_poll: Instant,
-    sender: Option<SyncSender<Job>>,
+    sender: Option<channel::Sender<Job>>,
     owner: Option<thread::JoinHandle<Vec<ImageFile>>>,
-    returned: Receiver<Completion>,
+    returned: channel::Receiver<Completion>,
     pending: Vec<Observed>,
     cancelled: Arc<AtomicBool>,
     /// Set once by the asset owner when it stopped after an unexpected exit.
@@ -61,8 +61,8 @@ pub(super) struct Tracker {
 impl Tracker {
     pub fn start(layout: &AttemptLayout) -> Result<Self, ProbeError> {
         let layout = layout.clone();
-        let (sender, jobs) = sync_channel::<Job>(QUEUE);
-        let (returning, returned) = sync_channel(QUEUE);
+        let (sender, mut jobs) = channel::channel::<Job>(Default::default());
+        let (returning, returned) = channel::channel(Default::default());
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let owner_lost = Arc::new(AtomicBool::new(false));
@@ -70,22 +70,36 @@ impl Tracker {
         let owner = thread::Builder::new().name("context-cursor-assets".into()).spawn(move || {
             let mut inventory = Vec::new();
             let mut lost = false;
-            while let Ok(job) = jobs.recv() {
-                if worker_cancelled.load(Acquire) { break; }
-                // An unexpected exit of the asset owner is an auxiliary activity
-                // loss (§6.2): later assets are unavailable, and the assets it
-                // already published stay in the inventory.
-                let resolved = if lost { None } else {
-                    match catch_unwind(AssertUnwindSafe(|| write_assets(&layout, job.image, &worker_cancelled, &mut inventory))) {
-                        Ok(result) => result.ok(),
-                        Err(_) => {
-                            lost = true;
-                            worker_lost.store(true, Release);
-                            None
+            jobs.bind();
+            let mut batch = Vec::with_capacity(QUEUE);
+            loop {
+                // Tracker.pending limits all outstanding jobs, including this batch, to four.
+                for _ in 0..QUEUE {
+                    let Ok(job) = jobs.try_recv() else { break; };
+                    batch.push(job);
+                }
+                if batch.is_empty() {
+                    if jobs.is_closed() && jobs.is_empty() { break; }
+                    jobs.wait(None);
+                    continue;
+                }
+                for job in batch.drain(..) {
+                    if worker_cancelled.load(Acquire) { return inventory; }
+                    // An unexpected exit of the asset owner is an auxiliary activity
+                    // loss (§6.2): later assets are unavailable, and the assets it
+                    // already published stay in the inventory.
+                    let resolved = if lost { None } else {
+                        match catch_unwind(AssertUnwindSafe(|| write_assets(&layout, job.image, &worker_cancelled, &mut inventory))) {
+                            Ok(result) => result.ok(),
+                            Err(_) => {
+                                lost = true;
+                                worker_lost.store(true, Release);
+                                None
+                            }
                         }
-                    }
-                };
-                let _ = returning.try_send(Completion { observed: job.observed, resolved, kind: ResultKind::Asset });
+                    };
+                    returning.send(Completion { observed: job.observed, resolved, kind: ResultKind::Asset });
+                }
             }
             inventory
         }).map_err(|error| io_error("Start cursor asset owner", error))?;
@@ -151,7 +165,7 @@ impl Tracker {
             return (!retry).then_some(Completion::state(observed, CustomAsset::Unavailable("pixels_unavailable")));
         };
         if self.pending.len() < QUEUE
-            && self.sender.as_ref().is_some_and(|sender| sender.try_send(Job { observed, image }).is_ok())
+            && self.sender.as_ref().is_some_and(|sender| matches!(sender.send_counted(Job { observed, image }, |_| ()), channel::Delivery::Queued))
         {
             self.unqueued = None;
             self.pending.push(observed);
@@ -170,8 +184,8 @@ impl Tracker {
                     self.pending.retain(|entry| entry.at != completion.observed.at);
                     results.push(completion);
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(PopError::Empty) => break,
+                Err(PopError::Closed) => {
                     results.extend(self.pending.drain(..).map(|observed| Completion { observed, resolved: None, kind: ResultKind::Asset }));
                     break;
                 }
@@ -183,11 +197,10 @@ impl Tracker {
     pub fn close(&mut self) -> Vec<Completion> {
         let before = Instant::now() + Duration::from_millis(100);
         let mut results = self.results();
+        self.returned.bind();
         while !self.pending.is_empty() && Instant::now() < before {
-            let remaining = before.saturating_duration_since(Instant::now());
-            let Ok(result) = self.returned.recv_timeout(remaining) else { break };
-            self.pending.retain(|entry| entry.at != result.observed.at);
-            results.push(result);
+            self.returned.wait(Some(before));
+            results.extend(self.results());
         }
         self.cancelled.store(true, Release);
         results.extend(self.pending.drain(..).map(|observed| Completion { observed, resolved: None, kind: ResultKind::Asset }));

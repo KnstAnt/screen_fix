@@ -166,11 +166,9 @@ is raw evidence revision. Preparation and finalization must be read alongside
 `history_sync`, `history_ingest`, `history_prove`, `history_index` and `history_footprint`;
 subtracting or summing their inclusive totals does not establish exclusive CPU cost.
 
-`history_snapshot` covers snapshot setup including acknowledged-prefix acquisition;
-`history_snapshot_directory` counts actual directory-create attempts. `history_epoch_read`
-counts registration-file reads. `history_head_read` counts epoch-state resolver calls
-on permission/proof paths; `history_domain_read` counts prove-path domain lookup.
-These are named logical metadata operations, not individual low-level read syscalls.
+`history_snapshot` covers snapshot setup including acknowledged-prefix acquisition.
+`history_head_read` counts epoch-state resolver calls on permission and proof paths.
+Epoch and domain lookup use the live in-memory period tables.
 `history_positive_query` counts the cache's PositiveOnly `permits_capture` calls;
 `permission_capture_query` counts actual fallback image-permission/occurrence predicates.
 P2's `permission_capture_reuse` measures the current cancellation/health check and

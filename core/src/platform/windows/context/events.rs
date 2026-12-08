@@ -67,7 +67,6 @@ fn start_error(error: StartError) -> ProbeError {
 struct ApprovalEvents(super::FramePolicy);
 impl events::ForegroundObserver for ApprovalEvents {
     fn notice(&self, notice: Notice) { self.0.foreground_notice(notice); }
-    fn lost(&self) { self.0.foreground_unavailable(); }
     fn source_lost(&self, span: screen_fix_native_observation::LossSpan) { self.0.foreground_source_lost(span); }
     fn closed(&self, _: events::ForegroundExit) { self.0.foreground_closed(); }
 }

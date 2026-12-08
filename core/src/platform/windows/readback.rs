@@ -29,17 +29,19 @@ const BYTE_IMAGES: usize = GPU_IMAGES + CPU_IMAGES + 1;
 /// Old-epoch pixels retain only their own allocation, not an idle old pool.
 pub(super) struct CpuBuffers(Arc<Mutex<CpuPool>>);
 
+type Source = (AdmissionEpoch, crate::package::revocation::timeline::Bounds);
+
 struct CpuPool {
     notify: Option<super::pipeline::Notify>,
     free: Vec<Vec<u8>>,
-    live: Vec<(u64, bool)>,
+    live: Vec<(u64, bool, Option<Source>)>,
     next: u64,
     peaks: (usize, usize, usize),
 }
 
 impl CpuPool {
     fn observe(&mut self) {
-        let selected = self.live.iter().filter(|(_, selected)| *selected).count();
+        let selected = self.live.iter().filter(|(_, selected, _)| *selected).count();
         self.peaks.0 = self.peaks.0.max(self.live.len());
         self.peaks.1 = self.peaks.1.max(selected);
         self.peaks.2 = self.peaks.2.max(self.live.len() - selected);
@@ -62,7 +64,7 @@ impl Category {
             if let Some(pool) = tag.pool.upgrade() {
                 let mut pool = pool.lock().unwrap_or_else(PoisonError::into_inner);
                 for (update, selected) in updates.iter().filter(|(update, _)| Weak::ptr_eq(&update.pool, &tag.pool)) {
-                    if let Some((_, category)) = pool.live.iter_mut().find(|(id, _)| *id == update.token) {
+                    if let Some((_, category, _)) = pool.live.iter_mut().find(|(id, _, _)| *id == update.token) {
                         *category = *selected;
                     }
                 }
@@ -93,17 +95,21 @@ impl CpuBuffers {
         Ok(Self(Arc::new(Mutex::new(CpuPool { notify: None, free: buffers, live: Vec::with_capacity(CPU_IMAGES), next: 0, peaks: (0, 0, 0) }))))
     }
 
-    fn take(&self, selected: bool) -> Option<CpuBuffer> {
+    fn take(&self, selected: bool, source: Option<Source>) -> Option<CpuBuffer> {
         let mut pool = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let token = pool.next.checked_add(1)?;
         let bytes = pool.free.pop()?;
         pool.next = token;
-        pool.live.push((token, selected));
+        pool.live.push((token, selected, source));
         pool.observe();
         Some(CpuBuffer { bytes, category: Category { pool: Arc::downgrade(&self.0), token } })
     }
 
     pub fn connect_notifications(&self, notify: super::pipeline::Notify) { self.0.lock().unwrap_or_else(PoisonError::into_inner).notify = Some(notify); }
+
+    pub fn retained_sources(&self, sources: &mut Vec<Source>) {
+        sources.extend(self.0.lock().unwrap_or_else(PoisonError::into_inner).live.iter().filter_map(|entry| entry.2));
+    }
 
     pub fn peaks(&self) -> (usize, usize, usize) { self.0.lock().unwrap_or_else(PoisonError::into_inner).peaks }
     pub fn used(&self) -> usize { self.0.lock().unwrap_or_else(PoisonError::into_inner).live.len() }
@@ -119,7 +125,7 @@ impl Drop for CpuBuffer {
     fn drop(&mut self) {
         if let Some(pool) = self.category.pool.upgrade() {
             let mut pool = pool.lock().unwrap_or_else(PoisonError::into_inner);
-            pool.live.retain(|(token, _)| *token != self.category.token);
+            pool.live.retain(|(token, _, _)| *token != self.category.token);
             pool.free.push(std::mem::take(&mut self.bytes));
             let notify = pool.notify.clone();
             drop(pool);
@@ -371,7 +377,7 @@ impl Readbacks {
                 return Ok(None);
             }
         };
-        let buffer = images.cpu.take(selected).ok_or_else(|| super::unavailable("The reserved still CPU buffer is unavailable"))?;
+        let buffer = images.cpu.take(selected, frame.metadata.retained_source()).ok_or_else(|| super::unavailable("The reserved still CPU buffer is unavailable"))?;
         let category = buffer.category.clone();
         let prepared = self.completion.as_ref().map(|owner| owner.prepare(_device, super::gpu_completion::Kind::Still)).transpose()?.flatten();
         if self.completion.is_some() && prepared.is_none() { return Err(super::unavailable("The still completion slot is occupied")); }
@@ -492,10 +498,10 @@ pub(super) fn fixture_pixels(sequence: u64) -> Pixels {
 
 #[cfg(test)]
 pub(super) fn fixture_pixels_in(sequence: u64, pool: &CpuBuffers, budget: &Arc<Budget>) -> Pixels {
-    use crate::{capture::frame::{ApprovalGeneration, CaptureColor, MonitorGeometry},
+    use crate::{capture::frame::{CaptureColor, MonitorGeometry},
         protocol::{CaptureEpoch, FrameSequence, GeometryEpoch, MonitorId, PhysicalRect, SessionTimeUs}};
     let extent = FrameExtent::new(8, 6).unwrap();
-    let mut buffer = pool.take(false).expect("fixture must use the shared twenty-slot pool");
+    let mut buffer = pool.take(false, None).expect("fixture must use the shared twenty-slot pool");
     for pixel in buffer.bytes.chunks_exact_mut(4) { pixel.copy_from_slice(&[sequence as u8, 17, 93, 255]); }
     budget.prepare(extent).unwrap_or_else(|error| panic!("{error}"));
     let monitor = MonitorId(1);
@@ -503,7 +509,7 @@ pub(super) fn fixture_pixels_in(sequence: u64, pool: &CpuBuffers, budget: &Arc<B
         id: FrameId { monitor, epoch: CaptureEpoch(1), sequence: FrameSequence(sequence) },
         geometry: MonitorGeometry { id: GeometryId { monitor, epoch: GeometryEpoch(1) },
             bounds: PhysicalRect::new(0, 0, 8, 6).unwrap(), dpi_x: None, dpi_y: None },
-        admission: AdmissionEpoch(1), approval_generation: ApprovalGeneration(1), coverage: None,
+        admission: AdmissionEpoch(1), approval_generation: None, coverage: None,
         source_t_us: SessionTimeUs(sequence as i64 * 50_000), recv_t_us: SessionTimeUs(sequence as i64 * 50_000 + 100),
         source_uncertainty_us: None, color: CaptureColor::Sdr, extent,
     }, bytes: buffer, _job: Reservation::job(budget).unwrap(), _cpu: budget.reserve(image_bytes(extent).unwrap()).unwrap() }
@@ -516,8 +522,8 @@ mod tests {
     #[test]
     fn category_swap_does_not_invent_an_intermediate_peak() {
         let pool = CpuBuffers::new(4).unwrap_or_else(|e| panic!("{e}"));
-        let a = pool.take(false).unwrap();
-        let b = pool.take(true).unwrap();
+        let a = pool.take(false, None).unwrap();
+        let b = pool.take(true, None).unwrap();
         assert_eq!(pool.peaks(), (2, 1, 1));
         Category::update_all(&[(a.category.clone(), true), (b.category.clone(), false)]);
         assert_eq!(pool.peaks(), (2, 1, 1));
@@ -543,8 +549,8 @@ mod tests {
     #[test]
     fn physical_peaks_survive_short_lived_owners_and_reclassification() {
         let pool = CpuBuffers::new(4).unwrap_or_else(|e| panic!("{e}"));
-        let selected = pool.take(true).unwrap();
-        let unknown = pool.take(false).unwrap();
+        let selected = pool.take(true, None).unwrap();
+        let unknown = pool.take(false, None).unwrap();
         assert_eq!(pool.peaks(), (2, 1, 1));
         let stale = unknown.category.clone();
         stale.selected(true);
@@ -555,7 +561,7 @@ mod tests {
         drop((selected, unknown));
         assert_eq!(pool.used(), 0);
         assert_eq!(pool.peaks(), (2, 2, 1));
-        let new = pool.take(false).unwrap();
+        let new = pool.take(false, None).unwrap();
         stale.selected(true);
         assert_eq!(pool.0.lock().unwrap().live, vec![(new.category.token, false)]);
         let other = CpuBuffers::new(4).unwrap_or_else(|e| panic!("{e}"));
@@ -565,12 +571,12 @@ mod tests {
     #[test]
     fn twenty_raw_buffers_return_only_when_owner_releases_them() {
         let pool = CpuBuffers::new(24).unwrap_or_else(|error| panic!("{error}"));
-        let mut held: Vec<_> = (0..BURST_IMAGES).map(|_| pool.take(false).unwrap()).collect();
+        let mut held: Vec<_> = (0..BURST_IMAGES).map(|_| pool.take(false, None).unwrap()).collect();
         assert!(!pool.available());
-        assert!(pool.take(false).is_none());
+        assert!(pool.take(false, None).is_none());
         drop(held.pop());
         assert!(pool.available());
-        let returned = pool.take(false).unwrap();
+        let returned = pool.take(false, None).unwrap();
         assert_eq!(returned.bytes.len(), 24);
         assert!(!pool.available());
     }

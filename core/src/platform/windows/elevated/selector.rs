@@ -1,10 +1,11 @@
 use std::{
     num::NonZeroU64,
-    sync::{atomic::AtomicBool, mpsc::{self, Receiver, SyncSender, TryRecvError}},
+    sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant},
 };
 
+use concurrent_queue::PopError;
 use screen_fix_elevated::{Failure, READINESS, Result};
 use screen_fix_native_observation::{LossSpan, StaticLease};
 use screen_fix_protocol::{
@@ -32,6 +33,7 @@ use super::{
     visit::{Change, Host, Recovered, add_time, matches_target},
 };
 use super::super::{clock, context::{ACCESS_RECHECK, FramePolicy, identity::WindowProcess}, display::topology::Topology,
+    pipeline::channel::{self, Delivery},
     preflight::{Foreground, ForegroundApproval, classify_expected_foreground}};
 
 static CLASSIFIER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -454,7 +456,7 @@ impl<'a> Selector<'a> {
         self.stopping = true;
         self.ticket.take();
         self.interrupt(cutoff);
-        let Some(host) = self.host.take() else { return Ok(()); };
+        let Some(mut host) = self.host.take() else { return Ok(()); };
         let active = host.binding();
         let mut closed = active.is_none();
         let deadline = limit.map_or_else(|| Instant::now() + CLEANUP, |stop| (Instant::now() + CLEANUP).min(stop));
@@ -465,6 +467,7 @@ impl<'a> Selector<'a> {
         let restrict = |visit, before| restrict_visit(frames, session, visit, before);
         let mut stopped = false;
         loop {
+            host.admit_incoming();
             for _ in 0..WORK_PER_POLL {
                 if stopped { break; }
                 let status = host.next_status()?;
@@ -508,7 +511,7 @@ impl<'a> Selector<'a> {
                 // received certificates still bound the independently read data.
                 return if stopped { Ok(()) } else { Err(Failure::CleanupDeadline) };
             }
-            let peer_exited = drain_closed_lanes(&host, &mut self.ingress, &mut self.closed_before,
+            let peer_exited = drain_closed_lanes(&mut host, &mut self.ingress, &mut self.closed_before,
                 self.frames, self.session_status, stopped)?;
             if stopped && (peer_exited || self.closing_received(cutoff)) { return Ok(()); }
             thread::park_timeout(Duration::from_millis(2));
@@ -705,7 +708,8 @@ impl<'a> Selector<'a> {
     }
 
     fn poll_host(&mut self, active: Option<AdmissionBoundary>) -> Result<()> {
-        if self.host.is_none() { return Ok(()); }
+        let Some(host) = self.host.as_mut() else { return Ok(()); };
+        host.admit_incoming();
         self.poll_status(active)?;
         self.poll_observations()?;
         self.poll_input(active)?;
@@ -842,7 +846,7 @@ impl<'a> Selector<'a> {
     /// Hand the collector's input to the ingress while a visit is open, or
     /// while the closing visit's input still drains before admission.
     fn poll_input(&mut self, active: Option<AdmissionBoundary>) -> Result<()> {
-        let Some(host) = self.host.as_ref() else { return Ok(()); };
+        let Some(host) = self.host.as_mut() else { return Ok(()); };
         if self.opened.is_some() || (active.is_none() && self.closed_before.is_some()
             && (host.awaiting_close() || host.binding().is_none()))
         {
@@ -927,7 +931,7 @@ fn restrict_visit(frames: &FramePolicy, session: &WorkerSession, visit: VisitBin
 }
 
 fn drain_closed_lanes(
-    host: &Host, ingress: &mut Option<Ingress>, cutoff: &mut Option<QpcTick>, frames: &FramePolicy,
+    host: &mut Host, ingress: &mut Option<Ingress>, cutoff: &mut Option<QpcTick>, frames: &FramePolicy,
     session: &WorkerSession, stopped: bool,
 ) -> Result<bool> {
     let restrict = |visit, before| restrict_visit(frames, session, visit, before);
@@ -951,13 +955,13 @@ fn drain_closed_lanes(
     Ok(context_exited && input_exited)
 }
 
-/// Hand up to `WORK_PER_POLL` input records to the `ingress`; without one a
+/// Hand the locally admitted input batch to the `ingress`; without one a
 /// record is dropped. Returns whether the input lane exited, which ends the
 /// drain only once the collector `stopped`.
 fn drain_input(
-    host: &Host, ingress: &mut Option<Ingress>, restrict: impl Fn(VisitBinding, QpcTick) + Copy, stopped: bool,
+    host: &mut Host, ingress: &mut Option<Ingress>, restrict: impl Fn(VisitBinding, QpcTick) + Copy, stopped: bool,
 ) -> Result<bool> {
-    for _ in 0..WORK_PER_POLL {
+    loop {
         let record = match host.next_input() {
             Ok(Some(record)) => record,
             Ok(None) => break,
@@ -1040,8 +1044,8 @@ fn geometry(topology: &Topology, session: &WorkerSession, foreground: WindowProc
 }
 
 struct Classifier {
-    request: SyncSender<WindowProcess>,
-    completed: Receiver<(WindowProcess, Foreground)>,
+    request: channel::Sender<WindowProcess>,
+    completed: channel::Receiver<(WindowProcess, Foreground)>,
     current: Option<(WindowProcess, Foreground)>,
     pending: Option<WindowProcess>,
     checked_at: Option<Instant>,
@@ -1051,13 +1055,20 @@ impl Classifier {
     fn start(config: &ResolvedCaptureConfig) -> Result<Self> {
         let owner = StaticLease::claim(&CLASSIFIER_ACTIVE).ok_or(Failure::Busy)?;
         let config = config.clone();
-        let (request, incoming) = mpsc::sync_channel(1);
-        let (done, completed) = mpsc::sync_channel(1);
+        let (request, mut incoming) = channel::channel(Default::default());
+        let (done, completed) = channel::channel(Default::default());
         thread::Builder::new().name("recording-foreground-classification".into()).spawn(move || {
             let _owner = owner;
-            for proof in incoming {
+            incoming.bind();
+            // Selector.pending allows exactly one request until its reply is consumed.
+            loop {
+                let proof = match incoming.try_recv() {
+                    Ok(proof) => proof,
+                    Err(PopError::Closed) => break,
+                    Err(PopError::Empty) => { incoming.wait(None); continue; }
+                };
                 let value = classify_expected_foreground(&config, Some(proof));
-                if done.try_send((proof, value)).is_err() { break; }
+                if matches!(done.send_counted((proof, value), |_| ()), Delivery::Closed) { break; }
             }
         }).map_err(|_| Failure::Supervisor)?;
         Ok(Self { request, completed, current: None, pending: None, checked_at: None })
@@ -1079,12 +1090,12 @@ impl Classifier {
                     self.current = Some((proof, value));
                 }
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return Err(Failure::Supervisor),
+            Err(PopError::Empty) => {}
+            Err(PopError::Closed) => return Err(Failure::Supervisor),
         }
         if let Some(proof) = foreground && self.pending.is_none()
             && (self.current.is_none() || self.checked_at.is_none_or(|when| when.elapsed() >= ACCESS_RECHECK))
-            && self.request.try_send(proof).is_ok()
+            && matches!(self.request.send_counted(proof, |_| ()), Delivery::Queued)
         {
             self.pending = Some(proof);
             self.checked_at = Some(Instant::now());

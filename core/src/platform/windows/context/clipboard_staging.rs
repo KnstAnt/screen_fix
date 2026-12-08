@@ -65,8 +65,8 @@ impl ClipboardStaging {
     }
 
     /// Discard the owner's pending notices; returns how many there were.
-    pub fn discard_notices(&self) -> u64 {
-        self.worker.as_ref().map_or(0, |worker| worker.notices().count() as u64)
+    pub fn discard_notices(&mut self) -> u64 {
+        self.worker.as_mut().map_or(0, |worker| worker.notices().count() as u64)
     }
 
     /// Remember approved input of visit `generation` at `at`, while the owner runs.
@@ -84,7 +84,7 @@ impl ClipboardStaging {
     /// notice the owner or this queue could not hold is a `clipboard_queue`
     /// loss (C3). Returns false without an owner.
     pub fn stage_notices(&mut self, losses: &mut Losses) -> bool {
-        let Some(worker) = &self.worker else { return false; };
+        let Some(worker) = &mut self.worker else { return false; };
         if let Some(span) = worker.take_loss() {
             losses.note(LossReason::ClipboardQueue, span);
         }
@@ -155,7 +155,7 @@ impl ClipboardStaging {
     /// read stays staged, at most `CLIPBOARD_STAGING_LIMIT`; every other one
     /// is a `clipboard_queue` loss (C3).
     pub fn due_reads(&mut self, now: QpcTick, losses: &mut Losses) -> Vec<clipboard::Read> {
-        let Some(worker) = &self.worker else { return Vec::new() };
+        let Some(worker) = &mut self.worker else { return Vec::new() };
         let mut reads = std::mem::take(&mut self.future_reads);
         reads.extend(worker.results());
         let mut due = Vec::with_capacity(reads.len());

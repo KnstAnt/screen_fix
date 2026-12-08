@@ -520,7 +520,7 @@ impl<'a> Context<'a> {
         // between two polls must still end it. The notice window is read now,
         // not at notice time: a window that is gone or reused reads as another
         // process or not at all, and so interrupts, the safe direction.
-        let interrupted = lost != 0 || notices.iter().any(|notice| match notice.event {
+        let interrupted = notices.iter().any(|notice| match notice.event {
             EVENT_SYSTEM_DESKTOPSWITCH => {
                 #[cfg(feature = "dev-log")]
                 devlog!("approval_notice", "reason=desktop_switch");

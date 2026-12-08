@@ -19,8 +19,7 @@ use std::time::Instant;
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, atomic::{AtomicI64, Ordering}, mpsc::{Receiver, SyncSender, sync_channel}},
-    thread::{self, Thread},
+    sync::{Arc, atomic::{AtomicI64, Ordering}, mpsc::{SyncSender, sync_channel}},
 };
 
 use crate::{
@@ -34,7 +33,7 @@ use crate::{
 use super::{
     context::{ELEVATED_FRAME_WAIT_US, FrameApproval, FramePolicy, PointerLink},
     native::{Holds, NativeFrame, NativeImages},
-    readback, still_png, still_rows,
+    pipeline::{Wake, channel}, readback, still_png, still_rows,
     still_time::{self, Interval, Missing},
 };
 
@@ -114,7 +113,7 @@ struct Signals {
 pub(super) struct DecisionSender {
     send: Option<SyncSender<Permission>>,
     signals: Arc<Signals>,
-    owner: Thread,
+    owner: Arc<Wake>,
 }
 impl DecisionSender {
     pub fn try_send(&self, permission: Permission) -> Result<(), std::sync::mpsc::TrySendError<Permission>> {
@@ -124,7 +123,7 @@ impl DecisionSender {
     }
     fn notify(&self) {
         if let Some(notify) = self.signals.notifications.get() { notify.publish(super::pipeline::Event::Input); }
-        self.owner.unpark();
+        self.owner.publish();
     }
 }
 impl Drop for DecisionSender {
@@ -133,10 +132,10 @@ impl Drop for DecisionSender {
 
 #[derive(Clone)]
 pub(super) struct Requests {
-    send: SyncSender<Command>,
-    saves: SyncSender<Save>,
+    send: channel::Sender<Command>,
+    saves: channel::Sender<Save>,
     signals: Arc<Signals>,
-    owner: Thread,
+    owner: Arc<Wake>,
 }
 
 impl Requests {
@@ -148,18 +147,18 @@ impl Requests {
             notifications.publish(super::pipeline::Event::Input);
         }
         // Preserve the direct old wake until pending-state consumers migrate in E4.
-        self.owner.unpark();
+        self.owner.publish();
     }
 
     pub fn open(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>) -> Option<DecisionSender> {
         let (decision, resolved) = sync_channel(1);
         #[cfg(feature = "dev-log")]
         let dispatched_session_us = super::clock::qpc().ok().and_then(crate::devlog::session_us);
-        self.send.try_send(Command::Opening(Opening { request, visit, decision: resolved, dispatched: std::time::Instant::now(),
+        let opening = Command::Opening(Opening { request, visit, decision: resolved, dispatched: std::time::Instant::now(),
             #[cfg(feature = "dev-log")]
             dispatched_session_us,
-        })).ok()?;
-        self.notify();
+        });
+        if !self.post(&self.send, opening) { return None; }
         Some(DecisionSender { send: Some(decision), signals: self.signals.clone(), owner: self.owner.clone() })
     }
 
@@ -179,17 +178,21 @@ impl Requests {
     }
 
     pub fn confirmed_save(&self, save: Save) -> bool {
-        let queued = self.saves.try_send(save).is_ok();
-        if queued {
-            self.notify();
-        }
-        queued
+        self.post(&self.saves, save)
     }
 
     pub fn pointer_rest(&self, rest: Rest) {
-        if self.send.try_send(Command::Rest(rest)).is_ok() {
-            self.notify();
+        self.post(&self.send, Command::Rest(rest));
+    }
+
+    fn post<T>(&self, sender: &channel::Sender<T>, packet: T) -> bool {
+        if matches!(sender.send_counted(packet, |_| ()), channel::Delivery::Closed) { return false; }
+        // The channel woke its bound owner. Also notify the capture dispatcher
+        // so native/monitor waits observe the existing Input readiness reason.
+        if let Some(notifications) = self.signals.notifications.get() {
+            notifications.publish(super::pipeline::Event::Input);
         }
+        true
     }
 }
 
@@ -234,12 +237,14 @@ pub(super) struct Stills {
     fixture_drain_wait: Option<Box<dyn FnMut(Instant, Instant)>>,
 
     again: bool,
-    input: Receiver<Command>,
+    input: channel::Receiver<Command>,
     rows: still_rows::Rows,
     receipt: SessionTimeUs,
-    saves: Receiver<Save>,
+    saves: channel::Receiver<Save>,
     deferred: VecDeque<Command>,
-    deferred_save: Option<Save>,
+    deferred_saves: VecDeque<Save>,
+    rejected_commands: u64,
+    rejected_saves: u64,
     signals: Arc<Signals>,
     seen_action: SessionTimeUs,
     observer: Observer,
@@ -256,17 +261,35 @@ pub(super) struct Stills {
     retire_before: Option<SessionTimeUs>,
 }
 
+/// Keep admitted work when the old owner budget is full. Dropping an
+/// incoming save releases its original reservation with its original fallback.
+fn receive_pending<T>(input: &mut channel::Receiver<T>, pending: &mut VecDeque<T>, limit: usize) -> u64 {
+    let mut rejected = 0;
+    for _ in 0..channel::CAPACITY {
+        let Ok(packet) = input.try_recv() else { break; };
+        if pending.len() < limit { pending.push_back(packet); } else { rejected += 1; }
+    }
+    rejected
+}
+
 impl Stills {
     pub fn new(rows: still_rows::Rows, budget: Arc<readback::Budget>) -> (Requests, Self) {
-        let (send, input) = sync_channel(CHANNEL);
-        let (save_send, saves) = sync_channel(SAVE_QUEUE);
+        let owner = Arc::new(Wake::default());
+        owner.bind();
+        let (send, input) = channel::channel(owner.clone());
+        let (save_send, saves) = channel::channel(owner.clone());
         let signals = Arc::new(Signals::default());
         let observer = Observer { activity: SessionTimeUs(0), at: SessionTimeUs(OBSERVE_US), frame: None, change: None };
-        (Requests { send, saves: save_send, signals: Arc::clone(&signals), owner: thread::current() },
-         Self { #[cfg(test)] fixture_drain_wait: None, again: false, input, rows, receipt: SessionTimeUs(0), saves, deferred: VecDeque::new(), deferred_save: None, signals,
+        (Requests { send, saves: save_send, signals: Arc::clone(&signals), owner },
+         Self { #[cfg(test)] fixture_drain_wait: None, again: false, input, rows, receipt: SessionTimeUs(0), saves, deferred: VecDeque::new(), deferred_saves: VecDeque::new(), rejected_commands: 0, rejected_saves: 0, signals,
              seen_action: SessionTimeUs(0), observer, scrolls: Vec::with_capacity(MAX_SCROLLS), holds: Holds::new(budget),
              pending: VecDeque::with_capacity(PRIVATE_SLOTS), public: VecDeque::with_capacity(PUBLIC_SLOTS), start: None,
              quiet: Quiet::default(), drop_log: DropLog::default(), diagnostics: Default::default(), counters: Default::default(), retire_before: None })
+    }
+
+    pub fn receive_inputs(&mut self) {
+        self.rejected_commands = self.rejected_commands.saturating_add(receive_pending(&mut self.input, &mut self.deferred, CHANNEL));
+        self.rejected_saves = self.rejected_saves.saturating_add(receive_pending(&mut self.saves, &mut self.deferred_saves, SAVE_QUEUE + 1));
     }
 
     pub fn arm_start(&mut self, boundary: AdmissionBoundary, geometry: GeometryId) {
@@ -285,6 +308,7 @@ impl Stills {
         self.again = false;
         let step = Step { images, mode, policy, config, admission, now };
         let input_before = SessionTimeUs(self.signals.input_before.load(Ordering::Acquire));
+        self.receive_inputs();
         self.receipt = self.receipt.max(now);
         let action = SessionTimeUs(self.signals.last_action.load(Ordering::Acquire));
         if action > self.seen_action && action <= now {
@@ -304,7 +328,7 @@ impl Stills {
         self.rows.advance(self.receipt);
         self.retire_before = None;
         // An unknown refresh or unresolved selector is not a proof of irrelevance.
-        if openings_drained && self.deferred_save.is_none() && self.pending.is_empty()
+        if openings_drained && self.deferred_saves.is_empty() && self.saves.is_empty() && self.pending.is_empty()
             && self.scrolls.is_empty() && !self.public.iter().any(Public::unselected)
             && let (Some(n), Some(d)) = (mode.refresh_numerator, mode.refresh_denominator)
             && n != 0
@@ -320,23 +344,23 @@ impl Stills {
     /// its frame approval up to `ELEVATED_FRAME_WAIT_US`.
     fn drain_saves(&mut self, step: Step<'_>) {
         let now = step.now;
+        let mut serviced = 0;
         for _ in 0..SAVE_QUEUE {
-            let Some(save) = self.deferred_save.take().or_else(|| self.saves.try_recv().ok()) else { break };
+            let Some(save) = self.deferred_saves.pop_front() else { break };
             if save.confirmation.time().recv_t_us > now {
-                self.deferred_save = Some(save);
+                self.deferred_saves.push_front(save);
                 break;
             }
             let at = save.confirmation.time().recv_t_us;
             let approval = step.policy.for_receipt(save.proof, step.admission, save.visit, at, now);
             if approval.is_err() && now.0.saturating_sub(at.0) < ELEVATED_FRAME_WAIT_US {
-                self.deferred_save = Some(save);
+                self.deferred_saves.push_front(save);
                 break;
             }
             self.save_step(save, step, approval.ok().flatten());
+            serviced += 1;
         }
-        if self.deferred_save.is_none() {
-            if let Ok(save) = self.saves.try_recv() { self.deferred_save = Some(save); self.again = true; }
-        }
+        self.again |= serviced == SAVE_QUEUE && !self.deferred_saves.is_empty();
     }
 
     /// Take the openings and pointer rests received by `now`, while private
@@ -344,10 +368,6 @@ impl Stills {
     fn drain_commands(&mut self, step: Step<'_>) -> bool {
         let now = step.now;
         let mut commands = std::mem::take(&mut self.deferred);
-        while commands.len() < CHANNEL {
-            let Ok(command) = self.input.try_recv() else { break };
-            commands.push_back(command);
-        }
         let mut serviced = 0;
         while let Some(command) = commands.pop_front() {
             if serviced == 8 {
@@ -397,11 +417,14 @@ impl Stills {
                 Command::Rest(rest) => self.rest(rest, step, approval),
             }
         }
-        // Do not certify a prefix across commands left in either bounded inbox.
-        // A nonblocking receive distinguishes an empty inbox without losing it.
-        if self.deferred.is_empty() {
-            if let Ok(command) = self.input.try_recv() { self.deferred.push_back(command); self.again = true; false } else { true }
-        } else { false }
+        // A producer can publish while selection is running. Receive its
+        // bounded batch before using the input prefix for quiet/scroll work.
+        let before = self.deferred.len();
+        let saves_were_empty = self.deferred_saves.is_empty();
+        self.receive_inputs();
+        let commands_waiting = !self.input.is_empty();
+        self.again |= self.deferred.len() > before || commands_waiting || saves_were_empty && !self.deferred_saves.is_empty();
+        self.deferred.is_empty() && !commands_waiting
     }
 
     fn start_step(&mut self, images: &NativeImages, now: SessionTimeUs) {
@@ -616,7 +639,8 @@ impl Stills {
 
     /// End every queued confirmed save with `reason`.
     fn drop_queued_saves(&mut self, reason: DropReason) {
-        while let Some(command) = self.deferred_save.take().or_else(|| self.saves.try_recv().ok()) {
+        self.receive_inputs();
+        while let Some(command) = self.deferred_saves.pop_front().or_else(|| self.saves.try_recv().ok()) {
             let save = command.confirmation;
             let (trigger, role) = save_slot(save.kind());
             let at = save.time().recv_t_us;
@@ -629,6 +653,7 @@ impl Stills {
         &mut self, cutoff: AdmissionBoundary, images: &NativeImages,
         config: &ResolvedCaptureConfig, terminal: bool,
     ) {
+        self.receive_inputs();
         // Deliver only already approved requests with a reserved input
         // reference. At a boundary we never advance a new quiet window.
         self.take_decided(|_| !terminal, |stills, entry, permission| {
@@ -655,7 +680,11 @@ impl Stills {
             DropReason::GeometryChangedBeforeSelection, DropReason::GeometryChangedBeforeScrollEnd);
     }
 
-    pub fn flush_diagnostics(&mut self) { self.diagnostics.flush(); }
+    pub fn flush_diagnostics(&mut self) {
+        self.diagnostics.flush();
+        crate::devlog::devlog!("stills", "commands={:?} saves={:?} owner_rejected_commands={} owner_rejected_saves={}",
+            self.input.counts(), self.saves.counts(), self.rejected_commands, self.rejected_saves);
+    }
     #[cfg(feature = "dev-log")]
     pub fn retired_owner_wait(&mut self, used: usize) {
         self.diagnostics.note(diagnostics::Event::RetiredOwnerWait, Some(used));
@@ -687,6 +716,26 @@ mod scheduling_tests {
         }, visit: None, decision, dispatched: std::time::Instant::now(),
             #[cfg(feature = "dev-log")] dispatched_session_us: None,
         })
+    }
+
+    #[test]
+    fn future_commands_drain_into_the_old_budget_and_preserve_both_overflow_rules() {
+        let (_, mut rows, _worker) = still_png::Worker::new(1);
+        let (requests, mut stills) = Stills::new(rows.remove(0), Arc::default());
+        let push = |id| {
+            assert!(requests.post(&requests.send, opening(ProvisionalInputKind::PreAction, 1, id)));
+        };
+        for id in 0..12 { push(id); }
+        stills.receive_inputs();
+        assert_eq!(requests.send.counts().evicted, 2);
+        for id in 12..=66 { push(id); stills.receive_inputs(); }
+        assert!(stills.input.is_empty());
+        assert_eq!(stills.rejected_commands, 1);
+        let ids = stills.deferred.iter().map(|command| {
+            let Command::Opening(item) = command else { panic!("expected opening") };
+            item.request.time.recv_t_us.0
+        }).collect::<Vec<_>>();
+        assert_eq!(ids, (2..66).collect::<Vec<_>>());
     }
 
     #[test]

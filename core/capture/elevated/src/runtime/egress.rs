@@ -1,10 +1,11 @@
 //! The two evidence egress lanes: granted input and context observations.
 
 use std::{
-    sync::{Arc, mpsc::Receiver as Queue},
+    sync::Arc,
     time::Instant,
 };
 
+use screen_fix_native_observation::fifo;
 use screen_fix_protocol::ipc::elevated::{
     ContextEvidence, GrantedInput, InputEvidence, VisitBinding,
     runtime::{CoverageReason, Observation, Record},
@@ -16,7 +17,7 @@ use super::{
     grant::{Grant, InputLoss},
     input,
     lifetime::{ProviderKind, qpc},
-    outbox::{self, Outbox},
+    outbox,
     timing::{ESSENTIAL_PROGRESS, GATE, POLL},
 };
 
@@ -103,54 +104,45 @@ impl Outgoing for outbox::Item {
 
 /// The input egress lane.
 pub(super) fn input_egress(
-    cancel: &Cancellation, queue: Queue<input::Item>, mut writer: Sender<GrantedInput>,
+    cancel: &Cancellation, queue: fifo::Receiver<input::Item>, mut writer: Sender<GrantedInput>,
 ) -> Result<()> {
-    egress(cancel, &queue, &mut writer, || Ok(()))
+    egress(cancel, queue, input::SLOTS, &mut writer)
 }
 
-/// The context egress lane. Pending losses are flushed before each pass.
 pub(super) fn context_egress(
-    cancel: &Cancellation, queue: Queue<outbox::Item>, mut writer: Sender<Observation>, losses: Outbox,
+    cancel: &Cancellation, queue: fifo::Receiver<outbox::Item>, mut writer: Sender<Observation>,
 ) -> Result<()> {
-    egress(cancel, &queue, &mut writer, || losses.flush_losses())
+    egress(cancel, queue, outbox::CAPACITY, &mut writer)
 }
 
 fn egress<I: Outgoing>(
-    cancel: &Cancellation, queue: &Queue<I>, writer: &mut Sender<I::Record>, mut pass: impl FnMut() -> Result<()>,
+    cancel: &Cancellation, mut queue: fifo::Receiver<I>, capacity: usize, writer: &mut Sender<I::Record>,
 ) -> Result<()> {
+    queue.bind();
+    let mut pending = Vec::new();
     while cancel.check().is_ok() {
-        pass()?;
-        let mut verified = None;
-        for mut item in batch(queue) {
-            verify_once(&mut verified, item.grant());
-            item.gate()?;
-            let (visit, held) = item.scope();
-            // One outstanding write; later records wait in the bounded
-            // queue, whose producers drop newest with loss accounting. Only
-            // a write stalled past the essential coverage budget fails the
-            // lane (E3).
-            if item.grant().qualify_egress(visit, held)
-                && writer.send_scoped(item.record(), Instant::now() + ESSENTIAL_PROGRESS, item.grant(), visit)?
-            {
-                item.sent();
+        queue.wait(Some(Instant::now() + POLL));
+        pending.extend(std::iter::from_fn(|| queue.try_recv().ok()).take(capacity));
+        let mut scope = None;
+        for (position, mut item) in pending.drain(..).enumerate() {
+            if position != 0 && position % 256 == 0 {
+                if cancel.check().is_err() { return Ok(()); }
+            }
+            let binding = item.scope();
+            if scope.as_ref().is_none_or(|(grant, previous, _)| {
+                !Arc::ptr_eq(grant, item.grant()) || *previous != binding
+            }) {
+                let grant = item.grant();
+                let _ = grant.verify_token(); // Failure is latched for qualification.
+                scope = Some((Arc::clone(grant), binding, grant.qualify_egress(binding.0, binding.1)));
+            }
+            if let Some((_, _, Some(abort))) = &scope {
+                item.gate()?;
+                if writer.send_inner(item.record(), Instant::now() + ESSENTIAL_PROGRESS, Some(abort))? {
+                    item.sent();
+                }
             }
         }
     }
     Ok(())
-}
-
-/// The records of one egress pass: the first waits up to a poll interval, the
-/// rest are already queued.
-fn batch<T>(queue: &Queue<T>) -> impl Iterator<Item = T> + '_ {
-    queue.recv_timeout(POLL).ok().into_iter().chain(std::iter::from_fn(move || queue.try_recv().ok())).take(input::SLOTS)
-}
-
-/// Token facts are queried once per egress batch and grant; per-record checks
-/// read the result latched in the grant (E3).
-fn verify_once(verified: &mut Option<Arc<Grant>>, grant: &Arc<Grant>) {
-    if verified.as_ref().is_none_or(|last| !Arc::ptr_eq(last, grant)) {
-        // A failure is latched; `qualify_egress` then refuses the records.
-        let _ = grant.verify_token();
-        *verified = Some(Arc::clone(grant));
-    }
 }

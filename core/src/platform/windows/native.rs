@@ -151,8 +151,8 @@ impl NativeImages {
         Ok(())
     }
 
-    pub fn has_destination(&self) -> bool {
-        self.pool.iter().any(|texture| Arc::strong_count(texture) == 1)
+    pub fn free_destinations(&self) -> usize {
+        self.pool.iter().filter(|texture| Arc::strong_count(texture) == 1).count()
     }
 
     pub fn oldest_native(&self) -> Option<&NativeFrame> {
@@ -169,12 +169,14 @@ impl NativeImages {
     /// Reclaim only history ownership; live selected/private consumers survive.
     /// Keep a predecessor for each interval at the certified lookback boundary.
     pub fn retire_before(&mut self, before: crate::protocol::SessionTimeUs, holds: &Holds) {
-        let irrelevant = |meta: &FrameMetadata| self.history.iter().any(|next|
-            next.metadata.id.sequence.0 > meta.id.sequence.0
-                && next.metadata.id.epoch == meta.id.epoch && next.metadata.geometry.id == meta.geometry.id
-                && next.metadata.admission == meta.admission && next.metadata.approval_generation == meta.approval_generation
-                && next.metadata.elevated_visit() == meta.elevated_visit()
-                && next.metadata.source_t_us < before);
+        let irrelevant = |meta: &FrameMetadata| {
+            let interval = super::still_time::Interval {
+                geometry: meta.geometry.id, capture: meta.id.epoch, admission: meta.admission,
+                approval: meta.approval_generation, elevated_visit: meta.elevated_visit(),
+            };
+            self.history.iter().any(|next| next.metadata.id.sequence.0 > meta.id.sequence.0
+                && next.metadata.source_t_us < before && interval.contains(&next.metadata))
+        };
         self.retained.borrow_mut().retain(|held| !irrelevant(&held.metadata));
         for frame in &self.history {
             if frame.native_pending() && !holds.holds(frame.metadata.id) && irrelevant(&frame.metadata) {

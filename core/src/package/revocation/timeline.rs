@@ -114,73 +114,81 @@ impl<I: Iterator<Item = Evidence>> Cursor<I> {
 /// some definitely completed transition has earliest > its latest. Counts of
 /// those candidates decide whether every possible terminal state is Allowed.
 /// A point snapshot uses equal lower/upper bounds and can resolve older ambiguity.
+#[cfg(test)]
 pub(crate) fn allowed_runs<E>(admission: u64, epoch: Span, sealed_revision: u64,
     by_start: impl IntoIterator<Item = Evidence>, by_end: impl IntoIterator<Item = Evidence>,
     retire_by_end: impl IntoIterator<Item = Evidence>, mut emit: impl FnMut(Span) -> Result<(), E>,
 ) -> Result<(), ReduceError<E>> {
-    if epoch.start >= epoch.end { return Err(ReduceError::Invalid(Invalid::EmptyEpoch)); }
+    let mut next = run_cursor(admission, epoch, sealed_revision, by_start, by_end, retire_by_end)
+        .map_err(ReduceError::Invalid)?;
+    while let Some(run) = next().map_err(ReduceError::Invalid)? { emit(run).map_err(ReduceError::Output)?; }
+    Ok(())
+}
+
+pub(super) fn run_cursor(admission: u64, epoch: Span, sealed_revision: u64,
+    by_start: impl IntoIterator<Item = Evidence>, by_end: impl IntoIterator<Item = Evidence>,
+    retire_by_end: impl IntoIterator<Item = Evidence>,
+) -> Result<impl FnMut() -> Result<Option<Span>, Invalid>, Invalid> {
+    if epoch.start >= epoch.end { return Err(Invalid::EmptyEpoch); }
     let mut starts = Cursor::new(by_start.into_iter(), false);
     let mut ends = Cursor::new(by_end.into_iter(), true);
     let mut retired = Cursor::new(retire_by_end.into_iter(), true);
     let mut counts = [0_u64; 3];
     let mut definite_lower: Option<SessionTimeUs> = None;
-    let mut admission_observed = false;
     let mut settled_lower: Option<SessionTimeUs> = None;
     let mut cursor = epoch.start;
     let mut pending: Option<Span> = None;
     let index = |state| match state { Eligibility::Allowed => 0, Eligibility::Forbidden => 1, Eligibility::Unknown => 2 };
-    let mut offer = |span: Span| -> Result<(), E> {
-        if let Some(previous) = &mut pending && previous.end == span.start { previous.end = span.end; }
-        else {
-            if let Some(previous) = pending.take() { emit(previous)?; }
-            pending = Some(span);
-        }
-        Ok(())
-    };
-    loop {
-        let next = match (starts.next, ends.next) {
-            (Some(start), Some(end)) => Some(start.bounds.earliest.min(end.bounds.latest)),
-            (Some(start), None) => Some(start.bounds.earliest),
-            (None, Some(end)) => Some(end.bounds.latest),
-            (None, None) => None,
-        };
-        let through = next.unwrap_or(epoch.end).max(epoch.start).min(epoch.end);
-        if admission_observed && definite_lower.is_some() && counts[0] != 0 && counts[1] == 0 && counts[2] == 0 {
-            if let Some(span) = Span::new(cursor, through) { offer(span).map_err(ReduceError::Output)?; }
-        }
-        cursor = cursor.max(through);
-        let Some(next) = next else { break; };
-        while starts.next.is_some_and(|e| e.bounds.earliest == next) {
-            let event = starts.take(admission, sealed_revision).map_err(ReduceError::Invalid)?.unwrap();
-            let count = &mut counts[index(event.eligibility)];
-            *count = count.checked_add(1).ok_or(ReduceError::Invalid(Invalid::CandidateCount))?;
-        }
-        while ends.next.is_some_and(|e| e.bounds.latest == next) {
-            let event = ends.take(admission, sealed_revision).map_err(ReduceError::Invalid)?.unwrap();
-            // A foreground event from the previous epoch cannot open a new
-            // admission. Its own checked initial observation must complete.
-            admission_observed |= event.scope == Scope::Admission(admission) && event.bounds.latest >= epoch.start
-                && event.settled_by.is_none();
-            if event.settled_by.is_some() {
-                settled_lower = Some(settled_lower.map_or(event.bounds.latest, |prior| prior.max(event.bounds.latest)));
+    let mut finished = false;
+    Ok(move || {
+        if finished { return Ok(None); }
+        loop {
+            let next = match (starts.next, ends.next) {
+                (Some(start), Some(end)) => Some(start.bounds.earliest.min(end.bounds.latest)),
+                (Some(start), None) => Some(start.bounds.earliest),
+                (None, Some(end)) => Some(end.bounds.latest),
+                (None, None) => None,
+            };
+            let through = next.unwrap_or(epoch.end).max(epoch.start).min(epoch.end);
+            let mut complete = None;
+            if counts[1] == 0 && counts[2] == 0 {
+                if let Some(span) = Span::new(cursor, through) {
+                    if let Some(previous) = &mut pending && previous.end == span.start { previous.end = span.end; }
+                    else { complete = pending.replace(span); }
+                }
             }
-            definite_lower = Some(definite_lower.map_or(event.bounds.earliest, |prior| prior.max(event.bounds.earliest)));
+            cursor = cursor.max(through);
+            let Some(next) = next else {
+                while retired.take(admission, sealed_revision)?.is_some() {}
+                if complete.is_some() { return Ok(complete); }
+                finished = true;
+                return Ok(pending.take());
+            };
+            while starts.next.is_some_and(|e| e.bounds.earliest == next) {
+                let event = starts.take(admission, sealed_revision)?.unwrap();
+                let count = &mut counts[index(event.eligibility)];
+                *count = count.checked_add(1).ok_or(Invalid::CandidateCount)?;
+            }
+            while ends.next.is_some_and(|e| e.bounds.latest == next) {
+                let event = ends.take(admission, sealed_revision)?.unwrap();
+                if event.settled_by.is_some() {
+                    settled_lower = Some(settled_lower.map_or(event.bounds.latest, |prior| prior.max(event.bounds.latest)));
+                }
+                definite_lower = Some(definite_lower.map_or(event.bounds.earliest, |prior| prior.max(event.bounds.earliest)));
+            }
+            while retired.next.is_some_and(|e| definite_lower.is_some_and(|bound| e.bounds.latest < bound)
+                || settled_lower.is_some_and(|bound| e.bounds.latest <= bound
+                    && !(e.settled_by.is_some() && e.bounds.latest == bound))) {
+                let event = retired.take(admission, sealed_revision)?.unwrap();
+                let count = &mut counts[index(event.eligibility)];
+                *count = count.checked_sub(1).ok_or(Invalid::CandidateCount)?;
+            }
+            if complete.is_some() { return Ok(complete); }
         }
-        while retired.next.is_some_and(|e| definite_lower.is_some_and(|bound| e.bounds.latest < bound)
-            || settled_lower.is_some_and(|bound| e.bounds.latest <= bound
-                && !(e.settled_by.is_some() && e.bounds.latest == bound))) {
-            let event = retired.take(admission, sealed_revision).map_err(ReduceError::Invalid)?.unwrap();
-            let count = &mut counts[index(event.eligibility)];
-            *count = count.checked_sub(1).ok_or(ReduceError::Invalid(Invalid::CandidateCount))?;
-        }
-    }
-    // Validate the remaining retire cursor too, including a final possible state.
-    while retired.take(admission, sealed_revision).map_err(ReduceError::Invalid)?.is_some() {}
-    drop(offer);
-    if let Some(span) = pending { emit(span).map_err(ReduceError::Output)?; }
-    Ok(())
+    })
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum ReduceError<E> { Invalid(Invalid), Output(E) }
 
@@ -230,16 +238,10 @@ mod tests {
             event(3, 14, 46, Allowed), event(4, 40, 40, Allowed)]), vec![span(0, 4), span(40, 100)]);
     }
     #[test]
-    fn first_uncertain_allowed_does_not_authorize_its_unobserved_prefix() {
-        assert_eq!(reduce(vec![event(1, 20, 30, Eligibility::Allowed)]), vec![span(30, 100)]);
-        assert!(reduce(vec![event(1, 20, 110, Eligibility::Allowed)]).is_empty());
-    }
-
-    #[test]
-    fn global_allowed_does_not_open_an_unobserved_resumed_admission() {
-        let global = Evidence { scope: Scope::Attempt, ..event(1, 0, 0, Eligibility::Allowed) };
-        assert!(reduce(vec![global]).is_empty());
-        assert_eq!(reduce(vec![global, event(2, 20, 30, Eligibility::Allowed)]), vec![span(30, 100)]);
+    fn ordinary_capture_has_no_initial_prohibition() {
+        assert_eq!(reduce(vec![]), vec![span(0, 100)]);
+        assert_eq!(reduce(vec![event(1, 20, 110, Eligibility::Allowed)]), vec![span(0, 100)]);
+        assert_eq!(reduce(vec![event(1, 20, 30, Eligibility::Forbidden)]), vec![span(0, 20)]);
     }
 
     #[test]
@@ -256,8 +258,8 @@ mod tests {
                     let times = [x, y, z];
                     let latest = times.into_iter().filter(|time| 2 * time <= 2 * point + 1).max();
                     // Equal exact times have no proven last order: all tied
-                    // alternatives must allow. No completed event means unknown.
-                    let allows = latest.is_some_and(|last| times.iter().enumerate()
+                    // alternatives must allow. Before the first event there is no prohibition.
+                    let allows = latest.is_none_or(|last| times.iter().enumerate()
                         .filter(|(_, time)| **time == last).all(|(i, _)| events[i].eligibility == Eligibility::Allowed));
                     every_history_allows &= allows;
                 } } }

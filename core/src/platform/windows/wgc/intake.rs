@@ -98,7 +98,7 @@ impl<T> Requests<T> {
 }
 struct Shared {
     signals: Arc<Signals>, stop: AtomicBool,
-    command: Mutex<Option<Command>>, requests: Mutex<Requests<BorrowedFrame>>,
+    requests: Mutex<Requests<BorrowedFrame>>,
     error: Mutex<Option<ProbeError>>, generation: AtomicU64, fault_handler: Option<FaultHandler>,
 }
 impl Shared {
@@ -123,16 +123,17 @@ impl Shared {
 }
 
 pub(in crate::platform::windows) struct Capture {
-    shared: Arc<Shared>, thread: Option<JoinHandle<()>>,
+    shared: Arc<Shared>, command: pipeline::channel::Sender<Command>, thread: Option<JoinHandle<()>>,
     pub size: SizeInt32, pub border_visible: bool,
 }
 impl Capture {
     pub fn start(item: GraphicsCaptureItem, device: ID3D11Device, size: SizeInt32,
         hdr: bool, white_known: bool, borderless: bool, monitor: MonitorId, generation: u64, notify: pipeline::Notify, fault_handler: Option<FaultHandler>,
     ) -> Result<(Self, CaptureColor, Option<i32>), ProbeError> {
+        let (command, mut commands) = pipeline::channel::channel(Default::default());
         let shared = Arc::new(Shared {
             signals: Signals::new(notify.clone()), stop: AtomicBool::new(false),
-            command: Mutex::new(None), requests: Mutex::new(Requests::new()),
+            requests: Mutex::new(Requests::new()),
             error: Mutex::new(None), generation: AtomicU64::new(generation), fault_handler,
         });
         let owned = shared.clone();
@@ -167,7 +168,7 @@ impl Capture {
             if ready.send(Ok((color, fallback, native.border_visible))).is_err() {
                 let _ = native.close(); return;
             }
-            let result = catch_unwind(AssertUnwindSafe(|| run(&owned, &mut native, &returns.mailbox, monitor)));
+            let result = catch_unwind(AssertUnwindSafe(|| run(&owned, &mut commands, &mut native, &returns.mailbox, monitor)));
             match result {
                 Ok(Ok(())) => {}, Ok(Err(error)) => owned.fault(error),
                 Err(_) => owned.fault(unavailable("The WGC intake handler unwound")),
@@ -176,7 +177,7 @@ impl Capture {
             // Callbacks reference only Arc Signals; no callback can own a frame.
             owned.stop.store(true, Ordering::Release);
             owned.discard();
-            drop(owned.command.lock().unwrap_or_else(PoisonError::into_inner).take());
+            drop(commands);
             returns.mailbox.drain();
             if let Err(error) = native.close() { owned.fault(error); }
             if returns.mailbox.failed() { owned.fault(unavailable("The WGC return executor failed")); }
@@ -184,7 +185,7 @@ impl Capture {
             // returns joins before COM apartment is dropped.
         }).map_err(|_| unavailable("Start the WGC intake executor"))?;
         match started.recv() {
-            Ok(Ok((color, fallback, border_visible))) => Ok((Self { shared, thread: Some(thread), size, border_visible }, color, fallback)),
+            Ok(Ok((color, fallback, border_visible))) => Ok((Self { shared, command, thread: Some(thread), size, border_visible }, color, fallback)),
             Ok(Err(error)) => { let _ = thread.join(); Err(error) },
             Err(_) => { let _ = thread.join(); Err(unavailable("The WGC intake executor did not start")) },
         }
@@ -214,7 +215,8 @@ impl Capture {
         self.shared.take_error()?;
         if self.shared.stop.load(Ordering::Acquire) { return Err(unavailable("The WGC intake executor stopped")); }
         let (reply, receive) = mpsc::sync_channel(1);
-        *self.shared.command.lock().unwrap_or_else(PoisonError::into_inner) = Some(Command::Reconfigure(size, hdr, white_known, reply));
+        // The exclusive call waits for its own reply; only one request can be outstanding.
+        self.command.send(Command::Reconfigure(size, hdr, white_known, reply));
         self.shared.signals.wake();
         let result = receive.recv().map_err(|_| unavailable("The WGC reconfiguration reply disconnected"))??;
         self.size = size;
@@ -232,7 +234,7 @@ impl Capture {
 }
 impl Drop for Capture { fn drop(&mut self) { let _ = self.finish(); } }
 
-fn run(shared: &Shared, native: &mut NativeCapture, returns: &Arc<returns::Mailbox<Payload>>, _monitor: MonitorId) -> Result<(), ProbeError> {
+fn run(shared: &Shared, commands: &mut pipeline::channel::Receiver<Command>, native: &mut NativeCapture, returns: &Arc<returns::Mailbox<Payload>>, _monitor: MonitorId) -> Result<(), ProbeError> {
     let mut generation = shared.generation.load(Ordering::Acquire);
     let mut lease_id = 0u64;
     let mut empty_revision = 0u64;
@@ -241,8 +243,7 @@ fn run(shared: &Shared, native: &mut NativeCapture, returns: &Arc<returns::Mailb
     loop {
         if shared.stop.load(Ordering::Acquire) { return Ok(()); }
         if returns.failed() { return Err(unavailable("The WGC return executor failed")); }
-        let command = shared.command.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(Command::Reconfigure(size, hdr, white_known, reply)) = command {
+        if let Ok(Command::Reconfigure(size, hdr, white_known, reply)) = commands.try_recv() {
             shared.discard();
             returns.drain();
             if returns.failed() { return Err(unavailable("The WGC return executor failed during reconfiguration")); }

@@ -1,7 +1,7 @@
 //! The lifecycle transitions: start, pause, resume and stop, the pause prefix
 //! that a resume waits for, and the clock anchors sampled while admitting.
 
-use std::{sync::mpsc, time::{Duration, Instant}};
+use std::time::{Duration, Instant};
 
 use crate::{
     CaptureError,
@@ -20,17 +20,13 @@ use crate::{
 use super::{
     AwakeElapsed, AwakeMark, Controller, controller_error, controller_qpc, controller_utc_anchor, failure,
     facts::{PausePrefix, SuspendBound},
-    lifecycle::Lifecycle,
+    lifecycle::{FramesOpening, Lifecycle},
     source::{SelectedSource, clear_source_status, prepare_source, push_source_blind, select_source},
     worker::PauseProducer,
 };
 
 const UTC_INTERVAL_SECONDS: i64 = 60;
 const STOP_BUDGET: Duration = Duration::from_secs(10);
-/// The frames merge owner acknowledges an opening between two merge steps,
-/// which never wait for IO; a missing acknowledgement is its failure (§6.5).
-const FRAMES_OPENING_ACK: Duration = Duration::from_secs(1);
-
 /// The pause producers: input, stills, and capture and video for each monitor.
 const fn pause_producer_count(monitors: usize) -> usize {
     monitors * 2 + 2
@@ -61,6 +57,7 @@ impl Controller<'_> {
             let closed = boundary(origin, controller_qpc()?, opened.epoch)?;
             let anchor = controller_utc_anchor()?;
             facts.bounds.closed = Some(closed);
+            publish_epoch(lifecycle, opened, facts.source.elevated_epoch, Some(closed.time));
             facts.clock.utc_anchors.push(ClockAnchor { admission_epoch: closed.epoch, sample: anchor });
             facts.status.phase = SessionPhase::Paused;
             clear_source_status(&mut facts);
@@ -163,11 +160,11 @@ impl Controller<'_> {
         let epoch = selected.as_ref().map_or(AdmissionEpoch(1), |source| source.epoch);
         let boundary = boundary(origin, anchor.qpc, epoch)?;
         let tick_anchor = clock::message_tick_anchor().map_err(controller_error)?;
-        open_frames(lifecycle, boundary)?;
         let mut facts = lifecycle.lock();
         if lifecycle.closing() {
             return Ok(());
         }
+        let frames = frames_opening(lifecycle)?;
         facts.clock.tick_anchor = Some(tick_anchor);
         facts.clock.utc_anchors.push(ClockAnchor { admission_epoch: boundary.epoch, sample: anchor });
         facts.bounds.origin = Some(origin);
@@ -176,6 +173,8 @@ impl Controller<'_> {
         select_source(&mut facts, epoch, selected);
         facts.status.phase = SessionPhase::Recording;
         facts.status.countdown_seconds = None;
+        publish_epoch(lifecycle, boundary, facts.source.elevated_epoch, None);
+        frames.send(boundary);
         devlog!("session", "phase Starting -> Recording opened={boundary:?} qpc_frequency={}", self.frequency.0);
         lifecycle.changed.notify_all();
         drop(facts);
@@ -198,15 +197,15 @@ impl Controller<'_> {
             None => facts.source.epoch.checked_add(1).map(AdmissionEpoch)
                 .ok_or_else(|| failure("Resume recording", "The admission epoch overflowed."))?,
         };
+        drop(facts);
         let resume_anchor = controller_utc_anchor()?;
         let tick_anchor = clock::message_tick_anchor().map_err(controller_error)?;
         let reopened = boundary(origin, resume_anchor.qpc, epoch)?;
-        drop(facts);
-        open_frames(lifecycle, reopened)?;
         let mut facts = lifecycle.lock();
         if lifecycle.stop_requested() || facts.status.phase != SessionPhase::Paused || facts.bounds.closed != Some(finished) {
             return Ok(());
         }
+        let frames = frames_opening(lifecycle)?;
         if facts.pause.prefix.reasons.contains(&PauseReason::ElevationTransition) {
             let reason = pause_blind_reason(&facts.pause.prefix.reasons);
             push_source_blind(&mut facts, SourceBlindInterval {
@@ -221,6 +220,8 @@ impl Controller<'_> {
         facts.pause.last = Some((finished, facts.pause.prefix.reasons.iter().copied().collect()));
         facts.clock.utc_anchors.push(ClockAnchor { admission_epoch: epoch, sample: resume_anchor });
         facts.clock.tick_anchor = Some(tick_anchor);
+        publish_epoch(lifecycle, reopened, facts.source.elevated_epoch, None);
+        frames.send(reopened);
         devlog!("session", "phase Paused -> Recording finished={finished:?} opened={reopened:?}");
         lifecycle.changed.notify_all();
         drop(facts);
@@ -251,6 +252,7 @@ pub(super) fn stop(lifecycle: &Lifecycle) -> Result<(), CaptureError> {
             facts.bounds.stop = Some(stopped);
             if was_recording {
                 facts.bounds.closed = Some(stopped);
+                publish_epoch(lifecycle, opened, facts.source.elevated_epoch, Some(stopped.time));
                 facts.pause.prefix.input = None;
             } else if let Some(closed) = facts.bounds.closed
                 && facts.pause.prefix.reasons.contains(&PauseReason::ElevationTransition)
@@ -276,16 +278,21 @@ pub(super) fn stop(lifecycle: &Lifecycle) -> Result<(), CaptureError> {
     sampled
 }
 
-/// Opening(e, R) (§6.5): the frames merge owner sets every monitor's floor at
-/// R before any video worker can observe epoch e. The controller does not
-/// hold the lifecycle lock while it waits.
-fn open_frames(lifecycle: &Lifecycle, opening: AdmissionBoundary) -> Result<(), CaptureError> {
-    let lost = || CaptureError::owned(FailureComponent::Journal, "Open the frames journal epoch", None,
-        "The frames merge owner did not acknowledge the opening boundary.".into());
-    let owner = lifecycle.frames_opening.get().ok_or_else(lost)?;
-    let (ack, acknowledged) = mpsc::sync_channel(1);
-    owner.try_send((opening, ack)).map_err(|_| lost())?;
-    acknowledged.recv_timeout(FRAMES_OPENING_ACK).map_err(|_| lost())
+fn publish_epoch(lifecycle: &Lifecycle, opening: AdmissionBoundary, elevated: Option<AdmissionEpoch>,
+    end: Option<crate::protocol::SessionTimeUs>) {
+    if let Some(events) = lifecycle.repair_epochs.get() {
+        use crate::package::metadata::SelectedSourceKind;
+        let source = if elevated == Some(opening.epoch) { SelectedSourceKind::Elevated } else { SelectedSourceKind::Ordinary };
+        events.send(super::super::live_repair::Epoch { epoch: opening.epoch, start: opening.time, source, end });
+    }
+}
+
+/// Resolve the destination before changing lifecycle state. The accepted
+/// transition queues its boundary before waking producers.
+fn frames_opening(lifecycle: &Lifecycle) -> Result<&FramesOpening, CaptureError> {
+    lifecycle.frames_opening.get().ok_or_else(|| CaptureError::owned(
+        FailureComponent::Journal, "Open the frames journal epoch", None,
+        "The frames merge owner is unavailable.".into()))
 }
 
 /// Sample a message tick anchor every second and a UTC anchor every minute

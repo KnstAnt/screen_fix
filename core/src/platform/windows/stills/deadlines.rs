@@ -45,7 +45,7 @@ impl Stills {
                 if bound > session { offer(bound); }
             }
         }
-        if let Some(save) = &self.deferred_save {
+        if let Some(save) = self.deferred_saves.front() {
             let at = save.confirmation.time().recv_t_us;
             offer(if at > session { at } else { SessionTimeUs(at.0.saturating_add(ELEVATED_FRAME_WAIT_US)) });
         }

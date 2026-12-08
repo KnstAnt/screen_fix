@@ -17,9 +17,9 @@ use crate::{
 
 use super::super::{
     context::FrameApproval,
-    native::{NativeFrame, NativeImages},
+    native::NativeImages,
     still_png, still_rows,
-    still_time::{self, Adjustment, Interval, Missing},
+    still_time::{self, Adjustment, Interval},
 };
 use super::{
     Step, Stills,
@@ -187,8 +187,8 @@ impl Stills {
                     match Adjustment::from_receipt(at, calibration(step.config, request.device, interval)) {
                         Ok(adjustment) => {
                             let pair = still_time::preceding(step.images, interval, adjustment, refresh);
-                            let before = self.retain_private(pair.before, still_png::Priority::BeforeSeen, None);
-                            let seen = self.retain_private(pair.seen, still_png::Priority::BeforeSeen, Some(&before));
+                            let seen = self.retain(pair.seen, still_png::Priority::BeforeSeen);
+                            let before = self.retain(pair.before, still_png::Priority::BeforeSeen);
                             PrivateSelection::Preceding { adjustment, before, seen }
                         }
                         Err(_) => PrivateSelection::Unavailable(DropReason::AdjustmentFailed),
@@ -280,23 +280,23 @@ impl Stills {
         }
         let slots = match entry.selection {
             PrivateSelection::Preceding { adjustment, before, seen } => [
-                (trigger, Role::Before, Some(adjustment), State::Selected(before)),
-                (trigger, Role::Seen, Some(adjustment), State::Selected(seen)),
+                (1, trigger, Role::Seen, Some(adjustment), State::Selected(seen)),
+                (0, trigger, Role::Before, Some(adjustment), State::Selected(before)),
             ],
             PrivateSelection::Next(selected) => [
-                (trigger, Role::Image, None, State::Selected(selected)),
-                (Trigger::Settled, Role::Image, None, State::Settling),
+                (0, trigger, Role::Image, None, State::Selected(selected)),
+                (1, Trigger::Settled, Role::Image, None, State::Settling),
             ],
             PrivateSelection::Unavailable(reason) if matches!(trigger, Trigger::Next) => [
-                (trigger, Role::Image, None, State::dropped(reason)),
-                (Trigger::Settled, Role::Image, None, State::dropped(reason)),
+                (0, trigger, Role::Image, None, State::dropped(reason)),
+                (1, Trigger::Settled, Role::Image, None, State::dropped(reason)),
             ],
             PrivateSelection::Unavailable(reason) => [
-                (trigger, Role::Before, None, State::dropped(reason)),
-                (trigger, Role::Seen, None, State::dropped(reason)),
+                (0, trigger, Role::Before, None, State::dropped(reason)),
+                (1, trigger, Role::Seen, None, State::dropped(reason)),
             ],
         };
-        for (index, (trigger, role, adjustment, state)) in slots.into_iter().enumerate() {
+        for (index, trigger, role, adjustment, state) in slots {
             let Some(reservation) = permission.rows.take(index) else { continue };
             self.push_public(Public {
                 event: Some(permission.event), interval: entry.interval, adjustment, reservation: Some(reservation),
@@ -323,8 +323,8 @@ impl Stills {
                     let pair = still_time::preceding(images, interval, adjusted, refresh);
                     *before = Selected::Waiting;
                     *seen = Selected::Waiting;
-                    *before = self.retain(pair.before, still_png::Priority::BeforeSeen);
                     *seen = self.retain(pair.seen, still_png::Priority::BeforeSeen);
+                    *before = self.retain(pair.before, still_png::Priority::BeforeSeen);
                 }
                 *adjustment = adjusted;
             }
@@ -335,18 +335,10 @@ impl Stills {
         }
     }
 
-    /// Private and public selectors share the same work; physical RAM admission
-    /// happens at transfer and counts every category against the same pool.
-    fn retain_private(&mut self, frame: Result<&NativeFrame, Missing>, priority: still_png::Priority,
-        _extra: Option<&Selected>,
-    ) -> Selected {
-        self.retain(frame, priority)
-    }
-
     fn private_next(&mut self, images: &NativeImages, interval: Interval, end: SessionTimeUs) -> Selected {
         match still_time::next(images, interval, end) {
             Ok(None) => Selected::Waiting,
-            Ok(Some(frame)) => self.retain_private(Ok(frame), still_png::Priority::Next, None),
+            Ok(Some(frame)) => self.retain(Ok(frame), still_png::Priority::Next),
             Err(reason) => Selected::Missing(reason),
         }
     }

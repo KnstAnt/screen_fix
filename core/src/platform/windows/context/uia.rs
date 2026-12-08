@@ -2,10 +2,10 @@
 //! MTA owner. An unresponsive provider cannot block the context or input gate.
 
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release}},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{Visit, hung::Hung, identity::{MetadataScrubber, WindowProcess}};
-use super::super::{ProbeError, clock, io_error};
+use super::super::{ProbeError, clock, io_error, pipeline::channel};
 
 pub(super) const DEADLINE: Duration = Duration::from_millis(500);
 const QUEUE: usize = 8;
@@ -137,8 +137,8 @@ impl Gate {
 }
 
 pub(super) struct Worker {
-    requests: SyncSender<Request>,
-    results: Receiver<Read>,
+    requests: channel::Sender<Request>,
+    results: channel::Receiver<Read>,
     gate: Arc<Gate>,
     thread: thread::JoinHandle<()>,
     commits: Arc<CommitQueue>,
@@ -146,8 +146,8 @@ pub(super) struct Worker {
 
 impl Worker {
     pub fn start(scrubber: MetadataScrubber) -> Result<Self, ProbeError> {
-        let (requests, queued) = sync_channel::<Request>(QUEUE);
-        let (completed, results) = sync_channel(QUEUE);
+        let (requests, mut queued) = channel::channel::<Request>(Default::default());
+        let (completed, results) = channel::channel(Default::default());
         let gate = Arc::new(Gate::default());
         let commits = Arc::new(CommitQueue::new());
         let worker_commits = Arc::clone(&commits);
@@ -159,18 +159,31 @@ impl Worker {
             let set_busy = |busy: bool| if let Ok(mut since) = worker_gate.busy_since.lock() {
                 *since = busy.then(Instant::now);
             };
+            queued.bind();
+            let mut pending = VecDeque::with_capacity(QUEUE);
             loop {
                 set_busy(false);
-                let request = queued.recv_timeout(Duration::from_millis(50));
+                let mut next = pending.pop_front();
+                for _ in 0..channel::CAPACITY {
+                    let Ok(request) = queued.try_recv() else { break; };
+                    if next.is_none() {
+                        next = Some(request);
+                    } else if pending.len() < QUEUE {
+                        pending.push_back(request);
+                    } else {
+                        completed.send(Read::outcome(request, None, ReadUnavailable::Unavailable));
+                    }
+                }
+                if next.is_none() {
+                    if queued.is_closed() && queued.is_empty() { break; }
+                    queued.wait(Some(Instant::now() + Duration::from_millis(50)));
+                    if !queued.is_empty() || queued.is_closed() { continue; }
+                }
                 set_busy(true);
                 if let Some(client) = &mut client {
                     client.remove_stale_subscription(&invalid);
                 }
-                let request = match request {
-                    Ok(request) => request,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                };
+                let Some(request) = next else { continue; };
                 let native = request.native();
                 if invalid(native).is_some() {
                     continue;
@@ -180,7 +193,7 @@ impl Worker {
                 } else {
                     Read::outcome(request, None, ReadUnavailable::Unavailable)
                 };
-                let returned = completed.try_send(read).is_ok();
+                let returned = !matches!(completed.send_counted(read, |_| ()), channel::Delivery::Closed);
                 if let Some(client) = &mut client {
                     client.finish_read(returned, &invalid, &worker_gate.desired, &worker_gate.revision, &worker_commits);
                 }
@@ -215,11 +228,11 @@ impl Worker {
     }
 
     pub fn submit(&self, request: Request) -> bool {
-        self.requests.try_send(request).is_ok()
+        !matches!(self.requests.send_counted(request, |_| ()), channel::Delivery::Closed)
     }
 
-    pub fn results(&self) -> impl Iterator<Item = Read> + '_ {
-        self.results.try_iter().take(QUEUE)
+    pub fn results(&mut self) -> impl Iterator<Item = Read> + '_ {
+        std::iter::from_fn(|| self.results.try_recv().ok()).take(channel::CAPACITY)
     }
 
     pub fn focus_guard(&self, generation: FocusGeneration, expected_revision: u64) -> FocusGuard {

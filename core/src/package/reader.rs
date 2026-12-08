@@ -65,7 +65,7 @@ struct FrameRow {
 impl FrameRow {
     fn valid_capture_provenance(&self) -> bool {
         if self.approval_generation == Some(0) { return false; }
-        if self.capture_source.is_some() && self.approval_generation.is_none() { return false; }
+        if self.capture_source == Some(SelectedSourceKind::Elevated) && self.approval_generation.is_none() { return false; }
         // Both additions are optional for older v6 rows. When supplied, they
         // must describe an actual capture, never a row without source identity.
         if self.approval_generation.is_some() || self.source_uncertainty_us.is_some() || self.capture_source.is_some() {
@@ -170,6 +170,7 @@ impl SourceEvidence {
 /// Read-only view of a v6 attempt.
 pub struct PackageReader {
     layout: AttemptLayout,
+    media_stage: Option<(PathBuf, BTreeMap<MonitorId, SegmentId>)>,
     manifest: AttemptManifest,
 }
 
@@ -218,12 +219,20 @@ impl PackageReader {
             manifest.validate_recorded_inventory()?;
         }
         let layout = AttemptLayout::new(manifest.attempt_id.clone(), root.to_owned());
-        Ok(Self { layout, manifest })
+        Ok(Self { layout, media_stage: None, manifest })
     }
 
     pub(crate) fn for_repair(root: &Path, mut manifest: AttemptManifest) -> Self {
         manifest.state = PackageState::Complete;
-        Self { layout: AttemptLayout::new(manifest.attempt_id.clone(), root.to_owned()), manifest }
+        Self { layout: AttemptLayout::new(manifest.attempt_id.clone(), root.to_owned()), media_stage: None, manifest }
+    }
+
+    /// Only these correction outputs are staged. All closed, unchanged assets
+    /// retain their canonical owner and still pass the ordinary reader checks.
+    pub(crate) fn with_media_stage(mut self, directory: &Path, canonical: &[super::manifest::MonitorVideo]) -> Self {
+        let limits = canonical.iter().filter_map(|monitor| Some((monitor.monitor, monitor.last_segment_id()?))).collect();
+        self.media_stage = Some((directory.to_owned(), limits));
+        self
     }
 
     pub fn manifest(&self) -> &AttemptManifest {
@@ -254,7 +263,20 @@ impl PackageReader {
         if !listed {
             return Err(PackageError::ArtifactNotInventoried(artifact.kind));
         }
-        Ok(self.layout.path(artifact.kind))
+        Ok(self.listed_path(artifact.kind))
+    }
+
+    /// Resolve a descriptor already found in this attempt's inventory.
+    fn listed_path(&self, kind: ArtifactKind) -> PathBuf {
+        if let Some((stage, canonical)) = &self.media_stage {
+            let staged = match kind {
+                ArtifactKind::Journal(StreamId::Frames | StreamId::Stills) => true,
+                ArtifactKind::VideoSegment { monitor, segment } => canonical.get(&monitor).is_none_or(|last| segment > *last),
+                _ => false,
+            };
+            if staged { return stage.join(kind.relative_uri()); }
+        }
+        self.layout.path(kind)
     }
 
     /// The output inventory entry of a still or cursor image: `None` when the
@@ -297,6 +319,43 @@ impl PackageReader {
         scan.finish()
     }
 
+    /// Final Stop only: prove references from the complete frames journal
+    /// before the file owner can remove any unreferenced video. Failed attempts
+    /// may have slot gaps; malformed/truncated journals are never an empty set.
+    pub(crate) fn retain_referenced_video(&self, video: &mut [super::manifest::MonitorVideo],
+        check: &dyn Fn() -> io::Result<()>) -> PackageResult<()> {
+        if self.manifest.monitor_video.iter().enumerate().any(|(index, monitor)|
+            self.manifest.monitor_video[..index].iter().any(|prior| prior.monitor == monitor.monitor)
+                || monitor.segments.iter().any(|segment| segment.monitor != monitor.monitor)) {
+            return Err(PackageError::InvalidManifest);
+        }
+        let summary = self.manifest.streams.get(&StreamId::Frames).ok_or(PackageError::InvalidManifest)?;
+        let mut scan = JournalScan::prepare(self, check, false)?;
+        scan.strict = false;
+        scan.journal(StreamId::Frames, summary)?;
+        // Reuse the parser's actual scalar/fragment progress. A missing
+        // descriptor already failed in check_frame_row; now require complete
+        // physical descriptions. The shared final inventory checks every
+        // retained file extent before its first removal.
+        for progress in scan.segments.values() {
+            if progress.frames == 0 { continue; }
+            check().map_err(|error| PackageError::io(PackageOperation::ReadArtifact, error))?;
+            if progress.frames != progress.summary.frame_count || progress.end_100ns != progress.summary.local_end_100ns {
+                return Err(PackageError::InvalidJournal { stream: StreamId::Frames, row: 0 });
+            }
+            if progress.summary.published_bytes.is_none_or(|bytes| bytes == 0) {
+                return Err(PackageError::InvalidArtifact(ArtifactKind::VideoSegment {
+                    monitor: progress.summary.monitor, segment: progress.summary.segment }));
+            }
+        }
+        check().map_err(|error| PackageError::io(PackageOperation::ReadArtifact, error))?;
+        for monitor in video {
+            monitor.segments.retain(|segment| scan.segments.get(&(monitor.monitor, segment.segment))
+                .is_some_and(|progress| progress.frames != 0));
+        }
+        Ok(())
+    }
+
     /// Check one image a journal row names. A name that is not an inventoried
     /// image of the expected kind is an error of the naming row (`row_error`).
     fn validate_image(
@@ -306,8 +365,10 @@ impl PackageReader {
         if !matches!((artifact.kind, still), (ArtifactKind::StillImage(_), true) | (ArtifactKind::CursorImage(_), false)) {
             return Err(row_error());
         }
+        if artifact.attempt != *self.layout.id() { return Err(PackageError::WrongAttempt); }
+        let entry = self.image_entry(&artifact).ok_or(PackageError::ArtifactNotInventoried(artifact.kind))?;
         let invalid = || PackageError::InvalidArtifact(artifact.kind);
-        let mut file = self.open_artifact(&artifact)?;
+        let mut file = open_artifact(artifact.kind, self.listed_path(artifact.kind))?;
         let mut header = [0; 24];
         file.read_exact(&mut header).map_err(|error| {
             if error.kind() == io::ErrorKind::UnexpectedEof { invalid() }
@@ -319,8 +380,7 @@ impl PackageReader {
         let width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
         let height = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
         if width == 0 || height == 0 { return Err(invalid()); }
-        // `open_artifact` admits only inventoried images; the entry must describe the file.
-        if let Some(Some(entry)) = self.image_entry(&artifact) {
+        if let Some(entry) = entry {
             let bytes = file.get_ref().metadata()
                 .map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error))?.len();
             if (entry.width, entry.height, entry.bytes) != (width, height, bytes) {
@@ -371,20 +431,23 @@ struct JournalScan<'a> {
 impl<'a> JournalScan<'a> {
     /// Every inventoried segment is a nonempty file of its listed size.
     fn new(reader: &'a PackageReader, check: &'a dyn Fn() -> io::Result<()>) -> PackageResult<Self> {
+        Self::prepare(reader, check, true)
+    }
+
+    fn prepare(reader: &'a PackageReader, check: &'a dyn Fn() -> io::Result<()>, inspect_inventory: bool) -> PackageResult<Self> {
         let manifest = &reader.manifest;
         let mut segments = BTreeMap::new();
         for video in &manifest.monitor_video {
             for segment in &video.segments {
                 check().map_err(|error| PackageError::io(PackageOperation::ReadArtifact, error))?;
-                let artifact = ArtifactRef {
-                    attempt: manifest.attempt_id.clone(),
-                    kind: ArtifactKind::VideoSegment { monitor: video.monitor, segment: segment.segment },
-                };
-                let file = reader.open_artifact(&artifact)?;
-                let bytes = file.get_ref().metadata()
-                    .map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error))?.len();
-                if segment.published_bytes.is_some_and(|listed| listed != bytes) {
-                    return Err(PackageError::InvalidArtifact(artifact.kind));
+                if inspect_inventory {
+                    let kind = ArtifactKind::VideoSegment { monitor: video.monitor, segment: segment.segment };
+                    let file = open_artifact(kind, reader.listed_path(kind))?;
+                    let bytes = file.get_ref().metadata()
+                        .map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error))?.len();
+                    if segment.published_bytes.is_some_and(|listed| listed != bytes) {
+                        return Err(PackageError::InvalidArtifact(kind));
+                    }
                 }
                 let progress = SegmentProgress { summary: segment, frames: 0, last_pts: None, end_100ns: 0 };
                 if segments.insert((video.monitor, segment.segment), progress).is_some() {
@@ -428,6 +491,16 @@ impl<'a> JournalScan<'a> {
             let kind = envelope.kind.as_deref().map(RowKind::parse);
             if let Some(kind) = kind {
                 counts.count_row(&kind.tally(&value));
+            }
+            if stream == StreamId::Frames && kind.is_some() {
+                // A failed stream may contain the existing gap/health service
+                // rows. Never interpret an unknown row or a service row with
+                // frame mapping fields as evidence that media is unreferenced.
+                if !matches!(kind, Some(RowKind::Gap | RowKind::Health))
+                    || ["encoded", "segment", "frame_in_segment", "pts_100ns", "duration_100ns",
+                        "media_fragments", "frame_id", "slot"].iter().any(|key| value.get(*key).is_some()) {
+                    return Err(error());
+                }
             }
             match (stream, kind) {
                 // The frames stream has no gap or health rows.
@@ -924,7 +997,9 @@ mod provenance_tests {
         assert_eq!(parsed.capture_source, Some(SelectedSourceKind::Ordinary));
         assert_eq!(parsed.source_t_us, Some(SessionTimeUs(-10)));
         assert_eq!(parsed.source_uncertainty_us, Some(crate::protocol::UncertaintyUs(4)));
-        for field in ["frame_id", "approval_generation", "source_t_us", "capture_recv_t_us"] {
+        current["approval_generation"] = Value::Null;
+        assert!(read(&current).valid_capture_provenance());
+        for field in ["frame_id", "source_t_us", "capture_recv_t_us"] {
             let mut broken = current.clone(); broken[field] = Value::Null;
             assert!(!read(&broken).valid_capture_provenance(), "missing {field}");
         }

@@ -1,8 +1,9 @@
 use std::{
     cell::Cell,
+    collections::VecDeque,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::{AtomicU8, Ordering}, mpsc::{Receiver, SyncSender}},
+    sync::{Arc, atomic::{AtomicU8, Ordering}},
 };
 
 use windows::{
@@ -16,7 +17,7 @@ use windows::{
 
 use crate::protocol::SegmentId;
 
-use super::{ProbeError, ProbeKind, io_error, mf, stage, unavailable, wide};
+use super::{ProbeError, ProbeKind, io_error, mf, pipeline::channel, stage, unavailable, wide};
 
 const REVOKED: &str = "The elevated video prefix was revoked before publication";
 /// Renames retried after a transient sharing or lock violation.
@@ -89,7 +90,7 @@ pub(super) struct Published {
 pub(super) struct Verdict {
     pub segment: SegmentId,
     /// `Ok(None)`: the media was revoked and its part removed.
-    pub outcome: Result<Option<Published>, ProbeError>,
+    pub outcome: Result<Option<Verified>, ProbeError>,
 }
 
 impl Recording {
@@ -176,59 +177,71 @@ fn unless_revoked<T>(result: Result<T, ProbeError>, pending: &Path) -> Result<Op
     }
 }
 
-/// The per-monitor segment verifier. It decodes each handed-off part, with a
-/// hardware decoder on its own D3D11 device when available, and publishes it
-/// by renaming it to `.mp4` only after verification. The video worker keeps
-/// at most two parts in flight.
+/// Verify the same two global in-flight parts (active plus waiting). The
+/// verified media remains unpublished until Frames receives its complete packet.
 pub(super) fn verify_segments(
-    adapter: IDXGIAdapter1, parts: Receiver<SegmentToVerify>, verdicts: SyncSender<Verdict>,
+    adapter: IDXGIAdapter1, mut parts: channel::Receiver<SegmentToVerify>, verdicts: channel::Sender<Verdict>,
     deadline: impl Fn() -> Option<std::time::Instant>,
 ) {
-    let _apartment = match super::com_apartment() {
-        Ok(apartment) => apartment,
-        Err(error) => {
-            // Without COM no part can be verified. The first part's verdict
-            // carries the cause; the worker then sees the verifier exit, and
-            // every part stays `.part`.
-            if let Ok(part) = parts.recv() {
-                let _ = verdicts.send(Verdict { segment: part.segment, outcome: Err(error) });
-            }
-            return;
-        }
-    };
-    let decoder = super::capture_device(&adapter).and_then(|device| {
+    parts.bind();
+    let apartment = super::com_apartment();
+    let decoder = apartment.as_ref().ok().and_then(|_| super::capture_device(&adapter).and_then(|device| {
         let (token, manager) = mf::device_manager()?;
         stage(unsafe { manager.ResetDevice(&device, token) }, "Attach the segment decoder D3D11 device")?;
         Ok(manager)
-    }).ok();
-    for part in parts {
+    }).ok());
+    let mut pending = VecDeque::with_capacity(super::video::VERIFIER_QUEUE);
+    loop {
+        while pending.len() < super::video::VERIFIER_QUEUE {
+            let Ok(part) = parts.try_recv() else { break; };
+            pending.push_back(part);
+        }
+        let Some(part) = pending.pop_front() else {
+            if parts.is_closed() && parts.is_empty() { break; }
+            parts.wait(None);
+            continue;
+        };
         let segment = part.segment;
-        let outcome = part.publish(decoder.as_ref(), &deadline);
-        if verdicts.send(Verdict { segment, outcome }).is_err() {
+        if let Err(error) = apartment {
+            // Preserve the original COM failure on the first part's verdict.
+            verdicts.send(Verdict { segment, outcome: Err(error) });
             return;
         }
+        let outcome = part.verify(decoder.as_ref(), &deadline);
+        if matches!(verdicts.send_counted(Verdict { segment, outcome }, |_| ()), channel::Delivery::Closed) { break; }
     }
+}
+
+/// Verified bytes remain in the existing .part until their bundled rows reach
+/// the publication owner. Dropping this value leaves an unpublished part, as
+/// the existing unverified/abandoned path does; no disk work runs in Drop.
+pub(super) struct Verified {
+    part: SegmentToVerify,
+    pub timing: Published,
 }
 
 impl SegmentToVerify {
     pub(super) fn publish(
         self, decoder: Option<&IMFDXGIDeviceManager>, deadline: &impl Fn() -> Option<std::time::Instant>,
     ) -> Result<Option<Published>, ProbeError> {
-        // A rejected or abandoned part stays `.part`.
-        unless_revoked(self.verify_and_rename(decoder, deadline), &self.pending)
+        let Some(verified) = self.verify(decoder, deadline)? else { return Ok(None); };
+        verified.publish(deadline)
     }
 
-    fn verify_and_rename(
+    pub(super) fn verify(
+        self, decoder: Option<&IMFDXGIDeviceManager>, deadline: &impl Fn() -> Option<std::time::Instant>,
+    ) -> Result<Option<Verified>, ProbeError> {
+        let timing = unless_revoked(self.verify_media(decoder, deadline), &self.pending)?;
+        Ok(timing.map(|timing| Verified { part: self, timing }))
+    }
+
+    fn verify_media(
         &self, decoder: Option<&IMFDXGIDeviceManager>, deadline: &impl Fn() -> Option<std::time::Instant>,
     ) -> Result<Published, ProbeError> {
         let decoded_end = Cell::new(None);
         let check = || {
-            if self.claim.is_abandoned() {
-                return Err(unavailable(ABANDONED));
-            }
-            if !(self.authorized)(decoded_end.get()) {
-                return Err(revoked());
-            }
+            if self.claim.is_abandoned() { return Err(unavailable(ABANDONED)); }
+            if !(self.authorized)(decoded_end.get()) { return Err(revoked()); }
             check_deadline(deadline)
         };
         let mut timing = self.expected.clone();
@@ -236,8 +249,6 @@ impl SegmentToVerify {
         let end = match hardware {
             Some(Ok(end)) => end,
             _ => {
-                // The software decoder decides when hardware decoding is
-                // unavailable or failed for a reason other than this check.
                 check()?;
                 timing.clone_from(&self.expected);
                 verify_decoded_frames(&self.pending, &mut timing, self.size, &check, None)?
@@ -245,29 +256,38 @@ impl SegmentToVerify {
         };
         decoded_end.set(Some(end));
         let bytes = fs::metadata(&self.pending).map_err(|error| io_error("Inspect the verified MP4 extent", error))?.len();
-        if bytes == 0 {
-            return Err(unavailable("The verified MP4 file is empty"));
-        }
+        if bytes == 0 { return Err(unavailable("The verified MP4 file is empty")); }
         check()?;
-        // Publication is the commit point: once claimed, the worker waits for
-        // this verdict, and a published file is never returned to `.part`.
-        if !self.claim.try_publish() {
-            return Err(unavailable(ABANDONED));
-        }
-        let mut retries = 0;
-        loop {
-            match fs::rename(&self.pending, &self.path) {
-                Ok(()) => return Ok(Published { local_end_100ns: end, bytes, timing }),
-                Err(error) if retries < RENAME_RETRIES && transient_lock(&error) => {
-                    retries += 1;
-                    check_deadline(deadline)?;
-                    let delay = deadline().map_or(RENAME_RETRY_DELAY,
-                        |limit| RENAME_RETRY_DELAY.min(limit.saturating_duration_since(std::time::Instant::now())));
-                    std::thread::sleep(delay);
+        Ok(Published { local_end_100ns: end, bytes, timing })
+    }
+}
+
+impl Verified {
+    pub(super) fn publish(self, deadline: &impl Fn() -> Option<std::time::Instant>) -> Result<Option<Published>, ProbeError> {
+        let Self { part, timing } = self;
+        let result = (|| {
+            if part.claim.is_abandoned() { return Err(unavailable(ABANDONED)); }
+            if !(part.authorized)(Some(timing.local_end_100ns)) { return Err(revoked()); }
+            check_deadline(deadline)?;
+            // Claim only at the receiving file owner, never while a lossy
+            // result or bundled frame payload is still waiting in a channel.
+            if !part.claim.try_publish() { return Err(unavailable(ABANDONED)); }
+            let mut retries = 0;
+            loop {
+                match fs::rename(&part.pending, &part.path) {
+                    Ok(()) => return Ok(timing),
+                    Err(error) if retries < RENAME_RETRIES && transient_lock(&error) => {
+                        retries += 1;
+                        check_deadline(deadline)?;
+                        let delay = deadline().map_or(RENAME_RETRY_DELAY,
+                            |limit| RENAME_RETRY_DELAY.min(limit.saturating_duration_since(std::time::Instant::now())));
+                        std::thread::sleep(delay);
+                    }
+                    Err(error) => return Err(io_error("Publish the MP4", error)),
                 }
-                Err(error) => return Err(io_error("Publish the MP4", error)),
             }
-        }
+        })();
+        unless_revoked(result, &part.pending)
     }
 }
 

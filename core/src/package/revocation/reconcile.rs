@@ -8,6 +8,8 @@ use super::timeline::{Bounds, Eligibility, Evidence, Scope};
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ObservationKind {
     Foreground,
+    Unchanged,
+    Prohibition,
     /// Desktop, notice loss, access or lifecycle discontinuity. Never infer
     /// the state before/through a barrier from a later ordinary snapshot.
     Barrier,
@@ -24,9 +26,14 @@ pub(crate) struct Observation {
     pub approval_generation: Option<u64>,
 }
 impl Observation {
+    pub(crate) fn observed_grant(&self) -> Option<Bounds> {
+        let ObservationKind::Snapshot { ordinary_permission: Some(grant) } = self.observation else { return None };
+        Some(Bounds { earliest: grant.earliest, latest: self.evidence.bounds.latest })
+    }
+    pub(crate) fn unchanged(&self) -> bool { matches!(self.observation, ObservationKind::Unchanged) }
     pub fn valid_shape(&self) -> bool {
         match self.observation {
-            ObservationKind::Foreground => self.evidence.scope == Scope::Attempt
+            ObservationKind::Unchanged | ObservationKind::Prohibition | ObservationKind::Foreground => self.evidence.scope == Scope::Attempt
                 && self.evidence.eligibility == Eligibility::Unknown && self.approval_generation.is_none(),
             ObservationKind::Barrier => self.evidence.eligibility == Eligibility::Unknown && self.approval_generation.is_none(),
             ObservationKind::Snapshot { ordinary_permission } => matches!(self.evidence.scope, Scope::Admission(epoch) if epoch != 0)
@@ -105,6 +112,7 @@ pub(super) struct State {
     barrier_end: Option<SessionTimeUs>,
     group: Option<Group>,
     transition_upper: Option<SessionTimeUs>,
+    prohibition_through: Option<SessionTimeUs>,
     pending: Option<Pending>,
     last_known_snapshot: Option<Evidence>,
 }
@@ -116,7 +124,7 @@ impl State {
     }
     pub(super) fn push_with_dependencies<E>(&mut self, admission: u64, seal: u64, item: Observation,
         emit: &mut impl FnMut(Evidence) -> Result<(), E>, dependencies: &mut impl FnMut(Inference) -> Result<(), E>) -> Result<(), Error<E>> {
-        let Self { previous, barrier_end, group, transition_upper, pending, last_known_snapshot } = self;
+        let Self { previous, barrier_end, group, transition_upper, prohibition_through, pending, last_known_snapshot } = self;
         let evidence = item.evidence;
         let key = (evidence.bounds.earliest, evidence.bounds.latest, evidence.revision);
         if previous.is_some_and(|prior| prior > key) { return Err(Error::Invalid(Invalid::Order)); }
@@ -135,6 +143,7 @@ impl State {
             accept(waiting, emit, dependencies)?;
         }
         match item.observation {
+            ObservationKind::Unchanged => {},
             ObservationKind::Foreground => {
                 *transition_upper = Some(transition_upper.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
                 if let Some(waiting) = pending.take() { emit(waiting.evidence).map_err(Error::Output)?; }
@@ -151,7 +160,10 @@ impl State {
                 *pending = Some(Pending { evidence, group: next_group, confirmed_by: None, resolved: false });
                 *last_known_snapshot = None;
             }
-            ObservationKind::Barrier => {
+            ObservationKind::Prohibition | ObservationKind::Barrier => {
+                if matches!(item.observation, ObservationKind::Prohibition) {
+                    *prohibition_through = Some(prohibition_through.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
+                }
                 if evidence.eligibility != Eligibility::Unknown { return Err(Error::Invalid(Invalid::Permission)); }
                 if let Some(waiting) = pending.take() { emit(waiting.evidence).map_err(Error::Output)?; }
                 *barrier_end = Some(barrier_end.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
@@ -166,6 +178,12 @@ impl State {
                     || permission.earliest > evidence.bounds.latest || permission.latest < evidence.bounds.latest)
                     || (evidence.eligibility == Eligibility::Allowed) != ordinary_permission.is_some() {
                     return Err(Error::Invalid(Invalid::Permission));
+                }
+                if let (Some(until), Some(grant)) = (*prohibition_through, ordinary_permission) {
+                    // A snapshot of the old grant cannot reopen a delivered ban,
+                    // even if the snapshot's receipt falls inside the banned run.
+                    if grant.earliest <= until { return Ok(()); }
+                    *prohibition_through = None;
                 }
                 if last_known_snapshot.is_some_and(|previous| evidence.eligibility != Eligibility::Unknown
                     && previous.eligibility != evidence.eligibility
@@ -259,6 +277,27 @@ mod tests {
             |span| { output.push((span.start.0, span.end.0)); Ok::<_, ()>(()) }).unwrap();
         output
     }
+    #[test]
+    fn recorded_prohibition_distinguishes_two_changes_between_snapshots() {
+        let changes = |first| {
+            let mut first_change = event(2, 10, 10);
+            first_change.observation = first;
+            let mut second_change = event(3, 15, 15);
+            second_change.observation = ObservationKind::Prohibition;
+            runs(vec![snapshot(1, 0, 0, 0), first_change, second_change, snapshot(4, 20, 20, 20)])
+        };
+        assert_eq!(changes(ObservationKind::Unchanged), vec![(0, 15), (20, 100)]);
+        assert_eq!(changes(ObservationKind::Prohibition), vec![(0, 10), (20, 100)]);
+    }
+
+    #[test]
+    fn old_grant_snapshot_does_not_release_a_recorded_prohibition() {
+        let mut late = event(4, 10, 10);
+        late.observation = ObservationKind::Prohibition;
+        assert_eq!(runs(vec![snapshot(1, 0, 0, 0), snapshot(2, 15, 15, 0),
+            snapshot(3, 25, 25, 25), late]), vec![(0, 10), (25, 100)]);
+    }
+
     #[test]
     fn late_a_b_a_retains_the_return_tail_without_authorizing_the_middle() {
         assert_eq!(runs(vec![snapshot(1, 0, 0, 0), snapshot(2, 50, 50, 0), event(3, 20, 20), event(4, 40, 40)]),

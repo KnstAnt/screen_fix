@@ -54,16 +54,8 @@ pub(crate) struct Deadline<'a> {
     /// The failure reported when `at` passes; each bound names its own stage.
     expired: Failure,
     cancellation: &'a Cancellation,
-    scope: Option<Scope<'a>>,
+    scope: Option<&'a Cancellation>,
     peer: Option<&'a Process>,
-}
-
-/// The grant scope of an operation: its cancellation and a polled liveness
-/// predicate.
-#[derive(Clone, Copy)]
-struct Scope<'a> {
-    cancel: &'a Cancellation,
-    current: &'a dyn Fn() -> bool,
 }
 
 impl<'a> Deadline<'a> {
@@ -76,17 +68,15 @@ impl<'a> Deadline<'a> {
         Self { peer: Some(peer), ..self }
     }
 
-    /// Also fails with `ScopeClosed` once `cancel` is cancelled or `current`
-    /// returns false.
-    pub(crate) fn scoped(self, cancel: &'a Cancellation, current: &'a dyn Fn() -> bool) -> Self {
-        Self { scope: Some(Scope { cancel, current }), ..self }
+    pub(crate) fn scoped(self, cancel: &'a Cancellation) -> Self {
+        Self { scope: Some(cancel), ..self }
     }
 
     pub(crate) fn has_scope(self) -> bool { self.scope.is_some() }
 
     pub(crate) fn check(self) -> Result<()> {
         self.cancellation.check()?;
-        if self.scope.is_some_and(|scope| scope.cancel.check().is_err() || !(scope.current)()) {
+        if self.scope.is_some_and(|scope| scope.check().is_err()) {
             return Err(Failure::ScopeClosed);
         }
         if let Some(peer) = self.peer {
@@ -112,7 +102,7 @@ impl<'a> Deadline<'a> {
         });
         let grant_wait = self.scope.map(|scope| {
             let index = handles.len() as u32;
-            handles.push(scope.cancel.event.raw());
+            handles.push(scope.event.raw());
             WAIT_OBJECT_0 + index
         });
         let first = handles.len() as u32;
@@ -120,10 +110,7 @@ impl<'a> Deadline<'a> {
         let limit = handles.len() as u32;
         loop {
             self.check()?;
-            // Every other condition is a waited handle; only the scope
-            // predicate has to be polled.
             let remaining = self.at.saturating_duration_since(Instant::now());
-            let remaining = if self.scope.is_some() { remaining.min(POLL) } else { remaining };
             let outcome = unsafe { WaitForMultipleObjects(limit, handles.as_ptr(), 0, milliseconds(remaining)) };
             match outcome {
                 WAIT_OBJECT_0 => return Err(Failure::Cancelled),

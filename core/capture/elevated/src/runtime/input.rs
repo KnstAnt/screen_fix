@@ -2,13 +2,13 @@ use std::{
     os::windows::io::BorrowedHandle,
     sync::{
         Arc,
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
 };
 
 use screen_fix_native_observation::{
-    held,
+    fifo, held,
     input::{self, Collector, HookForeground, InputScope, NativeError, Settings, loss::{Backlog, Sent}},
 };
 use screen_fix_protocol::{
@@ -23,7 +23,7 @@ use crate::win::{Failure, Result};
 
 use super::{grant::{Grant, InputLoss}, timing::INPUT_HOLDBACK, witness::{HeldAccess, coarse_lower}};
 
-pub(super) const SLOTS: usize = 256;
+pub(super) use screen_fix_native_observation::channel::EVIDENCE_SLOTS as SLOTS;
 
 pub(super) struct Item {
     pub(super) grant: Arc<Grant>,
@@ -37,7 +37,7 @@ pub(super) struct Native {
 
 impl Native {
     pub(super) fn start(
-        grant: Arc<Grant>, frequency: QpcFrequency, pen_hid: bool, send: SyncSender<Item>,
+        grant: Arc<Grant>, frequency: QpcFrequency, pen_hid: bool, send: fifo::Sender<Item>,
     ) -> Result<Self> {
         let (ready, registered) = mpsc::sync_channel(1);
         let worker = thread::Builder::new().name("elevated-native-input".into()).spawn(move || {
@@ -103,7 +103,7 @@ struct Output {
 /// which sends through it.
 struct Sink {
     grant: Arc<Grant>,
-    send: SyncSender<Item>,
+    send: fifo::Sender<Item>,
     visit: Option<VisitBinding>,
 }
 
@@ -216,20 +216,17 @@ impl Output {
 }
 
 impl Sink {
-    /// Queues `record`, or hands it back when the queue has no room.
+    /// Keep a binding refusal distinct from silent transport eviction.
     fn offer(&self, record: HelperToCore) -> std::result::Result<Sent, NativeError> {
-        let evidence = InputEvidence::try_from(record.clone()).map_err(|_| transport())?;
-        Ok(if self.enqueue(evidence)? { Sent::Accepted } else { Sent::Full(record) })
-    }
-
-    fn enqueue(&self, evidence: InputEvidence) -> std::result::Result<bool, NativeError> {
-        let Some(visit) = self.visit else { return Ok(false); };
-        if self.grant.evidence_cancel(visit).is_none() { return Ok(false); }
+        let evidence = InputEvidence::try_from(record).map_err(|_| transport())?;
+        let Some(visit) = self.visit.filter(|&visit| self.grant.evidence_cancel(visit).is_some()) else {
+            return Ok(Sent::Full(evidence.into()));
+        };
         let record = GrantedInput { visit, evidence };
-        match self.send.try_send(Item { grant: Arc::clone(&self.grant), record }) {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => Err(transport()),
+        let item = Item { grant: Arc::clone(&self.grant), record };
+        match self.send.send_counted(item, |_| ()) {
+            fifo::Delivery::Queued | fifo::Delivery::Evicted(()) => Ok(Sent::Accepted),
+            fifo::Delivery::Closed => Err(transport()),
         }
     }
 }

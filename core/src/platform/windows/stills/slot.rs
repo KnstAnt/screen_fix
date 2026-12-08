@@ -90,7 +90,7 @@ pub(in crate::platform::windows) fn save_slot(kind: SaveKind) -> (Trigger, Role)
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum SlotOutcome {
     /// `image` is relative to `raw/`, where the journal lives (D-1).
-    Saved { image: Option<String>, deduplicated: bool },
+    Saved { image: Option<String>, deduplicated: bool, #[serde(skip)] capture_revision: Option<u64> },
     Dropped { reason: DropReason },
     Failed { operation: &'static str, native_code: Option<i32> },
     Unavailable { reason: Missing },
@@ -226,7 +226,8 @@ pub(super) struct FrameEvidence {
     id: FrameId,
     source_t_us: SessionTimeUs,
     recv_t_us: SessionTimeUs,
-    approval_generation: ApprovalGeneration,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_generation: Option<ApprovalGeneration>,
     capture_source: SelectedSourceKind,
     width: u32,
     height: u32,
@@ -451,6 +452,29 @@ impl SaveRef {
 }
 
 impl StillRow {
+    pub(in crate::platform::windows) fn withdrawn_frames(&self, revision: u64,
+        mut withdrawn: impl FnMut(FrameId) -> std::io::Result<bool>,
+    ) -> std::io::Result<[Option<FrameId>; 2]> {
+        let mut result = [None; 2];
+        if revision == 0 { return Ok(result); }
+        let before = self.slot.as_ref().map(|slot| (&slot.outcome, slot.frame.as_ref()));
+        let seen = self.seen.as_ref().and_then(|seen| seen.joined.as_ref())
+            .and_then(|half| Some((half.seen_outcome.as_ref()?, half.seen_frame.as_ref())));
+        let mut previous = None;
+        for (index, half) in [before, seen].into_iter().enumerate() {
+            let Some((SlotOutcome::Saved { image: Some(_), capture_revision, .. }, frame)) = half else { continue; };
+            if *capture_revision == Some(revision) { continue; }
+            let id = frame.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?.id;
+            let lost = match previous {
+                Some((prior, lost)) if prior == id => lost,
+                _ => withdrawn(id)?,
+            };
+            previous = Some((id, lost));
+            result[index] = lost.then_some(id);
+        }
+        Ok(result)
+    }
+
     /// The encoded journal row.
     pub(in crate::platform::windows) fn value(&self) -> serde_json::Result<serde_json::Value> {
         serde_json::to_value(self)
@@ -503,12 +527,6 @@ impl StillRow {
         let reason = if finishing { DropReason::StillOwnerClosed } else { DropReason::StillOrderedDeadline };
         self.fallback_reason = self.reason.replace(StillReason::Dropped(reason));
     }
-
-    /// The image files this row names, relative to `raw/`.
-    pub(in crate::platform::windows) fn images(&self) -> impl Iterator<Item = &str> {
-        let seen = self.seen.as_ref().and_then(|seen| seen.joined.as_ref()).and_then(|joined| joined.seen_file.as_deref());
-        self.file.as_deref().into_iter().chain(seen)
-    }
 }
 
 /// The approved fallback row of a still slot (schema §6): the PDF fields
@@ -545,14 +563,14 @@ pub(super) mod tests {
     fn frame(sequence: u64) -> FrameEvidence {
         FrameEvidence {
             id: FrameId { monitor: MonitorId(1), epoch: CaptureEpoch(5), sequence: FrameSequence(sequence) },
-            source_t_us: SessionTimeUs(900), recv_t_us: SessionTimeUs(950), approval_generation: ApprovalGeneration(6),
+            source_t_us: SessionTimeUs(900), recv_t_us: SessionTimeUs(950), approval_generation: None,
             capture_source: SelectedSourceKind::Ordinary,
             width: 8, height: 6, color: CaptureColor::Sdr, source_uncertainty_us: None,
         }
     }
 
     fn saved(image: &str, deduplicated: bool) -> SlotOutcome {
-        SlotOutcome::Saved { image: Some(image.into()), deduplicated }
+        SlotOutcome::Saved { image: Some(image.into()), deduplicated, capture_revision: None }
     }
 
     /// The saved row of a before slot with its frame and settled confirmation.
@@ -565,7 +583,7 @@ pub(super) mod tests {
     #[test]
     fn row_value_bytes() -> serde_json::Result<()> {
         let mut slot = slot();
-        let saved = SlotOutcome::Saved { image: Some("images/a.png".into()), deduplicated: false };
+        let saved = SlotOutcome::Saved { image: Some("images/a.png".into()), deduplicated: false, capture_revision: None };
         assert_eq!(serde_json::to_string(&slot.row_value(&saved).value()?)?,
             r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":null,"file":"images/a.png","frame":null,"frame_obs_id":null,"geometry":{"epoch":2,"monitor":1},"height":null,"kind":"still","monitor":1,"outcome":{"deduplicated":false,"image":"images/a.png","kind":"saved"},"reason":null,"role":"before","save":null,"scroll_device":null,"settled_confirmed_t_us":null,"source_t_us":null,"trigger":"pre_action","trigger_t_us":1000,"width":null}"#);
         assert_eq!(serde_json::to_string(&slot.row_value(&SlotOutcome::dropped(DropReason::FrameNotApproved)).value()?)?,
@@ -595,8 +613,25 @@ pub(super) mod tests {
     #[test]
     fn saved_row_bytes() -> serde_json::Result<()> {
         assert_eq!(serde_json::to_string(&saved_row().value()?)?,
-            r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":null,"file":"images/a.png","frame":{"approval_generation":6,"capture_source":"ordinary","color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":4},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8},"frame_obs_id":4,"geometry":{"epoch":2,"monitor":1},"height":6,"kind":"still","monitor":1,"outcome":{"deduplicated":false,"image":"images/a.png","kind":"saved"},"reason":null,"role":"before","save":null,"scroll_device":null,"settled_confirmed_t_us":980,"source_t_us":900,"trigger":"pre_action","trigger_t_us":1000,"width":8}"#);
+            r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":null,"file":"images/a.png","frame":{"capture_source":"ordinary","color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":4},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8},"frame_obs_id":4,"geometry":{"epoch":2,"monitor":1},"height":6,"kind":"still","monitor":1,"outcome":{"deduplicated":false,"image":"images/a.png","kind":"saved"},"reason":null,"role":"before","save":null,"scroll_device":null,"settled_confirmed_t_us":980,"source_t_us":900,"trigger":"pre_action","trigger_t_us":1000,"width":8}"#);
         Ok(())
+    }
+
+    #[test]
+    fn joined_row_checks_only_stale_distinct_captures() {
+        let half = |n, revision| Public { frame: Some(frame(n)), ..slot() }.row_value(&SlotOutcome::Saved {
+            image: Some("images/a.png".into()), deduplicated: true, capture_revision: revision,
+        });
+        let calls = |row: StillRow| {
+            let mut ids = Vec::new();
+            row.withdrawn_frames(2, |id| { ids.push(id.sequence.0); Ok(true) }).unwrap();
+            ids
+        };
+        assert!(calls(half(4, Some(2)).join_seen(half(5, Some(2)))).is_empty());
+        assert_eq!(calls(half(4, Some(2)).join_seen(half(5, Some(1)))), [5]);
+        assert_eq!(calls(half(4, None).join_seen(half(4, None))), [4]);
+        assert_eq!(calls(half(4, None).join_seen(half(5, None))), [4, 5]);
+        assert_eq!(half(4, Some(2)).value().unwrap(), half(4, None).value().unwrap());
     }
 
     /// The seen half joins the before half's row (IMG-2), naming its file
@@ -605,7 +640,7 @@ pub(super) mod tests {
     fn join_seen_bytes() -> serde_json::Result<()> {
         const BEFORE: &str = r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":null,"file":"images/a.png","frame":null,"frame_obs_id":null,"geometry":{"epoch":2,"monitor":1},"height":null,"kind":"still","monitor":1,"outcome":{"deduplicated":false,"image":"images/a.png","kind":"saved"},"reason":null,"role":"before","save":null,"scroll_device":null,"#;
         const AFTER: &str = r#""settled_confirmed_t_us":null,"source_t_us":null,"trigger":"pre_action","trigger_t_us":1000,"width":null}"#;
-        const FRAME: &str = r#"{"approval_generation":6,"capture_source":"ordinary","color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":5},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8}"#;
+        const FRAME: &str = r#"{"capture_source":"ordinary","color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":5},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8}"#;
         let before = || slot().row_value(&saved("images/a.png", false));
         let seen = Public { role: Role::Seen, frame: Some(frame(5)), ..slot() };
         let joined = before().join_seen(seen.row_value(&saved("images/b.png", false)));

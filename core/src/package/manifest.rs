@@ -255,6 +255,11 @@ pub(crate) struct OpenInterval {
 }
 
 impl MonitorVideo {
+    /// New correction outputs are numbered above all input segments on this monitor.
+    pub(crate) fn last_segment_id(&self) -> Option<SegmentId> {
+        self.segments.iter().map(|segment| segment.segment).max()
+    }
+
     /// Account one published slot row to the present-and-admitted intervals.
     pub(crate) fn note_interval(
         &mut self, epoch: AdmissionEpoch, present: bool, encoded: bool,
@@ -315,6 +320,10 @@ pub struct PngCounters {
     /// are kept.
     #[serde(default)]
     pub unreferenced_images: u64,
+    /// The PNG owner's unsuccessful final removals, kept apart until final
+    /// correction counts references in the closed, corrected stills journal.
+    #[serde(skip)]
+    pub(crate) failed_revoked_removals: u64,
 }
 
 /// One image file published by its owner. The canonical file name is its digest.

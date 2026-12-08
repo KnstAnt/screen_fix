@@ -79,9 +79,10 @@ impl Fixture {
         for frame in self.stills.holds.frames() {
             let native = frame.work.borrow().native_pending();
             if native { self.images.keep(frame.clone()); }
-            frame.work.borrow_mut().advance(Some(&self.png));
+            frame.work.borrow_mut().advance(None);
             self.audit.entry(frame.metadata.id.sequence.0).or_insert(frame);
         }
+        self.stills.submit_png(&self.png);
         self.stills.start_readback(&self.device, &self.images, &mut self.readbacks, &self.png, Instant::now())
             .unwrap_or_else(|e| panic!("{e}"));
         if write { self.worker.fixture_step(&self.layout, &self.session, &mut self.counters); }

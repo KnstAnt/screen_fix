@@ -18,6 +18,8 @@ pub(crate) struct Read {
 pub(crate) enum Source {
     Transition {
         foreground: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prohibited: Option<bool>,
         source_tick: Option<MessageTickMs>,
         anchor: Option<MessageTickAnchor>,
         bounds: Option<(QpcTick, QpcTick)>,
@@ -62,21 +64,31 @@ impl Record for Raw {
     }
 }
 
+pub(crate) fn unknown_source_bounds(staging: ClockOrigin, clock: ClockOrigin, received: QpcTick) -> Option<Bounds> {
+    Bounds::new(clock.time(staging.origin_qpc.min(clock.origin_qpc)).ok()?, clock.time(received).ok()?)
+}
+
 impl Raw {
     pub fn normalize(self, clock: ClockOrigin) -> Option<Observation> {
         if !self.valid_original() || clock.qpc_frequency != self.staging_clock.qpc_frequency { return None; }
         let received = clock.time(self.received).ok()?;
         let mut evidence = Evidence { revision: self.envelope.revision, scope: Scope::Attempt,
-            bounds: Bounds::new(clock.time(self.staging_clock.origin_qpc.min(clock.origin_qpc)).ok()?, received)?,
+            bounds: unknown_source_bounds(self.staging_clock, clock, self.received)?,
             received, eligibility: Eligibility::Unknown, settled_by: None };
         let (observation, approval_generation) = match self.source {
-            Source::Transition { foreground, bounds, .. } => {
+            Source::Transition { foreground, prohibited, bounds, .. } => {
                 if let Some((lo, hi)) = bounds {
                     evidence.bounds = Bounds::new(clock.time(lo).ok()?, clock.time(hi).ok()?)?;
                 }
                 // Missing source timing cannot prove either a window transition
                 // or its chronology; do not infer allowed continuity across it.
-                (if foreground && bounds.is_some() { ObservationKind::Foreground } else { ObservationKind::Barrier }, None)
+                let kind = match prohibited {
+                    Some(false) => ObservationKind::Unchanged,
+                    Some(true) => ObservationKind::Prohibition,
+                    None if foreground && bounds.is_some() => ObservationKind::Foreground,
+                    None => ObservationKind::Barrier,
+                };
+                (kind, None)
             }
             Source::Snapshot { read, admission, permission, generation } => {
                 if read.clock != clock { return None; }
@@ -85,7 +97,7 @@ impl Raw {
                 evidence.eligibility = if permission.is_some() { Eligibility::Allowed } else { Eligibility::Unknown };
                 (ObservationKind::Snapshot { ordinary_permission: permission }, generation)
             }
-            Source::Loss { .. } => (ObservationKind::Barrier, None),
+            Source::Loss { .. } => (ObservationKind::Prohibition, None),
             Source::Barrier => {
                 evidence.bounds = Bounds { earliest: received, latest: received };
                 (ObservationKind::Barrier, None)

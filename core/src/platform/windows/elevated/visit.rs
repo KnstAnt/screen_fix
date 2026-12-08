@@ -124,12 +124,14 @@ impl Host {
         self.peer.send(Control::Stop { before_qpc, cleanup_deadline_qpc: Some(cleanup_deadline_qpc) })
     }
 
-    pub(super) fn next_status(&self) -> Result<Option<Status>> { self.peer.status() }
+    pub(super) fn admit_incoming(&mut self) { self.peer.admit_incoming(); }
 
-    pub(super) fn next_observation(&self) -> Result<Option<(QpcTick, Observation)>> { self.peer.observation() }
+    pub(super) fn next_status(&mut self) -> Result<Option<Status>> { self.peer.status() }
+
+    pub(super) fn next_observation(&mut self) -> Result<Option<(QpcTick, Observation)>> { self.peer.observation() }
 
     /// The next input record; `Some(None)` is a record whose payload did not decode (E3).
-    pub(super) fn next_input(&self) -> Result<Option<Option<GrantedInput>>> { self.peer.input() }
+    pub(super) fn next_input(&mut self) -> Result<Option<Option<GrantedInput>>> { self.peer.input() }
 
     pub(super) fn binding(&self) -> Option<VisitBinding> {
         self.grant.as_ref().map(|grant| grant.binding)

@@ -1,65 +1,123 @@
-//! Bounded consumer of the closed lifecycle and foreground indices. The same
-//! query path is used by staging and by the final accepted-revision rescan.
+//! Closed admission coverage for staging and final evidence comparison.
+//! Fragmented periods are read from the ordered foreground evidence.
 use crate::package::diagnostics::cause::technical_error;
 
-use std::{fs, io, path::{Path, PathBuf}, sync::Arc};
+use std::{fs, io, path::Path};
 use crate::package::metadata::SelectedSourceKind;
-use super::{domains::{Domain, Domains}, index::{Index, Validated}, journal::SourceOrder, timeline::{Bounds, Span}};
+use super::{domains::{Domain, Domains}, journal::SourceOrder, timeline::{Bounds, Span}};
 
-enum DomainSet { Disk(Domains), One(Domain) }
-impl DomainSet {
-    fn count(&self) -> u64 { match self { Self::Disk(domains) => domains.count(), Self::One(_) => 1 } }
-    fn at(&mut self, position: u64) -> io::Result<Domain> {
-        match self { Self::Disk(domains) => domains.at(position), Self::One(domain) if position == 0 => Ok(*domain),
-            _ => Err(technical_error(io::ErrorKind::InvalidData, "Unknown shared admission")) }
-    }
-    fn find(&mut self, epoch: u64) -> io::Result<Domain> {
-        match self { Self::Disk(domains) => domains.find(epoch), Self::One(domain) if domain.epoch == epoch => Ok(*domain),
-            _ => Err(technical_error(io::ErrorKind::InvalidData, "Unknown shared admission")) }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosedCoverage { Ordered, Empty, Whole, Partial, Gap }
+
+impl ClosedCoverage {
+    fn observe(&mut self, partial: &mut Option<Span>, domain: Domain, can_store_span: bool, run: Span) {
+        (*self, *partial) = match (*self, *partial) {
+            (Self::Empty, _) if run == domain.span => (Self::Whole, None),
+            (Self::Empty, _) if can_store_span => (Self::Partial, Some(run)),
+            (Self::Partial, Some(prefix)) if prefix.start == domain.span.start && run.end == domain.span.end =>
+                (Self::Gap, Span::new(prefix.end, run.start)),
+            _ => (Self::Ordered, None),
+        };
     }
 }
+
 pub(crate) struct History {
-    domains: DomainSet,
-    directory: PathBuf,
+    domains: Domains,
     revision: u64,
-    cached: Option<Index>,
-    _artifact: Option<Arc<Validated>>,
+    coverage: Vec<ClosedCoverage>,
+    partial: Option<Span>,
+    restaged: bool,
 }
 impl History {
     pub(crate) fn revision(&self) -> u64 { self.revision }
-    pub fn build(mut domains: Domains, source: SourceOrder, directory: &Path,
+    pub fn closed(domains: Domains, source: &SourceOrder, directory: &Path,
         check: &dyn Fn() -> io::Result<()>) -> io::Result<Self> {
         check()?;
         fs::create_dir_all(directory)?;
+        let mut previous = 0;
+        let mut coverage = Vec::new();
+        let mut partial = None;
         for position in 0..domains.count() {
             check()?;
             let domain = domains.at(position)?;
-            if domain.source == SelectedSourceKind::Elevated { continue; }
-            let scratch = directory.join(format!("epoch-{}", domain.epoch));
-            let ordered = source.resolve_checked(domain.epoch, &scratch, check)?;
-            let index = ordered.build_index_checked(domain.epoch, domain.span,
-                &directory.join(format!("{}.idx", domain.epoch)), check)?;
-            drop(index); drop(ordered);
-            check()?; fs::remove_dir_all(scratch)?;
+            if domain.epoch <= previous { return Err(super::rows::invalid()); }
+            previous = domain.epoch;
+            if domain.source == SelectedSourceKind::Elevated {
+                coverage.push(ClosedCoverage::Whole);
+                continue;
+            }
+            let partial_available = partial.is_none();
+            let (kind, span) = source.with_resolved(domain.epoch, &directory.join(format!("epoch-{}", domain.epoch)), check,
+                |ordered| {
+                    let mut kind = ClosedCoverage::Empty;
+                    let mut partial = None;
+                    ordered.emit_allowed_checked(domain.epoch, domain.span, |run| {
+                        kind.observe(&mut partial, domain, partial_available, run);
+                        Ok(())
+                    }, check)?;
+                    Ok((kind, partial))
+                })?;
+            if span.is_some() { partial = span; }
+            coverage.push(kind);
         }
         check()?;
-        Ok(Self { domains: DomainSet::Disk(domains), directory: directory.to_owned(), revision: source.revision(), cached: None, _artifact: None })
+        Ok(Self { domains, revision: source.revision(), coverage, partial, restaged: false })
     }
-    pub(crate) fn shared(domain: Domain, artifact: Arc<Validated>, check: &dyn Fn() -> io::Result<()>) -> io::Result<Self> {
-        let reader = artifact.reader(check)?;
-        if reader.admission() != domain.epoch { return Err(technical_error(io::ErrorKind::InvalidData, "Shared index disagrees with admission")); }
-        Ok(Self { domains: DomainSet::One(domain), directory: artifact.directory().to_owned(), revision: artifact.revision(),
-            cached: Some(reader), _artifact: Some(artifact) })
+    /// Compare every sealed run and classify changed coverage in the same pass.
+    pub(crate) fn apply_sealed(&mut self, original: &SourceOrder, source: &SourceOrder, work: &Path,
+        context: &Path, clock: &crate::package::metadata::AttemptClock, check: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
+        if self.revision != original.revision() || self.revision > source.revision() || self.restaged { return Err(super::rows::invalid()); }
+        let mut position = 0;
+        let mut changed = false;
+        let count = super::domains::visit_closed(context, clock, check, |domain| {
+            if self.domains.at(position)? != domain { return Err(super::rows::invalid()); }
+            position += 1;
+            if domain.source == SelectedSourceKind::Ordinary {
+                source.with_resolved(domain.epoch, work, check, |ordered| {
+                    let old_kind = self.coverage[(position - 1) as usize];
+                    let owns_span = matches!(old_kind, ClosedCoverage::Partial | ClosedCoverage::Gap);
+                    let can_store_span = self.partial.is_none() || owns_span;
+                    let mut kind = ClosedCoverage::Empty;
+                    let mut partial: Option<Span> = None;
+                    let mut observe = |run| kind.observe(&mut partial, domain, can_store_span, run);
+                    let same = if old_kind == ClosedCoverage::Ordered {
+                        original.with_resolved(domain.epoch, &work.with_extension("original"), check, |prior| {
+                            ordered.same_allowed(&prior, domain.epoch, domain.span, &mut observe, check)
+                        })?
+                    } else {
+                        let mut prior = self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.into_iter().flatten();
+                        let mut same = true;
+                        ordered.emit_allowed_checked(domain.epoch, domain.span, |run| {
+                            observe(run);
+                            same &= prior.next() == Some(run);
+                            Ok(())
+                        }, check)?;
+                        same && prior.next().is_none()
+                    };
+                    if same { return Ok(()); }
+                    if self.revision == source.revision() { return Err(super::rows::invalid()); }
+                    if owns_span || partial.is_some() { self.partial = partial; }
+                    self.coverage[(position - 1) as usize] = kind;
+                    changed = true;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        if self.domains.count() != count { return Err(super::rows::invalid()); }
+        check()?;
+        if changed {
+            self.restaged = true;
+            self.revision = source.revision();
+        }
+        Ok(changed)
     }
-    pub fn domain(&mut self, epoch: u64, source: SelectedSourceKind) -> io::Result<Domain> {
+    pub fn domain(&self, epoch: u64, source: SelectedSourceKind) -> io::Result<Domain> {
         let domain = self.domains.find(epoch)?;
         if domain.source != source { return Err(technical_error(io::ErrorKind::Other, "Capture source disagrees with its admission")); }
         Ok(domain)
     }
-    /// Exact equivalence over the frozen capture domains. A newer accepted
-    /// event can leave every media decision unchanged (including after Stop).
-    /// Each index is validated against its own evidence revision before its
-    /// canonical runs are compared. IO/cancellation never means equality.
+    #[cfg(test)]
     pub fn same_decisions(&mut self, other: &mut Self, check: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
         check()?;
         if self.domains.count() != other.domains.count() { return Ok(false); }
@@ -67,41 +125,168 @@ impl History {
             check()?;
             let domain = self.domains.at(position)?;
             if domain != other.domains.at(position)? { return Ok(false); }
-            if domain.source != SelectedSourceKind::Elevated
-                && !self.index(domain.epoch, check)?.same_within(other.index(domain.epoch, check)?, domain.span, check)? {
+            if self.inline_runs(domain)?.ok_or_else(super::rows::invalid)? !=
+                other.inline_runs(domain)?.ok_or_else(super::rows::invalid)? {
                 return Ok(false);
             }
         }
         check()?;
         Ok(true)
     }
-    #[cfg(test)]
-    pub(crate) fn fixture_matches_index(&mut self, epoch: u64, expected: &mut Index,
-        span: Span, check: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
-        self.index(epoch, check)?.same_within(expected, span, check)
+    fn inline_runs(&self, domain: Domain) -> io::Result<Option<[Option<Span>; 2]>> {
+        let kind = self.coverage.get(self.domains.position(domain.epoch)?).ok_or_else(super::rows::invalid)?;
+        Ok(Some(match kind {
+            ClosedCoverage::Empty => [None, None],
+            ClosedCoverage::Whole => [Some(domain.span), None],
+            ClosedCoverage::Partial => [Some(self.partial.ok_or_else(super::rows::invalid)?), None],
+            ClosedCoverage::Gap => {
+                let gap = self.partial.ok_or_else(super::rows::invalid)?;
+                [Span::new(domain.span.start, gap.start), Span::new(gap.end, domain.span.end)]
+            }
+            ClosedCoverage::Ordered => return Ok(None),
+        }))
     }
-    fn index(&mut self, epoch: u64, check: &dyn Fn() -> io::Result<()>) -> io::Result<&mut Index> {
-        check()?;
-        if self.cached.as_ref().is_none_or(|index| index.admission() != epoch) {
-            self.cached = Some(Index::open_checked(&self.directory.join(format!("{epoch}.idx")), self.revision, epoch, check)?);
+    pub(crate) fn inline_capture(&self, domain: Domain, bounds: Bounds) -> io::Result<Option<bool>> {
+        let request = Permission::Capture(bounds);
+        if !request.valid() { return Err(technical_error(io::ErrorKind::Other, "Invalid correction permission request")); }
+        if !request.inside(domain.span) { return Ok(Some(false)); }
+        let Some(inline) = self.inline_runs(domain)? else { return Ok(None); };
+        Ok(Some(inline.into_iter().flatten().any(|run| request.inside(run))))
+    }
+    /// Select only complete allowed runs containing this physical segment's requests.
+    pub(crate) fn permission_batch(&self, domain: Domain, requests: Vec<Permission>,
+        check: &dyn Fn() -> io::Result<()>, ordered_batch: impl FnOnce(Vec<Permission>) -> io::Result<PermissionBatch>) -> io::Result<PermissionBatch> {
+        if domain.source == SelectedSourceKind::Elevated {
+            return PermissionBatch::build(domain, None, requests, check);
         }
-        self.cached.as_mut().ok_or_else(|| technical_error(io::ErrorKind::Other, "Missing admission index"))
+        let Some(inline) = self.inline_runs(domain)? else {
+            return ordered_batch(requests);
+        };
+        for request in &requests {
+            check()?;
+            if !request.valid() { return Err(technical_error(io::ErrorKind::InvalidData, "Invalid correction permission request")); }
+        }
+        let mut runs = Vec::new();
+        for run in inline.into_iter().flatten() {
+            check()?;
+            if requests.iter().any(|request| request.inside(run)) { runs.push(run); }
+        }
+        Ok(PermissionBatch { domain, runs })
     }
     pub fn permits_capture(&mut self, epoch: u64, source: SelectedSourceKind, capture: Bounds,
         check: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
-        check()?;
-        let domain = self.domain(epoch, source)?;
-        if capture.earliest > capture.latest { return Err(technical_error(io::ErrorKind::Other, "Invalid capture uncertainty")); }
-        if capture.earliest < domain.span.start || capture.latest >= domain.span.end { return Ok(false); }
-        if source == SelectedSourceKind::Elevated { return Ok(true); }
-        self.index(epoch, check)?.permits_capture(capture)
+        self.permits(epoch, source, Permission::Capture(capture), check)
     }
-    pub fn fragments(&mut self, epoch: u64, source: SelectedSourceKind, display: Span,
-        mut emit: impl FnMut(Span) -> io::Result<()>, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    pub(crate) fn permits(&mut self, epoch: u64, source: SelectedSourceKind, request: Permission,
+        check: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
         check()?;
         let domain = self.domain(epoch, source)?;
-        let Some(display) = domain.span.intersect(display) else { return Ok(()); };
-        if source == SelectedSourceKind::Elevated { return emit(display); }
-        self.index(epoch, check)?.fragments(display, |span| { check()?; emit(span) })
+        if !request.valid() { return Err(technical_error(io::ErrorKind::Other, "Invalid correction permission request")); }
+        if !request.inside(domain.span) { return Ok(false); }
+        if source == SelectedSourceKind::Elevated { return Ok(true); }
+        Ok(self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.into_iter().flatten().any(|run| request.inside(run)))
+    }
+
+    /// Classify only the intersection with this history's finite admission.
+    /// Input records may be uncertain; these runs are the resulting capture
+    /// decisions used by permits_capture.
+    #[cfg(test)]
+    pub(crate) fn capture_decisions(&mut self, epoch: u64, source: SelectedSourceKind, window: Span,
+        mut emit: impl FnMut(Span, bool) -> io::Result<()>, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        check()?;
+        let domain = self.domain(epoch, source)?;
+        let Some(window) = domain.span.intersect(window) else { return Ok(()); };
+        if source == SelectedSourceKind::Elevated { return emit(window, true); }
+        let mut cursor = window.start;
+        for allowed in self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.into_iter().flatten().filter_map(|run| run.intersect(window)) {
+            check()?;
+            if let Some(gap) = Span::new(cursor, allowed.start) { emit(gap, false)?; }
+            emit(allowed, true)?;
+            cursor = allowed.end;
+        }
+        if let Some(gap) = Span::new(cursor, window.end) { check()?; emit(gap, false)?; }
+        Ok(())
     }
 }
+
+/// The two existing authorization questions. Capture bounds are inclusive;
+/// display is half-open and must be wholly covered by one finalized run.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Permission { Capture(Bounds), Display(Span) }
+impl Permission {
+    fn valid(self) -> bool {
+        match self { Self::Capture(bounds) => bounds.earliest <= bounds.latest,
+            Self::Display(span) => span.start < span.end }
+    }
+    fn start(self) -> crate::protocol::SessionTimeUs {
+        match self { Self::Capture(bounds) => bounds.earliest, Self::Display(span) => span.start }
+    }
+    fn inside(self, run: Span) -> bool {
+        match self {
+            Self::Capture(bounds) => run.start <= bounds.earliest && bounds.latest < run.end,
+            Self::Display(span) => run.start <= span.start && span.end <= run.end,
+        }
+    }
+}
+
+/// Only runs containing this bounded job's requests are retained. The complete
+/// containing run, rather than the seed span, also checks transcoded timing and
+/// joins without rereading history or collecting all runs in a time window.
+pub(crate) struct PermissionBatch { domain: Domain, runs: Vec<Span> }
+impl PermissionBatch {
+    pub(crate) fn build(domain: Domain, ordered: Option<&super::journal::Ordered>, requests: Vec<Permission>,
+        check: &dyn Fn() -> io::Result<()>) -> io::Result<Self> {
+        Self::collect(domain, ordered, requests, true, check)
+    }
+    pub(crate) fn for_live_requests(domain: Domain, ordered: &super::journal::Ordered, requests: Vec<Permission>,
+        check: &dyn Fn() -> io::Result<()>) -> io::Result<Self> {
+        Self::collect(domain, Some(ordered), requests, false, check)
+    }
+    fn collect(domain: Domain, ordered: Option<&super::journal::Ordered>, mut requests: Vec<Permission>,
+        read_to_end: bool, check: &dyn Fn() -> io::Result<()>) -> io::Result<Self> {
+        check()?;
+        if domain.epoch == 0 || domain.span.start >= domain.span.end || requests.iter().any(|request| !request.valid()) {
+            return Err(technical_error(io::ErrorKind::InvalidData, "Invalid correction permission batch"));
+        }
+        let mut runs = Vec::new();
+        if domain.source != SelectedSourceKind::Elevated {
+            let ordered = ordered.ok_or_else(|| technical_error(io::ErrorKind::InvalidData, "Missing ordinary correction evidence"))?;
+            requests.sort_unstable_by_key(|request| request.start());
+            let mut seeds = requests.into_iter().peekable();
+            ordered.with_run_cursor(domain.epoch, domain.span, check, |next| {
+                while read_to_end || seeds.peek().is_some() {
+                    let Some(run) = next()? else { break; };
+                    check()?;
+                    if Self::consume_run(&mut seeds, run) { runs.push(run); }
+                }
+                Ok(())
+            })?;
+        }
+        check()?;
+        Ok(Self { domain, runs })
+    }
+    fn consume_run(seeds: &mut std::iter::Peekable<impl Iterator<Item = Permission>>, run: Span) -> bool {
+        let mut needed = false;
+        while seeds.peek().is_some_and(|request| request.start() < run.end) {
+            needed |= seeds.next().expect("peeked request").inside(run);
+        }
+        needed
+    }
+    /// Callers seed each original capture/display needed by the current job.
+    /// A rewritten picture may use any span inside that same finalized run.
+    pub(crate) fn permits(&self, epoch: u64, source: SelectedSourceKind, request: Permission) -> io::Result<bool> {
+        if self.domain.epoch != epoch || self.domain.source != source {
+            return Err(technical_error(io::ErrorKind::InvalidData, "Correction request disagrees with its admission"));
+        }
+        if !request.valid() { return Err(technical_error(io::ErrorKind::InvalidData, "Invalid correction permission request")); }
+        if !request.inside(self.domain.span) { return Ok(false); }
+        if source == SelectedSourceKind::Elevated { return Ok(true); }
+        let index = self.runs.partition_point(|run| run.start <= request.start());
+        Ok(index != 0 && request.inside(self.runs[index - 1]))
+    }
+    #[cfg(test)]
+    pub(super) fn retained_runs(&self) -> usize { self.runs.len() }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaptureRequest { pub epoch: u64, pub source: SelectedSourceKind, pub bounds: Bounds }

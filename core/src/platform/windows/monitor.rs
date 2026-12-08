@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel}},
+    sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, SyncSender, TryRecvError, sync_channel}},
     thread,
     time::{Duration, Instant},
 };
@@ -101,7 +101,7 @@ pub(super) struct Completion {
 }
 
 pub(super) struct VideoTarget {
-    pub send: SyncSender<video::Observation>,
+    pub send: super::pipeline::channel::Sender<video::Observation>,
     pub device: ID3D11Device,
     pub adapter: display::AdapterId,
     pub source_bounds: crate::protocol::PhysicalRect,
@@ -110,9 +110,9 @@ pub(super) struct VideoTarget {
     pub rejected: usize,
     pub unavailable: Arc<AtomicBool>,
     pub evidence: Arc<slots::Evidence>,
-    pub reconfigure: SyncSender<FormatRequest>,
+    pub reconfigure: super::pipeline::channel::Sender<FormatRequest>,
     /// Encoder self-check pictures requested while a format request is pending.
-    pub probes: Receiver<encoder::Probe>,
+    pub probes: super::pipeline::channel::Receiver<encoder::Probe>,
     pub pacing: Arc<RwLock<Option<(AdmissionEpoch, slots::Timeline)>>>,
 }
 
@@ -273,7 +273,7 @@ pub(super) fn report_video_ready(worker: &WorkerSession, monitor: MonitorId, enc
 
 fn capture(
     selected: &SelectedMonitor, worker: &WorkerSession,
-    frame_policy: &FramePolicy, topology: &display::topology::Topology, borderless: bool, ready: SyncSender<Ready>, video: VideoTarget,
+    frame_policy: &FramePolicy, topology: &display::topology::Topology, borderless: bool, ready: SyncSender<Ready>, mut video: VideoTarget,
     png: still_png::Inbox, rows: still_rows::Rows, counters: &mut CaptureCounters, epochs: &mut Vec<MonitorCapture>,
 ) -> Result<Option<AdmissionBoundary>, ProbeError> {
     let _apartment = com_apartment()?;
@@ -328,7 +328,7 @@ fn capture(
         video: VideoFeed {
             #[cfg(feature = "dev-log")]
             diagnostics: super::video_diagnostics::Timings::new("video_capture_timing"),
-            target: &video, worker, suspends: SuspendWatch::new(worker.suspend_marks()),
+            target: &mut video, worker, suspends: SuspendWatch::new(worker.suspend_marks()),
             converter: Some(converter), pending: None, waiting: TimelineWait::default(),
             pressure: PressureLog::default() },
         output, mode, images: ResourceSlot(Some(images)), painter, device, interop,
@@ -473,8 +473,10 @@ impl CaptureOwner<'_> {
         let Some(start) = self.worker.wait_for_start()? else { return Ok(None) };
         self.observations.arm_start(start.boundary, self.mode.geometry.id);
         let mut intake = Intake::new(self.worker);
+        let mut retained = Vec::new();
         loop {
             if let Some(pipeline) = &self.pipeline { pipeline.service(); }
+            self.observations.receive_inputs();
             self.completion.service()?;
             self.update_retirement()?;
             let admission = self.worker.admit()?;
@@ -499,6 +501,16 @@ impl CaptureOwner<'_> {
             let now = Instant::now();
             self.check_device(&mut intake, now)?;
             let now_session = open.clock.time(open.qpc)?;
+            let mut next_source = open.boundary.time;
+            if let Some(stamp) = intake.last_source {
+                next_source = next_source.max(open.clock.wgc_time(stamp)?.min(now_session));
+            }
+            if let Some(qpc) = intake.geometry_after {
+                next_source = next_source.max(open.clock.time(qpc)?);
+            }
+            retained.clear();
+            self.observations.retained_sources(&self.images.native, &mut retained);
+            self.frame_policy.media_progress(self.selected.id, false, open.boundary.epoch, next_source, &mut retained);
             let snapshot = self.topology.snapshot();
             let latest = snapshot.as_ref().and_then(|snapshot| snapshot.output(&self.selected.key).map(|output| output.cloned()));
             let item_closed = self.native_capture.as_ref().is_some_and(wgc::Capture::item_closed);
@@ -541,7 +553,7 @@ impl CaptureOwner<'_> {
                         drop(pending.wait);
                         intake.log.approved();
                         timed_video!(self.video.diagnostics, CaptureTake,
-                            self.take_frame(pending.borrowed, pending.frame, approval, timeline, size,
+                            self.take_frame(pending.borrowed, pending.frame, Some(approval), timeline, size,
                                 Instant::now(), &mut intake))?;
                     }
                     ApprovalDecision::Rejected => {
@@ -564,7 +576,7 @@ impl CaptureOwner<'_> {
                 self.wait_for_work(&intake, &open, true)?;
                 continue;
             }
-            // Free one of the four existing sources before taking another WGC frame.
+            // Start spilling with one destination left; dequeue may use it while the copy is pending.
             if !timed_video!(self.video.diagnostics, CapturePrepare,
                 self.observations.prepare_capture(&self.device, &mut self.images.native,
                     &mut self.readbacks, self.png, now))?
@@ -584,6 +596,11 @@ impl CaptureOwner<'_> {
                 borrowed.return_ready();
                 continue;
             };
+            if self.worker.ordinary_source_active(open.boundary.epoch) {
+                timed_video!(self.video.diagnostics, CaptureTake,
+                    self.take_frame(borrowed, frame, None, timeline, size, Instant::now(), &mut intake))?;
+                continue;
+            }
             let until = SessionTimeUs(frame.source_time.min(frame.dequeued_time).0.saturating_add(MAX_POLICY_CONTENTION_US));
             // Ownership moves into one bounded pending cell; the next iteration
             // can service video, thumbnails and readback while policy catches up.
@@ -728,9 +745,16 @@ impl CaptureOwner<'_> {
         devlog!("still_buffer", "pause monitor={} counters={:?}", self.selected.id.0, self.observations.counters);
         self.retire_destinations()?;
         self.worker.finish_pause(cutoff, PauseProducer::Capture(self.selected.id));
-        let Some(opened) = self.worker.wait_for_reopen(cutoff)? else {
-            return Ok(false);
+        let opened = loop {
+            if let Some(pipeline) = &self.pipeline { pipeline.service(); }
+            self.observations.receive_inputs();
+            if let Some(reopened) = self.worker.try_reopen(cutoff)? { break reopened; }
+            // Production lifecycle changes already wake the capture dispatcher.
+            // Isolated capture fixtures use the existing bounded fact wait.
+            if let Some(pipeline) = &self.pipeline { pipeline.wait(None); }
+            else { self.worker.wait_pause_end(cutoff, Duration::from_millis(5)); }
         };
+        let Some(opened) = opened else { return Ok(false) };
         self.frozen_final = None;
         self.images.native.clear_history();
         self.images.thumbnails = pixels::Thumbnails::new(&self.device, &self.painter)?;
@@ -930,10 +954,10 @@ impl CaptureOwner<'_> {
         };
         let (reply, result) = sync_channel(1);
         let sent = request_device.clone()
-            .map(|device| self.video.target.reconfigure.try_send(FormatRequest { at: now_session, output: target, device, reply }));
+            .map(|device| self.video.target.reconfigure.send_counted(FormatRequest { at: now_session, output: target, device, reply }, |_| ()));
         match sent {
             None => self.format.rejected_snapshot = received,
-            Some(Ok(())) => {
+            Some(super::pipeline::channel::Delivery::Queued | super::pipeline::channel::Delivery::Evicted(())) => {
                 self.format.pending = Some(PendingFormat { retired_raw_since: None, reply: result, probe_device: request_device.flatten() });
                 if !needs_missing && !self.reconfiguring {
                     self.topology.reconfiguring(self.mode.geometry.id);
@@ -943,8 +967,7 @@ impl CaptureOwner<'_> {
                 self.images.thumbnails.cancel();
                 self.images.native.clear_staged();
             }
-            Some(Err(TrySendError::Full(_))) => {}
-            Some(Err(TrySendError::Disconnected(_))) => return Err(unavailable("The video format owner closed unexpectedly")),
+            Some(super::pipeline::channel::Delivery::Closed) => return Err(unavailable("The video format owner closed unexpectedly")),
         }
         Ok(())
     }
@@ -955,7 +978,15 @@ impl CaptureOwner<'_> {
         if let Some(PendingFormat { probe_device: Some(probe_device), .. }) = &self.format.pending {
             // The video owner qualifies the new format's encoder with
             // pictures converted on this thread (VID-12).
-            while let Ok(probe) = self.video.target.probes.try_recv() {
+            // capture_probe issues its next request only after the previous
+            // reply completed or was abandoned. Only the newest survivor can
+            // still belong to the self-check waiting on this format's device.
+            let mut newest = None;
+            for _ in 0..super::pipeline::channel::CAPACITY {
+                let Ok(probe) = self.video.target.probes.try_recv() else { break; };
+                newest = Some(probe);
+            }
+            if let Some(probe) = newest {
                 let _ = probe.reply.try_send(encoder::probe_input(probe_device, probe.encoding));
             }
         }
@@ -1073,10 +1104,10 @@ impl CaptureOwner<'_> {
     /// Copy an approved frame out of WGC, then publish it, or stage it while
     /// its elevated receipt awaits certification.
     fn take_frame(
-        &mut self, borrowed: wgc::BorrowedFrame, frame: Admitted, approval: FrameApproval,
+        &mut self, borrowed: wgc::BorrowedFrame, frame: Admitted, approval: Option<FrameApproval>,
         timeline: Option<slots::Timeline>, size: SizeInt32, now: Instant, intake: &mut Intake,
     ) -> Result<(), ProbeError> {
-        if approval.elevated_visit().is_some() && self.images.native.staging_full() {
+        if approval.is_some() && self.images.native.staging_full() {
             borrowed.return_ready();
             intake.scheduled = now + intake.interval;
             self.counters.native_pressure = self.counters.native_pressure.saturating_add(1);
@@ -1109,16 +1140,24 @@ impl CaptureOwner<'_> {
         let metadata = FrameMetadata {
             id: FrameId { monitor: self.selected.id, epoch: self.mode.capture_epoch, sequence: FrameSequence(intake.sequence) },
             geometry: self.mode.geometry, admission: receipt.boundary.epoch,
-            approval_generation: approval.generation, source_t_us: frame.source_time,
-            coverage: approval.coverage.clone(),
+            approval_generation: approval.as_ref().map(|grant| grant.generation), source_t_us: frame.source_time,
+            coverage: approval.and_then(|grant| grant.coverage),
             recv_t_us: frame.recv_time,
             source_uncertainty_us: None, color: self.mode.conversion, extent: self.images.extent,
         };
         let publish_at = receipt.clock.time(clock::qpc()?)?;
-        let current = timed_video!(self.video.diagnostics, CapturePublicationApproval,
-            self.frame_policy.current(receipt.boundary.epoch, publish_at));
-        if !permit_m1_publication(&metadata, self.selected, receipt.boundary)
-            || (metadata.elevated_visit().is_some() && current.is_none_or(|approval| !approval.owns(&metadata))) || !metadata.covered()
+        let source_ready = timed_video!(self.video.diagnostics, CapturePublicationApproval, {
+            if metadata.elevated_visit().is_some() {
+                self.frame_policy.current(receipt.boundary.epoch, publish_at).is_some_and(|approval| approval.owns(&metadata))
+            } else {
+                let bounds = crate::package::revocation::timeline::Bounds {
+                    earliest: metadata.source_t_us, latest: metadata.source_t_us,
+                };
+                self.worker.ordinary_source_active(metadata.admission)
+                    && !self.frame_policy.ordinary_prohibited(metadata.admission, bounds)
+            }
+        });
+        if !permit_m1_publication(&metadata, self.selected, receipt.boundary) || !source_ready || !metadata.covered()
         {
             self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
             return Ok(());
@@ -1149,7 +1188,7 @@ fn approval_decision(frame_policy: &FramePolicy, frame: &Admitted, until: Sessio
         frame_policy.try_current(frame.receipt.boundary.epoch, approval_at)
     };
     match current {
-        Ok(Some(approval)) if approval.contains_source(content_time) || approval.can_stage(content_time, approval_at) =>
+        Ok(Some(approval)) if approval.elevated_visit().is_some() && (approval.contains_source(content_time) || approval.can_stage(content_time, approval_at)) =>
             ApprovalDecision::Ready(approval),
         Err(_) if approval_waiting(approval_at, until) => ApprovalDecision::Waiting,
         _ => {
@@ -1323,7 +1362,7 @@ impl Resources {
 struct VideoFeed<'a> {
     #[cfg(feature = "dev-log")]
     diagnostics: std::rc::Rc<super::video_diagnostics::Timings>,
-    target: &'a VideoTarget,
+    target: &'a mut VideoTarget,
     worker: &'a WorkerSession,
     suspends: SuspendWatch,
     converter: Option<gpu::Converter>,
@@ -1424,21 +1463,22 @@ impl VideoFeed<'_> {
         } else { None };
         if let Some(input) = input {
             let frame = video::Observation { input, metadata: metadata.clone(), available, change: native.change(metadata.id) };
-            match timed_video!(self.diagnostics, SendInput, self.target.send.try_send(frame)) {
-                Ok(()) => {
+            match timed_video!(self.diagnostics, SendInput, self.target.send.send_counted(frame, |old| (old.metadata.admission, old.metadata.source_t_us))) {
+                super::pipeline::channel::Delivery::Queued => {
                     #[cfg(all(test, feature = "dev-log"))]
                     integration_tests::joint::send_outcome(0);
                 }
-                Err(TrySendError::Full(_)) => {
+                super::pipeline::channel::Delivery::Evicted((epoch, displaced_time)) => {
                     #[cfg(all(test, feature = "dev-log"))]
                     integration_tests::joint::send_outcome(1);
-                    self.pressure.queue_full.note(|| format!("source_t_us={}", metadata.source_t_us.0));
+                    self.pressure.queue_full.note(|| format!("displaced_source_t_us={}", displaced_time.0));
                     counters.video_pressure = counters.video_pressure.saturating_add(1);
-                    if let Some(timeline) = timeline {
-                        self.target.evidence.queue_pressure(timeline.containing(metadata.source_t_us)?);
+                    if let Some(timeline) = timeline.filter(|_| epoch == open.boundary.epoch)
+                        && displaced_time >= timeline.slot(timeline.first())?.start {
+                        self.target.evidence.queue_pressure(timeline.containing(displaced_time)?);
                     }
                 }
-                Err(TrySendError::Disconnected(_)) => {
+                super::pipeline::channel::Delivery::Closed => {
                     #[cfg(all(test, feature = "dev-log"))]
                     integration_tests::joint::send_outcome(2);
                     counters.video_discarded = counters.video_discarded.saturating_add(1);

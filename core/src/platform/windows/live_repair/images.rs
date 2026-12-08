@@ -1,81 +1,121 @@
 //! PNG corrections execute on the existing PNG owner, between publication
 //! operations. Withdrawal follows immutable capture identity, not digest bytes.
 use super::*;
-use crate::{capture::frame::FrameMetadata, package::metadata::ImageFile, protocol::FrameId};
+use crate::{package::metadata::ImageFile, protocol::FrameId};
 
 mod occurrences;
 pub use occurrences::Progress;
-pub(super) use occurrences::{dirty_epoch, dirty_pending};
+pub(super) use occurrences::dirty_pending;
 
-fn marker(root: &Path, id: FrameId) -> PathBuf {
-    root.join("live_repair/withdrawn_frames").join(format!("{}-{}-{}", id.monitor.0, id.epoch.0, id.sequence.0))
+/// Inclusive capture sequence ranges, ordered independently for each monitor and epoch.
+#[derive(Debug, Default)]
+pub(in crate::platform::windows) struct Withdrawals {
+    cutoff: Option<SessionTimeUs>,
+    ranges: std::collections::BTreeMap<(crate::protocol::MonitorId, crate::protocol::CaptureEpoch, u64), (u64, SessionTimeUs)>,
 }
-pub(super) fn withdrawn(root: &Path, id: FrameId) -> io::Result<bool> { marker(root, id).try_exists() }
-fn withdraw(owner: &Handle, id: FrameId) -> io::Result<()> {
-    match fs::File::create_new(marker(owner.root(), id)) {
-        Ok(file) => {
-            file.sync_all()?;
-            let links = super::bundles::frame_links(owner,id).join("video");
-            if links.try_exists()? {
-                for link in fs::read_dir(links)? {
-                    let name = link?.file_name().into_string().map_err(|_| invalid())?;
-                    super::bundles::dirty(owner,&name,true)?;
-                }
-            }
-            occurrences::dirty_frame(owner, id)?;
-            owner.0.capture_revision.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)).map_err(|_| invalid())?;
-            owner.0.worker.pipeline_notify().publish(super::super::pipeline::Event::Policy);
-            owner.wake();
-            Ok(())
-        },
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
+
+impl Withdrawals {
+    pub(super) fn expire(&mut self, cutoff: SessionTimeUs) {
+        let cutoff = self.cutoff.map_or(cutoff, |prior| prior.max(cutoff));
+        self.cutoff = Some(cutoff);
+        self.ranges.retain(|_, (_, captured)| *captured >= cutoff);
     }
+    fn preceding(&self, id: FrameId) -> Option<(u64, u64, SessionTimeUs)> {
+        let key = |sequence| (id.monitor, id.epoch, sequence);
+        self.ranges.range(key(0)..=key(id.sequence.0)).next_back()
+            .map(|(key, &(end, captured))| (key.2, end, captured))
+    }
+    pub(in crate::platform::windows) fn contains(&self, id: FrameId) -> bool {
+        self.preceding(id).is_some_and(|(_, end, _)| id.sequence.0 <= end)
+    }
+    fn insert(&mut self, id: FrameId, captured: SessionTimeUs) -> bool {
+        let seq = id.sequence.0;
+        let key = |sequence| (id.monitor, id.epoch, sequence);
+        let start = match self.preceding(id) {
+            Some((_, end, _)) if seq <= end => return false,
+            Some((start, end, time)) if time == captured && end.checked_add(1) == Some(seq) => start,
+            _ => seq,
+        };
+        let end = seq.checked_add(1).and_then(|next| {
+            let next = key(next);
+            if self.ranges.get(&next)?.1 != captured { return None; }
+            self.ranges.remove(&next).map(|(end, _)| end)
+        }).unwrap_or(seq);
+        self.ranges.insert(key(start), (end, captured));
+        true
+    }
+}
+fn withdraw(owner: &Handle, id: FrameId, captured: SessionTimeUs) -> io::Result<bool> {
+    {
+        let mut state = owner.0.registration.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.withdrawals.cutoff.is_some_and(|cutoff| captured < cutoff) { return Ok(false); }
+        let Some(next) = owner.capture_revision().checked_add(1) else {
+            return if state.withdrawals.contains(id) { Ok(true) } else { Err(invalid()) };
+        };
+        if !state.withdrawals.insert(id, captured) { return Ok(true); }
+        owner.0.capture_revision.store(next, Ordering::Release);
+    }
+    owner.0.worker.pipeline_notify().publish(super::super::pipeline::Event::Policy);
+    owner.wake();
+    Ok(true)
 }
 impl Handle {
-    pub fn image_withdrawn(&self, id: FrameId) -> io::Result<bool> { withdrawn(self.root(), id) }
+    pub fn image_withdrawn(&self, id: FrameId) -> bool {
+        self.0.registration.lock().unwrap_or_else(PoisonError::into_inner).withdrawals.contains(id)
+    }
+    /// Recheck a retained, previously approved input after a confirmed capture
+    /// withdrawal. Another capture's marker cannot withdraw this picture.
+    pub fn image_withdrawn_since(&self, id: FrameId, checked: &mut u64) -> bool {
+        let revision = self.capture_revision();
+        if *checked == revision { return false; }
+        let withdrawn = self.image_withdrawn(id);
+        if !withdrawn { *checked = revision; }
+        withdrawn
+    }
     /// Pending names the evidence/epoch dependency. It must
     /// not create an irreversible withdrawal merely because time is pending.
-    pub fn withdraw_capture(&self, id: FrameId) -> io::Result<()> { withdraw(self, id) }
-    pub fn image_permission(&self, metadata: &FrameMetadata) -> io::Result<Permission> {
-        // C6.4 permits omitting an unproved source during producer closure.
-        // This is not a temporal revocation: do not persist a tombstone solely
-        // because the long proof must transfer to the final owner at Stop.
-        if self.0.worker.stop_requested() { return Ok(Permission::Decided(false)); }
-        match self.image_permission_open(metadata) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted && self.0.worker.stop_requested() => Ok(Permission::Decided(false)),
-            result => result,
-        }
+    pub fn withdraw_capture(&self, id: FrameId, captured: SessionTimeUs) -> io::Result<()> { withdraw(self, id, captured).map(|_| ()) }
+    pub fn correct_current_stills(&self, writer: crate::package::journal::JournalFile,
+        targets: &std::collections::BTreeSet<String>)
+        -> Result<(crate::package::journal::JournalFile, std::collections::BTreeSet<String>), crate::package::journal::JournalError> {
+        repair::correct_current_stills(writer, self.root(), targets,
+            &mut |id| Ok(self.image_withdrawn(id)), &|| self.check())
     }
-    fn image_permission_open(&self, metadata: &FrameMetadata) -> io::Result<Permission> {
-        self.check_snapshot(true)?;
-        if withdrawn(self.root(), metadata.id)? { return Ok(Permission::Decided(false)); }
-        if metadata.coverage.is_some() { return Ok(Permission::Decided(true)); }
-        let snapshot = self.snapshot(true)?;
-        let epoch = match self.read_epoch(metadata.admission) {
-            Ok(epoch) => epoch,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Permission::Pending(WaitFor::epoch())),
-            Err(error) => return Err(error),
-        };
-        let bounds = repair::capture_bounds(metadata.source_t_us, metadata.source_uncertainty_us)?;
-        let pending = WaitFor::image(bounds.latest, snapshot.fence, epoch.end)?;
-        if pending.pending() { return Ok(Permission::Pending(pending)); }
-        let mut history = match snapshot.history(self, metadata.admission, snapshot.fence, Some(bounds))? {
-            cache::Lookup::Ready(history) => history,
-            cache::Lookup::Pending(wait) => return Ok(Permission::Pending(wait)),
-        };
-        let allowed = history.permits_capture(metadata.admission.0, SelectedSourceKind::Ordinary, bounds,
-            metadata.id, &|| snapshot.check())?;
-        if !allowed { withdraw(self, metadata.id)?; }
-        Ok(Permission::Decided(allowed))
-    }
+
     /// Called only by the existing PNG writer, with its flushed sequence.
     pub fn correct_images(&self, images: &mut Vec<ImageFile>, progress: &mut Progress,
-        committed: u64) -> io::Result<ImageCorrection> {
-        match occurrences::correct(self, images, progress, committed) {
+        committed: crate::package::journal::ReadablePrefix,
+        reconcile: impl FnMut(std::collections::BTreeSet<String>) -> io::Result<std::collections::BTreeSet<String>>) -> io::Result<ImageCorrection> {
+        match occurrences::correct(self, images, progress, committed, reconcile) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted && self.0.worker.stop_requested() => Ok(ImageCorrection::Stopped),
             result => result,
         }
     }
-    pub fn images_dirty(&self) -> io::Result<bool> { dirty_pending(self) }
+    pub fn images_dirty(&self, progress: &Progress) -> bool { dirty_pending(self, progress) }
+}
+
+#[cfg(test)]
+#[test]
+fn withdrawal_ranges_merge_only_adjacent_sequences_in_the_same_epoch_and_monitor() {
+    use crate::protocol::{CaptureEpoch, FrameSequence, MonitorId};
+    let id = |monitor, epoch, sequence| FrameId {
+        monitor: MonitorId(monitor), epoch: CaptureEpoch(epoch), sequence: FrameSequence(sequence),
+    };
+    let mut set = Withdrawals::default();
+    for seq in [0, 2, u64::MAX, u64::MAX - 1] {
+        assert!(set.insert(id(1, 2, seq), SessionTimeUs(10)));
+    }
+    assert_eq!(set.ranges.len(), 3);
+    assert!(!set.contains(id(1, 2, 1)));
+    assert!(set.insert(id(1, 2, 1), SessionTimeUs(10)));
+    assert_eq!(set.ranges.len(), 2);
+    assert!(!set.insert(id(1, 2, 2), SessionTimeUs(10)));
+    assert!(!set.contains(id(0, 2, 1)));
+    assert!(!set.contains(id(1, 3, 1)));
+    assert!(set.insert(id(1, 2, 3), SessionTimeUs(11)));
+    set.expire(SessionTimeUs(10));
+    assert!(set.contains(id(1, 2, 2)));
+    set.expire(SessionTimeUs(11));
+    assert!(!set.contains(id(1, 2, 2)));
+    assert!(set.contains(id(1, 2, 3)));
 }

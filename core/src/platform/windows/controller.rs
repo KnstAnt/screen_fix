@@ -83,7 +83,7 @@ pub(crate) fn spawn(
     if let Some(activation) = trigger {
         lifecycle.lock().hotkeys.push(ControlNotice { activation, outcome: ControlOutcome::StartRequested });
     }
-    let (commands, incoming) = mpsc::sync_channel(8);
+    let (commands, incoming) = super::pipeline::channel::channel(Default::default());
     let (wake, woken) = mpsc::sync_channel(1);
     let (complete, result) = mpsc::sync_channel(1);
     let (ready, initialized) = mpsc::sync_channel(1);
@@ -123,6 +123,7 @@ pub(crate) fn spawn(
         crate::devlog::close();
         drop(facts);
         controller_lifecycle.changed.notify_all();
+        controller_lifecycle.pipeline_notify().publish(super::pipeline::Event::Control);
         let _ = complete.try_send(result);
     }).map_err(|error| CaptureError::owned(FailureComponent::Controller, "Start the session controller", None, error.to_string()))?;
     Ok(SessionHandle::new(result, Control { lifecycle, commands, wake }))
@@ -130,7 +131,7 @@ pub(crate) fn spawn(
 
 /// The controller thread's receiving ends.
 struct Inbox {
-    commands: Receiver<SessionCommand>,
+    commands: super::pipeline::channel::Receiver<SessionCommand>,
     wake: Receiver<()>,
     /// The recording worker's readiness.
     ready: Receiver<()>,
@@ -138,7 +139,7 @@ struct Inbox {
 
 fn run(
     lifecycle: &Lifecycle,
-    inbox: Inbox,
+    mut inbox: Inbox,
     endpoint: WorkerSession,
     hotkeys: ActiveHotkeys,
     record: fn(&WorkerSession) -> Result<SessionResult, CaptureError>,
@@ -158,7 +159,7 @@ fn run(
     let result = Controller {
         lifecycle, session: &session, hotkeys: &hotkeys, environment: &environment, notifications_ready, frequency,
         countdown: None, countdown_wait: None, pause_finished: None, disk_resume: None, subscribed: false,
-    }.coordinate(&inbox, &mut worker);
+    }.coordinate(&mut inbox, &mut worker);
     if let Err(error) = &result {
         devlog!("session", "controller failed: operation={:?} message={:?}", error.operation(), error.to_string());
         lifecycle.lock().record_fault(FaultReport::attempt(error));
@@ -257,7 +258,7 @@ struct Controller<'a> {
 
 impl Controller<'_> {
     fn coordinate(
-        &mut self, inbox: &Inbox, worker: &mut RecordingWorker,
+        &mut self, inbox: &mut Inbox, worker: &mut RecordingWorker,
     ) -> Result<Option<AdmissionBoundary>, CaptureError> {
         let lifecycle = self.lifecycle;
         loop {
@@ -288,8 +289,17 @@ impl Controller<'_> {
                 lifecycle.lock().status.startup = StartupStep::Ready;
                 self.countdown = Some(controller_qpc()?);
             }
-            // Bound processing per wake and revisit the independent Stop latch first.
-            for command in inbox.commands.try_iter().take(8) {
+            // The old command queue admitted eight waiting Pause/Resume requests.
+            // Drain the transport before a handler can enter a blocking transition.
+            let mut commands = [None; 8];
+            let mut refused = 0;
+            for index in 0..super::pipeline::channel::CAPACITY {
+                let Ok(command) = inbox.commands.try_recv() else { break; };
+                if let Some(slot) = commands.get_mut(index) { *slot = Some(command); }
+                else { refused += 1; }
+            }
+            if refused != 0 { devlog!("session", "command backlog full: dropped={refused}"); }
+            for command in commands.into_iter().flatten() {
                 if lifecycle.stop_requested() {
                     break;
                 }

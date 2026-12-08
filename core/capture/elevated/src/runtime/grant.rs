@@ -178,8 +178,8 @@ impl Grant {
         (focus.binding == visit).then_some(focus.native).flatten()
     }
 
-    pub(super) fn qualify_egress(&self, visit: VisitBinding, held: bool) -> bool {
-        if self.evidence_cancel(visit).is_none() { return false; }
+    pub(super) fn qualify_egress(&self, visit: VisitBinding, held: bool) -> Option<Arc<Cancellation>> {
+        let cancel = self.evidence_cancel(visit)?;
         let checked = self.read_open(held);
         if matches!(checked, Err(Failure::TargetChanged | Failure::TokenIdentity(_) | Failure::ProcessIdentity))
             && !self.session.witness.dirty()
@@ -188,7 +188,7 @@ impl Grant {
         {
             self.mark_uncertain(visit, self.armed_qpc);
         }
-        checked.is_ok() && self.evidence_cancel(visit).is_some()
+        (checked.is_ok() && self.witnessed_at(visit).is_some()).then_some(cancel)
     }
 
     pub(super) fn evidence_cancel(&self, visit: VisitBinding) -> Option<Arc<Cancellation>> {

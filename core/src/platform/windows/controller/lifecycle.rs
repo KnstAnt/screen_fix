@@ -5,7 +5,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, Receiver, SyncSender},
     },
     time::Duration,
 };
@@ -28,10 +28,8 @@ use super::{
 
 const SESSION_END_CONTROLLER_BUDGET: Duration = Duration::from_millis(3750);
 
-/// The frames merge owner's opening endpoint (§6.5). The controller sends
-/// each opening boundary with an acknowledgement sender and publishes the
-/// boundary to the workers only after the acknowledgement.
-pub(in crate::platform::windows) type FramesOpening = SyncSender<(AdmissionBoundary, SyncSender<()>)>;
+/// Bounded, nonblocking delivery of opening boundaries to the frames owner.
+pub(in crate::platform::windows) type FramesOpening = super::super::pipeline::channel::Sender<AdmissionBoundary>;
 
 #[derive(Default)]
 pub(super) struct Lifecycle {
@@ -43,6 +41,7 @@ pub(super) struct Lifecycle {
     pub(super) journal_flush_revision: AtomicU64,
     pub(super) controller_qpc: AtomicI64,
     pub(super) hotkey_keys: [u16; 4],
+    pub(super) repair_epochs: OnceLock<super::super::pipeline::channel::Sender<super::super::live_repair::Epoch>>,
     pub(super) frames_opening: OnceLock<FramesOpening>,
 }
 
@@ -124,7 +123,7 @@ pub(super) fn user_pause_available(phase: SessionPhase) -> bool {
 #[derive(Clone)]
 pub(crate) struct Control {
     pub(super) lifecycle: Arc<Lifecycle>,
-    pub(super) commands: SyncSender<SessionCommand>,
+    pub(super) commands: super::super::pipeline::channel::Sender<SessionCommand>,
     pub(super) wake: SyncSender<()>,
 }
 
@@ -178,10 +177,9 @@ impl Control {
         {
             return Err(CommandError::PauseUnavailable);
         }
-        self.commands.try_send(command).map_err(|error| match error {
-            TrySendError::Full(_) => CommandError::Busy,
-            TrySendError::Disconnected(_) => CommandError::ControllerUnavailable,
-        })?;
+        if matches!(self.commands.send_counted(command, |_| ()), super::super::pipeline::channel::Delivery::Closed) {
+            return Err(CommandError::ControllerUnavailable);
+        }
         let _ = self.wake.try_send(());
         Ok(())
     }

@@ -662,6 +662,8 @@ preserve source/receipt/event times. Publication still requires current approval
 a completion notification is never approval. PDF, privacy rules, automatic stills,
 thumbnail change detection, video pacing and buffer limits remain unchanged.
 
+**2026-12-08 implementation update.** For current event delivery, capture-time prohibitions, evidence adoption and closed-media correction, use sections 5–8 of [the architecture](SCREEN_FIX_ARCHITECTURE.md). The following dated sections describe the earlier implementation. Its READY files, ROOT publication, head partitions and per-frame positive proof reuse have been retired.
+
 ## 14. Live correction and accepted-event completion (2026-12-03; incremental follow-up 2026-12-04)
 
 C6.5 applies exclusions while recording. Source and display eligibility are separate:

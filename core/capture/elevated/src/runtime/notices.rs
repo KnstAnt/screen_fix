@@ -25,8 +25,8 @@ impl Owner {
             let notices = Notifications::start_scoped().map_err(|_| Failure::Witness)?;
             initialized.store(true, Release);
             let outcome = poll(&grant, &send, &seen, &notices);
-            if !notices.join() { return Err(Failure::Witness); }
-            outcome
+            let joined = notices.join();
+            outcome.and(if joined { Ok(()) } else { Err(Failure::Witness) })
         }).map_err(|_| Failure::Supervisor)?;
         Ok(Self { worker, ready })
     }

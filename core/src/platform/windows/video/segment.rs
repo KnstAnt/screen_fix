@@ -19,6 +19,7 @@ pub(super) struct Verifying {
     pub(super) summary: SegmentSummary,
     pub(super) index: Vec<slots::Row>,
     pub(super) coverage: Option<Arc<FrameCoverage>>,
+    pub(super) verified: Option<mp4::Verified>,
     claim: mp4::Claim,
     /// The QPC at which the part was closed, with the suspend sequence read after it.
     pub(super) handoff: AwakeMark,
@@ -160,7 +161,7 @@ impl Segment {
                 monitor, segment: self.id, common_start_us: self.start, frame_count: self.index.len() as u64,
                 local_end_100ns: 0, published_bytes: None, geometry, encoding: Some(self.encoding),
             },
-            index: self.index, coverage, claim: part.claim.clone(), handoff: AwakeMark { qpc: closed_qpc, suspends }, allowance,
+            index: self.index, coverage, verified: None, claim: part.claim.clone(), handoff: AwakeMark { qpc: closed_qpc, suspends }, allowance,
         };
         Ok(Closed::Part { pending, part, suppressed })
     }

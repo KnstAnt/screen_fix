@@ -4,27 +4,26 @@
 //! ledger entry becomes a typed `gap` row before the next row of the stream,
 //! at a boundary, or at close. Gap rows never compete with a full data queue
 //! for their existence: at worst they stay pending until the ingress tail.
-//! Boundary and health rows use a fixed room reserved above the data limit and
-//! shared by every lifecycle entry; when that room is full the submission
-//! fails with [`JournalStep::Reserve`], distinct from a failed writer, and the
-//! pending gaps stay in the ledger.
+//! Normal entries keep their row and byte budgets. The transport evicts the
+//! oldest whole packet at capacity. Only the writer can confirm an append or flush.
 
-use crate::package::diagnostics::cause::technical_error;
+use crate::package::diagnostics::cause::{IoFailure, technical_error};
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::File,
     io::{self, BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+use screen_fix_native_observation::fifo;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -41,9 +40,7 @@ use super::{
 const BUFFER_INTERVAL: Duration = Duration::from_secs(1);
 const DISK_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const MAX_ROW_BYTES: usize = 1024 * 1024;
-/// Lifecycle entries (gap batches, boundary and health rows) that may wait in
-/// the writer queue above the data limit at once.
-const BOUNDARY_ENTRIES: usize = 24;
+const JOURNAL_CAPACITY: usize = 256;
 const MAX_BOUNDARY_ROWS: usize = 512;
 const MAX_BOUNDARY_BYTES: usize = 128 * 1024;
 
@@ -59,6 +56,10 @@ pub(crate) enum JournalStep {
     Reserve,
     BufferedFlush,
     OsFlush,
+    Read,
+    Rewrite,
+    Replace,
+    Reopen,
     Close,
 }
 
@@ -67,6 +68,16 @@ pub(crate) struct JournalError {
     pub(crate) stream: StreamId,
     pub(crate) step: JournalStep,
     pub(crate) source: Option<io::Error>,
+}
+
+impl JournalError {
+    fn for_reply(&self) -> Self {
+        let source = self.source.as_ref().map(|cause| match cause.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(cause.kind(), IoFailure::new(cause)),
+        });
+        Self { stream: self.stream, step: self.step, source }
+    }
 }
 
 impl std::fmt::Display for JournalError {
@@ -80,6 +91,10 @@ impl std::fmt::Display for JournalError {
             JournalStep::Reserve => "reserve lifecycle room in",
             JournalStep::BufferedFlush => "flush the buffer of",
             JournalStep::OsFlush => "flush to disk for",
+            JournalStep::Read => "read a flushed prefix of",
+            JournalStep::Rewrite => "rewrite",
+            JournalStep::Replace => "replace",
+            JournalStep::Reopen => "reopen",
             JournalStep::Close => "close",
         };
         write!(f, "Could not {action} the {:?} journal.", self.stream)
@@ -173,8 +188,8 @@ impl Flush {
 
 pub(crate) type FlushOutcome = Receiver<Result<(), JournalError>>;
 
-pub(crate) enum FlushRequest {
-    Queued(FlushOutcome),
+pub(crate) enum FlushRequest<T = ()> {
+    Queued(Receiver<Result<T, JournalError>>),
     Busy,
 }
 
@@ -256,19 +271,64 @@ impl Drop for QueuedRow {
     }
 }
 
+enum FlushReply {
+    Done(SyncSender<Result<(), JournalError>>),
+    Prefix(SyncSender<Result<ReadablePrefix, JournalError>>),
+}
+
+fn complete_flush<T>(reply: SyncSender<Result<T, JournalError>>, result: Result<T, JournalError>) -> Result<(), JournalError> {
+    match result {
+        Ok(value) => { let _ = reply.try_send(Ok(value)); Ok(()) }
+        Err(error) => {
+            let _ = reply.try_send(Err(error.for_reply()));
+            Err(error)
+        }
+    }
+}
+
+type StillsCorrection = Box<dyn FnOnce(JournalFile) -> Result<JournalFile, JournalError> + Send>;
+
 enum Entry {
-    Data(QueuedRow, Option<SyncSender<EventRef>>),
-    Boundary(SessionTimeUs, Vec<(Box<[u8]>, RowTally)>),
+    Data(QueuedRow, Vec<OrdinaryLoss>, Option<SyncSender<EventRef>>),
+    Boundary(SessionTimeUs, Vec<OrdinaryLoss>, Vec<(Box<[u8]>, RowTally)>),
     Gaps(SessionTimeUs, Vec<OrdinaryLoss>),
-    Health(SessionTimeUs, Box<[u8]>),
-    Flush(Flush, SyncSender<Result<(), JournalError>>),
+    Health(SessionTimeUs, Vec<OrdinaryLoss>, Box<[u8]>),
+    Flush(Flush, SessionTimeUs, Vec<OrdinaryLoss>, FlushReply),
+    CorrectStills(StillsCorrection),
 }
 
 impl Entry {
+    fn account_eviction(&self, ledger: &mut BTreeMap<LedgerKey, OrdinaryLoss>, offered: &mut u64) {
+        let (gaps, rows) = match self {
+            Entry::Data(row, gaps, _) => (gaps, Some((row.receipt, 1))),
+            Entry::Boundary(at, gaps, rows) => (gaps, Some((*at, rows.len() as u64))),
+            Entry::Health(at, gaps, _) => {
+                // Health rows normally sit outside offered data. Include a lost one
+                // when it becomes a counted overflow outcome.
+                *offered = offered.saturating_add(1);
+                (gaps, Some((*at, 1)))
+            }
+            Entry::Gaps(_, gaps) | Entry::Flush(_, _, gaps, _) => (gaps, None),
+            Entry::CorrectStills(_) => return,
+        };
+        let mut retain = |loss: OrdinaryLoss| {
+            ledger.entry((loss.reason, loss.producer))
+                .and_modify(|previous| previous.merge(loss)).or_insert(loss);
+        };
+        for &gap in gaps { retain(gap); }
+        if let Some((at, count)) = rows
+            && let Some(count) = std::num::NonZeroU64::new(count) {
+            retain(OrdinaryLoss { reason: LossReason::QueueOverflow, producer: None,
+                count: LossCount::Known(count), range: LossRange { first_t_us: at,
+                    last_t_us: at, source_seq: None, qpc: None } });
+        }
+    }
+
     /// The step a disconnected writer fails for this entry.
     fn step(&self) -> JournalStep {
         match self {
-            Self::Flush(kind, _) => kind.step(),
+            Self::Flush(kind, ..) => kind.step(),
+            Self::CorrectStills(_) => JournalStep::Rewrite,
             _ => JournalStep::Append,
         }
     }
@@ -282,11 +342,39 @@ impl Drop for EntryCredit {
 
 struct QueuedEntry {
     entry: Entry,
+    paused: bool,
     _credit: Option<EntryCredit>,
 }
 
-impl QueuedEntry {
-    fn priority(entry: Entry) -> Self { Self { entry, _credit: None } }
+/// Writer-local packets and losses survive a Stills file replacement.
+#[derive(Default)]
+struct Admitted {
+    packets: VecDeque<QueuedEntry>,
+    losses: BTreeMap<LedgerKey, OrdinaryLoss>,
+    extra_offered: u64,
+}
+
+impl Admitted {
+    fn receive(&mut self, pending: &mut fifo::Receiver<QueuedEntry>) {
+        for _ in 0..JOURNAL_CAPACITY {
+            let Ok(packet) = pending.try_recv() else { break; };
+            if self.packets.len() == JOURNAL_CAPACITY {
+                let lost = self.packets.pop_front().expect("full journal FIFO");
+                lost.entry.account_eviction(&mut self.losses, &mut self.extra_offered);
+            }
+            self.packets.push_back(packet);
+        }
+    }
+
+    fn attach_losses(&mut self, gaps: &mut Vec<OrdinaryLoss>) {
+        if self.losses.is_empty() { return; }
+        for loss in gaps.drain(..) {
+            self.losses.entry((loss.reason, loss.producer))
+                .and_modify(|previous| previous.merge(loss)).or_insert(loss);
+        }
+        gaps.extend(std::mem::take(&mut self.losses).into_values());
+        gaps.sort_by_key(gap_order);
+    }
 }
 
 #[derive(Default)]
@@ -320,18 +408,13 @@ enum Capacity {
     /// Lifecycle entries in the room reserved above the data limit; a full
     /// reserve refuses the entry.
     Reserved,
-    /// Frames rows, outside the normal entry count: the frames queue has no
-    /// reserve, so its channel bound is the data limit.
-    Unreserved,
-    /// Waits for room; only for owners that may wait on IO.
-    Blocking,
 }
 
 /// Only the logical stream's receipt-order stage owns this endpoint.
 /// It does not expose Clone or any file access.
 pub(crate) struct JournalIngress {
     stream: StreamId,
-    entries: SyncSender<QueuedEntry>,
+    entries: fifo::Sender<QueuedEntry>,
     normal_entries: Arc<AtomicUsize>,
     row_limit: usize,
     tail: SyncSender<IngressTail>,
@@ -365,9 +448,12 @@ impl JournalIngress {
         // A data row follows its pending gaps. While paused, pending gaps wait
         // for the resume rows (gate 4); they cover only receipts at or after the
         // pause cutoff, so a row admitted inside the pause keeps journal order.
-        let ordered = self.paused.is_some() || self.emit_pending(receipt, Capacity::Normal)?;
-        if ordered && let Some(row) = row && self.queue(Entry::Data(row, confirmation), Capacity::Normal)? {
-            return Ok(Submit::Queued);
+        if let Some(row) = row {
+            if self.queue_with_gaps(receipt, Capacity::Normal, |gaps| Entry::Data(row, gaps, confirmation))? {
+                return Ok(Submit::Queued);
+            }
+        } else {
+            self.offer_gap(receipt)?;
         }
         self.ledger_add(OrdinaryLoss {
             reason: LossReason::QueueOverflow, producer: None, count: LossCount::Known(std::num::NonZeroU64::MIN),
@@ -378,30 +464,23 @@ impl JournalIngress {
 
     /// Queue one entry in `room`. `false` means the room was full and the
     /// entry was dropped; a disconnected writer is an error.
-    fn queue(&self, entry: Entry, room: Capacity) -> Result<bool, JournalError> {
+    fn queue(&mut self, entry: Entry, room: Capacity) -> Result<bool, JournalError> {
         let step = entry.step();
-        let sent = match room {
-            Capacity::Normal => self.offer_entry(entry),
-            Capacity::Reserved | Capacity::Unreserved => self.entries.try_send(QueuedEntry::priority(entry)),
-            Capacity::Blocking => self.entries.send(QueuedEntry::priority(entry))
-                .map_err(|mpsc::SendError(queued)| TrySendError::Disconnected(queued)),
-        };
-        match sent {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => Err(self.error(step, None)),
+        let credit = if matches!(room, Capacity::Normal) {
+            let Ok(previous) = self.normal_entries.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < self.row_limit).then_some(count + 1)
+            }) else { return Ok(false); };
+            self.peaks.normal_entries.fetch_max(previous + 1, Ordering::Relaxed);
+            Some(EntryCredit(Arc::clone(&self.normal_entries)))
+        } else { None };
+        let ledger = &mut self.ledger;
+        let offered = &mut self.totals.offered;
+        match self.entries.send_counted(QueuedEntry { entry, paused: self.paused.is_some(), _credit: credit }, |lost| {
+            lost.entry.account_eviction(ledger, offered);
+        }) {
+            fifo::Delivery::Queued | fifo::Delivery::Evicted(()) => Ok(true),
+            fifo::Delivery::Closed => Err(self.error(step, None)),
         }
-    }
-
-    fn offer_entry(&self, entry: Entry) -> Result<(), TrySendError<QueuedEntry>> {
-        let Ok(previous) = self.normal_entries.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-            (count < self.row_limit).then_some(count + 1)
-        }) else {
-            return Err(TrySendError::Full(QueuedEntry::priority(entry)));
-        };
-        self.peaks.normal_entries.fetch_max(previous + 1, Ordering::Relaxed);
-        let credit = EntryCredit(Arc::clone(&self.normal_entries));
-        self.entries.try_send(QueuedEntry { entry, _credit: Some(credit) })
     }
 
     /// The single receipt owner queues a lifecycle batch in FIFO order using
@@ -424,10 +503,10 @@ impl JournalIngress {
         }
         if encoded.is_empty() { return Ok(()); }
         self.totals.offered = self.totals.offered.saturating_add(encoded.len() as u64);
-        if self.paused.is_none() && !self.emit_pending(receipt, Capacity::Reserved)? {
+        if !self.queue_with_gaps(receipt, Capacity::Reserved, |gaps| Entry::Boundary(receipt, gaps, encoded))? {
             return Err(self.error(JournalStep::Reserve, None));
         }
-        self.send_reserved(Entry::Boundary(receipt, encoded))
+        Ok(())
     }
 
     /// Write one health condition in reserved capacity, or count it while
@@ -441,10 +520,10 @@ impl JournalIngress {
         }
         let receipt = self.last_admission.map_or(health.detected, |last| last.max(health.detected));
         let row = self.encode(receipt, health.row(self.stream))?;
-        if !self.emit_pending(receipt, Capacity::Reserved)? {
+        if !self.queue_with_gaps(receipt, Capacity::Reserved, |gaps| Entry::Health(receipt, gaps, row))? {
             return Err(self.error(JournalStep::Reserve, None));
         }
-        self.send_reserved(Entry::Health(receipt, row))
+        Ok(())
     }
 
     /// Account a policy suppression. Suppressions have no times.
@@ -489,20 +568,30 @@ impl JournalIngress {
         Ok(())
     }
 
+    fn queue_with_gaps(&mut self, admission: SessionTimeUs, capacity: Capacity,
+        packet: impl FnOnce(Vec<OrdinaryLoss>) -> Entry) -> Result<bool, JournalError> {
+        if self.paused.is_some() || self.ledger.is_empty() {
+            return self.queue(packet(Vec::new()), capacity);
+        }
+        self.check_order(admission)?;
+        let previous = std::mem::take(&mut self.ledger);
+        let mut gaps: Vec<_> = previous.values().copied().collect();
+        gaps.sort_by_key(gap_order);
+        let accepted = self.queue(packet(gaps), capacity)?;
+        if accepted {
+            self.last_admission = Some(admission);
+        } else {
+            self.ledger = previous;
+        }
+        Ok(accepted)
+    }
+
     /// Emit every pending entry, in ascending first loss time, at one admission
     /// receipt. `false` means the normal or reserved room was full and the
     /// entries stay pending.
     fn emit_pending(&mut self, admission: SessionTimeUs, capacity: Capacity) -> Result<bool, JournalError> {
         if self.ledger.is_empty() { return Ok(true); }
-        self.check_order(admission)?;
-        let mut gaps: Vec<_> = self.ledger.values().copied().collect();
-        gaps.sort_by_key(gap_order);
-        if !self.queue(Entry::Gaps(admission, gaps), capacity)? {
-            return Ok(false);
-        }
-        self.ledger.clear();
-        self.last_admission = Some(admission);
-        Ok(true)
+        self.queue_with_gaps(admission, capacity, |gaps| Entry::Gaps(admission, gaps))
     }
 
     fn prepare(&mut self, receipt: SessionTimeUs, value: Value) -> Result<Option<QueuedRow>, JournalError> {
@@ -578,11 +667,19 @@ impl JournalIngress {
     pub(crate) fn try_flush(
         &mut self, kind: Flush, admission: SessionTimeUs,
     ) -> Result<FlushRequest, JournalError> {
-        if !self.offer_gap(admission)? {
-            return Ok(FlushRequest::Busy);
-        }
+        self.queue_flush(kind, admission, FlushReply::Done)
+    }
+
+    pub(crate) fn try_flush_prefix(&mut self, kind: Flush, admission: SessionTimeUs)
+        -> Result<FlushRequest<ReadablePrefix>, JournalError> {
+        self.queue_flush(kind, admission, FlushReply::Prefix)
+    }
+
+    fn queue_flush<T>(&mut self, kind: Flush, admission: SessionTimeUs,
+        reply: impl FnOnce(SyncSender<Result<T, JournalError>>) -> FlushReply,
+    ) -> Result<FlushRequest<T>, JournalError> {
         let (done, outcome) = mpsc::sync_channel(1);
-        Ok(if self.queue(Entry::Flush(kind, done), Capacity::Normal)? {
+        Ok(if self.queue_with_gaps(admission, Capacity::Normal, |gaps| Entry::Flush(kind, admission, gaps, reply(done)))? {
             FlushRequest::Queued(outcome)
         } else {
             FlushRequest::Busy
@@ -594,21 +691,31 @@ impl JournalIngress {
         let outcome = match self.try_flush(kind, admission)? {
             FlushRequest::Queued(outcome) => outcome,
             FlushRequest::Busy => {
-                if self.paused.is_none() {
-                    self.emit_pending(admission, Capacity::Blocking)?;
-                }
                 let (done, outcome) = mpsc::sync_channel(1);
-                self.queue(Entry::Flush(kind, done), Capacity::Blocking)?;
+                self.queue_with_gaps(admission, Capacity::Reserved, |gaps| Entry::Flush(kind, admission, gaps, FlushReply::Done(done)))?;
                 outcome
             }
         };
         outcome.recv().map_err(|_| self.error(kind.step(), None))?
     }
 
-    /// A stream whose rows are all retained by blocking submission. The
-    /// returned endpoint has no loss path (§6.1 rule 6).
-    pub(crate) fn into_verified(self) -> VerifiedIngress {
-        VerifiedIngress(self)
+    /// One received correction runs after earlier accepted entries on the same
+    /// writer. Dropping its operation also drops its completion sender.
+    pub(crate) fn correct_stills(&mut self, apply: impl FnOnce(JournalFile)
+        -> Result<(JournalFile, std::collections::BTreeSet<String>), JournalError> + Send + 'static)
+        -> Result<std::collections::BTreeSet<String>, JournalError> {
+        let (done, outcome) = mpsc::sync_channel(1);
+        self.send_reserved(Entry::CorrectStills(Box::new(move |writer| match apply(writer) {
+            Ok((writer, references)) => {
+                let _ = done.try_send(Ok(references));
+                Ok(writer)
+            }
+            Err(error) => {
+                let _ = done.try_send(Err(error.for_reply()));
+                Err(error)
+            }
+        })))?;
+        outcome.recv().map_err(|_| self.error(JournalStep::Rewrite, None))?
     }
 
     /// Admissions are nondecreasing.
@@ -620,7 +727,7 @@ impl JournalIngress {
     }
 
     /// Queue a lifecycle entry in the room reserved above the data limit.
-    fn send_reserved(&self, entry: Entry) -> Result<(), JournalError> {
+    fn send_reserved(&mut self, entry: Entry) -> Result<(), JournalError> {
         if !self.queue(entry, Capacity::Reserved)? {
             return Err(self.error(JournalStep::Reserve, None));
         }
@@ -646,31 +753,6 @@ impl Drop for JournalIngress {
             totals: std::mem::take(&mut self.totals),
         };
         let _ = self.tail.try_send(tail);
-    }
-}
-
-/// The frames stream ingress, owned by the frames merge thread. A row that
-/// does not fit stays with the caller, which retries it, so the stream never
-/// records a loss and never emits a gap row.
-pub(crate) struct VerifiedIngress(JournalIngress);
-
-impl VerifiedIngress {
-    /// Queue one row without waiting for the writer. `false` means the entry
-    /// queue or the byte budget is full; the caller retries the same row.
-    pub(crate) fn try_submit_verified(&mut self, receipt: SessionTimeUs, value: Value) -> Result<bool, JournalError> {
-        let ingress = &mut self.0;
-        let Some(record) = ingress.prepare(receipt, value)? else { return Ok(false) };
-        // A refused row releases its byte reservation when dropped.
-        let queued = ingress.queue(Entry::Data(record, None), Capacity::Unreserved)?;
-        if queued {
-            ingress.totals.offered = ingress.totals.offered.saturating_add(1);
-        }
-        Ok(queued)
-    }
-
-    /// Request an OS flush of the written prefix without waiting for it.
-    pub(crate) fn request_flush(&mut self, admission: SessionTimeUs) -> Result<bool, JournalError> {
-        Ok(matches!(self.0.try_flush(Flush::Os, admission)?, FlushRequest::Queued(_)))
     }
 }
 
@@ -722,9 +804,7 @@ impl JournalOwner {
         stream: StreamId, path: PathBuf, limits: JournalLimits, on_failure: impl FnOnce(&JournalError) + Send + 'static,
     ) -> Result<(JournalIngress, Self), JournalError> {
         let JournalLimits { rows: row_limit, bytes: byte_limit } = limits;
-        // Frames rows wait in their per-monitor lanes instead of using a reserve.
-        let reserve = if stream == StreamId::Frames { 0 } else { BOUNDARY_ENTRIES };
-        let (entries, pending) = mpsc::sync_channel(row_limit + reserve);
+        let (entries, pending) = fifo::channel_with_capacity(Default::default(), JOURNAL_CAPACITY);
         let (tail, closed) = mpsc::sync_channel(1);
         let (final_rows, finals) = mpsc::sync_channel(1);
         let (final_rows, finals) = if matches!(stream, StreamId::Context | StreamId::Input) {
@@ -767,8 +847,10 @@ impl JournalOwner {
     }
 }
 
-struct JournalFile {
+pub(crate) struct JournalFile {
+    rewrite_version: u64,
     stream: StreamId,
+    path: PathBuf,
     file: BufWriter<File>,
     /// The totals other than the row counts, which `counts` keeps.
     summary: StreamSummary,
@@ -776,81 +858,205 @@ struct JournalFile {
 }
 
 fn write_stream(
-    stream: StreamId, path: PathBuf, pending: Receiver<QueuedEntry>, tail: Receiver<IngressTail>,
+    stream: StreamId, path: PathBuf, mut pending: fifo::Receiver<QueuedEntry>, tail: Receiver<IngressTail>,
     finals: Option<Receiver<Vec<FinalRow>>>,
 ) -> Result<StreamSummary, JournalError> {
-    let file = File::create_new(path)
-        .map_err(|source| JournalError { stream, step: JournalStep::Create, source: Some(source) })?;
-    let mut journal = JournalFile {
-        stream, file: BufWriter::new(file), summary: StreamSummary::default(), counts: RowCounts::default(),
+    let mut journal = JournalFile::create(stream, path)?;
+    pending.bind();
+    let mut admitted = Admitted::default();
+    let mut buffered = Instant::now();
+    let mut disk = buffered;
+    let result = loop {
+        match journal.drain(&mut pending, &mut admitted, &mut buffered, &mut disk) {
+            Ok(Some(apply)) => journal = apply(journal)?,
+            Ok(None) => break journal.finish_stream(tail, finals, admitted),
+            Err(error) => break Err(error),
+        }
     };
-    let result = journal.drain(pending, tail, finals);
+    crate::devlog::devlog!("journal", "stream={:?} transport={:?}", stream, pending.counts());
     // BufWriter's implicit drop must not attempt another write after failure.
     let _ = journal.file.into_parts();
     result
 }
 
+/// A complete read-visible prefix, not a disk-durability or delivery receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadablePrefix {
+    pub rows: u64,
+    pub bytes: u64,
+}
+
 impl JournalFile {
-    fn drain(
-        &mut self, pending: Receiver<QueuedEntry>, tail: Receiver<IngressTail>,
-        finals: Option<Receiver<Vec<FinalRow>>>,
-    ) -> Result<StreamSummary, JournalError> {
-        let mut buffered = Instant::now();
-        let mut disk = buffered;
-        loop {
-            let now = Instant::now();
-            if now.duration_since(disk) >= DISK_INTERVAL {
-                self.flush(Flush::Os)?;
-                disk = Instant::now();
-                buffered = disk;
-            } else if now.duration_since(buffered) >= BUFFER_INTERVAL {
-                self.flush(Flush::Buffered)?;
-                buffered = Instant::now();
+    pub(crate) fn create(stream: StreamId, path: PathBuf) -> Result<Self, JournalError> {
+        let file = File::create_new(&path)
+            .map_err(|source| JournalError { stream, step: JournalStep::Create, source: Some(source) })?;
+        Ok(Self { rewrite_version: 0, stream, path, file: BufWriter::new(file),
+            summary: StreamSummary::default(), counts: RowCounts::default() })
+    }
+
+    pub(crate) fn rewrite_version(&self) -> u64 { self.rewrite_version }
+
+    /// The frames merge is itself the file owner: no second queue may detach
+    /// a received media operation from the rows it writes.
+    pub(crate) fn append_verified(&mut self, receipt: SessionTimeUs, value: &mut Value) -> Result<(), JournalError> {
+        let tally = RowTally::of(&value);
+        value.as_object_mut().ok_or_else(|| self.error(JournalStep::Encode, None))?.remove("seq");
+        stamp_receipt(value, receipt).map_err(|error| self.error(JournalStep::Encode, Some(error.into())))?;
+        let mut row = RowBytes(Vec::new());
+        serde_json::to_writer(&mut row, &value).map_err(|error| self.error(JournalStep::Encode, Some(error.into())))?;
+        self.data(receipt, &row.0, &tally)?;
+        self.summary.offered = self.summary.offered.saturating_add(1);
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<StreamSummary, JournalError> {
+        let result = self.flush(Flush::Os).map(|()| self.summary());
+        let _ = self.file.into_parts();
+        result
+    }
+
+    pub(crate) fn abandon_buffer(self) { let _ = self.file.into_parts(); }
+
+    /// Called by the writer itself, after handling the rows it has received.
+    /// Nothing still queued at another owner is certified by this boundary.
+    pub(crate) fn readable_prefix(&mut self) -> Result<ReadablePrefix, JournalError> {
+        self.flush(Flush::Buffered)?;
+        self.flushed_prefix()
+    }
+
+    fn flushed_prefix(&self) -> Result<ReadablePrefix, JournalError> {
+        let bytes = self.file.get_ref().metadata()
+            .map_err(|source| self.error(JournalStep::Read, Some(source)))?.len();
+        Ok(ReadablePrefix { rows: self.summary.rows, bytes })
+    }
+
+    /// Consume the sole writer while transforming the CURRENT file. The old
+    /// writer cannot append during replacement; failure is terminal for it.
+    /// Media installation and old-mapping readiness are the caller's existing
+    /// prerequisites. The transform keeps every sequence and receipt identity.
+    pub(crate) fn rewrite(
+        mut self, pending: &Path, mut transform: impl FnMut(&mut Value) -> io::Result<()>,
+        check: &dyn Fn() -> io::Result<()>,
+    ) -> Result<Self, JournalError> {
+        let stream = self.stream;
+        let error = |step, source| JournalError { stream, step, source: Some(source) };
+        let prefix = match self.readable_prefix() {
+            Ok(prefix) => prefix,
+            Err(error) => { let _ = self.file.into_parts(); return Err(error); }
+        };
+        let original = self.summary();
+        let Self { path, file, rewrite_version, .. } = self;
+        // Already flushed successfully. into_parts never retries buffered IO.
+        drop(file.into_parts());
+        let summary = (|| -> Result<StreamSummary, JournalError> {
+            check().map_err(|source| error(JournalStep::Rewrite, source))?;
+            let mut rows = super::revocation::rows::Rows::prefix(&path, prefix.rows, prefix.bytes)
+                .map_err(|source| error(JournalStep::Read, source))?;
+            let mut output = super::revocation::rows::Writer::create(pending)
+                .map_err(|source| error(JournalStep::Rewrite, source))?;
+            let mut tally = super::revocation::rows::SummaryTally::default();
+            while let Some(mut row) = rows.next(check).map_err(|source| error(JournalStep::Read, source))? {
+                let sequence = row.get("seq").cloned();
+                let receipt = row.get("recv_t_us").cloned();
+                transform(&mut row).map_err(|source| error(JournalStep::Rewrite, source))?;
+                if row.get("seq") != sequence.as_ref() || row.get("recv_t_us") != receipt.as_ref() {
+                    return Err(error(JournalStep::Rewrite, technical_error(io::ErrorKind::InvalidData,
+                        "Journal correction changed a sequence or receipt")));
+                }
+                output.row(&row).map_err(|source| error(JournalStep::Rewrite, source))?;
+                tally.record(stream, row).map_err(|source| error(JournalStep::Rewrite, source))?;
             }
-            let wait = BUFFER_INTERVAL.saturating_sub(buffered.elapsed());
-            match pending.recv_timeout(wait).map(|queued| queued.entry) {
-                Ok(Entry::Data(row, confirmation)) => {
+            drop(rows);
+            output.finish(check).map_err(|source| error(JournalStep::Rewrite, source))?;
+            // Reuse the normal shared row tallies and retain ingress-only totals.
+            let summary = tally.finish(original)
+                .map_err(|source| error(JournalStep::Rewrite, source))?;
+            crate::platform::windows::replace_manifest(pending, &path, check)
+                .map_err(|source| error(JournalStep::Replace, source))?;
+            Ok(summary)
+        })()?;
+        let file = File::options().append(true).open(&path)
+            .map_err(|source| error(JournalStep::Reopen, source))?;
+        let counts = RowCounts::of(&summary);
+        let rewrite_version = rewrite_version.checked_add(1).ok_or_else(|| error(JournalStep::Rewrite,
+            technical_error(io::ErrorKind::InvalidData, "Journal rewrite version overflow")))?;
+        Ok(Self { rewrite_version, stream, path, file: BufWriter::new(file), summary, counts })
+    }
+
+    fn drain(&mut self, pending: &mut fifo::Receiver<QueuedEntry>, admitted: &mut Admitted, buffered: &mut Instant, disk: &mut Instant)
+        -> Result<Option<StillsCorrection>, JournalError> {
+        loop {
+            admitted.receive(pending);
+            let now = Instant::now();
+            if now.duration_since(*disk) >= DISK_INTERVAL {
+                self.flush(Flush::Os)?;
+                *disk = Instant::now();
+                *buffered = *disk;
+            } else if now.duration_since(*buffered) >= BUFFER_INTERVAL {
+                self.flush(Flush::Buffered)?;
+                *buffered = Instant::now();
+            }
+            let Some(packet) = admitted.packets.pop_front() else {
+                if pending.is_closed() && pending.is_empty() { return Ok(None); }
+                let deadline = (*buffered + BUFFER_INTERVAL).min(*disk + DISK_INTERVAL);
+                pending.wait(Some(deadline));
+                continue;
+            };
+            let QueuedEntry { mut entry, paused, _credit } = packet;
+            if !paused && !admitted.losses.is_empty() {
+                match &mut entry {
+                    Entry::Data(_, gaps, _) | Entry::Boundary(_, gaps, _) | Entry::Health(_, gaps, _)
+                    | Entry::Gaps(_, gaps) | Entry::Flush(_, _, gaps, _) => admitted.attach_losses(gaps),
+                    Entry::CorrectStills(_) => {}
+                }
+            }
+            drop(_credit);
+            match entry {
+                Entry::Data(row, gaps, confirmation) => {
+                    for gap in gaps { self.gap(row.receipt, gap)?; }
                     self.data(row.receipt, &row.object, &row.tally)?;
                     if let Some(reply) = confirmation {
                         let _ = reply.try_send(EventRef { stream: self.stream, seq: StreamSequence(self.summary.rows) });
                     }
                 }
-                Ok(Entry::Boundary(receipt, rows)) => {
+                Entry::Boundary(receipt, gaps, rows) => {
+                    for gap in gaps { self.gap(receipt, gap)?; }
                     for (row, tally) in rows {
                         self.data(receipt, &row, &tally)?;
                     }
                 }
-                Ok(Entry::Gaps(admission, gaps)) => {
+                Entry::Gaps(admission, gaps) => {
                     for gap in gaps {
                         self.gap(admission, gap)?;
                     }
                 }
-                Ok(Entry::Health(receipt, row)) => {
+                Entry::Health(receipt, gaps, row) => {
+                    for gap in gaps { self.gap(receipt, gap)?; }
                     self.append(Some(receipt), &row)?;
                     self.counts.count_health();
                 }
-                Ok(Entry::Flush(kind, done)) => {
-                    match self.flush(kind) {
-                        Ok(()) => { let _ = done.try_send(Ok(())); }
-                        Err(error) => {
-                            let cause = error.source.as_ref().map(|source| match source.raw_os_error() {
-                                Some(code) => io::Error::from_raw_os_error(code),
-                                None => io::Error::from(source.kind()),
-                            });
-                            let _ = done.try_send(Err(self.error(error.step, cause)));
-                            return Err(error);
-                        }
+                Entry::Flush(kind, admission, gaps, done) => {
+                    let result = gaps.into_iter().try_for_each(|gap| self.gap(admission, gap))
+                        .and_then(|()| self.flush(kind));
+                    match done {
+                        FlushReply::Done(reply) => complete_flush(reply, result)?,
+                        FlushReply::Prefix(reply) => complete_flush(reply, result.and_then(|()| self.flushed_prefix()))?,
                     }
-                    buffered = Instant::now();
+                    *buffered = Instant::now();
                     if matches!(kind, Flush::Os) {
-                        disk = buffered;
+                        *disk = *buffered;
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+                Entry::CorrectStills(apply) => return Ok(Some(apply)),
             }
         }
-        let closed = tail.recv().map_err(|_| self.error(JournalStep::Close, None))?;
+    }
+
+    fn finish_stream(&mut self, tail: Receiver<IngressTail>, finals: Option<Receiver<Vec<FinalRow>>>, mut admitted: Admitted)
+        -> Result<StreamSummary, JournalError> {
+        let mut closed = tail.recv().map_err(|_| self.error(JournalStep::Close, None))?;
+        admitted.attach_losses(&mut closed.pending);
+        closed.totals.offered = closed.totals.offered.saturating_add(admitted.extra_offered);
         self.close(closed)?;
         if let Some(receiver) = finals {
             self.flush(Flush::Os)?;
@@ -864,7 +1070,7 @@ impl JournalFile {
     }
 
     /// The closed totals with the row counts.
-    fn summary(&self) -> StreamSummary {
+    pub(crate) fn summary(&self) -> StreamSummary {
         let mut summary = self.summary.clone();
         self.counts.record_in(&mut summary);
         summary
@@ -956,7 +1162,7 @@ impl JournalFile {
         Ok(())
     }
 
-    fn flush(&mut self, kind: Flush) -> Result<(), JournalError> {
+    pub(crate) fn flush(&mut self, kind: Flush) -> Result<(), JournalError> {
         let started = Instant::now();
         self.file.flush().map_err(|source| self.error(JournalStep::BufferedFlush, Some(source)))?;
         self.summary.buffered_flushes += 1;
@@ -983,6 +1189,70 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn Error>>;
 
+    #[test]
+    fn flush_reply_preserves_safe_json_facts() {
+        let json = serde_json::from_value::<u64>(serde_json::json!("private row text")).unwrap_err();
+        let original = JournalError { stream: StreamId::Input, step: JournalStep::Encode,
+            source: Some(io::Error::other(json)) };
+        let (send, receive) = mpsc::sync_channel(1);
+        let owner = complete_flush::<()>(send, Err(original)).unwrap_err();
+        let reply = receive.recv().unwrap().unwrap_err();
+        let source = reply.source.unwrap();
+        assert_eq!(IoFailure::new(&source), IoFailure::new(owner.source.as_ref().unwrap()));
+        assert!(!source.to_string().contains("private row text"));
+    }
+
+    #[test]
+    fn fifo_eviction_releases_row_bytes_and_closes_operation_replies() {
+        let (send, mut receive) = fifo::channel_with_capacity(Default::default(), JOURNAL_CAPACITY);
+        let bytes = Arc::new(AtomicUsize::new(2));
+        let (reference, row_reply) = mpsc::sync_channel(1);
+        let row = QueuedRow { receipt: at(1), object: Box::from(&b"{}"[..]), tally: RowTally::Plain,
+            bytes_held: Arc::clone(&bytes) };
+        let submit = |entry| send.send(QueuedEntry { entry, paused: false, _credit: None });
+        submit(Entry::Data(row, Vec::new(), Some(reference)));
+        let (done, flush_reply) = mpsc::sync_channel(1);
+        submit(Entry::Flush(Flush::Os, at(1), Vec::new(), FlushReply::Done(done)));
+        for _ in 0..JOURNAL_CAPACITY { submit(Entry::Gaps(at(1), Vec::new())); }
+        assert_eq!(bytes.load(Ordering::Relaxed), 0);
+        assert!(matches!(row_reply.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        assert!(matches!(flush_reply.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        drop(send);
+        for _ in 0..JOURNAL_CAPACITY { assert!(receive.try_recv().is_ok()); }
+        assert!(receive.is_closed() && receive.is_empty());
+    }
+
+    #[test]
+    fn writer_admits_a_new_batch_before_consuming_its_old_backlog() {
+        let (send, mut pending) = fifo::channel_with_capacity(Default::default(), JOURNAL_CAPACITY);
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let submit = |sequence: usize| {
+            bytes.fetch_add(2, Ordering::Relaxed);
+            let row = QueuedRow { receipt: at(sequence as i64), object: Box::from(&b"{}"[..]),
+                tally: RowTally::Plain, bytes_held: Arc::clone(&bytes) };
+            send.send(QueuedEntry { entry: Entry::Data(row, Vec::new(), None), paused: false, _credit: None });
+        };
+        let mut admitted = Admitted::default();
+        for seq in 1..=JOURNAL_CAPACITY { submit(seq); }
+        admitted.receive(&mut pending);
+        drop(admitted.packets.pop_front().unwrap());
+        for seq in JOURNAL_CAPACITY + 1..=2 * JOURNAL_CAPACITY { submit(seq); }
+        admitted.receive(&mut pending);
+        assert!(pending.is_empty());
+        assert_eq!(bytes.load(Ordering::Relaxed), 2 * JOURNAL_CAPACITY);
+        let mut gaps = Vec::new();
+        admitted.attach_losses(&mut gaps);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].record().count, Some((JOURNAL_CAPACITY - 1) as u64));
+        assert_eq!(gaps[0].range.first_t_us, at(2));
+        assert_eq!(gaps[0].range.last_t_us, at(JOURNAL_CAPACITY as i64));
+        for seq in JOURNAL_CAPACITY + 1..=2 * JOURNAL_CAPACITY {
+            let Entry::Data(row, _, _) = admitted.packets.pop_front().unwrap().entry else { panic!("expected data") };
+            assert_eq!(row.receipt, at(seq as i64));
+        }
+        assert_eq!(bytes.load(Ordering::Relaxed), 0);
+    }
+
     /// A scratch directory, removed when dropped.
     struct Scratch(PathBuf);
 
@@ -1001,6 +1271,90 @@ mod tests {
         }
     }
 
+    #[test]
+    fn readable_prefix_excludes_later_tail_and_requires_complete_boundary() -> TestResult {
+        let scratch = Scratch::new("readable-prefix")?;
+        let path = scratch.0.join("frames.jsonl");
+        let mut writer = JournalFile::create(StreamId::Frames, path.clone())?;
+        writer.data(at(1), br#"{"recv_t_us":1,"frame":1}"#, &RowTally::Plain)?;
+        let prefix = writer.readable_prefix()?;
+        assert_eq!(prefix.rows, 1);
+        assert_eq!(writer.summary.os_flushes, 0, "read visibility must not force disk sync");
+        writer.data(at(2), br#"{"recv_t_us":2,"frame":2}"#, &RowTally::Plain)?;
+        writer.flush(Flush::Buffered)?;
+        let mut reader = super::super::revocation::rows::Rows::prefix(&path, prefix.rows, prefix.bytes)?;
+        assert_eq!(reader.next(&|| Ok(()))?.unwrap()["frame"], 1);
+        assert!(reader.next(&|| Ok(()))?.is_none());
+        let mut truncated = super::super::revocation::rows::Rows::prefix(&path, 1, prefix.bytes - 1)?;
+        assert!(truncated.next(&|| Ok(())).is_err());
+        let mut wrong_count = super::super::revocation::rows::Rows::prefix(&path, 0, prefix.bytes)?;
+        assert!(wrong_count.next(&|| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_uses_current_tail_preserves_identity_and_resumes_append() -> TestResult {
+        let scratch = Scratch::new("current-rewrite")?;
+        let path = scratch.0.join("stills.jsonl");
+        let mut writer = JournalFile::create(StreamId::Stills, path.clone())?;
+        writer.data(at(1), br#"{"kind":"still","recv_t_us":1,"file":"one.png"}"#, &RowTally::Plain)?;
+        let lookup = writer.readable_prefix()?;
+        // Tail accepted while correction was being prepared must survive.
+        writer.data(at(2), br#"{"kind":"still","recv_t_us":2,"file":"two.png"}"#, &RowTally::Plain)?;
+        writer.summary.offered = 2;
+        let mut writer = writer.rewrite(&scratch.0.join("stills.pending"), |row| {
+            if row["seq"] == 1 {
+                row["kind"] = serde_json::json!("still_dropped");
+                row["reason"] = serde_json::json!("revoked");
+                row.as_object_mut().unwrap().remove("file");
+            }
+            Ok(())
+        }, &|| Ok(()))?;
+        assert_eq!(lookup.rows, 1);
+        assert_eq!(writer.summary().rows, 2);
+        assert_eq!(writer.summary().offered, 2);
+        assert_eq!(writer.summary().data_rows, 2);
+        assert_eq!(writer.summary().unavailable_by_reason.get("revoked"), Some(&1));
+        writer.data(at(3), br#"{"kind":"still","recv_t_us":3,"file":"three.png"}"#, &RowTally::Plain)?;
+        let prefix = writer.readable_prefix()?;
+        assert_eq!(prefix.rows, 3);
+        use super::super::revocation::rows::Rows;
+        let boundary = Rows::after_sequence(&path, 1, prefix, &|| Ok(()))?;
+        assert_ne!(boundary, lookup.bytes);
+        let mut tail = Rows::resume_prefix(&path, 1, boundary, prefix)?;
+        assert_eq!(tail.next(&|| Ok(()))?.unwrap()["file"], "two.png");
+        let mut rows = super::super::revocation::rows::Rows::prefix(&path, prefix.rows, prefix.bytes)?;
+        let first = rows.next(&|| Ok(()))?.unwrap();
+        assert_eq!(first["seq"], 1); assert_eq!(first["recv_t_us"], 1);
+        assert_eq!(first["kind"], "still_dropped");
+        assert_eq!(rows.next(&|| Ok(()))?.unwrap()["file"], "two.png");
+        let last = rows.next(&|| Ok(()))?.unwrap();
+        assert_eq!(last["seq"], 3); assert_eq!(last["recv_t_us"], 3);
+        assert!(rows.next(&|| Ok(()))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_rejects_identity_change_and_preserves_original_on_transform_failure() -> TestResult {
+        for change_identity in [false, true] {
+            let scratch = Scratch::new(if change_identity { "rewrite-sequence" } else { "rewrite-error" })?;
+            let path = scratch.0.join("frames.jsonl");
+            let mut writer = JournalFile::create(StreamId::Frames, path.clone())?;
+            writer.data(at(1), br#"{"recv_t_us":1,"frame":1}"#, &RowTally::Plain)?;
+            writer.readable_prefix()?;
+            let original = fs::read(&path)?;
+            let result = writer.rewrite(&scratch.0.join("frames.pending"), |row| {
+                if change_identity { row["seq"] = serde_json::json!(9); Ok(()) }
+                else { Err(io::Error::other("injected transform failure")) }
+            }, &|| Ok(()));
+            let error = result.err().expect("invalid correction must fail");
+            assert_eq!(error.step, JournalStep::Rewrite);
+            assert_eq!(fs::read(&path)?, original);
+            if !change_identity { assert!(error.source.unwrap().to_string().contains("injected transform failure")); }
+        }
+        Ok(())
+    }
+
     fn at(us: i64) -> SessionTimeUs {
         SessionTimeUs(us)
     }
@@ -1008,6 +1362,47 @@ mod tests {
     fn ordinary(count: u64, first: i64, last: i64) -> LossEvidence {
         let count = NonZeroU64::new(count).expect("a nonzero count");
         LossEvidence::ordinary(LossReason::QueueOverflow, Some(LossProducer::KeyboardHook), count, at(first), at(last))
+    }
+
+    #[test]
+    fn displaced_rows_and_their_attached_gaps_survive_in_the_loss_totals() -> TestResult {
+        let scratch = Scratch::new("journal-transport-loss")?;
+        let path = scratch.0.join("input.jsonl");
+        let (mut ingress, owner) = JournalOwner::spawn(StreamId::Input, path.clone(),
+            JournalLimits::for_stream(StreamId::Input), |_| {})?;
+        let (entered, waiting) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::sync_channel(1);
+        ingress.send_reserved(Entry::CorrectStills(Box::new(move |writer| {
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+            Ok(writer)
+        })))?;
+        waiting.recv()?;
+        ingress.record_loss(ordinary(3, 0, 0), at(0))?;
+        for i in 1..=JOURNAL_CAPACITY * 3 {
+            ingress.try_submit(at(i as i64), serde_json::json!({"sample":i}))?;
+        }
+        drop(ingress);
+        release.send(())?;
+        let summary = owner.finish()?;
+        assert_eq!(summary.data_rows, JOURNAL_CAPACITY as u64);
+        assert_eq!(summary.dropped, (2 * JOURNAL_CAPACITY + 3) as u64);
+        assert_eq!(summary.offered, summary.data_rows + summary.dropped);
+        let mut samples = Vec::new();
+        let journal = fs::read_to_string(path)?;
+        for line in journal.lines() {
+            let row: Value = serde_json::from_str(line)?;
+            if let Some(sample) = row["sample"].as_u64() { samples.push(sample); }
+        }
+        let last = (3 * JOURNAL_CAPACITY) as u64;
+        assert_eq!(samples, ((2 * JOURNAL_CAPACITY) as u64 + 1..=last).collect::<Vec<_>>());
+        let tail: Value = serde_json::from_str(journal.lines().last().expect("final loss row"))?;
+        assert_eq!(tail["kind"], "gap");
+        assert_eq!(tail["recv_t_us"].as_u64(), Some(last));
+        let gap: GapRecord = serde_json::from_value(tail)?;
+        assert_eq!(gap.reason, LossReason::QueueOverflow);
+        assert_eq!(gap.last_recv_t_us, at((2 * JOURNAL_CAPACITY) as i64));
+        Ok(())
     }
 
     #[test]

@@ -64,7 +64,7 @@ impl FrameWork {
         }
     }
 
-    /// Advance the work. Without the PNG inbox only a finished job is collected.
+    /// Poll existing work. A ready buffer is submitted only when its slot supplies the PNG inbox.
     fn advance(&mut self, png: Option<&still_png::Inbox>) {
         let done = |outcome: SlotOutcome, withdrawn: bool| WorkStage::Done { outcome, withdrawn };
         let png_dropped = |reason: still_png::Dropped| SlotOutcome::dropped(DropReason::Png(reason));
@@ -89,8 +89,8 @@ impl FrameWork {
             }
             WorkStage::Encoding(ticket) => match ticket.poll() {
                 None => return,
-                Some(still_png::Outcome::Saved { reference, reused }) => done(SlotOutcome::Saved {
-                    image: reference.journal_file(), deduplicated: reused,
+                Some(still_png::Outcome::Saved { reference, reused, capture_revision }) => done(SlotOutcome::Saved {
+                    image: reference.journal_file(), deduplicated: reused, capture_revision,
                 }, false),
                 Some(still_png::Outcome::Dropped(reason)) => done(png_dropped(reason),
                     matches!(reason, still_png::Dropped::ApprovalSuppressed)),
@@ -204,8 +204,9 @@ impl Stills {
             let native = frame.work.borrow().native_pending();
             if native { images.keep(frame); }
         }
-        for frame in self.holds.frames() { frame.work.borrow_mut().advance(Some(png)); }
-        self.advance_slots(png);
+        for frame in self.holds.frames() { frame.work.borrow_mut().advance(None); }
+        self.submit_png(png);
+        self.advance_slots();
         self.start_readback(device, images, readbacks, png, ticking)?;
         self.finish_rows();
         self.sample_occupancy(images);
@@ -233,8 +234,25 @@ impl Stills {
         }
     }
 
+    /// Submit from the public event slots. A held frame can predate the event
+    /// that selected it, and its pixels can become ready before an older source.
+    fn submit_png(&self, png: &still_png::Inbox) {
+        for slot in &self.public {
+            let State::Work(frame) = &slot.state else { continue };
+            if !matches!(frame.work.borrow().stage, WorkStage::Ready(_)) { continue; }
+            if slot.event.is_some() && self.public.iter().any(|other| {
+                if other.event != slot.event { return false; }
+                let State::Work(earlier) = &other.state else { return false };
+                if earlier.metadata.source_t_us >= frame.metadata.source_t_us { return false; }
+                let work = earlier.work.borrow();
+                work.publishable && matches!(work.stage, WorkStage::Native { .. } | WorkStage::Readback(_) | WorkStage::Ready(_))
+            }) { continue; }
+            frame.work.borrow_mut().advance(Some(png));
+        }
+    }
+
     /// Resolve slots without a usable frame and collect finished work.
-    fn advance_slots(&mut self, png: &still_png::Inbox) {
+    fn advance_slots(&mut self) {
         for slot in &mut self.public {
             match &mut slot.state {
                 State::Selected(Selected::Retained(frame)) if !frame.metadata.covered() => {
@@ -246,8 +264,7 @@ impl Stills {
                 }
                 State::Work(work) => {
                     let work = Rc::clone(work);
-                    let mut work = work.work.borrow_mut();
-                    work.advance(Some(png));
+                    let work = work.work.borrow();
                     if let Some((outcome, withdrawn)) = work.outcome() {
                         if withdrawn { slot.withdraw_frame(); }
                         slot.state = State::Done(outcome);
@@ -361,13 +378,27 @@ impl Stills {
         true
     }
 
+    pub fn retained_sources(&self, images: &NativeImages,
+        sources: &mut Vec<(crate::protocol::AdmissionEpoch, crate::package::revocation::timeline::Bounds)>,
+    ) {
+        sources.extend(images.history().iter().filter(|frame| frame.native_pending())
+            .filter_map(|frame| frame.metadata.retained_source()));
+        sources.extend(self.holds.frames().filter_map(|held| held.metadata.retained_source()));
+        images.cpu.retained_sources(sources);
+    }
+
     /// Prepare a destination before dequeue/copy, rather than holding a fifth
     /// frame. Staging and real video Arc owners remain protected by the pool.
     pub fn prepare_capture(&mut self, device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
         images: &mut NativeImages, readbacks: &mut readback::Readbacks, png: &still_png::Inbox, ticking: Instant,
     ) -> Result<bool, ProbeError> {
         if let Some(before) = self.retire_before { images.retire_before(before, &self.holds); }
-        if images.has_destination() { return Ok(true); }
+        let free = images.free_destinations();
+        // Keep the last destination available for capture while the oldest
+        // source transfers. Speculative spill must not evict a RAM owner.
+        if free > 1 || free == 1 && (readbacks.has_pending() || !images.cpu.available()) {
+            return Ok(true);
+        }
         if let Some(frame) = images.oldest_native().cloned() {
             let held = self.holds.retain(&frame, still_png::Priority::Idle);
             if let Some(held) = held {
@@ -376,13 +407,13 @@ impl Stills {
                 self.start_readback(device, images, readbacks, png, ticking)?;
             }
         }
-        let ready = images.has_destination();
+        let ready = free != 0 || images.free_destinations() != 0;
         #[cfg(feature = "dev-log")]
         if !ready { self.diagnostics.note(LogEvent::GpuWait, Some(images.cpu.used())); }
         Ok(ready)
     }
 
-    /// Selected work first; otherwise transfer the oldest source. A source
+    /// Transfer the oldest pending source. A source
     /// alias is released only after the ordered copy into the sole staging slot.
     fn start_readback(&mut self, device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
         images: &NativeImages, readbacks: &mut readback::Readbacks, png: &still_png::Inbox, ticking: Instant,
@@ -392,13 +423,8 @@ impl Stills {
             self.diagnostics.note(LogEvent::ReadbackWait, Some(images.cpu.used()));
             return Ok(());
         }
-        let ready = self.holds.frames().enumerate()
-            .filter(|(_, frame)| frame.work.borrow().native_pending())
-            .max_by_key(|(index, frame)| {
-                let work = frame.work.borrow();
-                (work.selected, work.priority, std::cmp::Reverse(*index))
-            });
-        let Some((_, held)) = ready else { return Ok(()) };
+        let Some(held) = self.holds.frames().filter(|frame| frame.work.borrow().native_pending())
+            .min_by_key(|frame| frame.metadata.source_t_us) else { return Ok(()) };
         if !images.cpu.available() && !self.reclaim_ram(&held, images.cpu.used()) {
             let mut work = held.work.borrow_mut();
             if work.selected { self.counters.selected_rejected = self.counters.selected_rejected.saturating_add(1); }
@@ -496,6 +522,29 @@ mod tests {
             publishable: selected, selected, consumer_at: metadata.recv_t_us, priority,
             exempt: false, coverage: None, stage: WorkStage::Ready(Some(pixels)),
         }) })
+    }
+
+    #[test]
+    fn png_submission_orders_sources_within_each_event() {
+        use crate::protocol::{EventRef, StreamId, StreamSequence};
+        let (png, mut rows, _worker) = still_png::Worker::new(1);
+        let (_, mut stills) = Stills::new(rows.remove(0), std::sync::Arc::new(readback::Budget::default()));
+        let later = ready_frame(fixture_pixels(3), true, still_png::Priority::BeforeSeen);
+        let earlier = ready_frame(fixture_pixels(2), true, still_png::Priority::BeforeSeen);
+        let reused = ready_frame(fixture_pixels(1), true, still_png::Priority::Next);
+        for (frame, seq, role) in [(&later, 1, Role::Before), (&earlier, 1, Role::Seen), (&reused, 2, Role::Image)] {
+            let metadata = &frame.metadata;
+            let mut slot = Public::new(Trigger::PreAction, role, metadata.recv_t_us, metadata.geometry.id,
+                metadata.admission, State::Work(Rc::clone(frame)));
+            slot.event = Some(EventRef { stream: StreamId::Input, seq: StreamSequence(seq) });
+            stills.public.push_back(slot);
+        }
+        stills.submit_png(&png);
+        assert!(matches!(later.work.borrow().stage, WorkStage::Ready(_)));
+        assert!(matches!(earlier.work.borrow().stage, WorkStage::Encoding(_)));
+        assert!(matches!(reused.work.borrow().stage, WorkStage::Encoding(_)));
+        stills.submit_png(&png);
+        assert!(matches!(later.work.borrow().stage, WorkStage::Encoding(_)));
     }
 
     fn empty_incoming(selected: bool, priority: still_png::Priority) -> Rc<HeldFrame> {
@@ -701,9 +750,12 @@ mod tests {
         drop(retained);
         images.clear_history();
         assert!(images.cpu.available());
-        // Actual replacement without any early event: four native frames,
-        // then spill into the same RAM pool and select them after GPU reuse.
+        // With no input event, spill the oldest of three native sources before
+        // capturing the fourth. It remains selectable after GPU reuse.
         for index in 100..108_u64 {
+            if index == 103 {
+                assert_eq!(images.free_destinations(), 1);
+            }
             let limit = Instant::now() + Duration::from_secs(3);
             while !observations.prepare_capture(&device, &mut images, &mut readbacks, &png, Instant::now())
                 .unwrap_or_else(|e| panic!("{e}"))
@@ -713,6 +765,11 @@ mod tests {
                 observations.work(&device, &images, &mut readbacks, &png, SessionTimeUs(6_000_000), Instant::now())
                     .unwrap_or_else(|e| panic!("{e}"));
                 thread::sleep(Duration::from_millis(1));
+            }
+            if index == 103 {
+                assert!(readbacks.has_pending());
+                assert!(!images.history().front().unwrap().native_pending());
+                assert!(images.free_destinations() > 0);
             }
             for pixel in payload.chunks_exact_mut(4) { pixel.copy_from_slice(&[index as u8, 17, 93, 255]); }
             unsafe { images.context().UpdateSubresource(&source, 0, None, payload.as_ptr().cast(), 3000 * 4, 0); }
@@ -755,10 +812,10 @@ mod tests {
             images.remember(texture, fixture_pixels(index).metadata);
             images.history().back().unwrap().release_native();
         }
-        assert!(!images.has_destination());
+        assert_eq!(images.free_destinations(), 0);
         assert!(images.copy(&source, None).unwrap_or_else(|e| panic!("{e}")).is_none());
         video_aliases.pop();
-        assert!(images.has_destination());
+        assert!(images.free_destinations() > 0);
     }
 
 }

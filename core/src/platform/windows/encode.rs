@@ -52,7 +52,11 @@ pub(super) enum Next {
 pub(super) trait EncodeOwner {
     /// Returns true after a system suspend: time asleep is not encoder time.
     fn observe_admission(&mut self) -> Result<bool, ProbeError>;
+    fn wait_for_work(&self, timeout: Duration) { thread::sleep(timeout); }
     fn next_frame(&mut self) -> Result<Next, ProbeError>;
+    /// Recheck the selected input while the codec still has no ownership of it.
+    /// Repair and qualification encode immutable inputs.
+    fn withdraw_pending(&mut self, _pts: i64) -> Result<bool, ProbeError> { Ok(false) }
     /// The encoder completed the drain that `Next::DrainPrefix` requested.
     fn prefix_drained(&mut self) -> Result<(), ProbeError>;
     /// Take one encoded picture. Returns the submitted inputs it retires.
@@ -199,6 +203,11 @@ pub(super) fn record(
             if owner.observe_admission()? {
                 stream.resume();
             }
+            if let Some((picture, _)) = &stream.pending
+                && owner.withdraw_pending(picture.pts)?
+            {
+                stream.pending = None;
+            }
             if ((stream.draining || stream.outstanding != 0) && stream.activity.elapsed() >= PROGRESS_TIMEOUT)
                 || stream.pending.as_ref().is_some_and(|(_, since)| since.elapsed() >= PROGRESS_TIMEOUT)
             {
@@ -251,7 +260,7 @@ pub(super) fn record(
                         {
         #[cfg(feature = "dev-log")]
         let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CodecPark, [0; 3]);
-thread::sleep(POLL); }
+owner.wait_for_work(POLL); }
                         continue;
                     }
                     Output::Empty | Output::NeedInput => {}
@@ -284,6 +293,9 @@ thread::sleep(POLL); }
                 if force_idr {
                     codec_value(&codec, &CODECAPI_AVEncVideoForceKeyFrame, 1, "Request a boundary IDR")?;
                 }
+                // Import and key-frame configuration can both block. Recheck
+                // the held source after both, immediately before native submission.
+                if owner.withdraw_pending(pts)? { continue; }
                 crate::platform::windows::trace_result!(MftInput, [0; 3], {
                     stage(unsafe { encoder.ProcessInput(0, &sample, 0) }, "Submit an NV12 frame to the encoder")
                 })?;
@@ -297,7 +309,7 @@ thread::sleep(POLL); }
             {
         #[cfg(feature = "dev-log")]
         let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CodecPark, [0; 3]);
-thread::sleep(POLL); }
+owner.wait_for_work(POLL); }
         }
         Ok(stream.submitted)
     })();

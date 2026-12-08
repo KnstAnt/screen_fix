@@ -1,11 +1,12 @@
 use std::{
     num::NonZeroU64,
     path::Path,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::{Acquire, Release}}, mpsc::{self, Receiver as Queue, SyncSender, TryRecvError}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::{Acquire, Release}}, mpsc::TryRecvError},
     thread::{self, JoinHandle},
     time::Instant,
 };
 
+use screen_fix_native_observation::fifo;
 use screen_fix_protocol::{
     AdmissionEpoch, QpcTick, RequestId,
     ipc::{
@@ -90,7 +91,7 @@ struct Owner<'a> {
     revisions: (u64, u64),
     status: Sender<Status>,
     observation: Outbox,
-    input: SyncSender<input::Item>,
+    input: fifo::Sender<input::Item>,
     urgent: Arc<Urgent>,
 }
 
@@ -205,33 +206,33 @@ fn run_with_witness(links: Links, lifetime: &Arc<Lifetime>, startup: Instant, wi
     let urgent = Arc::new(Urgent::default());
     let urgent_reader = Arc::clone(&urgent);
     let reader_lifetime = Arc::clone(lifetime);
-    let (commands, incoming) = mpsc::sync_channel(COMMANDS);
+    let wake = Arc::new(fifo::Wake::default());
+    let (commands, incoming) = fifo::channel(Arc::clone(&wake));
     workers.spawn("elevated-control-in", move |cancel| {
         control_reader(cancel, control, commands, &urgent_reader, &reader_lifetime)
     })?;
 
     let context = Receiver::<ContextCommand>::new(&links.context, &links.connection, Failure::Transport);
-    let (queries, query_owner) = mpsc::sync_channel(COMMANDS);
+    let (queries, query_owner) = fifo::channel(Arc::clone(&wake));
     workers.spawn("elevated-context-in", move |cancel| context_reader(cancel, context, queries))?;
     let input_pipe = Arc::clone(&links.input);
     let peer = Arc::clone(&links.connection.peer);
     workers.spawn("elevated-input-monitor", move |cancel| input_monitor(cancel, &input_pipe, &peer))?;
 
-    let (input, outbound) = mpsc::sync_channel::<input::Item>(input::SLOTS);
+    let (input, outbound) = fifo::channel_with_capacity(Default::default(), input::SLOTS);
     let writer = Sender::new(&links.input, &links.connection, Failure::Transport);
     workers.spawn("elevated-input-out", move |cancel| input_egress(cancel, outbound, writer))?;
 
     let (observation, pending) = Outbox::new();
-    let losses = observation.clone();
     let context_writer = Sender::new(&links.context, &links.connection, Failure::Transport);
-    workers.spawn("elevated-context-out", move |cancel| context_egress(cancel, pending, context_writer, losses))?;
+    workers.spawn("elevated-context-out", move |cancel| context_egress(cancel, pending, context_writer))?;
     status.send(&Status::Configured, startup)?;
     let mut owner = Owner {
         session, connection: &links.connection, pen_hid, current: None, lease: None,
         grant_sequence: 0, epoch: AdmissionEpoch(0), source_generation: 0, environment: None, cleanup_limit: None, revisions: (0, 0),
         status, observation, input, urgent,
     };
-    let result = owner.run(incoming, query_owner);
+    let result = owner.run(incoming, query_owner, &wake);
     if owner.current.is_some() {
         if result.is_err() {
             owner.connection.stop.cancel();
@@ -244,23 +245,23 @@ fn run_with_witness(links: Links, lifetime: &Arc<Lifetime>, startup: Instant, wi
 /// Reads the control lane. A due Stop, Revoke or Environment change is
 /// applied to the current grant before the command is queued for the owner.
 fn control_reader(
-    cancel: &Cancellation, mut control: Receiver<Control>, commands: SyncSender<Control>, urgent: &Urgent,
+    cancel: &Cancellation, mut control: Receiver<Control>, commands: fifo::Sender<Control>, urgent: &Urgent,
     lifetime: &Lifetime,
 ) -> Result<()> {
     while cancel.check().is_ok() {
         let command = control.receive(Instant::now() + LEASE)?;
         urgent.preempt(&command, lifetime)?;
-        commands.try_send(command).map_err(|_| Failure::Protocol)?;
+        if matches!(commands.send_counted(command, |_| ()), fifo::Delivery::Closed) { return Err(Failure::Transport); }
     }
     Ok(())
 }
 
 fn context_reader(
-    cancel: &Cancellation, mut context: Receiver<ContextCommand>, queries: SyncSender<ContextCommand>,
+    cancel: &Cancellation, mut context: Receiver<ContextCommand>, queries: fifo::Sender<ContextCommand>,
 ) -> Result<()> {
     while cancel.check().is_ok() {
         let command = context.receive(long_wait())?;
-        queries.try_send(command).map_err(|_| Failure::Protocol)?;
+        if matches!(queries.send_counted(command, |_| ()), fifo::Delivery::Closed) { return Err(Failure::Transport); }
     }
     Ok(())
 }
@@ -272,6 +273,22 @@ fn input_monitor(cancel: &Cancellation, pipe: &Pipe, peer: &Process) -> Result<(
     Err(Failure::Protocol)
 }
 
+/// Preserve each command lane's existing eight-command owner limit and
+/// protocol failure on excess admission. FIFO eviction happens before receipt.
+fn admit_commands<T>(incoming: &mut fifo::Receiver<T>, admitted: &mut Vec<T>) -> Result<()> {
+    for _ in 0..fifo::CAPACITY {
+        match incoming.try_recv() {
+            Ok(command) if admitted.len() < COMMANDS => admitted.push(command),
+            Ok(_) => return Err(Failure::Protocol),
+            Err(_) => break,
+        }
+    }
+    if admitted.is_empty() && incoming.is_closed() && incoming.is_empty() {
+        return Err(Failure::Transport);
+    }
+    Ok(())
+}
+
 impl Owner<'_> {
     /// A control write fails the lane only past the cleanup bound, the same
     /// bound within which the supervisor requires owner progress (E3).
@@ -279,30 +296,28 @@ impl Owner<'_> {
         self.status.send(status, Instant::now() + CLEANUP)
     }
 
-    fn run(&mut self, commands: Queue<Control>, queries: Queue<ContextCommand>) -> Result<()> {
+    fn run(&mut self, mut commands: fifo::Receiver<Control>, mut queries: fifo::Receiver<ContextCommand>,
+        wake: &fifo::Wake) -> Result<()> {
+        let mut controls = Vec::with_capacity(COMMANDS);
+        let mut reads = Vec::with_capacity(COMMANDS);
+        wake.bind();
         loop {
             self.connection.stop.check()?;
             self.session.lifetime.owner_progress(qpc()?);
+            let control_intake = admit_commands(&mut commands, &mut controls);
+            let query_intake = admit_commands(&mut queries, &mut reads);
             self.witness_update()?;
-            for _ in 0..COMMANDS {
-                match commands.try_recv() {
-                    Ok(command) => { if self.handle(command)? == Flow::Stopped { return Ok(()); } }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return Err(Failure::Transport),
-                }
+            control_intake?;
+            for command in controls.drain(..) {
+                if self.handle(command)? == Flow::Stopped { return Ok(()); }
             }
             self.native_ready()?;
             self.input_health()?;
             self.finish_held()?;
-            for _ in 0..COMMANDS {
-                match queries.try_recv() {
-                    Ok(command) => self.query(command)?,
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return Err(Failure::Transport),
-                }
-            }
+            query_intake?;
+            for command in reads.drain(..) { self.query(command)?; }
             self.expire_reads()?;
-            thread::park_timeout(POLL);
+            if !wake.take() { wake.wait(Some(Instant::now() + POLL)); }
         }
     }
 
@@ -713,18 +728,26 @@ impl Owner<'_> {
         let Some(visit) = self.current.take() else { return Ok(()) };
         visit.grant.revoke();
         let binding = visit.grant.visit();
-        self.urgent.grant.lock().map_err(|_| Failure::Supervisor)?.take();
-        self.session.lifetime.begin_cleanup(qpc()?, limit)?;
         let defer_native_failure = !visit.registered
             && matches!(notice, Some(Cut { reason: Revocation::NativeFailure, .. }));
-        let notify = if !defer_native_failure && let Some(Cut { reason, before: cut }) = notice {
-            let before_qpc = visit.grant.certified(binding, cut);
-            self.send(&Status::Invalidated { visit: binding, reason, before_qpc })
-        } else { Ok(()) };
+        // As in Grant::abandon, a failure preparing cleanup must not skip
+        // joining owners already started for this visit.
+        let prepared = (|| -> Result<()> {
+            self.urgent.grant.lock().map_err(|_| Failure::Supervisor)?.take();
+            self.session.lifetime.begin_cleanup(qpc()?, limit)
+        })();
+        let cleanup_started = prepared.is_ok();
+        let notify = prepared.and_then(|()| {
+            if !defer_native_failure && let Some(Cut { reason, before: cut }) = notice {
+                let before_qpc = visit.grant.certified(binding, cut);
+                self.send(&Status::Invalidated { visit: binding, reason, before_qpc })?;
+            }
+            Ok(())
+        });
         let failure = visit.native.join();
         let context = visit.context.stop();
         let notices = visit.notices.join();
-        if !self.urgent.stopping.load(Acquire) {
+        if cleanup_started && !self.urgent.stopping.load(Acquire) {
             self.session.lifetime.end_cleanup();
         }
         notify?;

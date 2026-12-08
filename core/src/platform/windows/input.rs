@@ -21,7 +21,7 @@ use serde_json::json;
 
 use crate::{
     capture::input::HeldBoundary,
-    package::{diagnostics::ReportOutcome, journal::JournalIngress, metadata::{AttemptLayout, InputBlindReason, InputCapture, InputPublication, InputTailReason, SourceBlindReason, UncertifiedInputTail}, outcome::SuppressionClass},
+    package::{journal::JournalIngress, metadata::{AttemptLayout, InputBlindReason, InputCapture, InputPublication, InputTailReason, SourceBlindReason, UncertifiedInputTail}, outcome::SuppressionClass},
     capture::save::{FixtureSaveError, SaveWindowContext},
     protocol::{MonitorId, QpcTick, RequestId, SessionId, SessionTimeUs, ipc::{ConfigureInput, HelperToCore, InputRegistration, elevated::runtime::CoverageReason}},
     platform::windows::controller::{Admission, ControlPrefix, PauseProducer, PausedVideo, Receipt, WorkerSession},
@@ -56,7 +56,7 @@ pub(super) fn with_journal<T>(
     topology: &Topology,
     still_endpoints: &BTreeMap<MonitorId, stills::Requests>,
     still_rows: &still_rows::Rows,
-    reports: Option<&mpsc::SyncSender<RecordingReport>>,
+    reports: Option<&super::pipeline::channel::Sender<RecordingReport>>,
     executable_versions: super::context::ExecutableVersions,
     record: impl FnOnce() -> Result<T, ProbeError>,
 ) -> Result<(T, InputPrefix), ProbeError> {
@@ -202,7 +202,7 @@ struct PumpEnv<'a> {
     topology: &'a Topology,
     still_endpoints: &'a BTreeMap<MonitorId, stills::Requests>,
     still_rows: &'a still_rows::Rows,
-    reports: Option<&'a mpsc::SyncSender<RecordingReport>>,
+    reports: Option<&'a super::pipeline::channel::Sender<RecordingReport>>,
 }
 
 impl PumpEnv<'_> {
@@ -1099,7 +1099,7 @@ fn note_inactive_helper_failure(session: &WorkerSession, error: HelperError, at:
 /// An input activity loss (§6.2 rows 10–12). Its blind interval starts at the
 /// earliest missing receipt; `health` also writes the input health row.
 fn note_helper_failure(
-    session: &WorkerSession, reports: Option<&mpsc::SyncSender<RecordingReport>>, receiver: &mut receiver::Receiver,
+    session: &WorkerSession, reports: Option<&super::pipeline::channel::Sender<RecordingReport>>, receiver: &mut receiver::Receiver,
     error: HelperError, at: SessionTimeUs, health: bool,
 ) {
     let first_missing = match &error {
@@ -1116,9 +1116,7 @@ fn note_helper_failure(
     if health {
         receiver.note_failure_health(&failure);
     }
-    if reports.is_none_or(|reports| reports.try_send(RecordingReport::Input(failure)).is_err()) {
-        session.set_input_report_for(failure, ReportOutcome::Unavailable { native_code: None });
-    }
+    RecordingReport::Input(failure).submit(session, reports);
 }
 
 fn publish_controls(

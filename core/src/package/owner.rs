@@ -169,21 +169,30 @@ impl MetadataOwner {
         super::frozen::reconcile(&self.layout, video, self.manifest.images.as_deref(), self.manifest.cursors.as_deref(), check)
     }
 
-    pub(crate) fn repair_images(&self) -> io::Result<(Vec<ImageFile>, Vec<ImageFile>)> {
-        Ok((self.manifest.images.clone().ok_or_else(|| technical_error(io::ErrorKind::Other, "Missing closed image inventory"))?,
-            self.manifest.cursors.clone().ok_or_else(|| technical_error(io::ErrorKind::Other, "Missing closed cursor inventory"))?))
+    pub(crate) fn repair_images(&self) -> io::Result<&[ImageFile]> {
+        let images = self.manifest.images.as_deref().ok_or_else(||
+            technical_error(io::ErrorKind::Other, "Missing closed image inventory"))?;
+        if self.manifest.cursors.is_none() {
+            return Err(technical_error(io::ErrorKind::Other, "Missing closed cursor inventory"));
+        }
+        Ok(images)
+    }
+
+    /// Staging filters the sorted, unique closed inventory in its original order.
+    pub(crate) fn install_repaired_images(&mut self, images: Vec<ImageFile>) {
+        self.manifest.images = Some(images);
     }
 
     /// Check a staged revision with the existing strict reader, without ever
     /// publishing a provisional Complete manifest on disk.
     pub(crate) fn validate_repair(&self, root: &Path, streams: &BTreeMap<StreamId, StreamSummary>,
-        video: &[MonitorVideo], images: &[ImageFile], check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        video: &[MonitorVideo], images: &[ImageFile], canonical: &[MonitorVideo], check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
         check()?;
         let mut candidate: AttemptManifest = serde_json::from_value(serde_json::to_value(&self.manifest)
             .map_err(io::Error::other)?).map_err(io::Error::other)?;
         candidate.streams = streams.clone(); candidate.monitor_video = video.to_vec(); candidate.images = Some(images.to_vec());
         candidate.health = None;
-        super::reader::PackageReader::for_repair(root, candidate).validate_gates_checked(check).map_err(io::Error::other)?;
+        super::reader::PackageReader::for_repair(self.layout.root(), candidate).with_media_stage(root, canonical).validate_gates_checked(check).map_err(io::Error::other)?;
         check()
     }
 
@@ -263,21 +272,44 @@ impl MetadataOwner {
         } else {
             CaptureDisposition::StoppedBeforeFirstFrame
         };
-        let validation = if self.manifest.capture == CaptureDisposition::Recorded {
-            self.manifest.validate_recorded_inventory().and_then(|()| {
-                self.reconcile_closed_media(&self.manifest.monitor_video, || {
-                    if deadline().is_some_and(|limit| Instant::now() >= limit) {
-                        Err(technical_error(io::ErrorKind::TimedOut, "The closed media reconciliation deadline expired"))
-                    } else { Ok(()) }
-                }).map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error))
-            })
-        } else {
+        let validation = (|| -> PackageResult<()> {
+            let check = || {
+                if deadline().is_some_and(|limit| Instant::now() >= limit) {
+                    Err(technical_error(io::ErrorKind::TimedOut, "The closed media reconciliation deadline expired"))
+                } else { Ok(()) }
+            };
+            let no_video_started = self.manifest.clock.is_none()
+                && !self.manifest.streams.contains_key(&StreamId::Frames)
+                && self.manifest.monitor_video.iter().all(|monitor| monitor.slots == 0 && monitor.encoded == 0 && monitor.segments.is_empty())
+                && !super::frozen::has_video_files(&self.layout)
+                    .map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error))?;
+            if !no_video_started {
+                // Reuse the final reader and its bounded per-segment progress,
+                // including fragments, before any deletion. Missing/partial
+                // frames evidence is an error even for a failed attempt.
+                let candidate: AttemptManifest = serde_json::from_value(serde_json::to_value(&self.manifest)
+                    .map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error.into()))?)
+                    .map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error.into()))?;
+                super::reader::PackageReader::for_repair(self.layout.root(), candidate)
+                    .retain_referenced_video(&mut self.manifest.monitor_video, &check)?;
+            }
+            if self.manifest.capture == CaptureDisposition::Recorded {
+                self.manifest.validate_recorded_inventory()?;
+                super::frozen::reconcile_images(&self.layout, self.manifest.images.as_deref(), self.manifest.cursors.as_deref(), &check)
+                    .map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error))?;
+            }
+            if !no_video_started {
+                // The shared inventory validates all referenced extents first,
+                // then performs this final physical pass; no second sweep follows.
+                super::frozen::remove_unreferenced_video(&self.layout, &self.manifest.monitor_video, &check)
+                    .map_err(|error| PackageError::io(PackageOperation::InspectArtifact, error))?;
+            }
             Ok(())
-        };
+        })();
         self.manifest.failed_step = failed_step.map(str::to_owned);
         if validation.is_err() {
             self.manifest.capture = CaptureDisposition::Failed;
-            self.manifest.failed_step = Some("Reconcile the closed recording inventory".into());
+            self.manifest.failed_step.get_or_insert_with(|| "Reconcile the closed recording inventory".into());
         }
         if self.manifest.capture == CaptureDisposition::Recorded {
             self.manifest.state = PackageState::Complete;
@@ -322,4 +354,68 @@ impl MetadataOwner {
         file.sync_all().map_err(|e| PackageError::io(PackageOperation::FlushManifest, e))
     }
 
+}
+
+#[cfg(test)]
+mod final_cleanup_tests {
+    use super::*;
+    use crate::package::{tests::{Scratch, complete_attempt}, reader::PackageReader};
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn fixture(name: &str) -> Result<(Scratch, MetadataOwner), Box<dyn std::error::Error>> {
+        let scratch = Scratch::new(name)?;
+        complete_attempt(&scratch.0)?;
+        let mut manifest: AttemptManifest = serde_json::from_slice(&fs::read(scratch.0.join("manifest.json"))?)?;
+        manifest.state = PackageState::Incomplete;
+        let owner = MetadataOwner { layout: AttemptLayout::new(manifest.attempt_id.clone(), scratch.0.clone()), manifest };
+        Ok((scratch, owner))
+    }
+    fn faults(failed_step: Option<&'static str>) -> AttemptFaults {
+        AttemptFaults { failed_step, activity_losses: Vec::new(), omitted_health: 0, undelivered_frames: Vec::new() }
+    }
+
+    #[test]
+    fn final_owner_removes_only_unreferenced_video_before_complete() -> TestResult {
+        let (scratch, mut owner) = fixture("owner-final-cleanup")?;
+        let canonical = scratch.0.join("raw/video/m1/seg_000001.mp4");
+        let bytes = fs::read(&canonical)?;
+        let orphan = scratch.0.join("raw/video/m1/seg_000003.mp4");
+        let part = orphan.with_extension("mp4.part");
+        fs::write(&orphan, &bytes)?; fs::write(&part, b"unfinished")?;
+        let streams = std::mem::take(&mut owner.manifest.streams);
+        let video = std::mem::take(&mut owner.manifest.monitor_video);
+        assert_eq!(owner.finish_recording(faults(None), streams, video, || None, || Ok(()))?, CaptureDisposition::Recorded);
+        assert!(!orphan.exists() && !part.exists());
+        assert_eq!(fs::read(canonical)?, bytes);
+        PackageReader::open(&scratch.0)?.validate_gates()?;
+        Ok(())
+    }
+
+    #[test]
+    fn absent_prestart_video_preserves_cancel_failure_but_not_corrupt_encoded_state() -> TestResult {
+        for (case, failed_step, encoded) in [("cancel", None, 0), ("failed", Some("Original startup failure"), 0),
+            ("corrupt", None, 1), ("failed-corrupt", Some("Original startup failure"), 1)] {
+            let (scratch, mut owner) = fixture(&format!("owner-prestart-{case}"))?;
+            owner.manifest.clock = None;
+            owner.manifest.streams.remove(&StreamId::Frames);
+            fs::remove_dir_all(scratch.0.join(RAW_VIDEO))?;
+            fs::remove_file(scratch.0.join(super::super::journal_file(StreamId::Frames)))?;
+            for monitor in &mut owner.manifest.monitor_video {
+                monitor.slots = encoded; monitor.encoded = encoded; monitor.segments.clear();
+                monitor.approval_suppressed = 0;
+            }
+            let streams = std::mem::take(&mut owner.manifest.streams);
+            let video = std::mem::take(&mut owner.manifest.monitor_video);
+            let result = owner.finish_recording(faults(failed_step), streams, video, || None,
+                || Err(io::Error::other("prestart attempt must never publish Complete")));
+            if encoded == 0 {
+                assert_eq!(result?, if failed_step.is_some() { CaptureDisposition::Failed } else { CaptureDisposition::StoppedBeforeFirstFrame });
+            } else { assert!(result.is_err()); }
+            let saved: AttemptManifest = serde_json::from_slice(&fs::read(scratch.0.join("manifest.json"))?)?;
+            assert_eq!(saved.state, PackageState::Incomplete);
+            if let Some(first) = failed_step { assert_eq!(saved.failed_step.as_deref(), Some(first)); }
+            if encoded != 0 { assert_eq!(saved.capture, CaptureDisposition::Failed); }
+        }
+        Ok(())
+    }
 }

@@ -40,7 +40,7 @@ fn e5_event_burst_twenty_real_png_worker_and_journal() {
             let due = start + Duration::from_millis(id * 50);
             while Instant::now() < due {
                 f.service(false);
-                f.stills.advance_slots(&f.png);
+                f.stills.advance_slots();
                 f.stills.finish_rows();
                 f.wait_until(due);
             }
@@ -55,7 +55,7 @@ fn e5_event_burst_twenty_real_png_worker_and_journal() {
         while !f.stills.public.is_empty() || completion.has_pending() {
             assert!(Instant::now() < deadline, "event burst exceeded 1 second feed + 5 seconds drain");
             f.service(false);
-            f.stills.advance_slots(&f.png);
+            f.stills.advance_slots();
             f.stills.finish_rows();
             if !f.stills.public.is_empty() || completion.has_pending() { f.wait_until(deadline); }
         }

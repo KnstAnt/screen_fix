@@ -1,3 +1,19 @@
+# Current P4 handoff — 2026-12-07
+
+Restore screen_fix_p4_gpu_spare_full_20261207.zip into an empty directory. Continue directly as the sole writer under plan r7 and architecture r11. Reuse existing code. Static inspection only. Do not start the tree, application, builds, tests, fmt, check or bench. Historical permissions below are superseded.
+
+Frames admits all verified segment mappings before publication and registers the written prefix once per completed packet. The merge samples current constraints on each pass and reuses their storage. Equal-receipt ordering, final flush, abandoned lane tails and watchdog wakeups are covered in migration STATE.
+
+Journal ingress retains 256 entries with eviction and sequence loss accounting. Both helper input paths have 2048 slots for up to 1536 fresh records across three inputs per pass. The PNG digest cache retains 1024 entries.
+
+Capture keeps four native textures per monitor. With one free destination, prepare_capture can submit the oldest needed source to the existing staging slot and proceed with capture. Busy readback or full RAM does not block use of the spare. The CPU image pool remains 20. The burst fixture now explicitly covers the third-to-fourth capture transition; it was not run.
+
+PNG consumes accepted requests in FIFO order. Before/seen requests use capture order within the pair. Priority remains available for eviction. Independent events may request earlier source pictures; global source-time monotonicity was withdrawn as a requirement. Never retire permission intervals solely on the last written PNG timestamp.
+
+Ordinary Video/PNG source handling proceeds by default, consults delivered prohibitions and exact withdrawals, and preserves late journal correction. Grant/ban retention still needs a bounded retirement rule accounting for video repeat sources, delayed request selection, held stills and queued PNG work. This is the next P4 item. No waiting for per-frame permission.
+
+P4 remains open. Resume the remaining route audit against the latest STATE entries and plan before P5/P6. Preserve owner-local queues, shared PNG references, permission checks and existing file cleanup.
+
 # Developer handoff (stages completed by the previous developer)
 
 ## Conventions
@@ -19,7 +35,7 @@
     - `submit_health(HealthRecord)` uses reserved capacity.
     - `pause()` / `take_paused_health()` / `resume()`; the resume row carries `suppressed_health`, and a Stop while paused writes `paused_summary`.
     - The field `last_admission`.
-  - Frames go through `into_verified()` → `VerifiedIngress` (blocking only, no loss path).
+  - Frames merge owns its JournalFile and writes the accepted mappings directly. See platform/windows/video/frames.rs.
   - `StreamSummary` counters; the manifest `health` block, reconciled by the reader.
   - Reasons defined so far: `queue_overflow`, `late_commit`, `staging_pressure`, `late_row`, `producer_stall`, `retention_unavailable`. Producer: `text_edit`. Suppression class: `pause`. Later stages add variants together with their producers.
   - Other gap-like kinds still use fixed strings and are left to their stages: `input_continuity_gap` (I1), `context_source_gap`, `recorder_control_gap`, `context_notifications_gap` (C3/E3).

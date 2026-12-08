@@ -3,6 +3,8 @@ use std::{io, sync::{Arc, Mutex, OnceLock, PoisonError, Weak, atomic::{AtomicBoo
     thread::{self, JoinHandle, Thread}, time::Instant};
 use crate::protocol::MonitorId;
 
+pub(super) mod channel;
+
 #[derive(Clone, Copy)]
 pub(super) enum Event { Control = 1, Policy = 2, Input = 4, Topology = 8, Video = 16, Wgc = 64, Gpu = 128, Png = 256 }
 const DEADLINE: u32 = 32;
@@ -12,6 +14,9 @@ const REASON_MASK: u64 = (1 << REASON_BITS) - 1;
 #[derive(Clone, Default)]
 pub(super) struct Notify(Option<Arc<Pipeline>>);
 impl Notify {
+    pub fn video_wake(&self, id: MonitorId) -> Option<Arc<Wake>> {
+        self.0.as_ref()?.slots.iter().find(|slot| slot.id == id).map(|slot| slot.video.clone())
+    }
     pub fn connect_png(&self, wake: &Arc<Wake>) {
         if let Some(pipeline) = &self.0 {
             *pipeline.png.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(wake);
@@ -36,6 +41,9 @@ impl Notify {
         if let Some(pipeline) = &self.0 {
             pipeline.pending.offer(event as u32);
             pipeline.wake();
+            if matches!(event, Event::Control) {
+                for slot in &pipeline.slots { slot.video.publish(); }
+            }
             if matches!(event, Event::Control | Event::Policy) {
                 if let Some(wake) = pipeline.repair.lock().unwrap_or_else(PoisonError::into_inner).upgrade() { wake.publish(); }
             }
@@ -46,25 +54,7 @@ impl Notify {
     }
 }
 
-/// A single-owner event latch. The state survives foreign/native waits that
-/// might consume a thread park token; publication precedes the wake.
-#[derive(Default)]
-pub(super) struct Wake { pending: AtomicBool, owner: OnceLock<Thread> }
-impl Wake {
-    pub fn bind(&self) { let _ = self.owner.set(thread::current()); }
-    pub fn publish(&self) {
-        self.pending.store(true, Ordering::Release);
-        if let Some(owner) = self.owner.get() { owner.unpark(); }
-    }
-    pub fn take(&self) -> bool { self.pending.swap(false, Ordering::AcqRel) }
-    pub fn wait(&self, deadline: Option<Instant>) {
-        if self.pending.load(Ordering::Acquire) { return; }
-        match deadline {
-            Some(deadline) => thread::park_timeout(deadline.saturating_duration_since(Instant::now())),
-            None => thread::park(),
-        }
-    }
-}
+pub(super) use screen_fix_native_observation::fifo::Wake;
 
 // Timestamp and bits are one atomic publication, so coalescing cannot detach
 // the diagnostic start time from its notification batch.
@@ -104,6 +94,7 @@ impl Mailbox {
 }
 struct Slot {
     id: MonitorId,
+    video: Arc<Wake>,
     owner: Mutex<Option<Thread>>,
     mailbox: Mutex<Mailbox>,
     deadline: Mutex<Option<Instant>>,
@@ -119,7 +110,7 @@ pub(super) struct Pipeline {
 }
 impl Pipeline {
     fn new(ids: impl Iterator<Item = MonitorId>) -> Self {
-        Self { slots: ids.map(|id| Slot { id, owner: Mutex::new(None),
+        Self { slots: ids.map(|id| Slot { id, video: Arc::new(Wake::default()), owner: Mutex::new(None),
             mailbox: Mutex::new(Mailbox::default()), deadline: Mutex::new(None) }).collect(),
             pending: Pending::new(), stopping: AtomicBool::new(false), dispatcher: OnceLock::new(), png: Mutex::new(Weak::new()), repair: Mutex::new(Weak::new()) }
     }
@@ -575,6 +566,17 @@ mod event_wait_tests {
         notify.publish(Event::Gpu);
         assert!(!wake.take());
     }
+    #[test]
+    fn paused_video_wakes_on_control_even_with_no_packets() {
+        let pipeline = Arc::new(Pipeline::new([MonitorId(1), MonitorId(2)].into_iter()));
+        let notify = pipeline.notifier();
+        let endpoints = [notify.video_wake(MonitorId(1)).unwrap(), notify.video_wake(MonitorId(2)).unwrap()];
+        notify.publish(Event::Input);
+        assert!(endpoints.iter().all(|wake| !wake.take()));
+        notify.publish(Event::Control);
+        for wake in endpoints { assert!(wake.take()); }
+    }
+
     #[test]
     fn correction_notifications_retain_state_and_do_not_route_input_to_video() {
         let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));

@@ -7,10 +7,11 @@ use std::{
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicI64, Ordering::{Acquire, Release}},
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread::JoinHandle,
 };
+
+use concurrent_queue::ConcurrentQueue;
 
 use windows_sys::{
     Win32::{
@@ -35,10 +36,8 @@ pub use screen_fix_protocol::ipc::elevated::WindowNotice as Notice;
 /// waits. Short state locks are allowed; this is not a lock-free callback contract.
 pub trait ForegroundObserver: Send + Sync {
     fn notice(&self, notice: Notice);
-    fn lost(&self);
-    /// Original callback-ring loss, unlike failure to deliver a metadata copy
-    /// after the observer has already accepted the notice.
-    fn source_lost(&self, _span: LossSpan) { self.lost(); }
+    /// Native observation failure before delivery. FIFO eviction is accounted in Context.
+    fn source_lost(&self, span: LossSpan);
     fn closed(&self, exit: ForegroundExit);
 }
 
@@ -56,7 +55,7 @@ pub enum StartError {
 }
 
 const RING_LENGTH: usize = 512;
-const QUEUE_LENGTH: usize = 1024;
+const QUEUE_LENGTH: usize = 10;
 /// The longest idle wait between two progress updates of a loop.
 const IDLE_WAIT_MS: u32 = 5;
 
@@ -68,13 +67,15 @@ const EMPTY: Notice = Notice {
 struct Pending {
     notices: [Notice; RING_LENGTH],
     used: usize,
-    /// Notices lost to ring overflow (C3).
+    head: usize,
+    overflow: Option<LossSpan>,
+    /// Callback could not obtain a receipt timestamp.
     lost: Option<LossSpan>,
 }
 
 impl Pending {
     fn new() -> Self {
-        Self { notices: [EMPTY; RING_LENGTH], used: 0, lost: None }
+        Self { notices: [EMPTY; RING_LENGTH], used: 0, head: 0, overflow: None, lost: None }
     }
 }
 
@@ -115,7 +116,7 @@ pub struct Notifications {
     locations: Option<JoinHandle<()>>,
     threads: [u32; 2],
     progress: Arc<[AtomicI64; 2]>,
-    notices: Receiver<Notice>,
+    notices: Arc<ConcurrentQueue<Notice>>,
 }
 
 impl Notifications {
@@ -126,7 +127,8 @@ impl Notifications {
     pub fn start_enrichment() -> Result<Self, StartError> { Self::open(false, true) }
 
     fn open(scoped: bool, split_foreground: bool) -> Result<Self, StartError> {
-        let (send, notices) = sync_channel(QUEUE_LENGTH);
+        let notices = Arc::new(ConcurrentQueue::bounded(QUEUE_LENGTH));
+        let send = Arc::clone(&notices);
         let stop = Arc::new(AtomicBool::new(false));
         let lost = Arc::new(LossCounter::default());
         let progress = Arc::new([const { AtomicI64::new(0) }; 2]);
@@ -144,8 +146,9 @@ impl Notifications {
             threads: [main_thread, locations_thread], progress, notices })
     }
 
-    pub fn drain(&self) -> impl Iterator<Item = Notice> + '_ {
-        self.notices.try_iter().take(QUEUE_LENGTH)
+    pub fn drain(&self) -> impl Iterator<Item = Notice> + use<> {
+        let batch: [Option<Notice>; QUEUE_LENGTH] = std::array::from_fn(|_| self.notices.pop().ok());
+        batch.into_iter().flatten()
     }
 
     /// Lost notices since the last drain.
@@ -186,6 +189,7 @@ impl Notifications {
 impl Drop for Notifications {
     fn drop(&mut self) {
         self.request_stop();
+        self.notices.close();
     }
 }
 
@@ -195,7 +199,7 @@ impl Drop for Notifications {
 pub struct ForegroundInbox(Arc<ForegroundReceipts>);
 
 struct ForegroundReceipts {
-    notices: Mutex<Receiver<Notice>>,
+    notices: Mutex<Arc<ConcurrentQueue<Notice>>>,
     lost: Arc<LossCounter>,
     alive: AtomicBool,
     orderly_exit: AtomicBool,
@@ -203,8 +207,8 @@ struct ForegroundReceipts {
 
 impl ForegroundInbox {
     pub fn drain(&self) -> Vec<Notice> {
-        self.0.notices.lock().unwrap_or_else(PoisonError::into_inner)
-            .try_iter().take(QUEUE_LENGTH).collect()
+        let notices = self.0.notices.lock().unwrap_or_else(PoisonError::into_inner);
+        std::iter::from_fn(|| notices.pop().ok()).take(QUEUE_LENGTH).collect()
     }
     pub fn take_loss(&self) -> Option<LossSpan> {
         // Serialize the single-consumer LossCounter drain across the ownership
@@ -229,7 +233,6 @@ struct ObservedForeground {
 }
 impl ForegroundObserver for ObservedForeground {
     fn notice(&self, notice: Notice) { self.observer.notice(notice); }
-    fn lost(&self) { self.observer.lost(); }
     fn source_lost(&self, span: LossSpan) { self.observer.source_lost(span); }
     fn closed(&self, exit: ForegroundExit) {
         struct Ended<'a>(&'a ForegroundReceipts);
@@ -248,7 +251,8 @@ impl ForegroundNotifications {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_wake = Arc::new(WakeEvent::new(false).map_err(StartError::Spawn)?);
         let lost = Arc::new(LossCounter::default());
-        let (send, notices) = sync_channel(QUEUE_LENGTH);
+        let notices = Arc::new(ConcurrentQueue::bounded(QUEUE_LENGTH));
+        let send = Arc::clone(&notices);
         let inbox = ForegroundInbox(Arc::new(ForegroundReceipts {
             notices: Mutex::new(notices), lost: lost.clone(), alive: AtomicBool::new(true), orderly_exit: AtomicBool::new(false),
         }));
@@ -285,32 +289,30 @@ fn wake(thread: u32) {
 
 /// Detach the callback ring before calling the Rust observer. Even a reentrant
 /// observer cannot alias the pending ring through a live mutable reference.
-fn flush_pending(storage: &UnsafeCell<Pending>, send: &SyncSender<Notice>, lost: &LossCounter,
+fn flush_pending(storage: &UnsafeCell<Pending>, send: &ConcurrentQueue<Notice>, lost: &LossCounter,
     observer: Option<&Arc<dyn ForegroundObserver>>) {
     let pending = unsafe { std::mem::replace(&mut *storage.get(), Pending::new()) };
     if let Some(span) = pending.lost {
         lost.note(span);
         if let Some(observer) = observer { observer.source_lost(span); }
     }
-    for notice in &pending.notices[..pending.used] {
+    if let Some(span) = pending.overflow { lost.note(span); }
+    let (wrapped, tail) = pending.notices[..pending.used].split_at(pending.head);
+    for notice in tail.iter().chain(wrapped) {
         if let Some(observer) = observer { observer.notice(*notice); }
-        match send.try_send(*notice) {
-            Ok(()) => {},
-            Err(TrySendError::Full(_)) => {
-                lost.note(LossSpan::at(notice.receipt));
-                if let Some(observer) = observer { observer.lost(); }
-            },
-            Err(TrySendError::Disconnected(_)) => {
-                lost.note(LossSpan::at(notice.receipt));
-                if let Some(observer) = observer { observer.lost(); }
-            },
+        let discarded = match send.force_push(*notice) {
+            Ok(displaced) => displaced,
+            Err(_) => Some(*notice),
+        };
+        if let Some(discarded) = discarded {
+            lost.note(LossSpan::at(discarded.receipt));
         }
     }
 }
 
 /// Start a loop thread; returns its owner and its thread ID.
 fn start(
-    kind: Loop, stop: Arc<AtomicBool>, lost: Arc<LossCounter>, progress: Arc<[AtomicI64; 2]>, send: SyncSender<Notice>, scoped: bool, split_foreground: bool, stop_wake: Option<Arc<WakeEvent>>, observer: Option<Arc<dyn ForegroundObserver>>,
+    kind: Loop, stop: Arc<AtomicBool>, lost: Arc<LossCounter>, progress: Arc<[AtomicI64; 2]>, send: Arc<ConcurrentQueue<Notice>>, scoped: bool, split_foreground: bool, stop_wake: Option<Arc<WakeEvent>>, observer: Option<Arc<dyn ForegroundObserver>>,
 ) -> Result<(JoinHandle<()>, u32), StartError> {
     let name = match kind { Loop::Main => "context-window", Loop::Locations => "context-location", Loop::Foreground => "foreground-events" };
     let worker_stop = Arc::clone(&stop);
@@ -329,7 +331,7 @@ fn start(
         let storage = UnsafeCell::new(Pending::new());
         let _binding = Binding::install(&storage);
         struct FinalDrain<'a> {
-            storage: &'a UnsafeCell<Pending>, send: &'a SyncSender<Notice>, lost: &'a LossCounter,
+            storage: &'a UnsafeCell<Pending>, send: &'a ConcurrentQueue<Notice>, lost: &'a LossCounter,
             observer: Option<&'a Arc<dyn ForegroundObserver>>,
         }
         impl Drop for FinalDrain<'_> {
@@ -477,17 +479,29 @@ fn enqueue(event: u32, window: HWND, object: i32, thread: u32, source_tick: Opti
         // The installing thread owns this memory. No dispatching API is
         // called while the callback touches it and no reference is retained.
         let Some(pending) = (unsafe { active.get().as_mut() }) else { return };
-        if !have_stamp || pending.used >= RING_LENGTH {
+        if !have_stamp {
             match &mut pending.lost {
                 Some(span) => span.note(QpcTick(qpc)),
                 None => pending.lost = Some(LossSpan::at(QpcTick(qpc))),
             }
             return;
         }
-        pending.notices[pending.used] = Notice {
+        let slot = if pending.used == RING_LENGTH {
+            let oldest = pending.head;
+            let receipt = pending.notices[oldest].receipt;
+            match &mut pending.overflow {
+                Some(span) => span.note(receipt),
+                None => pending.overflow = Some(LossSpan::at(receipt)),
+            }
+            pending.head = (oldest + 1) % RING_LENGTH;
+            oldest
+        } else {
+            pending.used += 1;
+            pending.used - 1
+        };
+        pending.notices[slot] = Notice {
             event, window: WindowId(window as usize as u64), object, thread, source_tick, receipt: QpcTick(qpc),
         };
-        pending.used += 1;
     });
 }
 
@@ -559,35 +573,34 @@ mod foreground_tests {
     struct Observer { closed: AtomicUsize }
     impl ForegroundObserver for Observer {
         fn notice(&self, _: Notice) {}
-        fn lost(&self) {}
+        fn source_lost(&self, _: LossSpan) {}
         fn closed(&self, _: ForegroundExit) { self.closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
     }
 
     #[test]
-    fn original_loss_is_distinct_from_an_undelivered_metadata_copy() {
+    fn queue_overflow_is_counted_without_notifying_the_foreground_observer() {
         #[derive(Default)]
-        struct LossObserver { source: Mutex<Vec<LossSpan>>, metadata: AtomicUsize, accepted: AtomicUsize }
+        struct LossObserver { source: Mutex<Vec<LossSpan>>, accepted: AtomicUsize }
         impl ForegroundObserver for LossObserver {
             fn notice(&self, _: Notice) { self.accepted.fetch_add(1, Acquire); }
-            fn lost(&self) { self.metadata.fetch_add(1, Acquire); }
             fn source_lost(&self, span: LossSpan) { self.source.lock().unwrap().push(span); }
             fn closed(&self, _: ForegroundExit) {}
         }
         let observer = Arc::new(LossObserver::default());
         let delivery: Arc<dyn ForegroundObserver> = observer.clone();
-        let (send, _receive) = sync_channel(1);
-        send.try_send(EMPTY).unwrap();
+        let send = ConcurrentQueue::bounded(1);
+        send.push(Notice { receipt: QpcTick(5), ..EMPTY }).unwrap();
         let lost = LossCounter::default();
         let mut pending = Pending::new();
         pending.notices[0] = Notice { receipt: QpcTick(20), ..EMPTY };
         pending.used = 1;
         let original = LossSpan { first: QpcTick(10), last: QpcTick(15), count: 2 };
-        pending.lost = Some(original);
+        pending.overflow = Some(original);
         flush_pending(&UnsafeCell::new(pending), &send, &lost, Some(&delivery));
-        assert_eq!(*observer.source.lock().unwrap(), vec![original]);
+        assert!(observer.source.lock().unwrap().is_empty());
         assert_eq!(observer.accepted.load(Acquire), 1);
-        assert_eq!(observer.metadata.load(Acquire), 1);
-        assert_eq!(lost.take().unwrap().count, 3);
+        assert_eq!(lost.take(), Some(LossSpan { first: QpcTick(5), last: original.last, count: 3 }));
+        assert_eq!(send.pop().unwrap().receipt, QpcTick(20));
     }
 
     #[test]
@@ -595,14 +608,15 @@ mod foreground_tests {
         for stopped_before_callback in [false, true] {
             let stop = Arc::new(AtomicBool::new(stopped_before_callback));
             let lost = Arc::new(LossCounter::default());
-            let (send, receive) = sync_channel(QUEUE_LENGTH);
+            let receive = Arc::new(ConcurrentQueue::bounded(QUEUE_LENGTH));
+            let send = Arc::clone(&receive);
             let inbox = ForegroundInbox(Arc::new(ForegroundReceipts {
                 notices: Mutex::new(receive), lost, alive: AtomicBool::new(true),
                 orderly_exit: AtomicBool::new(false),
             }));
             let observer = Arc::new(Observer { closed: AtomicUsize::new(0) });
             let observed = ObservedForeground { observer: observer.clone(), inbox: inbox.clone() };
-            let (ready, entered) = sync_channel(1);
+            let (ready, entered) = std::sync::mpsc::sync_channel(1);
             let owner = std::thread::spawn(move || {
                 // The native path already selected an error return. A racing
                 // Stop must not rewrite its cause merely because its flag is set.
@@ -625,7 +639,8 @@ mod foreground_tests {
     #[test]
     fn foreground_accepted_receipts_survive_context_and_owner_closure() {
         let lost = Arc::new(LossCounter::default());
-        let (send, receive) = sync_channel(QUEUE_LENGTH);
+        let receive = Arc::new(ConcurrentQueue::bounded(QUEUE_LENGTH));
+        let send = Arc::clone(&receive);
         let inbox = ForegroundInbox(Arc::new(ForegroundReceipts {
             notices: Mutex::new(receive), lost: lost.clone(), alive: AtomicBool::new(true),
             orderly_exit: AtomicBool::new(false),

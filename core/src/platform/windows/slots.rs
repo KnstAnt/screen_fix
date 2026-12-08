@@ -249,7 +249,7 @@ impl Row {
             frame_in_segment: None, pts_100ns: None, duration_100ns: None,
             obs_id: source.map(|source| source.metadata.id.sequence.0),
             frame_id: source.map(|source| source.metadata.id),
-            approval_generation: source.map(|source| source.metadata.approval_generation),
+            approval_generation: source.and_then(|source| source.metadata.approval_generation),
             capture_source: source.map(|source| if source.metadata.coverage.is_some() {
                 SelectedSourceKind::Elevated
             } else { SelectedSourceKind::Ordinary }),
@@ -267,6 +267,16 @@ impl Row {
     }
 
     pub(super) fn limit_coverage(&mut self, end: SessionTimeUs) { self.coverage_end = Some(end); }
+
+    pub(super) fn ordinary_prohibited(&self, policy: &super::context::FramePolicy) -> std::io::Result<bool> {
+        let invalid = || std::io::Error::other("Missing retained video slot provenance");
+        let source = self.source_t_us.ok_or_else(invalid)?;
+        let capture = super::repair::capture_bounds(source, self.source_uncertainty_us)?;
+        let end = self.coverage_end.ok_or_else(invalid)?;
+        let display = crate::package::revocation::timeline::Bounds::new(self.pts_us,
+            SessionTimeUs(end.0.checked_sub(1).ok_or_else(invalid)?)).ok_or_else(invalid)?;
+        Ok(policy.ordinary_prohibited(self.admission_epoch, capture) || policy.ordinary_prohibited(self.admission_epoch, display))
+    }
 
     pub(super) fn revoked(&self) -> bool {
         self.coverage.as_ref().and_then(|coverage| coverage.before()).is_some_and(|before|
@@ -325,7 +335,7 @@ mod tests {
             id: FrameId { monitor: MonitorId(1), epoch: CaptureEpoch(2), sequence: FrameSequence(3) },
             geometry: MonitorGeometry { id: GeometryId { monitor: MonitorId(1), epoch: GeometryEpoch(4) },
                 bounds: PhysicalRect::new(0, 0, 8, 6).unwrap(), dpi_x: None, dpi_y: None },
-            admission: AdmissionEpoch(5), approval_generation: ApprovalGeneration(6), coverage: None,
+            admission: AdmissionEpoch(5), approval_generation: None, coverage: None,
             source_t_us: SessionTimeUs(75), recv_t_us: SessionTimeUs(90), source_uncertainty_us: Some(UncertaintyUs(2)),
             color: CaptureColor::Sdr, extent: FrameExtent::new(8, 6).unwrap(),
         };
@@ -336,7 +346,7 @@ mod tests {
                 Some(Source { metadata: &metadata, change: Some(1.0), repeated }), None);
             row.verified(SegmentId(1), index, start.0 * 10, 1000);
             let written = serde_json::to_value(&row).unwrap();
-            assert_eq!(written["approval_generation"], 6);
+            assert!(written.get("approval_generation").is_none());
             assert_eq!(written["capture_source"], "ordinary");
             assert_eq!(written["source_t_us"], 75);
             assert_eq!(written["source_uncertainty_us"], 2);

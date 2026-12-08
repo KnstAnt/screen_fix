@@ -1,6 +1,6 @@
 //! Regression fixtures for post-capture disk state. No Windows codec required.
-use super::{domains::Domains, mapping::Mapping};
-use crate::{package::metadata::{AttemptClock, MediaFragment}, protocol::{SegmentId, SessionTimeUs}};
+use super::domains::Domains;
+use crate::{package::metadata::AttemptClock, protocol::SessionTimeUs};
 use std::{fs, path::PathBuf};
 use serde_json::json;
 struct Directory(PathBuf);
@@ -32,43 +32,38 @@ fn empty_admission_preserves_lifecycle_without_an_empty_media_domain() {
     ];
     let context = dir.0.join("context.jsonl");
     fs::write(&context, rows.iter().map(|row| row.to_string()+"\n").collect::<String>()).unwrap();
-    let mut domains = Domains::build(&context, &clock(2,20), &dir.0.join("domains"), &|| Ok(())).unwrap();
+    let domains = Domains::build(&context, &clock(2,20), &|| Ok(())).unwrap();
     assert_eq!(domains.count(), 1);
     assert_eq!(domains.find(2).unwrap().span.start, SessionTimeUs(10));
     assert!(domains.find(1).is_err());
-    assert!(Domains::build(&context, &clock(2,21), &dir.0.join("bad"), &|| Ok(())).is_err());
-    assert!(!dir.0.join("bad").exists());
-    assert!(Domains::build(&context, &clock(2,20), &dir.0.join("cancelled"), &|| Err(std::io::Error::other("shutdown"))).is_err());
+    assert!(Domains::build(&context, &clock(2,21), &|| Ok(())).is_err());
+    assert!(Domains::build(&context, &clock(2,20), &|| Err(std::io::Error::other("shutdown"))).is_err());
+    let mut two = rows;
+    two[0]["cutoff_t_us"] = json!(5);
+    two[0]["recv_t_us"] = json!(5);
+    two[1]["start_t_us"] = json!(5);
+    two[2]["paused_start_t_us"] = json!(5);
+    fs::write(&context, two.iter().map(|row| row.to_string()+"\n").collect::<String>()).unwrap();
+    let domains = Domains::build(&context, &clock(2,20), &|| Ok(())).unwrap();
+    assert_eq!(domains.count(), 2);
+    assert_eq!(domains.find(2).unwrap().span.start, SessionTimeUs(10));
+    assert_eq!(domains.find(1).unwrap().span.end, SessionTimeUs(5));
 }
-#[test]
-fn split_slot_keeps_two_physical_samples_and_one_logical_descriptor() {
-    let dir = Directory::new();
-    let mut mapping = Mapping::create(&dir.0).unwrap();
-    assert!(mapping.get(2).unwrap().is_none());
-    mapping.withdraw(2).unwrap();
-    mapping.withdraw(3).unwrap();
-    for (segment, duration) in [(7,20), (8,30)] {
-        mapping.append(2, MediaFragment { segment: SegmentId(segment), frame_in_segment: 0, pts_100ns: 0, duration_100ns: duration }).unwrap();
-    }
-    let fragments = mapping.get(2).unwrap().unwrap();
-    assert_eq!(fragments.iter().map(|fragment| fragment.segment.0).collect::<Vec<_>>(), [7,8]);
-    assert!(mapping.get(3).unwrap().unwrap().is_empty());
-    assert!(mapping.get(4).unwrap().is_none());
-    assert!(mapping.withdraw(2).is_err());
-    assert!(mapping.get(0).is_err());
-}
-
 #[test]
 fn accepted_history_equivalence_uses_domains_and_runs_not_revision() {
     use super::{history::History, journal::Owner, reconcile::{Observation, ObservationKind},
         timeline::{Bounds, Eligibility, Evidence, Scope}};
     fn history(dir: &Directory, name: &str, end: i64, events: &[(i64, bool)]) -> History {
+        history_and_source(dir, name, end, events).0
+    }
+    fn history_and_source(dir: &Directory, name: &str, end: i64, events: &[(i64, bool)])
+        -> (History, super::journal::SourceOrder) {
         let root = dir.0.join(name);
         fs::create_dir(&root).unwrap();
         let context = root.join("context.jsonl");
         fs::write(&context, json!({"kind":"recorder_control","command":"stop_boundary",
             "admission_epoch":1,"recv_t_us":end+10,"cutoff_t_us":end,"capture_source":"ordinary"}).to_string()+"\n").unwrap();
-        let domains = Domains::build(&context, &clock(1,end), &root.join("domains"), &|| Ok(())).unwrap();
+        let domains = Domains::build(&context, &clock(1,end), &|| Ok(())).unwrap();
         let owner = Owner::<Observation>::start(root.join("evidence.jsonl"), |_| {}).unwrap();
         for &(at, allowed) in events {
             let bounds = Bounds::new(SessionTimeUs(at), SessionTimeUs(at)).unwrap();
@@ -83,10 +78,35 @@ fn accepted_history_equivalence_uses_domains_and_runs_not_revision() {
                     else { ObservationKind::Foreground } }));
         }
         let sources = owner.seal().unwrap().sources(&root.join("sources")).unwrap();
-        History::build(domains, sources, &root.join("index"), &|| Ok(())).unwrap()
+        (History::closed(domains, &sources, &root.join("index"), &|| Ok(())).unwrap(), sources)
     }
     let dir = Directory::new();
+    let (_, source) = history_and_source(&dir, "one-partial", 100, &[(0,true), (30,false)]);
+    let ordinary = super::domains::Domain { epoch: 1, source: crate::package::metadata::SelectedSourceKind::Ordinary,
+        span: super::timeline::Span { start: SessionTimeUs(0), end: SessionTimeUs(100) } };
+    let elevated = super::domains::Domain { epoch: 2, source: crate::package::metadata::SelectedSourceKind::Elevated,
+        span: super::timeline::Span { start: SessionTimeUs(101), end: SessionTimeUs(200) } };
+    let directory = dir.0.join("two-period-index");
+    let mut mixed = History::closed(Domains::Closed(vec![ordinary, elevated]), &source, &directory, &|| Ok(())).unwrap();
+    assert!(!directory.join("1.idx").exists());
+    for (time, expected) in [(0, true), (29, true), (30, false)] {
+        let at = SessionTimeUs(time);
+        assert_eq!(mixed.permits_capture(1, ordinary.source, Bounds::new(at, at).unwrap(), &|| Ok(())).unwrap(), expected);
+    }
     let mut before = history(&dir, "before", 100, &[(0,true), (30,false), (50,true)]);
+    // Only the confirmed finite prefix can supply source controls. The input
+    // foreground notice itself was Unknown. Its source time, not its receipt,
+    // determines the gap in the sealed capture decision.
+    let mut decisions = Vec::new();
+    let source = crate::package::metadata::SelectedSourceKind::Ordinary;
+    before.capture_decisions(1, source, super::timeline::Span::new(SessionTimeUs(25), SessionTimeUs(105)).unwrap(),
+        |span, allowed| { decisions.push((span.start.0, span.end.0, allowed)); Ok(()) }, &|| Ok(())).unwrap();
+    assert_eq!(decisions, [(25, 30, true), (30, 50, false), (50, 100, true)]);
+    for (lo, hi) in [(25, 29), (29, 30), (30, 49), (49, 50), (50, 99), (99, 100)] {
+        let bounds = Bounds::new(SessionTimeUs(lo), SessionTimeUs(hi)).unwrap();
+        let covered = decisions.iter().any(|&(start, end, allowed)| allowed && start <= lo && hi < end);
+        assert_eq!(before.permits_capture(1, source, bounds, &|| Ok(())).unwrap(), covered);
+    }
     let mut after = history(&dir, "after", 100, &[(0,true), (30,false), (50,true), (120,false), (130,false)]);
     assert!(before.same_decisions(&mut after, &|| Ok(())).unwrap(), "after-domain events change revision, not capture decisions");
     let mut reordered = history(&dir, "reordered", 100, &[(0,true), (50,true), (30,false)]);
@@ -95,14 +115,44 @@ fn accepted_history_equivalence_uses_domains_and_runs_not_revision() {
     assert!(!no_notice.same_decisions(&mut before, &|| Ok(())).unwrap(), "late receipt cannot hide an old source-time gap");
     let mut shifted = history(&dir, "shifted", 100, &[(0,true), (31,false), (50,true)]);
     assert!(!before.same_decisions(&mut shifted, &|| Ok(())).unwrap());
-    let mut interior = history(&dir, "interior", 100, &[(0,true), (30,false), (50,true), (70,false), (80,true)]);
-    assert!(!before.same_decisions(&mut interior, &|| Ok(())).unwrap());
+    let (mut staged, original) = history_and_source(&dir, "staged", 100, &[(0,true)]);
+    let (_, equivalent) = history_and_source(&dir, "late-outside", 100, &[(0,true), (120,false)]);
+    let stage = dir.0.join("staged");
+    let apply = |staged: &mut History, source: &super::journal::SourceOrder|
+        staged.apply_sealed(&original, source, &stage.join("resolved"),
+            &stage.join("context.jsonl"), &clock(1,100), &|| Ok(())).unwrap();
+    assert!(!stage.join("index/1.idx").exists());
+    assert!(!apply(&mut staged, &equivalent));
+    assert!(!stage.join("final-index").exists());
+    let (mut reference, changed) = history_and_source(&dir, "late-inside", 100, &[(0,true), (30,false), (50,true)]);
+    assert!(apply(&mut staged, &changed));
+    assert!(!stage.join("final-index/1.idx").exists());
+    assert!(!stage.join("index/1.idx").exists());
+    assert!(staged.same_decisions(&mut reference, &|| Ok(())).unwrap());
+    let (mut original_gap, gap_source) = history_and_source(&dir, "original-gap", 100, &[(0,true), (30,false), (50,true)]);
+    let (_, interior) = history_and_source(&dir, "interior", 100, &[(0,true), (30,false), (50,true), (70,false), (80,true)]);
+    assert!(original_gap.apply_sealed(&gap_source, &interior, &stage.join("verify-interior"),
+        &stage.join("context.jsonl"), &clock(1,100), &|| Ok(())).unwrap());
+    let (_, fragmented) = history_and_source(&dir, "fragmented-prefix", 100,
+        &[(0,true), (20,false), (40,true), (60,false), (80,true)]);
+    let (_, outside) = history_and_source(&dir, "fragmented-outside", 100,
+        &[(0,true), (20,false), (40,true), (60,false), (80,true), (120,false)]);
+    let (_, inside) = history_and_source(&dir, "fragmented-inside", 100,
+        &[(0,true), (20,false), (40,true), (60,false), (80,true), (90,false)]);
+    let context = stage.join("context.jsonl");
+    let domains = Domains::build(&context, &clock(1,100), &|| Ok(())).unwrap();
+    let mut closed = History::closed(domains, &fragmented, &stage.join("fragmented"), &|| Ok(())).unwrap();
+    assert!(!stage.join("fragmented/1.idx").exists());
+    for (final_source, expected) in [(&outside, false), (&inside, true)] {
+        assert_eq!(closed.apply_sealed(&fragmented, final_source, &stage.join("verify"),
+            &context, &clock(1,100), &|| Ok(())).unwrap(), expected);
+    }
     let mut longer = history(&dir, "longer", 101, &[(0,true), (30,false), (50,true)]);
     assert!(!before.same_decisions(&mut longer, &|| Ok(())).unwrap());
     assert!(before.same_decisions(&mut after, &|| Err(std::io::Error::other("shutdown"))).is_err());
-    // Force a new index open: corruption must be an error, never a cache hit
-    // interpreted as equivalence of evidence revisions.
-    let mut broken = history(&dir, "broken", 100, &[(0,true), (30,false), (50,true)]);
-    fs::write(dir.0.join("broken/index/1.idx"), b"truncated").unwrap();
-    assert!(before.same_decisions(&mut broken, &|| Ok(())).is_err());
+    // Loss of the sealed source order must fail the final comparison.
+    let (mut check_history, prior) = history_and_source(&dir, "damaged-prior", 100, &[(0,true)]);
+    fs::remove_dir_all(dir.0.join("fragmented-inside/sources")).unwrap();
+    assert!(check_history.apply_sealed(&prior, &inside, &stage.join("verify-damaged"),
+        &context, &clock(1,100), &|| Ok(())).is_err());
 }

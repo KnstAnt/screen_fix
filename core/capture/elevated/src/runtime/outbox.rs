@@ -1,9 +1,9 @@
 use std::{
-    collections::VecDeque,
     num::NonZeroU64,
-    sync::{Arc, Mutex, mpsc::{self, Receiver, SyncSender, TrySendError}},
+    sync::{Arc, Mutex},
 };
 
+use screen_fix_native_observation::fifo;
 use screen_fix_protocol::{
     QpcTick,
     ipc::elevated::{
@@ -15,7 +15,7 @@ use screen_fix_protocol::{
 use crate::win::{Failure, Result};
 use super::{context::Delivery, grant::Grant};
 
-const CAPACITY: usize = 1024;
+pub(super) const CAPACITY: usize = 1024;
 const PRODUCERS: usize = ContextProducer::ALL.len();
 
 pub(super) struct Item {
@@ -28,7 +28,7 @@ pub(super) struct Item {
 
 #[derive(Clone)]
 pub(super) struct Outbox {
-    send: SyncSender<Item>,
+    send: fifo::Sender<Item>,
     state: Arc<Mutex<State>>,
 }
 
@@ -36,15 +36,11 @@ pub(super) struct Outbox {
 struct State {
     visit: Option<VisitBinding>,
     positions: [u64; PRODUCERS],
-    // At most one UIA batch (5 reason counters + 4 retained commits) and
-    // one Overflow run for each of the four other producers. The UIA owner
-    // gates the next drain; already assigned exact positions/causes stay intact.
-    lost: VecDeque<Item>,
 }
 
 impl Outbox {
-    pub(super) fn new() -> (Self, Receiver<Item>) {
-        let (send, receive) = mpsc::sync_channel(CAPACITY);
+    pub(super) fn new() -> (Self, fifo::Receiver<Item>) {
+        let (send, receive) = fifo::channel_with_capacity(Default::default(), CAPACITY);
         (Self { send, state: Arc::new(Mutex::new(State::default())) }, receive)
     }
 
@@ -58,29 +54,13 @@ impl Outbox {
         &self, grant: &Arc<Grant>, visit: VisitBinding, evidence: ContextEvidence, allow_opening: bool,
         delivery: Option<Delivery>,
     ) -> Result<bool> {
-        let (producer, time) = producer_and_time(&evidence);
+        let producer = producer(&evidence);
         let mut state = self.state.lock().map_err(|_| Failure::Supervisor)?;
         if !state.select(grant, visit) { return Ok(false); }
-        self.flush(&mut state)?;
         let first = state.reserve(producer, NonZeroU64::MIN)?.0;
-        let gap = ContextGap {
-            visit, producer, cause: ContextGapCause::Overflow, first_position: first, last_position: first,
-            first_qpc: time, last_qpc: time,
-        };
-        if !state.lost.is_empty() {
-            state.lost(grant, gap, allow_opening);
-            return Ok(false);
-        }
         let evidence = Observation::Item { producer, position: first, evidence };
         let item = Item { grant: Arc::clone(grant), visit, evidence, allow_opening, delivery };
-        match self.send.try_send(item) {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => {
-                state.lost(grant, gap, allow_opening);
-                Ok(false)
-            }
-            Err(TrySendError::Disconnected(_)) => Err(Failure::Transport),
-        }
+        self.enqueue(item).map(|()| true)
     }
 
     pub(super) fn lost(
@@ -89,59 +69,28 @@ impl Outbox {
     ) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| Failure::Supervisor)?;
         if !state.select(grant, visit) { return Ok(()); }
-        self.flush(&mut state)?;
         let (first_position, last_position) = state.reserve(producer, count)?;
-        state.lost(grant, ContextGap {
+        let gap = ContextGap {
             visit, producer, cause, first_position, last_position, first_qpc, last_qpc,
-        }, false);
-        self.flush(&mut state)
+        };
+        self.enqueue(Item { grant: Arc::clone(grant), visit, evidence: Observation::Gap(gap), allow_opening: false, delivery: None })
     }
 
     pub(super) fn progress(&self, grant: &Arc<Grant>, visit: VisitBinding, before_qpc: QpcTick, witness_qpc: QpcTick) -> Result<bool> {
         let mut state = self.state.lock().map_err(|_| Failure::Supervisor)?;
         if !state.select(grant, visit) { return Ok(false); }
-        self.flush(&mut state)?;
-        if !state.lost.is_empty() { return Ok(false); }
         let item = Item {
             grant: Arc::clone(grant), visit, evidence: Observation::Progress { visit, before_qpc, witness_qpc },
             allow_opening: false, delivery: None,
         };
-        match self.send.try_send(item) {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => Err(Failure::Transport),
+        self.enqueue(item).map(|()| true)
+    }
+
+    fn enqueue(&self, item: Item) -> Result<()> {
+        match self.send.send_counted(item, |_| ()) {
+            fifo::Delivery::Queued | fifo::Delivery::Evicted(()) => Ok(()),
+            fifo::Delivery::Closed => Err(Failure::Transport),
         }
-    }
-
-    /// The sole UIA owner must not assign another batch of TextEdit
-    /// positions while older runs wait. Callback counters/slots stay bounded.
-    /// A canceled exact visit may drain only through the existing discard path.
-    pub(super) fn commits_ready(&self, grant: &Arc<Grant>, visit: VisitBinding) -> Result<bool> {
-        let mut state = self.state.lock().map_err(|_| Failure::Supervisor)?;
-        if !state.select(grant, visit) { return Ok(true); }
-        self.flush(&mut state)?;
-        Ok(!state.lost.iter().any(|item| matches!(&item.evidence,
-            Observation::Gap(gap) if gap.producer == ContextProducer::TextEdit)))
-    }
-
-    pub(super) fn flush_losses(&self) -> Result<()> {
-        let mut state = self.state.lock().map_err(|_| Failure::Supervisor)?;
-        self.flush(&mut state)
-    }
-
-    fn flush(&self, state: &mut State) -> Result<()> {
-        while let Some(item) = state.lost.pop_front() {
-            if item.grant.evidence_cancel(item.visit).is_none() { continue; }
-            match self.send.try_send(item) {
-                Ok(()) => {}
-                Err(TrySendError::Full(item)) => {
-                    state.lost.push_front(item);
-                    break;
-                }
-                Err(TrySendError::Disconnected(_)) => return Err(Failure::Transport),
-            }
-        }
-        Ok(())
     }
 }
 
@@ -151,7 +100,6 @@ impl State {
         if self.visit != Some(visit) {
             self.visit = Some(visit);
             self.positions = [0; PRODUCERS];
-            self.lost.clear();
         }
         true
     }
@@ -163,39 +111,21 @@ impl State {
         *slot = last.get();
         Ok((first, last))
     }
-
-    fn lost(&mut self, grant: &Arc<Grant>, gap: ContextGap, allow_opening: bool) {
-        // Only the producer's latest pending gap can extend: its positions
-        // stay contiguous, and a different cause starts a new gap.
-        if let Some(item) = self.lost.iter_mut().rev().find(|item| {
-            matches!(&item.evidence, Observation::Gap(old) if old.producer == gap.producer)
-        }) && let Observation::Gap(old) = &mut item.evidence && old.cause == gap.cause {
-            old.last_position = gap.last_position;
-            old.first_qpc = old.first_qpc.min(gap.first_qpc);
-            old.last_qpc = old.last_qpc.max(gap.last_qpc);
-            return;
-        }
-        self.lost.push_back(Item {
-            grant: Arc::clone(grant), visit: gap.visit, evidence: Observation::Gap(gap), allow_opening, delivery: None,
-        });
-    }
 }
 
-fn producer_and_time(evidence: &ContextEvidence) -> (ContextProducer, QpcTick) {
-    let completed = |read: &screen_fix_protocol::ipc::elevated::ReadBinding, end: Option<QpcTick>|
-        end.unwrap_or(read.requested_qpc);
+fn producer(evidence: &ContextEvidence) -> ContextProducer {
     match evidence {
-        ContextEvidence::Notice(notice) => (ContextProducer::Notices, notice.observed_qpc),
-        ContextEvidence::Window(read) => (ContextProducer::NativeRead, completed(&read.binding, read.completed_qpc)),
-        ContextEvidence::NativeFocus(read) => (ContextProducer::NativeRead, completed(&read.binding, read.completed_qpc)),
-        ContextEvidence::HungRead(read) => (ContextProducer::NativeRead, completed(&read.binding, read.completed_qpc)),
-        ContextEvidence::ClipboardFence(read) => (ContextProducer::NativeRead, completed(&read.binding, read.completed_qpc)),
-        ContextEvidence::Held(read) => (ContextProducer::NativeRead, completed(&read.binding, read.completed_qpc)),
-        ContextEvidence::Rejected(read) => (ContextProducer::NativeRead, completed(&read.binding, read.completed_qpc)),
-        ContextEvidence::FocusUia(read) | ContextEvidence::PointerUia { read, .. } =>
-            (ContextProducer::Automation, completed(&read.binding, read.completed_qpc)),
-        ContextEvidence::ImeFocus(read) | ContextEvidence::ImeKey { read, .. } =>
-            (ContextProducer::Ime, completed(&read.binding, read.completed_qpc)),
-        ContextEvidence::Commit(commit) => (ContextProducer::TextEdit, commit.receipt_qpc),
+        ContextEvidence::Notice(_) => ContextProducer::Notices,
+        ContextEvidence::Window(_) => ContextProducer::NativeRead,
+        ContextEvidence::NativeFocus(_) => ContextProducer::NativeRead,
+        ContextEvidence::HungRead(_) => ContextProducer::NativeRead,
+        ContextEvidence::ClipboardFence(_) => ContextProducer::NativeRead,
+        ContextEvidence::Held(_) => ContextProducer::NativeRead,
+        ContextEvidence::Rejected(_) => ContextProducer::NativeRead,
+        ContextEvidence::FocusUia(_) | ContextEvidence::PointerUia { .. } =>
+            ContextProducer::Automation,
+        ContextEvidence::ImeFocus(_) | ContextEvidence::ImeKey { .. } =>
+            ContextProducer::Ime,
+        ContextEvidence::Commit(_) => ContextProducer::TextEdit,
     }
 }

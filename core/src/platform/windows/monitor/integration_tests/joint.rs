@@ -41,6 +41,7 @@ struct FeedDiagnostic {
     generated: u64,
     missed: u64,
     native_missed: u64,
+    prepare_blocked: u64,
     reads: u64,
     schedule: PngSchedule,
     // count, total_us, max_us; feed service / feed refresh / image / publication / drain refresh.
@@ -56,7 +57,7 @@ impl Drop for FeedDiagnostic {
     fn drop(&mut self) {
         eprintln!("PERF_JOINT_FEED {}", serde_json::json!({"phase":self.phase,
             "panicking":std::thread::panicking(),"generated":self.generated,"missed_source_slots":self.missed,
-            "native_missed":self.native_missed,"observed_read_attempts":self.reads,
+            "native_missed":self.native_missed,"prepare_blocked":self.prepare_blocked,"observed_read_attempts":self.reads,
             "png_offered_quarters":self.schedule.offered,"png_retained_quarters":self.schedule.retained,
             "png_planned_windows":60,"png_unoffered_windows":60-self.schedule.offered.iter().sum::<u64>(),
             "work_columns":["count","total_us","max_us"],"service":self.work[0],
@@ -91,8 +92,16 @@ fn register(live: &LiveFixture, segment: u32, frames: &[FrameMetadata]) {
     use std::io::Write;
     file.write_all(b"released").unwrap(); file.sync_all().unwrap(); drop(file);
     live.handle.register_video(&summary, &rows, 0).unwrap_or_else(|e| panic!("{e}"));
-    assert!(!path.exists());
-    assert!(live.root.join(format!("live_repair/bundles/1-{segment}/READY.json")).is_file());
+    assert_eq!(fs::read(path).unwrap(), b"released");
+    let (first, mut journal) = live.handle.fixture_segment_rows(summary.monitor, summary.segment).unwrap();
+    for (index, row) in rows.iter().enumerate() {
+        let mut expected = serde_json::to_value(row).unwrap();
+        expected["seq"] = serde_json::json!(first + index as u64 + 1);
+        expected["recv_t_us"] = serde_json::json!(row.receipt.0);
+        expected["decision_grace_us"] = serde_json::json!(0);
+        assert_eq!(journal.next(&|| Ok(())).unwrap(), Some(expected), "transferred frame {index}");
+    }
+    assert!(journal.next(&|| Ok(())).unwrap().is_none());
 }
 
 #[test]
@@ -105,11 +114,12 @@ fn joint_capture_registration_stress() {
     let mut selected = 0_u64;
     let mut selection_rejected = 0_u64;
     let mut violations: Vec<&str> = Vec::new();
-    let result = with_owner_options(false, false, true, |mut owner, open, receive, _, _, live| {
+    let mut video_accounting = None;
+    let (result, capture) = with_owner_options(false, false, true, |mut owner, open, mut receive, _, _, live| {
         let live = live.unwrap();
         let disk_gate = live.disk_gate.clone();
         println!("PERF_ENV {}", serde_json::json!({"case":"joint","repeat":0,"fixture_root":live.root,
-            "fps":FPS,"scheduled":SCHEDULED,"registration_batch":BATCH,"queue_capacity":video::OBSERVATION_QUEUE,
+            "fps":FPS,"scheduled":SCHEDULED,"registration_batch":BATCH,"queue_capacity":pipeline::channel::CAPACITY,
             "png_offer_window_slots":10,"png_planned_windows":60,"png_offer_policy":"first_available_frame_no_catchup","pixels":"128x64","pattern":"sequence_mod_256","clock":"live_qpc",
             "codec":"excluded","verifier":"excluded","final_video_slot_verdicts":"excluded"}));
         SENDS.with(|value| *value.borrow_mut() = Some([0; 3]));
@@ -122,17 +132,18 @@ fn joint_capture_registration_stress() {
             let stop = StopConsumer(Some(stop));
             let consumer = scope.spawn(move || {
                 timing::fixture_begin();
+                receive.bind();
                 let mut batch = Vec::with_capacity(BATCH); let mut segment = 0; let mut count = 0_u64;
                 let mut stopping = false;
                 loop {
                     stopping |= !matches!(ending.try_recv(), Err(mpsc::TryRecvError::Empty));
-                    match receive.recv_timeout(Duration::from_millis(20)) {
+                    match receive.try_recv() {
                         Ok(video::Observation { input, metadata, .. }) => {
                             drop(input); // never retain native/GPU input across registration IO
                             batch.push(metadata); count += 1;
                             if batch.len() == BATCH { segment += 1; register(&live, segment, &batch); batch.clear(); }
                         },
-                        Err(mpsc::RecvTimeoutError::Timeout) if !stopping => {},
+                        Err(concurrent_queue::PopError::Empty) if !stopping => receive.wait(Some(std::time::Instant::now() + Duration::from_millis(20))),
                         Err(_) => break,
                     }
                 }
@@ -165,7 +176,13 @@ fn joint_capture_registration_stress() {
                     diag.missed += due - next; next = due + 1;
                     let work_begin = Instant::now();
                     diag.phase = "image";
-                    let image = try_image(&owner, open, due + 1, 0);
+                    // Match CaptureOwner::run: retire/transfer old native history
+                    // before copying another source. A busy pool misses this fixed
+                    // offer slot; do not extend/replay the workload or wait for GPU.
+                    let ready = owner.observations.prepare_capture(&owner.device, &mut owner.images.native,
+                        &mut owner.readbacks, owner.png, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
+                    let image = if ready { try_image(&owner, open, due + 1, 0) }
+                        else { diag.prepare_blocked += 1; None };
                     diag.elapsed(2, work_begin);
                     if let Some((texture, mut metadata)) = image {
                         metadata.source_uncertainty_us = Some(UncertaintyUs(0));
@@ -185,7 +202,7 @@ fn joint_capture_registration_stress() {
                             } else { selection_rejected += 1; }
                             selected += 1;
                         }
-                    } else { diag.missed += 1; diag.native_missed += 1; }
+                    } else { diag.missed += 1; if ready { diag.native_missed += 1; } }
                 }
                 let deadline = begin + Duration::from_nanos(next * 1_000_000_000 / FPS);
                 owner.pipeline.as_ref().unwrap().wait(Some(deadline));
@@ -220,9 +237,7 @@ fn joint_capture_registration_stress() {
         // asserting. Workload coverage failures are distinct from data accounting.
         if diag.generated + diag.missed != SCHEDULED { violations.push("source_accounting"); }
         if consumed != sent[0] { violations.push("consumer_accounting"); }
-        if diag.generated != consumed + owner.counters.video_pressure + owner.counters.video_discarded
-            + owner.counters.video_software_paced + owner.counters.rejected_approval { violations.push("video_accounting"); }
-        if owner.counters.video_pressure < sent[1] { violations.push("queue_loss_accounting"); }
+        video_accounting = Some((diag.generated, consumed, sent));
         if sent[2] != 0 { violations.push("consumer_disconnected_before_drain"); }
         if diag.schedule.offered.iter().any(|n| *n == 0) { violations.push("workload_png_offer_coverage"); }
         if diag.schedule.retained.iter().any(|n| *n == 0) { violations.push("workload_png_retained_coverage"); }
@@ -238,8 +253,8 @@ fn joint_capture_registration_stress() {
             }
         }
         println!("PERF_JOINT {}", serde_json::json!({"case":"joint","repeat":0,"scheduled":SCHEDULED,
-            "generated":diag.generated,"observed_read_attempts":diag.reads,"missed_source_slots":diag.missed,"native_missed":diag.native_missed,"consumed":consumed,
-            "send_ok":sent[0],"send_full":sent[1],"send_disconnected":sent[2],"capture":owner.counters,
+            "generated":diag.generated,"observed_read_attempts":diag.reads,"missed_source_slots":diag.missed,"native_missed":diag.native_missed,"prepare_blocked":diag.prepare_blocked,"consumed":consumed,
+            "send_ok":sent[0],"send_evicted_oldest":sent[1],"send_disconnected":sent[2],"capture_counters":"PERF_JOINT_RESULT_after_owner_finish",
             "png_selection_offered":selected,"png_selection_rejected":selection_rejected,"png_offered_quarters":diag.schedule.offered,"png_retained_quarters":diag.schedule.retained,"violations":violations,"feed_us":feed_end.duration_since(begin).as_micros(),
             "evidence_window_first":first,"evidence_window_last":latest,"evidence_queue_slots":pressure_slots[0],
             "evidence_conversion_slots":pressure_slots[1],"evidence_scope":"current_ring_only_not_whole_run"}));
@@ -247,6 +262,10 @@ fn joint_capture_registration_stress() {
         owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
         diag.phase = "closed";
     });
+    let (generated, consumed, sent) = video_accounting.unwrap();
+    if generated != consumed + capture.video_pressure + capture.video_discarded
+        + capture.video_software_paced + capture.rejected_approval { violations.push("video_accounting"); }
+    if capture.video_pressure < sent[1] { violations.push("queue_loss_accounting"); }
     // Outcome contracts survive implementations that eliminate correction work.
     // Do not require a particular internal phase or a minimum processing duration.
     if result.counters.new_images + result.counters.deduplicated_jobs == 0 { violations.push("workload_no_published_png"); }
@@ -262,7 +281,7 @@ fn joint_capture_registration_stress() {
     let overlap = registrations.iter().flat_map(|(a,b)| result.correction.iter().map(move |(c,d)| {
         b.min(d).saturating_duration_since(*a.max(c)).as_micros()
     })).sum::<u128>();
-    println!("PERF_JOINT_RESULT {}", serde_json::json!({"case":"joint","repeat":0,"png":result.counters,
+    println!("PERF_JOINT_RESULT {}", serde_json::json!({"case":"joint","repeat":0,"png":result.counters,"capture":capture,"capture_scope":"after_owner_finish",
         "register_calls":registrations.len(),"correction_calls":result.correction.len(),"observed_overlap_us":overlap,
         "overlap_requirement":"observational_zero_allowed_after_optimization","png_selected":selected,"phase_counts":result.phases,"violations":violations}));
     assert!(violations.is_empty(), "joint contracts failed: {} (see PERF_JOINT records)", violations.join(","));

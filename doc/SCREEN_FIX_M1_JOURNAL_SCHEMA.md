@@ -472,3 +472,8 @@ The `repair/` workspace is temporary and must be removed before successful publi
 Replacement journals/media are checked under an in-memory strict candidate; disk manifest
 stays Incomplete until all installation, final checks and forbidden-copy cleanup succeed.
 A failed/interrupted repair must not become Complete or exportable.
+
+
+### Temporary evidence lifetime (2026-12-08)
+
+The native foreground evidence and image provenance journals belong to one recording attempt. After final readers and handlers finish and manifest finalization returns, the worker removes each journal if present. Closed-package readers use the manifest, published streams and referenced media. Fallback validation consumes the sealed native evidence directly. Abrupt process termination can leave temporary files in the attempt directory.

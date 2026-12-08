@@ -10,7 +10,7 @@ use std::{
 #[cfg(windows)]
 use std::io::{Seek, SeekFrom};
 use crate::protocol::{SessionTimeUs, StreamId};
-use crate::package::journal::{JournalError, JournalIngress, JournalLimits, JournalOwner, Submit, Flush, FlushRequest};
+use crate::package::journal::{JournalError, JournalIngress, JournalLimits, JournalOwner, Submit, Flush, FlushRequest, ReadablePrefix};
 use super::timeline::{self, Evidence, Span};
 use super::reconcile::{self, Observation};
 
@@ -34,9 +34,14 @@ impl Record for Observation {
 #[path = "incremental.rs"]
 pub(crate) mod incremental;
 
-const CHUNK_RECORDS: usize = 1024;
+pub(crate) const CHUNK_RECORDS: usize = 1024;
 const MERGE_FAN_IN: u64 = 16;
 const RECORD_BYTES: u64 = 4096;
+
+enum SnapshotPrefix {
+    Cached(ReadablePrefix),
+    Flushing(std::sync::mpsc::Receiver<Result<ReadablePrefix, JournalError>>),
+}
 
 struct Ingress {
     writer: Option<JournalIngress>,
@@ -44,8 +49,9 @@ struct Ingress {
     last_receipt: Option<SessionTimeUs>,
     // Only successful OS-flush acknowledgements advance this watermark.
     durable_revision: Option<u64>,
+    readable: Option<ReadablePrefix>,
     #[cfg(test)]
-    snapshot_counts: (u64, u64), // queued OS flushes, reused durable prefixes
+    snapshot_counts: (u64, u64), // queued flushes, reused prefixes
 }
 #[derive(Clone)]
 pub(crate) struct Recorder<T: Record = Evidence> {
@@ -55,11 +61,11 @@ pub(crate) struct Recorder<T: Record = Evidence> {
     _record: PhantomData<T>,
 }
 impl<T: Record> Recorder<T> {
-    /// Durable accepted prefix for provisional staging only. The observer keeps
+    /// Writer-confirmed accepted prefix for provisional staging only. The observer keeps
     /// appending; neither the queue wait nor disk IO holds its ingress lock.
-    pub fn snapshot(&self, check: &dyn Fn() -> io::Result<()>) -> io::Result<Provisional<T>> {
+    pub fn snapshot(&self, kind: Flush, check: &dyn Fn() -> io::Result<()>) -> io::Result<Provisional<T>> {
         use std::{sync::mpsc::RecvTimeoutError, time::Duration};
-        let (revision, flushed) = loop {
+        let (revision, requested) = loop {
             check()?;
             check_open_failure(&self.failed)?;
             let requested = {
@@ -69,17 +75,18 @@ impl<T: Record> Recorder<T> {
                 if ingress.writer.is_none() {
                     return Err(technical_error(io::ErrorKind::Other, "The evidence ingress is closed"));
                 }
-                if ingress.durable_revision.is_some_and(|durable| revision <= durable) {
+                if let Some(prefix) = ingress.readable.filter(|prefix| prefix.rows == revision)
+                    && (matches!(kind, Flush::Buffered) || ingress.durable_revision == Some(revision)) {
                     #[cfg(test)]
                     { ingress.snapshot_counts.1 += 1; }
-                    Some((revision, None))
+                    Some((revision, SnapshotPrefix::Cached(prefix)))
                 } else {
                     let writer = ingress.writer.as_mut().expect("open ingress checked under the same lock");
-                    match writer.try_flush(Flush::Os, receipt).map_err(io::Error::other)? {
+                    match writer.try_flush_prefix(kind, receipt).map_err(io::Error::other)? {
                         FlushRequest::Queued(outcome) => {
                             #[cfg(test)]
                             { ingress.snapshot_counts.0 += 1; }
-                            Some((revision, Some(outcome)))
+                            Some((revision, SnapshotPrefix::Flushing(outcome)))
                         },
                         FlushRequest::Busy => None,
                     }
@@ -88,23 +95,29 @@ impl<T: Record> Recorder<T> {
             if let Some(requested) = requested { break requested; }
             std::thread::park_timeout(Duration::from_millis(5));
         };
-        if let Some(flushed) = flushed {
-            loop {
+        let prefix = match requested {
+            SnapshotPrefix::Cached(cached) => cached,
+            SnapshotPrefix::Flushing(flushed) => loop {
                 check()?;
                 match flushed.recv_timeout(Duration::from_millis(5)) {
-                    Ok(result) => { result.map_err(io::Error::other)?; break; }
+                    Ok(result) => break result.map_err(io::Error::other)?,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return Err(technical_error(io::ErrorKind::Other, "Evidence prefix flush disconnected")),
                 }
-            }
-            // A later append may already exist; acknowledge ONLY the captured
-            // prefix, never the current ingress revision. Completion order may vary.
-            let mut ingress = self.ingress.lock().unwrap_or_else(PoisonError::into_inner);
-            ingress.durable_revision = Some(ingress.durable_revision.map_or(revision, |old| old.max(revision)));
-        }
+            },
+        };
         check()?;
         check_open_failure(&self.failed)?;
-        Ok(Provisional { records: Sealed { path: self.path.clone(), revision,
+        if prefix.rows != revision {
+            self.invalidate();
+            return Err(technical_error(io::ErrorKind::InvalidData, "Evidence prefix disagrees with its accepted revision"));
+        }
+        let mut ingress = self.ingress.lock().unwrap_or_else(PoisonError::into_inner);
+        if ingress.readable.is_none_or(|old| old.rows < revision) { ingress.readable = Some(prefix); }
+        if matches!(kind, Flush::Os) {
+            ingress.durable_revision = Some(ingress.durable_revision.map_or(revision, |old| old.max(revision)));
+        }
+        Ok(Provisional { bytes: prefix.bytes, records: Sealed { path: self.path.clone(), revision,
             failed: self.failed.clone(), _record: PhantomData } })
     }
     #[cfg(test)]
@@ -152,14 +165,14 @@ impl<T: Record> Owner<T> {
                 failure.store(true, Ordering::Release); on_failure(error);
             })?;
         Ok(Self { recorder: Recorder { path: path.clone(), ingress: Arc::new(Mutex::new(Ingress {
-            writer: Some(writer), revision: 0, last_receipt: None, durable_revision: None,
+            writer: Some(writer), revision: 0, last_receipt: None, durable_revision: None, readable: None,
             #[cfg(test)]
             snapshot_counts: (0, 0),
         })), failed, _record: PhantomData }, writer: owner, path })
     }
     pub fn recorder(&self) -> Recorder<T> { self.recorder.clone() }
-    pub fn snapshot(&self, check: &dyn Fn() -> io::Result<()>) -> io::Result<Provisional<T>> {
-        self.recorder.snapshot(check)
+    pub fn snapshot(&self, kind: Flush, check: &dyn Fn() -> io::Result<()>) -> io::Result<Provisional<T>> {
+        self.recorder.snapshot(kind, check)
     }
     /// Call only after notification unhook/callback completion and all other
     /// evidence producers have ended. Taking the ingress rejects later writes.
@@ -179,14 +192,24 @@ impl<T: Record> Owner<T> {
 
 pub(crate) struct Sealed<T: Record = Evidence> { path: PathBuf, revision: u64, failed: Arc<AtomicBool>, _record: PhantomData<T> }
 /// Cannot authorize final publication: later accepted records may change it.
-pub(crate) struct Provisional<T: Record> { records: Sealed<T> }
+pub(crate) struct Provisional<T: Record> { records: Sealed<T>, bytes: u64 }
 impl<T: Record> Provisional<T> { pub(crate) fn revision(&self) -> u64 { self.records.revision } }
 impl Provisional<super::raw::Raw> {
+    pub fn with_source<R>(&self, clock: crate::protocol::ClockOrigin, directory: &Path,
+        check: &dyn Fn() -> io::Result<()>, work: impl FnOnce(SourceOrder) -> io::Result<R>) -> io::Result<R> {
+        self.records.with_native_source(clock, Some(self.bytes), directory, check, work)
+    }
+    pub(crate) fn source_for_operation(&self, clock: crate::protocol::ClockOrigin, directory: &Path,
+        check: &dyn Fn() -> io::Result<()>) -> io::Result<SourceOrder> {
+        self.records.native_source(clock, Some(self.bytes), directory, check)
+    }
+    #[cfg(test)]
     pub fn normalize(&self, clock: crate::protocol::ClockOrigin, output: &Path,
         check: impl Fn() -> io::Result<()>) -> io::Result<Provisional<Observation>> {
-        self.records.normalize_records(clock, output, check, false).map(|records| Provisional { records })
+        self.records.normalize_records(clock, output, check, Some(self.bytes)).map(|(records, bytes)| Provisional { records, bytes })
     }
 }
+#[cfg(test)]
 impl Provisional<Observation> {
     pub fn sources_checked(&self, directory: &Path, check: &dyn Fn() -> io::Result<()>) -> io::Result<SourceOrder> {
         self.records.sources_checked(directory, check)
@@ -196,54 +219,75 @@ impl<T: Record> Sealed<T> {
     pub fn revision(&self) -> u64 { self.revision }
     pub fn check(&self) -> io::Result<()> { check_open_failure(&self.failed) }
 }
+
 pub(crate) struct Ordered { starts: PathBuf, ends: PathBuf, pub revision: u64, failed: Arc<AtomicBool>, source_failed: Option<Arc<AtomicBool>> }
 #[derive(Clone)]
 pub(crate) struct SourceOrder { starts: PathBuf, revision: u64, failed: Arc<AtomicBool> }
 
 impl Sealed<super::raw::Raw> {
+    pub fn with_source<R>(&self, clock: crate::protocol::ClockOrigin, directory: &Path,
+        check: &dyn Fn() -> io::Result<()>, work: impl FnOnce(SourceOrder) -> io::Result<R>) -> io::Result<R> {
+        self.with_native_source(clock, None, directory, check, work)
+    }
     /// Convert one record at a time after the actual session origin is known.
     /// The raw append-only file remains the authoritative source provenance.
+    #[cfg(test)]
     pub fn normalize(&self, clock: crate::protocol::ClockOrigin, output: &Path,
         check: impl Fn() -> io::Result<()>) -> io::Result<Sealed<Observation>> {
-        self.normalize_records(clock, output, check, true)
+        self.normalize_records(clock, output, check, None).map(|(records, _)| records)
     }
-    fn normalize_records(&self, clock: crate::protocol::ClockOrigin, output: &Path,
-        check: impl Fn() -> io::Result<()>, final_seal: bool) -> io::Result<Sealed<Observation>> {
+    pub fn validate_native(&self, clock: crate::protocol::ClockOrigin,
+        check: impl Fn() -> io::Result<()>) -> io::Result<()> {
+        self.visit_normalized(clock, &check, None, |_| Ok(()))
+    }
+    fn visit_normalized(&self, clock: crate::protocol::ClockOrigin, check: &dyn Fn() -> io::Result<()>,
+        prefix_end: Option<u64>, mut consume: impl FnMut(Observation) -> io::Result<()>) -> io::Result<()> {
+        use std::io::Seek;
         check()?;
         check_open_failure(&self.failed)?;
-        let mut input = Records::<super::raw::Raw>::open_checked(&self.path, &check)?;
+        let mut input = Records::<super::raw::Raw>::open_checked(&self.path, check)?;
+        let mut revision = 0_u64;
+        // Read precisely the acknowledged prefix, not a moving EOF of the
+        // still-open native journal. A final seal additionally proves EOF.
+        while revision < self.revision {
+            let Some(raw) = input.next() else {
+                input.check()?;
+                return Err(technical_error(io::ErrorKind::Other, "Truncated raw foreground evidence"));
+            };
+            check()?;
+            revision = revision.checked_add(1).ok_or_else(|| technical_error(io::ErrorKind::Other, "Evidence revision overflow"))?;
+            if raw.envelope.revision != revision || revision > self.revision || raw.envelope.settled_by.is_some() {
+                return Err(technical_error(io::ErrorKind::Other, "Invalid raw foreground evidence sequence"));
+            }
+            let record = raw.normalize(clock).ok_or_else(|| technical_error(io::ErrorKind::Other, "Invalid native foreground evidence"))?;
+            consume(record)?;
+        }
+        if let Some(end) = prefix_end {
+            if input.reader.stream_position()? != end { return Err(technical_error(io::ErrorKind::InvalidData, "Raw evidence prefix byte boundary mismatch")); }
+        } else if input.next().is_some() {
+            return Err(technical_error(io::ErrorKind::Other, "Foreground evidence exceeds its seal"));
+        }
+        input.check()?;
+        if revision != self.revision { return Err(technical_error(io::ErrorKind::Other, "Truncated raw foreground evidence")); }
+        check()?;
+        check_open_failure(&self.failed)
+    }
+    #[cfg(test)]
+    fn normalize_records(&self, clock: crate::protocol::ClockOrigin, output: &Path,
+        check: impl Fn() -> io::Result<()>, prefix_end: Option<u64>) -> io::Result<(Sealed<Observation>, u64)> {
+        use std::io::Seek;
         let mut writer = BufWriter::new(File::create_new(output)?);
         let result = (|| {
-            let mut revision = 0_u64;
-            // Read precisely the acknowledged prefix, not a moving EOF of the
-            // still-open native journal. A final seal additionally proves EOF.
-            while revision < self.revision {
-                let Some(raw) = input.next() else {
-                    input.check()?;
-                    return Err(technical_error(io::ErrorKind::Other, "Truncated raw foreground evidence"));
-                };
-                check()?;
-                revision = revision.checked_add(1).ok_or_else(|| technical_error(io::ErrorKind::Other, "Evidence revision overflow"))?;
-                if raw.envelope.revision != revision || revision > self.revision || raw.envelope.settled_by.is_some() {
-                    return Err(technical_error(io::ErrorKind::Other, "Invalid raw foreground evidence sequence"));
-                }
-                let record = raw.normalize(clock).ok_or_else(|| technical_error(io::ErrorKind::Other, "Invalid native foreground evidence"))?;
-                write_row(&mut writer, &record)?;
-            }
-            if final_seal && input.next().is_some() {
-                return Err(technical_error(io::ErrorKind::Other, "Foreground evidence exceeds its seal"));
-            }
-            input.check()?;
-            if revision != self.revision { return Err(technical_error(io::ErrorKind::Other, "Truncated raw foreground evidence")); }
-            check()?;
+            self.visit_normalized(clock, &check, prefix_end, |record| write_row(&mut writer, &record))?;
             writer.flush()?; writer.get_ref().sync_all()?;
             check()?;
-            check_open_failure(&self.failed)
+            check_open_failure(&self.failed)?;
+            writer.stream_position()
         })();
         drop(writer);
         if result.is_err() { let _ = fs::remove_file(output); }
-        result?;
-        Ok(Sealed { path: output.to_owned(), revision: self.revision, failed: self.failed.clone(), _record: PhantomData })
+        let bytes = result?;
+        Ok((Sealed { path: output.to_owned(), revision: self.revision, failed: self.failed.clone(), _record: PhantomData }, bytes))
     }
 }
 
@@ -261,13 +305,82 @@ impl Sealed<Observation> {
         Ok(SourceOrder { starts, revision: self.revision, failed: self.failed.clone() })
     }
 }
+impl Sealed<super::raw::Raw> {
+    /// Normalize into the existing source-sort chunks, then discard the source
+    /// order once the current consumer has finished. The raw writer stays authoritative.
+    fn with_native_source<R>(&self, clock: crate::protocol::ClockOrigin, prefix_end: Option<u64>,
+        directory: &Path, check: &dyn Fn() -> io::Result<()>,
+        work: impl FnOnce(SourceOrder) -> io::Result<R>) -> io::Result<R> {
+        temporary(directory, || {
+            let result = work(self.native_source(clock, prefix_end, directory, check)?)?;
+            check()?;
+            self.check()?;
+            Ok(result)
+        })
+    }
+    fn native_source(&self, clock: crate::protocol::ClockOrigin, prefix_end: Option<u64>,
+        directory: &Path, check: &dyn Fn() -> io::Result<()>) -> io::Result<SourceOrder> {
+        use std::io::Seek;
+        let checkpoint = || { check()?; self.check() };
+        let mut rows = Records::<serde_json::Value>::open_checked(&self.path, &checkpoint)?;
+        let mut sequence = 0u64;
+        let starts = sort_input(directory, "source", Some(self.revision), &|record: &Observation| key(record, false),
+            &mut || {
+                if sequence == self.revision {
+                    if let Some(end) = prefix_end {
+                        if rows.reader.stream_position()? != end { return Err(super::rows::invalid()); }
+                    } else if rows.read()?.is_some() { return Err(super::rows::invalid()); }
+                    return Ok(None);
+                }
+                let row = rows.read()?.ok_or_else(super::rows::invalid)?;
+                sequence += 1;
+                if row["seq"].as_u64() != Some(sequence) { return Err(super::rows::invalid()); }
+                let raw: super::raw::Raw = serde_json::from_value(row).map_err(io::Error::other)?;
+                if raw.envelope.revision != sequence || raw.envelope.settled_by.is_some() {
+                    return Err(technical_error(io::ErrorKind::InvalidData, "Invalid native correction prefix revision"));
+                }
+                raw.normalize(clock).map(Some).ok_or_else(||
+                    technical_error(io::ErrorKind::InvalidData, "Invalid native correction evidence"))
+            }, &mut |_, _| Ok(()), &mut || Ok(()), &checkpoint, false)?;
+        checkpoint()?;
+        Ok(SourceOrder { starts, revision: self.revision, failed: self.failed.clone() })
+    }
+}
+/// Cleanup never uses the cancellation checkpoint: even a cancelled operation
+/// must release its private sort files. Keep the first operation error.
+fn temporary<R>(directory: &Path, work: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+    fs::create_dir(directory)?;
+    let result = work();
+    let cleanup = fs::remove_dir_all(directory);
+    match result { Err(error) => Err(error), Ok(value) => cleanup.map(|()| value) }
+}
 impl SourceOrder {
     pub fn revision(&self) -> u64 { self.revision }
+    /// A single admission's existing reconciliation and start/end sorts live
+    /// only while its current operation consumes bounded batches of decisions.
+    pub(crate) fn with_resolved<R>(&self, admission: u64, directory: &Path,
+        check: &dyn Fn() -> io::Result<()>, work: impl FnOnce(&Ordered) -> io::Result<R>) -> io::Result<R> {
+        let consume = || work(&self.resolve_for_operation(admission, directory, check)?);
+        if self.revision == 0 { consume() } else { temporary(directory, consume) }
+    }
+    /// The caller owns the sort workspace until the last batch of this admission.
+    pub(crate) fn resolve_for_operation(&self, admission: u64, directory: &Path,
+        check: &dyn Fn() -> io::Result<()>) -> io::Result<Ordered> {
+        if self.revision != 0 { return self.resolve_inner(admission, directory, check, false); }
+        check()?;
+        check_open_failure(&self.failed)?;
+        if File::open(&self.starts)?.metadata()?.len() != 0 { return Err(super::rows::invalid()); }
+        Ok(Ordered { starts: self.starts.clone(), ends: self.starts.clone(), revision: 0,
+            failed: self.failed.clone(), source_failed: None })
+    }
     #[cfg(test)]
     pub fn resolve(&self, admission: u64, directory: &Path) -> io::Result<Ordered> {
         self.resolve_checked(admission, directory, &|| Ok(()))
     }
     pub fn resolve_checked(&self, admission: u64, directory: &Path, check: &dyn Fn() -> io::Result<()>) -> io::Result<Ordered> {
+        self.resolve_inner(admission, directory, check, true)
+    }
+    fn resolve_inner(&self, admission: u64, directory: &Path, check: &dyn Fn() -> io::Result<()>, durable: bool) -> io::Result<Ordered> {
         check()?;
         check_open_failure(&self.failed)?;
         fs::create_dir_all(directory)?;
@@ -275,6 +388,10 @@ impl SourceOrder {
         let mut writer = BufWriter::new(File::create_new(&path)?);
         let mut input = Records::<Observation>::open_checked(&self.starts, check)?;
         let mut count = 0_u64;
+        let mut all_points = true;
+        let mut start_ordered = !durable;
+        let mut end_ordered = !durable;
+        let mut previous = None;
         let mut original_count = 0_u64;
         let mut original_overflow = false;
         let result = reconcile::resolve(admission, self.revision,
@@ -284,6 +401,15 @@ impl SourceOrder {
             }).filter(|record| record.evidence.scope.applies(admission)), |evidence| {
                 check()?;
                 count = count.checked_add(1).ok_or_else(|| technical_error(io::ErrorKind::Other, "Too many resolved evidence records"))?;
+                all_points &= evidence.bounds.earliest == evidence.bounds.latest;
+                if start_ordered || end_ordered {
+                    let keys = (key(&evidence, false), key(&evidence, true));
+                    if let Some((start, end)) = previous {
+                        start_ordered &= start <= keys.0;
+                        end_ordered &= end <= keys.1;
+                    }
+                    previous = Some(keys);
+                }
                 write_row(&mut writer, &evidence)
             });
         input.check()?;
@@ -301,10 +427,33 @@ impl SourceOrder {
         if original_overflow || original_count != self.revision {
             return Err(technical_error(io::ErrorKind::Other, "The sorted foreground source history is incomplete"));
         }
-        writer.flush()?; writer.get_ref().sync_all()?; drop(writer);
+        writer.flush()?; if durable { writer.get_ref().sync_all()?; } drop(writer);
         let validation = Validation::Derived { seal: self.revision, count };
-        let starts = sort::<Evidence>(&path, directory, "resolved-start", false, validation, check)?;
-        let ends = sort::<Evidence>(&path, directory, "resolved-end", true, validation, check)?;
+        if start_ordered && end_ordered {
+            // Neither sort will read the file. Verify its stored rows and count
+            // before handing independent cursors to the timeline reducer.
+            let mut rows = Records::<Evidence>::open_checked(&path, check)?;
+            for sequence in 1..=count {
+                let row = rows.read()?.ok_or_else(super::rows::invalid)?;
+                validate_record(&row, sequence, validation)?;
+            }
+            if rows.read()?.is_some() { return Err(super::rows::invalid()); }
+        }
+        let starts = if start_ordered { path.clone() } else {
+            sort_with_flush::<Evidence>(&path, directory, "resolved-start", false, validation, check, durable)?
+        };
+        // A singleton has only one order. For point observations both sort keys
+        // are identical, including the settlement and revision tie breakers.
+        let ends = if end_ordered {
+            path.clone()
+        } else if !durable && (count <= 1 || all_points) {
+            starts.clone()
+        } else {
+            sort_with_flush::<Evidence>(&path, directory, "resolved-end", true, validation, check, durable)?
+        };
+        if !durable && starts != path && ends != path {
+            fs::remove_file(path)?;
+        }
         check_open_failure(&self.failed)?;
         Ok(Ordered { starts, ends, revision: self.revision, failed: self.failed.clone(), source_failed: None })
     }
@@ -343,49 +492,52 @@ impl Ordered {
         result
     }
 
-    #[cfg(test)]
-    pub fn build_index(&self, admission: u64, epoch: Span, output: &Path) -> io::Result<super::index::Index> {
-        self.build_index_checked(admission, epoch, output, &|| Ok(()))
-    }
-    pub fn build_index_checked(&self, admission: u64, epoch: Span, output: &Path, check: &dyn Fn() -> io::Result<()>) -> io::Result<super::index::Index> {
-        check()?;
-        self.check()?;
-        let mut builder = super::index::Builder::create(output, self.revision, admission)?;
-        let result = self.emit_allowed_checked(admission, epoch, |span| { check()?; builder.push(span) }, check);
-        let result = result.and_then(|()| builder.finish()).and_then(|index| {
-            check()?;
-            self.check()?;
-            Ok(index)
-        });
-        if result.is_err() { let _ = fs::remove_file(output); }
-        result
+    pub(crate) fn same_allowed(&self, prior: &Self, admission: u64, span: Span,
+        mut observe: impl FnMut(Span), check: &dyn Fn() -> io::Result<()>) -> io::Result<bool> {
+        prior.with_run_cursor(admission, span, check, |next| {
+            let mut same = true;
+            self.emit_allowed_checked(admission, span, |run| {
+                observe(run);
+                same &= next()? == Some(run);
+                Ok(())
+            }, check)?;
+            while next()?.is_some() { same = false; }
+            Ok(same)
+        })
     }
     #[cfg(test)]
     fn emit_allowed(&self, admission: u64, epoch: Span, emit: impl FnMut(Span) -> io::Result<()>) -> io::Result<()> {
         self.emit_allowed_checked(admission, epoch, emit, &|| Ok(()))
     }
-    fn emit_allowed_checked(&self, admission: u64, epoch: Span, emit: impl FnMut(Span) -> io::Result<()>, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    pub(super) fn emit_allowed_checked(&self, admission: u64, epoch: Span, mut emit: impl FnMut(Span) -> io::Result<()>, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        self.with_run_cursor(admission, epoch, check, |next| {
+            while let Some(run) = next()? { emit(run)?; }
+            Ok(())
+        })
+    }
+    pub(super) fn with_run_cursor<R>(&self, admission: u64, epoch: Span, check: &dyn Fn() -> io::Result<()>,
+        work: impl FnOnce(&mut dyn FnMut() -> io::Result<Option<Span>>) -> io::Result<R>) -> io::Result<R> {
         let mut starts = Records::<Evidence>::open_checked(&self.starts, check)?;
         let mut ends = Records::<Evidence>::open_checked(&self.ends, check)?;
         let mut retired = Records::<Evidence>::open_checked(&self.ends, check)?;
-        let result = timeline::allowed_runs(admission, epoch, self.revision,
-            starts.by_ref().filter(|e| e.scope.applies(admission)),
-            ends.by_ref().filter(|e| e.scope.applies(admission)),
-            retired.by_ref().filter(|e| e.scope.applies(admission)),
-            emit);
+        let invalid = |reason| technical_error(io::ErrorKind::Other, match reason {
+            timeline::Invalid::EmptyEpoch => "Invalid foreground timeline: EmptyEpoch",
+            timeline::Invalid::InvalidBounds => "Invalid foreground timeline: InvalidBounds",
+            timeline::Invalid::WrongAdmission => "Invalid foreground timeline: WrongAdmission",
+            timeline::Invalid::UnsealedRevision => "Invalid foreground timeline: UnsealedRevision",
+            timeline::Invalid::UnorderedEvidence => "Invalid foreground timeline: UnorderedEvidence",
+            timeline::Invalid::CandidateCount => "Invalid foreground timeline: CandidateCount",
+        });
+        let result = {
+            let mut cursor = timeline::run_cursor(admission, epoch, self.revision,
+                starts.by_ref().filter(|e| e.scope.applies(admission)),
+                ends.by_ref().filter(|e| e.scope.applies(admission)),
+                retired.by_ref().filter(|e| e.scope.applies(admission))).map_err(invalid)?;
+            work(&mut || cursor().map_err(invalid))
+        };
         starts.check()?; ends.check()?; retired.check()?;
-        result.map_err(|error| match error {
-            timeline::ReduceError::Invalid(reason) => technical_error(io::ErrorKind::Other, match reason {
-                timeline::Invalid::EmptyEpoch => "Invalid foreground timeline: EmptyEpoch",
-                timeline::Invalid::InvalidBounds => "Invalid foreground timeline: InvalidBounds",
-                timeline::Invalid::WrongAdmission => "Invalid foreground timeline: WrongAdmission",
-                timeline::Invalid::UnsealedRevision => "Invalid foreground timeline: UnsealedRevision",
-                timeline::Invalid::UnorderedEvidence => "Invalid foreground timeline: UnorderedEvidence",
-                timeline::Invalid::CandidateCount => "Invalid foreground timeline: CandidateCount",
-            }),
-            timeline::ReduceError::Output(error) => error,
-        })?;
-        self.check()
+        self.check()?;
+        result
     }
 }
 
@@ -446,46 +598,70 @@ enum Validation {
     Projection { seal: u64, count: u64 },
 }
 fn sort<T: Record>(source: &Path, directory: &Path, label: &str, by_end: bool, validation: Validation, check: &dyn Fn() -> io::Result<()>) -> io::Result<PathBuf> {
+    sort_with_flush::<T>(source, directory, label, by_end, validation, check, true)
+}
+fn sort_with_flush<T: Record>(source: &Path, directory: &Path, label: &str, by_end: bool,
+    validation: Validation, check: &dyn Fn() -> io::Result<()>, durable: bool) -> io::Result<PathBuf> {
+    let mut input = Records::<T>::open_checked(source, check)?;
     let expected = match validation { Validation::Original(revision) => revision, Validation::Derived { count, .. } | Validation::Projection { count, .. } => count };
-    sort_keyed(source, directory, label, expected, &|event: &T| key(event, by_end),
-        &mut |record: &T, read_revision| {
-            let event = record.evidence();
-            let valid_revision = match validation {
-                Validation::Original(revision) => event.revision == read_revision && event.revision <= revision
-                    && event.settled_by.is_none() && record.valid_original(),
-                Validation::Projection { seal, .. } => event.revision != 0 && event.revision <= seal
-                    && event.settled_by.is_none() && record.valid_original(),
-                Validation::Derived { seal, .. } => event.revision != 0 && event.revision <= seal
-                    && event.settled_by.is_none_or(|proof| proof != 0 && proof <= seal && event.bounds.earliest == event.bounds.latest),
-            };
-            if !valid_revision || !event.scope.valid() || event.bounds.earliest > event.bounds.latest {
-                return Err(technical_error(io::ErrorKind::Other, "Invalid sealed foreground evidence sequence"));
-            }
-            Ok(())
-        }, &mut || Ok(()), check)
+    sort_input(directory, label, Some(expected), &|event: &T| key(event, by_end), &mut || input.read(),
+        &mut |record, sequence| validate_record(record, sequence, validation), &mut || Ok(()), check, durable)
+}
+fn validate_record(record: &impl Record, read_revision: u64, validation: Validation) -> io::Result<()> {
+    let event = record.evidence();
+    let valid_revision = match validation {
+        Validation::Original(revision) => event.revision == read_revision && event.revision <= revision
+            && event.settled_by.is_none() && record.valid_original(),
+        Validation::Projection { seal, .. } => event.revision != 0 && event.revision <= seal
+            && event.settled_by.is_none() && record.valid_original(),
+        Validation::Derived { seal, .. } => event.revision != 0 && event.revision <= seal
+            && event.settled_by.is_none_or(|proof| proof != 0 && proof <= seal && event.bounds.earliest == event.bounds.latest),
+    };
+    if !valid_revision || !event.scope.valid() || event.bounds.earliest > event.bounds.latest {
+        return Err(technical_error(io::ErrorKind::Other, "Invalid sealed foreground evidence sequence"));
+    }
+    Ok(())
 }
 /// The same bounded disk sorter, with a private metadata key and validator.
 pub(crate) fn sort_keyed<T: serde::Serialize + serde::de::DeserializeOwned, K: Ord + Copy>(source: &Path,
     directory: &Path, label: &str, expected: u64, order: &dyn Fn(&T) -> K,
     validate: &mut dyn FnMut(&T, u64) -> io::Result<()>, read: &mut dyn FnMut() -> io::Result<()>, check: &dyn Fn() -> io::Result<()>) -> io::Result<PathBuf> {
     let mut input = Records::<T>::open_checked(source, check)?;
+    sort_input(directory, label, Some(expected), order, &mut || input.read(), validate, read, check, true)
+}
+pub(crate) fn sort_input<T: serde::Serialize + serde::de::DeserializeOwned, K: Ord + Copy>(
+    directory: &Path, label: &str, expected: Option<u64>, order: &dyn Fn(&T) -> K,
+    next: &mut dyn FnMut() -> io::Result<Option<T>>, validate: &mut dyn FnMut(&T, u64) -> io::Result<()>,
+    read: &mut dyn FnMut() -> io::Result<()>, check: &dyn Fn() -> io::Result<()>, durable: bool) -> io::Result<PathBuf> {
     let mut runs = 0_u64;
     let mut read_revision = 0_u64;
+    let mut output: Option<BufWriter<File>> = None;
+    let mut last_key = None;
     loop {
-        let mut chunk = input.by_ref().take(CHUNK_RECORDS).collect::<Vec<_>>();
-        input.check()?;
+        let mut chunk = Vec::new();
+        while chunk.len() < CHUNK_RECORDS {
+            let Some(record) = next()? else { break; };
+            chunk.push(record);
+        }
         if chunk.is_empty() { break; }
         for record in &chunk {
             read_revision = read_revision.checked_add(1).ok_or_else(|| technical_error(io::ErrorKind::Other, "Evidence revision overflow"))?;
             validate(record, read_revision)?; read()?;
         }
         chunk.sort_unstable_by_key(order);
-        let mut output = BufWriter::new(File::create_new(run(directory, label, 0, runs))?);
-        for event in chunk { check()?; write_row(&mut output, &event)?; }
-        output.flush()?;
-        runs = runs.checked_add(1).ok_or_else(|| technical_error(io::ErrorKind::Other, "Too many evidence runs"))?;
+        // A temporary run may span chunks if their sorted key ranges meet in order.
+        // Overlapping ranges still go through the bounded merge below.
+        if durable || last_key.is_none_or(|last| last > order(&chunk[0])) {
+            output = Some(BufWriter::new(File::create_new(run(directory, label, 0, runs))?));
+            runs = runs.checked_add(1).ok_or_else(|| technical_error(io::ErrorKind::Other, "Too many evidence runs"))?;
+        }
+        last_key = chunk.last().map(order);
+        let writer = output.as_mut().expect("nonempty chunk has an output run");
+        for event in chunk { check()?; write_row(writer, &event)?; }
+        writer.flush()?;
     }
-    if read_revision != expected { return Err(technical_error(io::ErrorKind::Other, "Truncated sealed foreground evidence sequence")); }
+    drop(output);
+    if expected.is_some_and(|count| read_revision != count) { return Err(technical_error(io::ErrorKind::Other, "Truncated sealed foreground evidence sequence")); }
     if runs == 0 { File::create_new(run(directory, label, 0, 0))?; runs = 1; }
     let mut pass = 0;
     while runs > 1 {
@@ -494,7 +670,7 @@ pub(crate) fn sort_keyed<T: serde::Serialize + serde::de::DeserializeOwned, K: O
         while first < runs {
             let end = first.saturating_add(MERGE_FAN_IN).min(runs);
             let paths = (first..end).map(|i| run(directory, label, pass, i)).collect::<Vec<_>>();
-            merge_keyed::<T, K>(&paths, &run(directory, label, pass + 1, merged), order, check, read)?;
+            merge_keyed_with_flush::<T, K>(&paths, &run(directory, label, pass + 1, merged), order, check, read, durable)?;
             for path in paths { fs::remove_file(path)?; }
             first = end; merged += 1;
         }
@@ -515,6 +691,11 @@ fn merge_paths_observed<T: Record>(paths: &[PathBuf], output: &Path, by_end: boo
 }
 fn merge_keyed<T: serde::Serialize + serde::de::DeserializeOwned, K: Ord + Copy>(paths: &[PathBuf], output: &Path,
     order: &dyn Fn(&T) -> K, check: &dyn Fn() -> io::Result<()>, read: &mut dyn FnMut() -> io::Result<()>) -> io::Result<u64> {
+    merge_keyed_with_flush(paths, output, order, check, read, true)
+}
+fn merge_keyed_with_flush<T: serde::Serialize + serde::de::DeserializeOwned, K: Ord + Copy>(paths: &[PathBuf], output: &Path,
+    order: &dyn Fn(&T) -> K, check: &dyn Fn() -> io::Result<()>, read: &mut dyn FnMut() -> io::Result<()>,
+    durable: bool) -> io::Result<u64> {
     if paths.is_empty() || paths.len() > MERGE_FAN_IN as usize {
         return Err(technical_error(io::ErrorKind::InvalidData, "Invalid evidence merge fan-in"));
     }
@@ -536,7 +717,7 @@ fn merge_keyed<T: serde::Serialize + serde::de::DeserializeOwned, K: Ord + Copy>
         if heads[index].is_some() { read()?; }
     }
     for reader in &mut readers { reader.check()?; }
-    output.flush()?; output.get_ref().sync_all()?;
+    output.flush()?; if durable { output.get_ref().sync_all()?; }
     Ok(count)
 }
 

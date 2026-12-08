@@ -333,15 +333,6 @@ impl WorkerSession {
         }
     }
 
-    /// Wait at most `step` for a change while the input prefix through
-    /// `cutoff` is open, and never past `local` or the `budget` deadline.
-    pub(in crate::platform::windows) fn wait_input_prefix(
-        &self, cutoff: AdmissionBoundary, local: Instant, budget: Budget, step: Duration,
-    ) {
-        self.wait_changed(step, |facts| Some(budget.deadline(facts).map_or(local, |global| global.min(local))),
-            |facts| facts.pause.prefix.input != Some(cutoff));
-    }
-
     /// Wait at most `step` for a change while the pause at `cutoff` holds and
     /// some monitor's paused video range is missing.
     pub(in crate::platform::windows) fn wait_paused_video(&self, cutoff: AdmissionBoundary, step: Duration) {
@@ -433,15 +424,10 @@ impl WorkerSession {
         reopened(&facts, cutoff)
     }
 
-    /// `wait_for_reopen` bounded by `timeout`: `None` while still paused at `cutoff`.
-    pub(in crate::platform::windows) fn wait_for_reopen_timeout(
-        &self, cutoff: AdmissionBoundary, timeout: Duration,
-    ) -> Result<Option<Option<RecordingStart>>, ProbeError> {
-        let (facts, _) = self.lifecycle.changed.wait_timeout_while(self.lifecycle.lock(), timeout, |facts| paused_at(facts, cutoff))
-            .unwrap_or_else(PoisonError::into_inner);
-        if paused_at(&facts, cutoff) {
-            return Ok(None);
-        }
+    /// Recheck pause state on either a lifecycle or video inbox notification.
+    pub(in crate::platform::windows) fn try_reopen(&self, cutoff: AdmissionBoundary) -> Result<Option<Option<RecordingStart>>, ProbeError> {
+        let facts = self.lifecycle.lock();
+        if paused_at(&facts, cutoff) { return Ok(None); }
         reopened(&facts, cutoff).map(Some)
     }
 
@@ -837,6 +823,11 @@ impl WorkerSession {
         self.lifecycle.lock().hotkeys.take()
     }
 
+    pub(in crate::platform::windows) fn register_repair_epochs(&self,
+        sender: super::super::pipeline::channel::Sender<super::super::live_repair::Epoch>) -> Result<(), ProbeError> {
+        self.lifecycle.repair_epochs.set(sender).map_err(|_| unavailable("Live correction was already registered"))
+    }
+
     /// Register the frames merge owner before the controller can start.
     pub(in crate::platform::windows) fn register_frames(&self, opening: FramesOpening) -> Result<(), ProbeError> {
         self.lifecycle.frames_opening.set(opening)
@@ -868,6 +859,10 @@ impl WorkerSession {
 
     pub(in crate::platform::windows) fn take_elevated_environment(&self) -> u32 {
         self.lifecycle.environment.elevated.swap(0, Ordering::AcqRel)
+    }
+
+    pub(in crate::platform::windows) fn attempt_origin(&self) -> Option<ClockOrigin> {
+        self.lifecycle.lock().bounds.origin
     }
 
     pub(in crate::platform::windows) fn attempt_clock(&self) -> Option<AttemptClock> {

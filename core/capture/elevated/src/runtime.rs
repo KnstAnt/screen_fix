@@ -16,7 +16,7 @@ pub use witness::normal_capture_desktop;
 use std::{marker::PhantomData, sync::{Arc, atomic::{AtomicU8, Ordering::{AcqRel, Acquire, Release}}}, time::Instant};
 
 use screen_fix_protocol::ipc::{PacketError, elevated::{
-    GrantedInput, VisitBinding,
+    GrantedInput,
     attachment::{ConnectionId, HEADER_BYTES, Scope},
     runtime::{self, ContextCommand, Control, Observation, Record, Status},
 }};
@@ -160,24 +160,14 @@ impl<T: Record> Sender<T> {
         self.send_inner(value, until, None).map(|_| ())
     }
 
-    fn send_scoped(&mut self, value: &T, until: Instant, grant: &grant::Grant, visit: VisitBinding) -> Result<bool> {
-        let Some(cancel) = grant.evidence_cancel(visit) else { return Ok(false); };
-        let live = || grant.witnessed_at(visit).is_some()
-            && grant.evidence_cancel(visit).is_some() && grant.check(false).is_ok();
-        let scope: (&Cancellation, &dyn Fn() -> bool) = (&cancel, &live);
-        self.send_inner(value, until, Some(scope))
-    }
-
-    /// `scope` is the grant cancellation and liveness predicate of a scoped
-    /// write.
     fn send_inner(
-        &mut self, value: &T, until: Instant, scope: Option<(&Cancellation, &dyn Fn() -> bool)>,
+        &mut self, value: &T, until: Instant, scope: Option<&Cancellation>,
     ) -> Result<bool> {
         let lane = &mut self.0;
         let connection = &lane.connection;
         let deadline = Deadline::new(until, lane.expired, &connection.stop).peer(&connection.peer);
         let deadline = match scope {
-            Some((cancel, current)) => deadline.scoped(cancel, current),
+            Some(cancel) => deadline.scoped(cancel),
             None => deadline,
         };
         let encoded = runtime::encode(value, &connection.scope, connection.id, lane.next, &mut lane.frame)
@@ -186,7 +176,7 @@ impl<T: Record> Sender<T> {
             Ok(len) => len,
             Err(error) => return lane.complete(Err(error)),
         };
-        if scope.is_some_and(|(cancel, _)| cancel.check().is_err()) {
+        if scope.is_some_and(|cancel| cancel.check().is_err()) {
             erase(&mut lane.frame);
             return Ok(false);
         }

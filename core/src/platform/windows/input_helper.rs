@@ -2,6 +2,7 @@
 //! A child is launched once, in the recorder's Windows session and token.
 
 use std::{
+    collections::VecDeque,
     io,
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -28,7 +29,7 @@ use windows_sys::Win32::{
     },
 };
 
-use screen_fix_native_observation::{channel::RecorderEndpoint, wake::WakeEvent};
+use screen_fix_native_observation::{channel::{EVIDENCE_SLOTS, RecorderEndpoint}, wake::WakeEvent};
 
 use crate::devlog::devlog;
 
@@ -42,7 +43,6 @@ use crate::protocol::{
 const WAIT_ONLY: u32 = 0x0010_0000;
 const CLEANUP_WAIT: Duration = Duration::from_millis(750);
 pub(super) const READY_WAIT: Duration = Duration::from_secs(5);
-const POLL_BATCH: usize = 512;
 const WAIT_SLICE: Duration = Duration::from_millis(4);
 const HELPER_NAME: &str = "screen-fix-input-helper.exe";
 
@@ -61,6 +61,7 @@ pub(super) enum HelperError {
 
 pub(super) struct InputHelper {
     channel: RecorderEndpoint,
+    batch: VecDeque<HelperToCore>,
     wake: WakeEvent,
     process: OwnedHandle,
     // Closing this is the last-resort process cleanup, including parent crash.
@@ -130,7 +131,7 @@ impl InputHelper {
             return Err(native_error("Resume the input helper"));
         }
         Ok(Self {
-            channel, wake, process, job: Some(job), received: [None; Producer::ALL.len()], progress: [None; Producer::ALL.len()], registration: None,
+            channel, batch: VecDeque::new(), wake, process, job: Some(job), received: [None; Producer::ALL.len()], progress: [None; Producer::ALL.len()], registration: None,
             logged_devices: Default::default(),
         })
     }
@@ -160,13 +161,25 @@ impl InputHelper {
     }
 
     fn drain(&mut self, mut consume: impl FnMut(HelperToCore)) -> Result<bool, HelperError> {
-        for _ in 0..POLL_BATCH {
-            let Some(record) = self.channel.receive().map_err(HelperError::Protocol)? else { return Ok(true) };
-            self.validate(&record)?;
+        // A single consumer takes a full ring's worth before dispatch. Continuous
+        // arrivals cannot extend this poll beyond one ring capacity.
+        let mut intake = Ok(false);
+        for _ in 0..EVIDENCE_SLOTS {
+            match self.channel.receive() {
+                Ok(Some(record)) => self.batch.push_back(record),
+                Ok(None) => { intake = Ok(true); break; }
+                Err(error) => { intake = Err(HelperError::Protocol(error)); break; }
+            }
+        }
+        while let Some(record) = self.batch.pop_front() {
+            if let Err(error) = self.validate(&record) {
+                self.batch.clear();
+                return Err(error);
+            }
             if crate::devlog::ENABLED { devlog_record(&record, &mut self.logged_devices); }
             consume(record);
         }
-        Ok(false)
+        intake
     }
 
     fn validate(&mut self, record: &HelperToCore) -> Result<(), HelperError> {
@@ -191,8 +204,12 @@ impl InputHelper {
         };
         let index = producer.index();
         let previous = &mut self.received[index];
-        let expected = previous.map_or(Some(1), |(seq, _)| seq.0.checked_add(1));
-        if Some(first.0) != expected || first_qpc.0 < 0
+        let next = previous.map_or(Some(1), |(seq, _)| seq.0.checked_add(1));
+        let ordered = next.is_some_and(|next| match producer {
+            Producer::RawInput | Producer::DeviceNotifications | Producer::OptionalHid => first.0 >= next,
+            Producer::KeyboardHook | Producer::PointerHook => first.0 == next,
+        });
+        if !ordered || first_qpc.0 < 0
             || self.progress[index].is_some_and(|bound| first_qpc < bound)
             || previous.is_some_and(|(_, at)| first_qpc < at)
         {

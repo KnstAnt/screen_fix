@@ -4,14 +4,13 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release}},
-        mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use screen_fix_native_observation::{
-    LossSpan, hung, identity::{MetadataScrubber, WindowProcess}, ime,
+    LossSpan, fifo, hung, identity::{MetadataScrubber, WindowProcess}, ime,
     uia::{self, Client}, uia_commits::{CommitLossReason, CommitScope, Queue as Commits},
     windows::{FocusSnapshot, WindowMetadata, window_dpi},
 };
@@ -237,8 +236,8 @@ struct Job {
 }
 
 pub(super) struct Owners {
-    uia: SyncSender<Job>,
-    ime: SyncSender<Job>,
+    uia: fifo::Sender<Job>,
+    ime: fifo::Sender<Job>,
     pending: PendingReads,
     workers: [JoinHandle<Result<()>>; 2],
     pub(super) seen: Arc<SeenWindows>,
@@ -248,8 +247,8 @@ impl Owners {
     pub(super) fn start(grant: &Arc<Grant>, send: Outbox) -> Result<Self> {
         let pending = Arc::new(Mutex::new(std::array::from_fn(|_| None)));
         let seen = Arc::new(SeenWindows::default());
-        let (uia, uia_in) = mpsc::sync_channel(Slot::ALL.len() - Slot::IME);
-        let (ime, ime_in) = mpsc::sync_channel(Slot::IME);
+        let (uia, uia_in) = fifo::channel(Default::default());
+        let (ime, ime_in) = fifo::channel(Default::default());
         let common = Worker { grant: Arc::clone(grant), send, pending: Arc::clone(&pending), seen: Arc::clone(&seen) };
         let uia_service = common.clone();
         let ui_worker = thread::Builder::new().name("elevated-context-uia".into())
@@ -259,7 +258,8 @@ impl Owners {
         {
             Ok(worker) => worker,
             Err(_) => {
-                grant.abandon(|| { let _ = ui_worker.join(); })?;
+                // Preserve the spawn failure after revoking and joining the UIA worker.
+                let _ = grant.abandon(|| { let _ = ui_worker.join(); });
                 return Err(Failure::Supervisor);
             }
         };
@@ -294,7 +294,7 @@ impl Owners {
         };
         pending[slot.index()] = Some(current.clone());
         let lane = if slot.ime() { &self.ime } else { &self.uia };
-        if lane.try_send(Job { query, secondary, pending: current, slot }).is_err() {
+        if matches!(lane.send_counted(Job { query, secondary, pending: current, slot }, |_| ()), fifo::Delivery::Closed) {
             // The worker has exited; the owner decides whether the grant
             // was revoked meanwhile.
             pending[slot.index()] = None;
@@ -333,14 +333,31 @@ struct Worker {
     seen: Arc<SeenWindows>,
 }
 
+/// Each accepted job keeps its existing PendingReads slot through provider
+/// execution and egress. UIA has six such slots and IME two, including the
+/// running call, so the two finite inboxes never enlarge the provider budgets.
+fn admit_jobs(queue: &mut fifo::Receiver<Job>, jobs: &mut VecDeque<Job>) {
+    for _ in 0..fifo::CAPACITY {
+        let Ok(job) = queue.try_recv() else { break; };
+        jobs.push_back(job);
+    }
+}
+
 impl Worker {
-    fn run_uia(&self, queue: Receiver<Job>) -> Result<()> {
+    fn run_uia(&self, mut queue: fifo::Receiver<Job>) -> Result<()> {
+        let mut jobs = VecDeque::with_capacity(Slot::ALL.len() - Slot::IME);
+        queue.bind();
         let mut uia = Uia::new();
         let scrubber = MetadataScrubber::new();
         let result = (|| {
             while !self.grant.stopped() {
+                admit_jobs(&mut queue, &mut jobs);
                 self.commits(&mut uia)?;
-                let Ok(job) = queue.recv_timeout(POLL) else { continue };
+                let Some(job) = jobs.pop_front() else {
+                    if queue.is_closed() && queue.is_empty() { break; }
+                    queue.wait(Some(Instant::now() + POLL));
+                    continue;
+                };
                 let processed = self.read(&job, &mut uia, &scrubber);
                 self.complete(&job)?;
                 processed?;
@@ -355,9 +372,16 @@ impl Worker {
         result
     }
 
-    fn run_ime(&self, queue: Receiver<Job>) -> Result<()> {
+    fn run_ime(&self, mut queue: fifo::Receiver<Job>) -> Result<()> {
+        let mut jobs = VecDeque::with_capacity(Slot::IME);
+        queue.bind();
         while !self.grant.stopped() {
-            let Ok(job) = queue.recv_timeout(POLL) else { continue };
+            admit_jobs(&mut queue, &mut jobs);
+            let Some(job) = jobs.pop_front() else {
+                if queue.is_closed() && queue.is_empty() { break; }
+                queue.wait(Some(Instant::now() + POLL));
+                continue;
+            };
             let result = self.ime(&job);
             self.complete(&job)?;
             result?;
@@ -421,13 +445,6 @@ impl Worker {
             // A new focus read replaces the subscription; its pending commits
             // and losses are delivered or counted first (E3).
             self.commits(uia)?;
-            // Draining may itself have created pending gaps. Do not replace
-            // the subscription while its next native batch must stay queued.
-            if let Some(subscription) = uia.subscriber.current
-                && !self.send.commits_ready(&self.grant, subscription.read.visit)?
-            {
-                return send_error(ReadUnavailable::Unavailable);
-            }
         }
         let expected_revision = uia.revision.load(Acquire);
         let invalid = |_: uia::Request| {
@@ -602,9 +619,6 @@ impl Worker {
 
     fn commits(&self, uia: &mut Uia) -> Result<()> {
         let Some(Subscription { read, focus, revision }) = uia.subscriber.current else { return Ok(()) };
-        // Defer the whole bounded batch before taking counters or slots.
-        // A stale focus/revision is still gated if its exact visit is live.
-        if !self.send.commits_ready(&self.grant, read.visit)? { return Ok(()); }
         let now = qpc()?;
         // Commit losses reach the Recorder per reason (E3).
         let lose = |cause, span: LossSpan| match NonZeroU64::new(span.count) {

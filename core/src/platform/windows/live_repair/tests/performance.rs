@@ -22,7 +22,7 @@ fn registration_dependency_stress_matrix() {
         for repeated in [false, true] {
             for repeat in 0..3 {
                 let f = Fixture::performance(); let _disk = HealthyDisk::start(&f);
-                let (mut summary, row, released) = handoff_fixture(&f, MonitorId(1));
+                let (mut summary, row, released) = handoff_fixture(&f, MonitorId(1), SegmentId(1));
                 summary.frame_count = size as u64;
                 summary.local_end_100ns = size as i64 * 333_333;
                 summary.encoding.as_mut().unwrap().fps = 30;
@@ -45,38 +45,26 @@ fn registration_dependency_stress_matrix() {
                     }
                     next
                 }).collect();
-                let before = f.handle.0.registration.lock().unwrap().generation;
                 let case = if repeated { "register_repeated" } else { "register_distinct" };
                 println!("PERF_ENV {}", serde_json::json!({"case":case,"size":size,"repeat":repeat,"fixture_root":f.root}));
                 timing::fixture_begin();
                 f.handle.register_video(&summary, &rows, 0).unwrap_or_else(|error| panic!("{error}"));
-                let counts = timing::fixture_end(case, size, repeat);
-                for phase in ["register_reserve", "register_rows", "register_rows_finish", "register_media_move",
-                    "register_current", "register_dependencies", "register_ready", "register_descriptor", "register_commit"] {
-                    assert_eq!(measured(&counts, phase), 1, "missing measured registration phase {phase}");
+                let _ = timing::fixture_end(case, size, repeat);
+                // Internal phases/marker layout are measurements, not outcomes.
+                assert_eq!(fs::read(&released).unwrap(), b"released");
+                let mut journal = crate::package::revocation::rows::Rows::open(
+                    &f.root.join(ArtifactKind::Journal(StreamId::Frames).relative_uri())).unwrap();
+                for (index, row) in rows.iter().enumerate() {
+                    let mut expected = serde_json::to_value(row).unwrap();
+                    expected["seq"] = serde_json::json!(index + 1);
+                    expected["recv_t_us"] = serde_json::json!(row.receipt.0);
+                    expected["decision_grace_us"] = serde_json::json!(0);
+                    assert_eq!(journal.next(&|| Ok(())).unwrap(), Some(expected), "transferred frame {index}");
                 }
-                assert!(measured(&counts, "register_frame_link") > 0, "workload must execute the real dependency path");
-                // Counts are observations, not a requirement to retain redundant syncs.
-                let root = f.handle.0.root.join("bundles/1-1");
-                assert!(root.join("READY.json").is_file());
-                assert!(root.join("CURRENT.json").is_file());
-                assert!(root.join("DEPENDENCY.json").is_file());
-                assert!(!released.exists());
-                assert_eq!(fs::read(root.join("0").join(ArtifactKind::VideoSegment {
-                    monitor: MonitorId(1), segment: crate::protocol::SegmentId(1) }.relative_uri())).unwrap(), b"released");
-                let mut journal = crate::package::revocation::rows::Rows::open(&root.join("0/raw/frames.jsonl")).unwrap();
-                let mut actual = 0;
-                while let Some(value) = journal.next(&|| Ok(())).unwrap() {
-                    assert_eq!(value["frame_in_segment"].as_u64(), Some(actual)); actual += 1;
-                }
-                assert_eq!(actual, size as u64);
+                assert!(journal.next(&|| Ok(())).unwrap().is_none(), "unexpected extra mapping");
                 let unique = if repeated { 1 } else { size };
-                assert_eq!(fs::read_dir(f.handle.0.root.join("frame-links")).unwrap().count(), unique);
-                for row in &rows { assert!(super::super::bundles::frame_links(&f.handle, row.frame_id.unwrap()).join("video/1-1").is_file()); }
-                assert_eq!(f.handle.0.registration.lock().unwrap().generation, before + 1);
                 assert!(!f.handle.0.worker.attempt_failed());
-                println!("PERF_COUNTS,{case},{size},{repeat},unique_links={unique},mark_syncs={},mark_existing={}",
-                    measured(&counts, "bundle_mark_sync"), measured(&counts, "bundle_mark_existing"));
+                println!("PERF_COUNTS,{case},{size},{repeat},unique_sources={unique},confirmed_rows={size}");
             }
         }
     }
@@ -121,7 +109,9 @@ fn png_case(size: usize, late: bool, repeat: usize) {
         f.root.join(ArtifactKind::Journal(StreamId::Stills).relative_uri()),
         JournalLimits::for_stream(StreamId::Stills), |_| {}).unwrap();
     let (png, lanes, mut worker) = still_png::Worker::new(1);
-    worker.attach_live(f.policy.clone());
+    worker.attach_live(f.policy.clone()).unwrap_or_else(|e| panic!("{e}"));
+    let mut history = cache::History::default();
+    f.advance(&mut history, &f.handle.snapshot(false).unwrap()).unwrap();
     worker.fixture_resume_provenance(&f.root, size as u64, files.iter().map(|file| ImageFile {
         file: file.clone(), bytes: fs::metadata(f.root.join(file)).unwrap().len(), width: 320, height: 240,
     }).collect()).unwrap();
@@ -134,7 +124,9 @@ fn png_case(size: usize, late: bool, repeat: usize) {
         pixels.metadata.source_t_us = SessionTimeUs(420);
         pixels.metadata.recv_t_us = SessionTimeUs(421);
         pixels.metadata.source_uncertainty_us = Some(UncertaintyUs(0));
-        png.request(pixels, still_png::Priority::BeforeSeen, true, None).unwrap()
+        let ticket = png.request(pixels, still_png::Priority::BeforeSeen, true, None).unwrap();
+        worker.receive_jobs();
+        ticket
     }).collect();
     let case = if late { "png_late" } else { "png_stable" };
     println!("PERF_ENV {}", serde_json::json!({"case":case,"size":size,"repeat":repeat,"fixture_root":f.root}));
@@ -152,13 +144,11 @@ fn png_case(size: usize, late: bool, repeat: usize) {
         });
         // The first real correction runs while all twenty jobs are queued.
         // The seam is AFTER correction, so no artificial wait enters its spans.
-        iterations.recv_timeout(Duration::from_secs(120)).expect("initial real correction did not finish");
+        let (evaluated, pending) = iterations.recv_timeout(Duration::from_secs(120)).expect("initial real correction did not finish");
         let mut gate = Instant::now(); let mut gate_us = 0_u128;
-        assert_eq!(fs::read_dir(f.handle.0.root.join("png-occurrences")).unwrap().count(), size);
-        for index in 1..=size {
-            let state: serde_json::Value = read_json(&f.handle.0.root.join(format!("png-occurrences/{index}/STATE.json"))).unwrap();
-            assert!(state.get("Allowed").is_some(), "initial correction must prove the seed, not wait or short-circuit");
-        }
+        assert_eq!(evaluated, size as u64);
+        assert!(!pending, "initial correction must decide the seeded occurrences");
+        assert!(files.iter().all(|file| f.root.join(file).is_file()));
         assert!(tickets.iter().all(|ticket| ticket.poll().is_none()));
         if late {
             // This source follows the last accepted read at 100; unlike the
@@ -166,11 +156,12 @@ fn png_case(size: usize, late: bool, repeat: usize) {
             f.event(120, 200); f.read(210, 210, false); f.read(300, 300, true);
         }
         f.read(400, 400, true);
+        f.advance(&mut history, &f.handle.snapshot(false).unwrap()).unwrap();
         gate_us += gate.elapsed().as_micros(); resume.send(()).unwrap();
-        let mut done = [false; 20]; let mut iterations_seen = 0;
+        let mut done = [false; 20];
         while done.iter().any(|complete| !complete) {
             iterations.recv_timeout(Duration::from_secs(120)).expect("real PNG loop did not progress");
-            gate = Instant::now(); iterations_seen += 1;
+            gate = Instant::now();
             // Only a hang watchdog, not a phase/throughput acceptance threshold.
             // Iteration counts depend on unrelated wakes and readiness, not just jobs.
             assert!(wall.elapsed() < Duration::from_secs(300), "PNG fixture watchdog: inspect pending stages; not a speed assertion");
@@ -182,11 +173,11 @@ fn png_case(size: usize, late: bool, repeat: usize) {
                     }
                 }
             }
-            if iterations_seen == 1 {
-                for (index, file) in files.iter().enumerate() {
-                    assert_eq!(f.root.join(file).exists(), !late, "late correction must run before draining the remaining nineteen jobs");
-                    assert_eq!(f.handle.image_withdrawn(frame(index as u64 + 1,150).id).unwrap(), late);
-                }
+            // Every post-correction gate precedes the next job publication.
+            // Check the ordering contract at each gate, independent of loop count.
+            for (index, file) in files.iter().enumerate() {
+                assert_eq!(f.root.join(file).exists(), !late, "late correction must finish before the next queued publication");
+                assert_eq!(f.handle.image_withdrawn(frame(index as u64 + 1,150).id), late);
             }
             if done.iter().all(|complete| *complete) { gate_us += gate.elapsed().as_micros(); break; }
             gate_us += gate.elapsed().as_micros(); resume.send(()).unwrap();
@@ -200,10 +191,8 @@ fn png_case(size: usize, late: bool, repeat: usize) {
         assert_eq!(images.len(), 20 + if late { 0 } else { size });
         for file in &files { assert_eq!(images.iter().any(|image| &image.file == file), !late); }
         assert_eq!(measured(&counts, "png_source_age"), 0, "synthetic source age must never be reported as a real latency");
-        assert!(measured(&counts, "correction_evaluate") >= size + 20);
-        for phase in ["correction_ingest", "correction_prepare", "correction_dirty", "correction_digest", "history_lookup", "png_write", "png_sync", "png_correction_queue_age"] {
-            assert!(measured(&counts, phase) > 0, "missing real phase {phase}");
-        }
+        // Preserve phase measurements without requiring a particular correction
+        // decomposition, number of scans, writes or syncs.
         println!("PERF_LOOP,{case},{size},{repeat},wall_including_gate_us={},observer_gate_us={gate_us},queue_wait_including_gate_max_us={},queue_peak={},new_images={}",
             wall.elapsed().as_micros(), counters.queue_wait_max_us, counters.queue_peak, counters.new_images);
     });

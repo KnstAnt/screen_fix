@@ -208,7 +208,7 @@ impl Ingress {
 
     fn position(&mut self, producer: ContextProducer, first: u64, last: u64) -> Result<()> {
         let slot = &mut self.context_position[producer.index()];
-        if slot.checked_add(1) != Some(first) || last < first { return Err(Failure::Protocol); }
+        if first <= *slot || last < first { return Err(Failure::Protocol); }
         *slot = last;
         Ok(())
     }

@@ -1,11 +1,11 @@
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     os::windows::io::{AsRawHandle, OwnedHandle},
     ptr::null_mut,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering::{AcqRel, Acquire, Release}},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
 };
@@ -27,13 +27,14 @@ use windows_sys::Win32::{
     },
 };
 
+use crate::fifo;
 use crate::owner::{self, OwnerThread, Startup, StartupError};
 
 use super::{
     InputScope, NativeError,
     device::{self, DeviceIds, Identified, ProbedDevice},
     last_error,
-    loss::{Backlog, Sent},
+    loss::{self, Losses},
     raw::{RawRecord, RawWindow, qpc},
 };
 
@@ -44,7 +45,7 @@ const CHECK_TIMER: usize = 1;
 const PROGRESS_TIMER: usize = 2;
 const WAKE: u32 = WM_APP + 1;
 const STOP: u32 = 1 << 31;
-const RAW_QUEUE_CAPACITY: usize = 4096;
+pub(super) const RAW_QUEUE_CAPACITY: usize = 4096;
 const RAW_THREAD: [Producer; 3] = [Producer::DeviceNotifications, Producer::RawInput, Producer::OptionalHid];
 const DEVICE_REQUESTS: usize = 64;
 
@@ -52,18 +53,18 @@ pub(super) struct RawOwner {
     pending: Arc<AtomicU32>,
     owner: OwnerThread<RawResult>,
     optional: RawReady,
-    pub(super) records: Receiver<HelperToCore>,
+    pub(super) records: fifo::Receiver<HelperToCore>,
 }
 
 pub(super) struct RawExit {
     pub(super) result: Result<(), NativeError>,
-    pub(super) records: Receiver<HelperToCore>,
-    pub(super) backlog: Backlog,
+    pub(super) records: fifo::Receiver<HelperToCore>,
+    pub(super) losses: Losses,
 }
 
 struct RawResult {
     result: Result<(), NativeError>,
-    backlog: Backlog,
+    losses: Losses,
 }
 
 impl RawOwner {
@@ -71,17 +72,17 @@ impl RawOwner {
         data_wake: OwnedHandle, frequency: i64, pen_hid: bool, scope: Option<Arc<dyn InputScope>>,
     ) -> Result<Self, NativeError> {
         let scoped = scope.is_some();
-        let (ingress, records) = mpsc::sync_channel(RAW_QUEUE_CAPACITY);
+        let (ingress, records) = fifo::channel_with_capacity(Default::default(), RAW_QUEUE_CAPACITY);
         let pending = Arc::new(AtomicU32::new(0));
         let thread_pending = Arc::clone(&pending);
         let started = owner::spawn("input-raw", scoped, || {}, move |ready| {
-            let mut output = Evidence { ingress, data_wake, backlog: Backlog::default() };
+            let mut output = Evidence { ingress, data_wake, losses: Losses::default() };
             let result = raw_loop(&mut output, &thread_pending, &ready, frequency / 80, pen_hid, scope.as_deref());
             if let Err(error) = result {
                 ready.fail(error);
                 signal(&output.data_wake);
             }
-            RawResult { result, backlog: output.backlog }
+            RawResult { result, losses: output.losses }
         });
         let (owner, optional) = match started {
             Ok(started) => started,
@@ -109,10 +110,10 @@ impl RawOwner {
     pub(super) fn finish(self, changes: u32) -> Result<RawExit, NativeError> {
         // An ended thread no longer reads the pending changes.
         self.pending.fetch_or(STOP | changes, Release);
-        let RawResult { result, backlog } = self.owner.post_quit_and_join()
+        let RawResult { result, losses } = self.owner.post_quit_and_join()
             .map_err(|error| NativeError::io(HelperFailureStage::MessageLoop, &error))?
             .map_err(|_| NativeError::without_code(HelperFailureStage::MessageLoop))?;
-        Ok(RawExit { result, records: self.records, backlog })
+        Ok(RawExit { result, records: self.records, losses })
     }
 
     fn post(&self, message: u32) -> Result<(), NativeError> {
@@ -125,41 +126,30 @@ impl RawOwner {
 
 /// The Raw Input thread's side of the record queue.
 struct Evidence {
-    ingress: SyncSender<HelperToCore>,
+    ingress: fifo::Sender<HelperToCore>,
     data_wake: OwnedHandle,
-    /// Gaps and status records waiting for queue room.
-    backlog: Backlog,
+    losses: Losses,
 }
 
 impl Evidence {
     fn offer(&mut self, record: HelperToCore) {
-        let Self { ingress, data_wake, backlog } = self;
-        let Ok(()) = backlog.offer(record, |record| Ok::<_, Infallible>(deliver(ingress, data_wake, record)));
+        if let Some(producer) = loss::producer(&record) {
+            self.flush_producer(producer);
+        }
+        self.ingress.send(record);
+        signal(&self.data_wake);
     }
 
-    /// Deliver the pending gaps of each Raw Input thread producer on its own.
+    fn flush_producer(&mut self, producer: Producer) {
+        let Ok(_) = self.losses.flush(producer, |gap| {
+            self.ingress.send(HelperToCore::Gap(gap));
+            signal(&self.data_wake);
+            Ok::<_, Infallible>(true)
+        });
+    }
+
     fn flush_losses(&mut self) {
-        let Self { ingress, data_wake, backlog } = self;
-        for producer in RAW_THREAD {
-            let Ok(_) = backlog.flush_losses(producer, |record| Ok::<_, Infallible>(deliver(ingress, data_wake, record)));
-        }
-    }
-
-    fn flush_status(&mut self) {
-        let Self { ingress, data_wake, backlog } = self;
-        let Ok(_) = backlog.flush_status(|record| Ok::<_, Infallible>(deliver(ingress, data_wake, record)));
-    }
-}
-
-/// Queue a record and wake the collector. The collector holds the receiver
-/// until this thread is joined, so a refused record found the queue full.
-fn deliver(ingress: &SyncSender<HelperToCore>, data_wake: &OwnedHandle, record: HelperToCore) -> Sent {
-    match ingress.try_send(record) {
-        Ok(()) => {
-            signal(data_wake);
-            Sent::Accepted
-        }
-        Err(TrySendError::Full(record) | TrySendError::Disconnected(record)) => Sent::Full(record),
+        for producer in RAW_THREAD { self.flush_producer(producer); }
     }
 }
 
@@ -190,21 +180,51 @@ fn report_environment(raw: &mut RawWindow, output: &mut Evidence, changes: u32) 
 /// is announced at once with its Raw Input facts; the identified descriptor
 /// follows as a second arrival with the same session ID.
 struct DeviceWorker {
-    requests: SyncSender<(DeviceDescriptor, Vec<u16>)>,
-    replies: Receiver<DeviceDescriptor>,
+    requests: fifo::Sender<(DeviceDescriptor, Vec<u16>)>,
+    replies: fifo::Receiver<DeviceReply>,
+}
+
+enum DeviceReply {
+    Identified(DeviceDescriptor),
+    Refused(DeviceId),
+}
+impl DeviceReply {
+    fn id(&self) -> DeviceId {
+        match self { Self::Identified(descriptor) => descriptor.id, Self::Refused(id) => *id }
+    }
 }
 
 impl DeviceWorker {
     fn start(raw_thread: u32) -> Result<Self, NativeError> {
-        let (requests, pending) = mpsc::sync_channel::<(DeviceDescriptor, Vec<u16>)>(DEVICE_REQUESTS);
-        let (reply, replies) = mpsc::sync_channel(DEVICE_REQUESTS);
-        // The worker is detached: it can be blocked in device IO at exit, and
-        // ends when either channel closes.
+        let (requests, mut pending) = fifo::channel::<(DeviceDescriptor, Vec<u16>)>(Default::default());
+        let (reply, replies) = fifo::channel(Default::default());
+        // The worker remains detached if descriptor IO blocks at exit.
         thread::Builder::new().name("input-devices".into()).spawn(move || {
-            for (mut descriptor, path) in pending {
-                device::identify(&path, &mut descriptor);
-                if reply.send(descriptor).is_err() { return; }
+            pending.bind();
+            let mut waiting = VecDeque::with_capacity(DEVICE_REQUESTS);
+            let publish = |outcome| {
+                if matches!(reply.send_counted(outcome, |_| ()), fifo::Delivery::Closed) { return false; }
                 unsafe { PostThreadMessageW(raw_thread, WAKE, 0, 0) };
+                true
+            };
+            loop {
+                let mut next = waiting.pop_front();
+                for _ in 0..fifo::CAPACITY {
+                    let Ok(job) = pending.try_recv() else { break; };
+                    if next.is_none() {
+                        next = Some(job);
+                    } else if waiting.len() < DEVICE_REQUESTS {
+                        waiting.push_back(job);
+                    } else if !publish(DeviceReply::Refused(job.0.id)) { return; }
+                }
+                if let Some((mut descriptor, path)) = next {
+                    device::identify(&path, &mut descriptor);
+                    if !publish(DeviceReply::Identified(descriptor)) { return; }
+                } else if pending.is_closed() && pending.is_empty() {
+                    return;
+                } else {
+                    pending.wait(None);
+                }
             }
         }).map_err(|error| NativeError::io(HelperFailureStage::Startup, &error))?;
         Ok(Self { requests, replies })
@@ -216,13 +236,14 @@ impl DeviceWorker {
 struct Devices {
     worker: DeviceWorker,
     ids: DeviceIds,
+    ready: VecDeque<DeviceReply>,
     /// The last device-notification sequence number.
     sequence: u64,
 }
 
 impl Devices {
     fn new(worker: DeviceWorker) -> Self {
-        Self { worker, ids: DeviceIds::default(), sequence: 0 }
+        Self { worker, ids: DeviceIds::default(), ready: VecDeque::with_capacity(DEVICE_REQUESTS), sequence: 0 }
     }
 
     /// The next device-notification receipt.
@@ -254,14 +275,13 @@ impl Devices {
         raw.reset_devices();
         // The old scope's pending gaps keep their sequence and QPC ranges (E3).
         output.flush_losses();
-        output.backlog.discard_environment();
         self.inventory(raw, output, device::inventory()?)
     }
 
     /// Announce an arrived device and queue its identification; without a session ID it is dropped.
     fn announce(&mut self, output: &mut Evidence, receipt: Receipt, probed: ProbedDevice) -> Result<(), NativeError> {
         let Some(id) = self.ids.assign(probed.descriptor.id) else {
-            output.backlog.drop_record(&HelperToCore::DeviceArrived { receipt, descriptor: probed.descriptor });
+            output.losses.drop_record(&HelperToCore::DeviceArrived { receipt, descriptor: probed.descriptor });
             return Ok(());
         };
         self.announce_as(output, receipt, id, probed)
@@ -275,7 +295,7 @@ impl Devices {
         let handle = native.0 as usize as HANDLE;
         let receipt = self.receipt(input.message_tick_ms, input.qpc)?;
         let Some(mut probed) = device::descriptor(handle, None) else {
-            output.backlog.malformed(Producer::DeviceNotifications, receipt);
+            output.losses.malformed(Producer::DeviceNotifications, receipt);
             return Ok(());
         };
         raw.observe_device(handle, &mut probed.descriptor);
@@ -310,21 +330,45 @@ impl Devices {
         &mut self, output: &mut Evidence, descriptor: DeviceDescriptor, path: Option<Vec<u16>>,
     ) -> Result<(), NativeError> {
         let Some(path) = path else { return Ok(()) };
-        if let Err(TrySendError::Full((descriptor, _)) | TrySendError::Disconnected((descriptor, _)))
-            = self.worker.requests.try_send((descriptor, path))
-        {
-            let receipt = self.receipt(None, qpc()?)?;
-            output.backlog.drop_record(&HelperToCore::DeviceArrived { receipt, descriptor });
+        // An evicted request has no completed descriptor; transport accounts
+        // for its displacement. A disconnected worker refuses this new job.
+        if matches!(self.worker.requests.send_counted((descriptor, path), |_| ()), fifo::Delivery::Closed) {
+            self.unidentified(output)?;
         }
         Ok(())
     }
 
-    /// Announce identified descriptors of devices that are still present.
+    fn unidentified(&mut self, output: &mut Evidence) -> Result<(), NativeError> {
+        let receipt = self.receipt(None, qpc()?)?;
+        output.losses.overflow(Producer::DeviceNotifications, receipt);
+        Ok(())
+    }
+
+    /// Keep identified results pending until the existing scope check allows
+    /// publication. The local queue has the old result losses bound.
+    fn admit(&mut self, output: &mut Evidence, scope_open: impl Fn() -> bool) -> Result<(), NativeError> {
+        for _ in 0..fifo::CAPACITY {
+            let Ok(reply) = self.worker.replies.try_recv() else { break; };
+            if self.ready.len() < DEVICE_REQUESTS {
+                self.ready.push_back(reply);
+            } else if self.ids.active(reply.id()) && scope_open() {
+                self.unidentified(output)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Announce results only for the current inventory, including an optional
+    /// descriptor the native owner could not admit.
     fn deliver(&mut self, output: &mut Evidence) -> Result<(), NativeError> {
-        while let Ok(descriptor) = self.worker.replies.try_recv() {
-            if self.ids.active(descriptor.id) {
-                let receipt = self.receipt(None, qpc()?)?;
-                output.offer(HelperToCore::DeviceArrived { receipt, descriptor });
+        while let Some(reply) = self.ready.pop_front() {
+            if !self.ids.active(reply.id()) { continue; }
+            match reply {
+                DeviceReply::Identified(descriptor) => {
+                    let receipt = self.receipt(None, qpc()?)?;
+                    output.offer(HelperToCore::DeviceArrived { receipt, descriptor });
+                }
+                DeviceReply::Refused(_) => self.unidentified(output)?,
             }
         }
         Ok(())
@@ -426,6 +470,7 @@ impl RawThread<'_> {
         let own = message.hwnd == self.raw.handle();
         let scoped_message = own && matches!(message.message, WM_INPUT | WM_INPUT_DEVICE_CHANGE | WM_TIMER);
         let active = !scoped_message || self.scope.allowed(serial);
+        self.devices.admit(self.output, || self.inventory_serial == Some(serial) && self.scope.allowed(serial))?;
         if scoped_message && active && self.inventory_serial != Some(serial) {
             self.devices.rescope(&mut self.raw, self.output)?;
             self.inventory_serial = Some(serial);
@@ -475,12 +520,12 @@ impl RawThread<'_> {
             let mut input = match record {
                 RawRecord::Input(input) => input,
                 RawRecord::Malformed(producer, receipt) => {
-                    output.backlog.malformed(producer, receipt);
+                    output.losses.malformed(producer, receipt);
                     continue;
                 }
             };
             match devices.ids.identify(&mut input.sample) {
-                Identified::Full => output.backlog.drop_record(&HelperToCore::Input(input)),
+                Identified::Full => output.losses.drop_record(&HelperToCore::Input(input)),
                 identified => {
                     // A device without a prior arrival is announced before
                     // its first record, so the core inventory resolves it.
@@ -519,7 +564,6 @@ impl RawThread<'_> {
                 self.output.offer(HelperToCore::OptionalUnavailable { collection, observed_qpc });
             }
         }
-        self.output.flush_status();
         self.output.flush_losses();
         Ok(())
     }

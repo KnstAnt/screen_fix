@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGua
 
 use crate::{
     capture::frame::{ApprovalGeneration, FrameCoverage, FrameMetadata},
-    protocol::{AdmissionEpoch, ClockOrigin, QpcTick, SessionTimeUs, ipc::{ForegroundAtReceipt, elevated::VisitBinding}},
+    protocol::{AdmissionEpoch, ClockOrigin, MonitorId, QpcTick, SessionTimeUs, ipc::{ForegroundAtReceipt, elevated::VisitBinding}},
 };
 use crate::session::AdmissionBoundary;
 
@@ -46,11 +46,67 @@ struct State {
     event_revision: u64,
     repair_revision: u64,
     last_snapshot: Option<(u64, AdmissionEpoch, Option<(u64, SessionTimeUs)>, QpcTick)>,
-    settled_since: Option<SessionTimeUs>,
+    foreground_bans: Vec<Prohibition>,
+    ordinary_grants: Vec<SessionTimeUs>,
+    admission_bans: std::collections::BTreeMap<u64, Vec<Prohibition>>,
+    // Source-time lower bounds for the capture/still owner and video slot owner.
+    media: Vec<(MonitorId, MediaProgress, MediaProgress)>,
     observer_closed: bool,
 }
 
+#[derive(Default)]
+struct MediaProgress {
+    next: Option<(AdmissionEpoch, SessionTimeUs)>,
+    held: Vec<(AdmissionEpoch, Bounds)>,
+}
+
+struct Prohibition {
+    start: SessionTimeUs,
+    end: Option<SessionTimeUs>,
+}
+
+impl Prohibition {
+    // Union half-open runs, preserving every positive gap.
+    fn insert(runs: &mut Vec<Self>, start: SessionTimeUs, end: Option<SessionTimeUs>) {
+        if end.is_some_and(|end| end <= start) { return; }
+        let first = runs.partition_point(|ban| ban.end.is_some_and(|end| end < start));
+        if runs.get(first).is_some_and(|ban| ban.start <= start
+            && ban.end.is_none_or(|through| end.is_some_and(|end| end <= through))) {
+            return;
+        }
+        let mut merged = Self { start, end };
+        let mut past = first;
+        while let Some(ban) = runs.get(past) {
+            if merged.end.is_some_and(|end| end < ban.start) { break; }
+            merged.start = merged.start.min(ban.start);
+            merged.end = merged.end.zip(ban.end).map(|(a, b)| a.max(b));
+            past += 1;
+        }
+        runs.splice(first..past, [merged]);
+    }
+
+    fn release(runs: &mut Vec<Self>, at: SessionTimeUs) {
+        if let Some(last) = runs.last_mut() && last.end.is_none() && at >= last.start {
+            if last.start == at { runs.pop(); } else { last.end = Some(at); }
+        }
+    }
+
+    fn intersects(runs: &[Self], bounds: Bounds) -> bool {
+        let i = runs.partition_point(|ban| ban.end.is_some_and(|end| end <= bounds.earliest));
+        runs.get(i).is_some_and(|ban| ban.start <= bounds.latest)
+    }
+}
+
 impl State {
+    fn prohibit_foreground(&mut self, bounds: Option<Bounds>) {
+        let start = bounds.map_or(SessionTimeUs(i64::MIN), |bounds| bounds.earliest);
+        let release = bounds.and_then(|bounds| {
+            let next = self.ordinary_grants.partition_point(|&at| at <= bounds.latest);
+            self.ordinary_grants.get(next).copied()
+        });
+        Prohibition::insert(&mut self.foreground_bans, start, release);
+    }
+
     fn changed(&mut self) {
         self.event_revision = self.event_revision.saturating_add(1);
         self.repair_revision = self.repair_revision.saturating_add(1);
@@ -74,6 +130,7 @@ pub(in crate::platform::windows) struct FrameApproval {
 }
 
 struct PolicyWrite<'a> {
+    previous_repair_revision: u64,
     state: Option<RwLockWriteGuard<'a, State>>,
     notifications: &'a super::super::pipeline::Notify,
     live: Option<&'a super::super::live_repair::Handle>,
@@ -87,9 +144,13 @@ impl std::ops::DerefMut for PolicyWrite<'_> {
 }
 impl Drop for PolicyWrite<'_> {
     fn drop(&mut self) {
+        let history_changed = self.repair_revision != self.previous_repair_revision;
         drop(self.state.take());
         self.notifications.publish(super::super::pipeline::Event::Policy);
-        if let Some(live) = self.live { live.wake(); }
+        if let Some(live) = self.live {
+            live.wake();
+            if history_changed { live.history_changed(); }
+        }
     }
 }
 
@@ -108,7 +169,8 @@ impl FramePolicy {
     pub fn live(&self) -> Option<&super::super::live_repair::Handle> { self.live.get() }
     /// A writer recovers a poisoned lock: every update leaves a valid state.
     fn write(&self) -> PolicyWrite<'_> {
-        PolicyWrite { state: Some(self.state.write().unwrap_or_else(PoisonError::into_inner)),
+        let state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        PolicyWrite { previous_repair_revision: state.repair_revision, state: Some(state),
             notifications: &self.notifications, live: self.live.get() }
     }
 
@@ -133,10 +195,18 @@ impl FramePolicy {
         }
     }
 
+    fn notice_bounds(&self, lo: QpcTick, hi: QpcTick) -> Option<Bounds> {
+        let clock = self.live()?.attempt_origin()?;
+        Bounds::new(clock.time(lo).ok()?, clock.time(hi).ok()?)
+    }
+
     pub fn clear(&self) {
+        let at = super::super::clock::qpc().ok();
+        let bounds = at.and_then(|q| self.notice_bounds(q, q));
         let mut state = self.write();
         if state.approval.as_ref().is_some_and(|(_, approval)| approval.coverage.is_none()) {
-            self.evidence_barrier();
+            state.prohibit_foreground(bounds);
+            self.evidence_barrier(at);
         }
         state.changed();
         state.approval = None;
@@ -145,69 +215,161 @@ impl FramePolicy {
     pub fn event_revision(&self) -> u64 { self.state.read().unwrap_or_else(PoisonError::into_inner).event_revision }
     pub fn repair_revision(&self) -> u64 { self.state.read().unwrap_or_else(PoisonError::into_inner).repair_revision }
 
-    /// Only the settled tail of an accepted current grant is a fast source
-    /// proof. Older queued/repeated pictures require the temporal journal.
-    pub fn current_source(&self, epoch: AdmissionEpoch, bounds: Bounds) -> Result<bool, ApprovalReadError> {
-        let Some(state) = self.read()? else { return Ok(false); };
-        let Some((_, approval)) = &state.approval else { return Ok(false); };
-        Ok(approval.epoch == epoch && approval.coverage.is_none()
-            && state.last_snapshot.is_some_and(|(revision, admission, grant, _)|
-                revision == state.event_revision && admission == epoch
-                    && grant == Some((approval.generation.0, approval.since)))
-            && state.settled_since.is_some_and(|since| since <= bounds.earliest)
-            && bounds.earliest <= bounds.latest)
+    pub fn set_monitors(&mut self, monitors: &[crate::config::SelectedMonitor]) {
+        let state = Arc::get_mut(&mut self.state).expect("initialize before sharing frame policy")
+            .get_mut().unwrap_or_else(PoisonError::into_inner);
+        state.media = monitors.iter().map(|monitor| (monitor.id, MediaProgress::default(), MediaProgress::default())).collect();
     }
 
+    pub fn media_progress(&self, id: MonitorId, video: bool, epoch: AdmissionEpoch, next: SessionTimeUs,
+        held: &mut Vec<(AdmissionEpoch, Bounds)>) {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let Some((_, capture, slots)) = state.media.iter_mut().find(|entry| entry.0 == id) else { return };
+        let owner = if video { slots } else { capture };
+        if owner.next == Some((epoch, next)) && owner.held == *held { return; }
+        owner.next = Some((epoch, next));
+        std::mem::swap(&mut owner.held, held);
+        let State { media, foreground_bans, admission_bans, ordinary_grants, .. } = &mut *state;
+        let owners = || media.iter().flat_map(|(_, capture, slots)| [capture, slots]);
+        if owners().any(|owner| owner.next.is_none()) { return; }
+        let trim = |runs: &mut Vec<Prohibition>, scope: Option<u64>| {
+            let future = owners().filter_map(|owner| owner.next)
+                .filter(|(epoch, _)| scope.is_none_or(|id| id >= epoch.0))
+                .map(|(_, next)| next).min();
+            let past = future.map_or(runs.len(), |at|
+                runs.partition_point(|ban| ban.end.is_some_and(|end| end <= at)));
+            runs.extract_if(..past, |ban| !owners().flat_map(|owner| owner.held.iter()).any(|(epoch, bounds)|
+                scope.is_none_or(|id| id == epoch.0) && bounds.latest >= ban.start
+                    && ban.end.is_none_or(|end| bounds.earliest < end))).for_each(drop);
+        };
+        trim(foreground_bans, None);
+        admission_bans.retain(|scope, runs| {
+            trim(runs, Some(*scope));
+            !runs.is_empty()
+        });
+        // Only the last grant at/before each query's lower bound can stop a
+        // delayed notice before that query. Keep every grant above the first
+        // possible future source or slot and the predecessors of held sources.
+        let future = owners().filter_map(|owner| owner.next.map(|(_, at)| at)).min().unwrap();
+        let past = ordinary_grants.partition_point(|at| *at <= future);
+        if past > 1 {
+            let mut keep = vec![past - 1];
+            for (_, bounds) in owners().flat_map(|owner| owner.held.iter()) {
+                if bounds.earliest < future {
+                    let end = ordinary_grants[..past].partition_point(|at| *at <= bounds.earliest);
+                    if end != 0 { keep.push(end - 1); }
+                }
+            }
+            keep.sort_unstable();
+            keep.dedup();
+            if keep.len() != past {
+                let mut i = 0;
+                ordinary_grants.extract_if(..past, |_| {
+                    let obsolete = keep.binary_search(&i).is_err();
+                    i += 1;
+                    obsolete
+                }).for_each(drop);
+            }
+        }
+    }
 
-    /// Fast event-path invalidation only: a new process is approved exclusively
-    /// by the existing context checks. No file/token/enrichment queries here.
+    pub fn finish_media(&self) {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.media = Vec::new();
+        state.foreground_bans = Vec::new();
+        state.ordinary_grants = Vec::new();
+        state.admission_bans.clear();
+    }
+
+    pub fn ordinary_prohibited(&self, epoch: AdmissionEpoch, bounds: Bounds) -> bool {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Prohibition::intersects(&state.foreground_bans, bounds)
+            || state.admission_bans.get(&epoch.0).is_some_and(|runs| Prohibition::intersects(runs, bounds))
+    }
+
     pub fn foreground_notice(&self, notice: screen_fix_native_observation::events::Notice) {
         use windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND;
+        let foreground = notice.event == EVENT_SYSTEM_FOREGROUND;
+        let anchor = super::super::clock::message_tick_anchor().ok();
+        let bounds = self.evidence.as_ref().and_then(|evidence| anchor.zip(notice.source_tick)
+            .and_then(|(anchor, tick)| super::super::clock::message_tick_interval(anchor, evidence.clock.qpc_frequency,
+                crate::protocol::CoarseTime::windows_message(tick)))
+            .and_then(|(lo, hi)| (lo <= notice.receipt).then_some((lo, hi.min(notice.receipt)))));
+        let effective = bounds.and_then(|(lo, hi)| self.notice_bounds(lo, hi));
+        let proof = foreground.then(|| super::read_window(notice.window)).flatten();
+        let mut state = self.write();
+        let prohibited = Self::observe_foreground_at(&mut state, proof, notice.thread, effective);
         if let Some(evidence) = &self.evidence {
-            let anchor = super::super::clock::message_tick_anchor().ok();
-            let bounds = anchor.zip(notice.source_tick).and_then(|(anchor, tick)|
-                super::super::clock::message_tick_interval(anchor, evidence.clock.qpc_frequency,
-                    crate::protocol::CoarseTime::windows_message(tick)))
-                .and_then(|(lo, hi)| (lo <= notice.receipt).then_some((lo, hi.min(notice.receipt))));
-            evidence.append(notice.receipt, Source::Transition { foreground: notice.event == EVENT_SYSTEM_FOREGROUND,
+            evidence.append(notice.receipt, Source::Transition { foreground, prohibited: Some(prohibited),
                 source_tick: notice.source_tick, anchor, bounds });
         }
-        let proof = (notice.event == EVENT_SYSTEM_FOREGROUND).then(|| super::read_window(notice.window)).flatten();
-        self.observe_foreground_proof(proof, notice.thread);
     }
 
+    #[cfg(test)]
     fn observe_foreground_proof(&self, proof: Option<WindowProcess>, thread: u32) {
-        let mut state = self.write();
+        Self::observe_foreground_at(&mut self.write(), proof, thread, None);
+    }
+
+    fn observe_foreground_at(state: &mut State, proof: Option<WindowProcess>, thread: u32, at: Option<Bounds>) -> bool {
         state.changed();
-        if state.approval.as_ref().is_some_and(|(previous, approval)| approval.coverage.is_none()
-            && (state.event_revision == u64::MAX || !proof.is_some_and(|proof| proof.process == previous.process
-                && (thread == 0 || proof.thread.get() == thread)))) {
+        if let (Some(bounds), Some((_, grant))) = (at, &state.approval)
+            && grant.coverage.is_none() && bounds.latest < grant.since {
+            state.prohibit_foreground(at);
+            return true;
+        }
+        if state.approval.as_ref().is_none_or(|(previous, approval)| approval.coverage.is_some()
+            || state.event_revision == u64::MAX || !proof.is_some_and(|proof| proof.process == previous.process
+                && (thread == 0 || proof.thread.get() == thread))) {
+            state.prohibit_foreground(at);
+            if state.approval.as_ref().is_some_and(|(_, grant)| grant.coverage.is_none()) {
+                state.approval = None;
+            }
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub fn foreground_unavailable(&self) {
+        self.foreground_unavailable_at(None);
+    }
+
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn foreground_unavailable_at(&self, at: Option<SessionTimeUs>) {
+        self.unavailable_bounds(at.and_then(|at| Bounds::new(at, at)));
+    }
+
+    fn unavailable_bounds(&self, bounds: Option<Bounds>) {
+        let mut state = self.write();
+        state.prohibit_foreground(bounds);
+        state.changed();
+        if state.approval.as_ref().is_some_and(|(_, grant)| grant.coverage.is_none()
+            && bounds.is_none_or(|b| b.latest >= grant.since)) {
             state.approval = None;
         }
     }
 
-    pub fn foreground_unavailable(&self) {
-        let mut state = self.write();
-        state.changed();
-        if state.approval.as_ref().is_some_and(|(_, approval)| approval.coverage.is_none()) { state.approval = None; }
-    }
-
     pub fn foreground_source_lost(&self, span: screen_fix_native_observation::LossSpan) {
         if let Some(evidence) = &self.evidence { evidence.append(span.last, Source::Loss { first: span.first, count: span.count }); }
-        self.foreground_unavailable();
+        // Both timestamps measure receipt. The missing event may predate the first receipt.
+        let bounds = self.evidence.as_ref().and_then(|evidence|
+            crate::package::revocation::raw::unknown_source_bounds(evidence.clock, self.live()?.attempt_origin()?, span.last));
+        self.unavailable_bounds(bounds);
     }
 
-    fn evidence_barrier(&self) {
+    fn evidence_barrier(&self, at: Option<QpcTick>) {
         if let Some(evidence) = &self.evidence {
-            match super::super::clock::qpc() {
-                Ok(at) => evidence.append(at, Source::Barrier),
-                Err(_) => evidence.recorder.invalidate(),
+            match at {
+                Some(at) => evidence.append(at, Source::Barrier),
+                None => evidence.recorder.invalidate(),
             }
         }
     }
 
     pub fn foreground_closed(&self) {
+        let at = super::super::clock::qpc().ok().and_then(|q| self.notice_bounds(q, q));
         let mut state = self.write();
+        state.prohibit_foreground(at);
         state.observer_closed = true;
         state.changed();
         if state.approval.as_ref().is_some_and(|(_, approval)| approval.coverage.is_none()) { state.approval = None; }
@@ -259,6 +421,22 @@ impl FramePolicy {
             Some(source) => source.with_ordinary(boundary.epoch, update).flatten(),
             None => update(), // Existing deterministic policy fixtures only.
         };
+        if publication.is_some() {
+            if let Some((_, grant)) = &state.approval {
+                let since = grant.since;
+                if state.ordinary_grants.last() != Some(&since)
+                    && let Err(i) = state.ordinary_grants.binary_search(&since) {
+                    state.ordinary_grants.insert(i, since);
+                }
+                Prohibition::release(&mut state.foreground_bans, observed);
+                if let Some(runs) = state.admission_bans.get_mut(&boundary.epoch.0) {
+                    Prohibition::release(runs, observed);
+                }
+            } else {
+                let start = read.and_then(|r| r.clock.time(r.before).ok()).unwrap_or(observed);
+                Prohibition::insert(state.admission_bans.entry(boundary.epoch.0).or_default(), start.max(boundary.time), None);
+            }
+        }
         if publication.is_some() && let (Some(evidence), Some(read)) = (&self.evidence, read) {
             let approval = state.approval.as_ref().map(|(_, approval)| approval)
                 .filter(|approval| approval.coverage.is_none() && approval.epoch == boundary.epoch);
@@ -274,13 +452,6 @@ impl FramePolicy {
                 revision == state.event_revision && epoch == boundary.epoch && previous == grant && read.before >= after);
             if !stable {
                 state.repair_revision = state.repair_revision.saturating_add(1);
-                state.settled_since = None;
-            } else if state.settled_since.is_none() && state.last_snapshot.is_some_and(|(_, _, _, after)|
-                read.clock.time(read.before).ok().zip(read.clock.time(after).ok()).is_some_and(|(before, after)| before > after)) {
-                // The second same-grant read is strictly after the prior
-                // accepted prefix even on the normalized microsecond grid.
-                // A first/overlapping bracket alone cannot retire Unknown.
-                state.settled_since = Some(observed);
             }
             state.last_snapshot = Some((state.event_revision, boundary.epoch, grant, read.after));
         }
@@ -342,7 +513,7 @@ impl FramePolicy {
         let certified_before = certified_before.max(since);
         let mut state = self.write();
         // Invalidate ordinary evidence that was read before the source handoff.
-        if state.approval.as_ref().is_some_and(|(_, approval)| approval.coverage.is_none()) { self.evidence_barrier(); }
+        if state.approval.as_ref().is_some_and(|(_, approval)| approval.coverage.is_none()) { self.evidence_barrier(super::super::clock::qpc().ok()); }
         state.changed();
         let window = WindowProcess::from(visit.foreground);
         if let Some((_, approval)) = &mut state.approval && approval.elevated_visit() == Some(visit)
@@ -480,7 +651,7 @@ impl FrameApproval {
     }
 
     pub fn owns(&self, frame: &FrameMetadata) -> bool {
-        self.epoch == frame.admission && (self.coverage.is_none() || self.generation == frame.approval_generation)
+        self.epoch == frame.admission && (self.coverage.is_none() || Some(self.generation) == frame.approval_generation)
             && self.elevated_visit() == frame.elevated_visit()
     }
 
@@ -514,6 +685,67 @@ mod tests {
     use super::*;
 
     const BOUNDARY: AdmissionBoundary = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(0), time: SessionTimeUs(0) };
+
+    #[test]
+    fn old_sources_pin_only_their_own_runs_and_release_boundaries() {
+        let policy = FramePolicy::default();
+        let id = MonitorId(1);
+        let epoch = AdmissionEpoch(1);
+        let t = SessionTimeUs;
+        {
+            let mut state = policy.write();
+            state.media.push((id, MediaProgress::default(), MediaProgress::default()));
+            for start in [10, 30, 50] {
+                Prohibition::insert(&mut state.foreground_bans, t(start), Some(t(start + 5)));
+            }
+            state.ordinary_grants = vec![t(5), t(15), t(35), t(55)];
+        }
+        let point = |at| (epoch, Bounds { earliest: t(at), latest: t(at) });
+        policy.media_progress(id, true, epoch, t(80), &mut vec![point(12)]);
+        policy.media_progress(id, false, epoch, t(80), &mut vec![point(52)]);
+        {
+            let state = policy.read().unwrap().unwrap();
+            assert_eq!(state.foreground_bans.len(), 2);
+            assert_eq!(state.ordinary_grants, [t(5), t(35), t(55)]);
+        }
+        policy.media_progress(id, true, epoch, t(80), &mut vec![]);
+        assert!(!policy.ordinary_prohibited(epoch, point(12).1));
+        assert!(policy.ordinary_prohibited(epoch, point(52).1));
+        policy.media_progress(id, false, epoch, t(80), &mut vec![]);
+        assert!(policy.read().unwrap().unwrap().foreground_bans.is_empty());
+    }
+
+    #[test]
+    fn delayed_foreground_loss_precedes_the_next_admission_grant() {
+        let policy = FramePolicy::default();
+        let second = AdmissionBoundary { epoch: AdmissionEpoch(2), time: SessionTimeUs(100), qpc: QpcTick(100) };
+        policy.publish(Some(window(1, 7)), SessionTimeUs(10), BOUNDARY, false);
+        policy.publish(Some(window(2, 8)), SessionTimeUs(110), second, false);
+        policy.foreground_unavailable_at(Some(SessionTimeUs(90)));
+        let point = |t| Bounds { earliest: SessionTimeUs(t), latest: SessionTimeUs(t) };
+        assert!(!policy.ordinary_prohibited(BOUNDARY.epoch, point(89)));
+        assert!(policy.ordinary_prohibited(BOUNDARY.epoch, point(90)));
+        assert!(policy.ordinary_prohibited(second.epoch, point(109)));
+        assert!(!policy.ordinary_prohibited(second.epoch, point(110)));
+        assert!(policy.try_current(second.epoch, SessionTimeUs(110)).unwrap().is_some());
+    }
+
+    #[test]
+    fn late_loss_stops_at_first_subsequent_grant() {
+        let policy = FramePolicy::default();
+        for (start, pid) in [(10, 7), (40, 8), (70, 9)] {
+            policy.publish(Some(window(1, pid)), SessionTimeUs(start), BOUNDARY, false);
+        }
+        policy.foreground_unavailable_at(Some(SessionTimeUs(25)));
+        let prohibited = |t| policy.ordinary_prohibited(BOUNDARY.epoch,
+            Bounds { earliest: SessionTimeUs(t), latest: SessionTimeUs(t) });
+        assert!(!prohibited(24));
+        assert!(prohibited(25));
+        assert!(prohibited(39));
+        assert!(!prohibited(40));
+        assert!(!prohibited(69));
+        assert!(!prohibited(70));
+    }
 
     fn window(window: u64, pid: u32) -> WindowProcess {
         let pid = NonZeroU32::new(pid).expect("a nonzero pid");

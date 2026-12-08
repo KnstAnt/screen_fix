@@ -21,47 +21,12 @@ fn window() -> WindowProcess {
 }
 
 #[test]
-fn e4_approval_original_bound_survives_repeated_service() {
+fn ordinary_snapshot_cannot_admit_an_elevated_capture() {
     let policy = FramePolicy::default();
     let frame = frame();
     policy.publish(Some(window()), SessionTimeUs(500), frame.receipt.boundary, false);
-    let until = SessionTimeUs(21_000);
-    let mut log = AdmissionLog::default();
-    // Ordinary admission does not wait for a later observation to cover the
-    // frame, and silence beyond the old TTL does not expire its authority.
-    for now in [1_100, 21_000, 10_000_000] {
-        assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(now), &mut log), ApprovalDecision::Ready(_)));
-    }
-    // Only an actual transient read failure waits. Repeated service cannot
-    // extend the original contention bound, even with a valid stored policy.
-    policy.fixture_with_write(|| {
-        for now in [1_100, 8_000, 20_999] {
-            assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(now), &mut log), ApprovalDecision::Waiting));
-        }
-        assert!(matches!(approval_decision(&policy, &frame, until, until, &mut log), ApprovalDecision::Rejected));
-    });
-    // A readable policy at the bound is valid without a refreshing publish.
-    assert!(matches!(approval_decision(&policy, &frame, until, until, &mut log), ApprovalDecision::Ready(_)));
-}
-
-#[test]
-fn e4_approval_publication_revocation_and_epoch_are_rechecked() {
-    let policy = FramePolicy::default();
-    let mut frame = frame();
-    let until = SessionTimeUs(21_000);
-    let mut log = AdmissionLog::default();
-    assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_100), &mut log), ApprovalDecision::Rejected));
-    policy.publish(Some(window()), SessionTimeUs(500), frame.receipt.boundary, false);
-    assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_100), &mut log), ApprovalDecision::Ready(_)));
-    // A policy observed after the caller's receipt still needs a fresh read.
-    policy.publish(Some(window()), SessionTimeUs(1_100), frame.receipt.boundary, false);
-    assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_000), &mut log), ApprovalDecision::Waiting));
-    assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_100), &mut log), ApprovalDecision::Ready(_)));
-    frame.receipt.boundary.epoch = AdmissionEpoch(2);
-    assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_100), &mut log), ApprovalDecision::Rejected));
-    frame.receipt.boundary.epoch = AdmissionEpoch(1);
-    policy.clear();
-    assert!(matches!(approval_decision(&policy, &frame, until, SessionTimeUs(1_100), &mut log), ApprovalDecision::Rejected));
+    assert!(matches!(approval_decision(&policy, &frame, SessionTimeUs(21_000),
+        SessionTimeUs(1_100), &mut AdmissionLog::default()), ApprovalDecision::Rejected));
 }
 
 #[test]

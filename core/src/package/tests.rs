@@ -492,3 +492,116 @@ fn strict_repair_scan_accepts_a_lawful_zero_slot_monitor() -> TestResult {
     PackageReader::for_repair(&scratch.0, manifest).validate_gates()?;
     Ok(())
 }
+
+/// Exercise the final production phases in order: fully read references, then
+/// sweep files. A failed proof must never be treated as an empty reference set.
+fn cleanup_video_fixture(root: &Path, manifest: AttemptManifest) -> TestResult<Vec<super::manifest::MonitorVideo>> {
+    let mut video = serde_json::from_value(serde_json::to_value(&manifest.monitor_video)?)?;
+    let layout = super::owner::AttemptLayout::new(manifest.attempt_id.clone(), root.to_owned());
+    PackageReader::for_repair(root, manifest).retain_referenced_video(&mut video, &|| Ok(()))?;
+    super::frozen::remove_unreferenced_video(&layout, &video, &|| Ok(()))?;
+    Ok(video)
+}
+
+#[test]
+fn final_video_cleanup_uses_journal_references_and_removes_parts() -> TestResult {
+    let scratch = Scratch::new("final-video-cleanup")?;
+    complete_attempt(&scratch.0)?;
+    let mut manifest: AttemptManifest = serde_json::from_slice(&fs::read(scratch.0.join("manifest.json"))?)?;
+    let canonical = scratch.0.join("raw/video/m1/seg_000001.mp4");
+    let bytes = fs::read(&canonical)?;
+    let part = canonical.with_extension("mp4.part");
+    fs::write(&part, b"unfinished")?;
+    let orphan = scratch.0.join("raw/video/m1/seg_000003.mp4");
+    fs::write(&orphan, &bytes)?;
+    let mut stale = serde_json::to_value(&manifest.monitor_video[0].segments[0])?;
+    stale["segment"] = json!(3);
+    manifest.monitor_video[0].segments.push(serde_json::from_value(stale)?);
+    let video = cleanup_video_fixture(&scratch.0, manifest)?;
+    assert_eq!(video[0].segments.len(), 2);
+    assert_eq!(fs::read(canonical)?, bytes);
+    assert!(!part.exists());
+    assert!(!orphan.exists());
+    Ok(())
+}
+
+#[test]
+fn final_video_cleanup_preserves_fragment_references() -> TestResult {
+    let scratch = Scratch::new("final-video-fragments")?;
+    complete_attempt(&scratch.0)?;
+    let path = scratch.0.join(journal_file(StreamId::Frames));
+    let mut output = String::new();
+    for line in fs::read_to_string(&path)?.lines() {
+        let mut row: serde_json::Value = serde_json::from_str(line)?;
+        if row["encoded"] == true {
+            let object = row.as_object_mut().unwrap();
+            let mut fragment = serde_json::Map::new();
+            for key in ["segment", "frame_in_segment", "pts_100ns", "duration_100ns"] {
+                fragment.insert(key.into(), object.remove(key).unwrap());
+            }
+            object.insert("media_fragments".into(), json!([fragment]));
+        }
+        output.push_str(&serde_json::to_string(&row)?);
+        output.push('\n');
+    }
+    fs::write(path, output)?;
+    let manifest = serde_json::from_slice(&fs::read(scratch.0.join("manifest.json"))?)?;
+    let video = cleanup_video_fixture(&scratch.0, manifest)?;
+    assert_eq!(video[0].segments.len(), 2);
+    assert!(scratch.0.join("raw/video/m1/seg_000001.mp4").is_file());
+    assert!(scratch.0.join("raw/video/m1/seg_000002.mp4").is_file());
+    Ok(())
+}
+
+#[test]
+fn final_video_cleanup_never_deletes_without_complete_valid_reference_evidence() -> TestResult {
+    for defect in ["missing-summary", "missing-descriptor", "missing-file", "bad-extent", "truncated-journal", "unknown-frame-kind", "service-with-frame"] {
+        let scratch = Scratch::new(&format!("final-video-guard-{defect}"))?;
+        complete_attempt(&scratch.0)?;
+        let mut manifest: AttemptManifest = serde_json::from_slice(&fs::read(scratch.0.join("manifest.json"))?)?;
+        let orphan = scratch.0.join("raw/video/m1/seg_000003.mp4");
+        fs::write(&orphan, b"keep unless all references are proven")?;
+        let referenced = scratch.0.join("raw/video/m1/seg_000001.mp4");
+        match defect {
+            "missing-summary" => { manifest.streams.remove(&StreamId::Frames); },
+            "missing-descriptor" => { manifest.monitor_video[0].segments.remove(0); },
+            "missing-file" => fs::remove_file(&referenced)?,
+            "bad-extent" => fs::write(&referenced, b"x")?,
+            "truncated-journal" => {
+                let path = scratch.0.join(journal_file(StreamId::Frames));
+                let mut bytes = fs::read(&path)?;
+                bytes.pop();
+                fs::write(path, bytes)?;
+            },
+            "unknown-frame-kind" | "service-with-frame" => {
+                let path = scratch.0.join(journal_file(StreamId::Frames));
+                let mut lines: Vec<serde_json::Value> = fs::read_to_string(&path)?.lines()
+                    .map(serde_json::from_str).collect::<Result<_, _>>()?;
+                lines[1]["kind"] = json!(if defect == "unknown-frame-kind" { "unknown" } else { "health" });
+                fs::write(path, lines.iter().map(serde_json::to_string).collect::<Result<Vec<_>, _>>()?.join("\n") + "\n")?;
+            },
+            _ => unreachable!(),
+        }
+        assert!(cleanup_video_fixture(&scratch.0, manifest).is_err(), "{defect}");
+        assert_eq!(fs::read(&orphan)?, b"keep unless all references are proven", "{defect}");
+    }
+    Ok(())
+}
+
+#[test]
+fn final_video_cleanup_does_not_remove_unknown_or_referenced_physical_entries() -> TestResult {
+    let scratch = Scratch::new("final-video-unknown-name")?;
+    complete_attempt(&scratch.0)?;
+    let manifest = serde_json::from_slice(&fs::read(scratch.0.join("manifest.json"))?)?;
+    let unknown = scratch.0.join("raw/video/m1/unknown.mp4");
+    let referenced = scratch.0.join("raw/video/m1/seg_000001.mp4");
+    let original = fs::read(&referenced)?;
+    fs::write(&unknown, b"unknown")?;
+    fs::write(scratch.0.join("raw/video/m1/seg_000003.mp4"), b"proven orphan")?;
+    assert!(cleanup_video_fixture(&scratch.0, manifest).is_err());
+    assert_eq!(fs::read(unknown)?, b"unknown");
+    assert_eq!(fs::read(referenced)?, original);
+    // Removal is not an all-files transaction: an already proven orphan may
+    // have been removed before encountering the unknown physical entry.
+    Ok(())
+}

@@ -72,7 +72,7 @@ pub struct FrameMetadata {
     pub id: FrameId,
     pub geometry: MonitorGeometry,
     pub admission: AdmissionEpoch,
-    pub approval_generation: ApprovalGeneration,
+    pub approval_generation: Option<ApprovalGeneration>,
     pub(crate) coverage: Option<Arc<FrameCoverage>>,
     pub source_t_us: SessionTimeUs,
     pub recv_t_us: SessionTimeUs,
@@ -82,6 +82,15 @@ pub struct FrameMetadata {
 }
 
 impl FrameMetadata {
+    pub(crate) fn retained_source(&self) -> Option<(AdmissionEpoch, crate::package::revocation::timeline::Bounds)> {
+        if self.coverage.is_some() { return None; }
+        let width = self.source_uncertainty_us.map_or(0, |width| width.0);
+        Some((self.admission, crate::package::revocation::timeline::Bounds {
+            earliest: SessionTimeUs(self.source_t_us.0.saturating_sub_unsigned(width)),
+            latest: SessionTimeUs(self.source_t_us.0.saturating_add_unsigned(width)),
+        }))
+    }
+
     pub(crate) fn elevated_visit(&self) -> Option<VisitBinding> {
         self.coverage.as_ref().map(|coverage| coverage.visit)
     }

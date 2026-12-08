@@ -13,14 +13,14 @@ pub(super) struct Interval {
     pub geometry: GeometryId,
     pub capture: CaptureEpoch,
     pub admission: AdmissionEpoch,
-    pub approval: ApprovalGeneration,
+    pub approval: Option<ApprovalGeneration>,
     pub elevated_visit: Option<screen_fix_protocol::ipc::elevated::VisitBinding>,
 }
 
 impl Interval {
     /// The interval of a capture under its frame approval.
     pub fn approved(geometry: GeometryId, capture: CaptureEpoch, admission: AdmissionEpoch, approval: &FrameApproval) -> Self {
-        Self { geometry, capture, admission, approval: approval.generation, elevated_visit: approval.elevated_visit() }
+        Self { geometry, capture, admission, approval: approval.elevated_visit().map(|_| approval.generation), elevated_visit: approval.elevated_visit() }
     }
 
     pub fn contains(self, frame: &FrameMetadata) -> bool {

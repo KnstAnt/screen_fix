@@ -71,7 +71,7 @@ fn native_journal_normalizes_from_raw_qpc_not_the_staging_envelope() {
     // Both delayed callbacks follow the newer checked read. Their source
     // chronology survives even though their receipt chronology differs.
     for (lo, hi, receipt) in [(120, 122, 180), (140, 142, 175)] {
-        capture.append(QpcTick(receipt), Source::Transition { foreground: true, source_tick: None,
+        capture.append(QpcTick(receipt), Source::Transition { foreground: true, prohibited: None, source_tick: None,
             anchor: None, bounds: Some((QpcTick(lo), QpcTick(hi))) });
     }
     let sealed = owner.seal().unwrap();
@@ -83,9 +83,9 @@ fn native_journal_normalizes_from_raw_qpc_not_the_staging_envelope() {
     assert_eq!(rows[2].evidence.bounds, Bounds::new(SessionTimeUs(20), SessionTimeUs(22)).unwrap());
     assert_eq!(rows[3].evidence.received, SessionTimeUs(75));
     let ordered = normalized.sources(&dir.path("source")).unwrap().resolve(1, &dir.path("resolved")).unwrap();
-    let mut index = ordered.build_index(1, span(0, 100), &dir.path("allowed.idx")).unwrap();
-    assert!(index.permits_capture(Bounds::new(SessionTimeUs(45), SessionTimeUs(46)).unwrap()).unwrap());
-    assert!(!index.permits_capture(Bounds::new(SessionTimeUs(30), SessionTimeUs(31)).unwrap()).unwrap());
+    for (lo, hi, allowed) in [(45,46,true), (30,31,false)] {
+        assert_eq!(ordered_capture(&ordered, lo, hi), allowed);
+    }
     assert!(sealed.normalize(ClockOrigin { origin_qpc: QpcTick(101), ..session }, &dir.path("wrong-clock.jsonl"), || Ok(())).is_err());
     assert!(!dir.path("wrong-clock.jsonl").exists());
     let checks = std::cell::Cell::new(0);
@@ -170,28 +170,31 @@ fn delayed_global_notice_is_applied_to_the_original_time_not_the_current_epoch()
     }
 }
 
+fn ordered_capture(ordered: &Ordered, lo: i64, hi: i64) -> bool {
+    use super::super::{domains::Domain, history::{Permission, PermissionBatch}};
+    let source = crate::package::metadata::SelectedSourceKind::Ordinary;
+    let domain = Domain { epoch: 1, span: span(0,100), source };
+    let request = Permission::Capture(Bounds::new(SessionTimeUs(lo),SessionTimeUs(hi)).unwrap());
+    PermissionBatch::build(domain, Some(ordered), vec![request], &|| Ok(())).unwrap()
+        .permits(1, source, request).unwrap()
+}
+
 #[test]
-fn sealed_disk_index_keeps_capture_and_display_checks_separate() {
+fn ordered_runs_keep_capture_and_display_boundaries() {
     let dir = Directory::new();
     use Eligibility::*;
     let ordered = fixture(&dir, &[event(1, 0, Allowed), event(2, 20, Forbidden), event(3, 80, Allowed)], 3)
         .order(&dir.path("ordered")).unwrap();
-    let path = dir.path("allowed.idx");
-    drop(ordered.build_index(1, span(0, 100), &path).unwrap());
-    let mut index = super::super::index::Index::open(&path, 3, 1).unwrap();
-    assert_eq!(index.admission(), 1);
     for (lo, hi, allowed) in [(0, 0, true), (10, 19, true), (19, 20, false),
         (20, 20, false), (79, 80, false), (80, 99, true), (99, 100, false)] {
-        assert_eq!(index.permits_capture(Bounds::new(SessionTimeUs(lo), SessionTimeUs(hi)).unwrap()).unwrap(), allowed);
+        assert_eq!(ordered_capture(&ordered, lo, hi), allowed);
     }
     let mut fragments = Vec::new();
-    index.fragments(span(10, 90), |part| { fragments.push(part); Ok(()) }).unwrap();
-    assert_eq!(fragments, vec![span(10, 20), span(80, 90)]);
-    assert!(super::super::index::Index::open(&path, 2, 1).is_err());
-    assert!(super::super::index::Index::open(&path, 3, 2).is_err());
-    drop(index);
-    File::options().write(true).open(&path).unwrap().set_len(33).unwrap();
-    assert!(super::super::index::Index::open(&path, 3, 1).is_err());
+    ordered.emit_allowed_checked(1, span(0,100), |run| {
+        if let Some(part) = run.intersect(span(10,90)) { fragments.push(part); }
+        Ok(())
+    }, &|| Ok(())).unwrap();
+    assert_eq!(fragments, vec![span(10,20), span(80,90)]);
 }
 
 #[test]
@@ -266,7 +269,7 @@ fn provisional_flush_does_not_close_or_expand_its_accepted_prefix() {
     let owner = Owner::start(dir.path("live.jsonl"), |_| {}).unwrap();
     let capture = Capture { clock, recorder: owner.recorder() };
     capture.append(QpcTick(10), Source::Barrier);
-    let prefix = owner.snapshot(&|| Ok(())).unwrap();
+    let prefix = owner.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap();
     capture.append(QpcTick(20), Source::Barrier);
     let normalized = prefix.normalize(clock, &dir.path("prefix.jsonl"), || Ok(())).unwrap();
     assert_eq!(normalized.records.revision, 1);
@@ -299,24 +302,47 @@ fn durable_snapshot_reuse_requires_ack_and_rejects_closed_or_invalidated_ingress
         let dir = Directory::new();
         let owner = Owner::<Evidence>::start(dir.path("durable.jsonl"), |_| {}).unwrap();
         let recorder = owner.recorder();
-        assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 0);
+        assert_eq!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap().records.revision, 0);
         assert_eq!(recorder.snapshot_counts(), (1, 0), "even an empty prefix needs its first flush");
-        assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 0);
+        assert_eq!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap().records.revision, 0);
         assert_eq!(recorder.snapshot_counts(), (1, 1));
         assert!(recorder.append(event(0, 10, Eligibility::Allowed)));
-        assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 1);
+        assert_eq!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap().records.revision, 1);
         assert_eq!(recorder.snapshot_counts(), (2, 1));
-        assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 1);
+        assert_eq!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap().records.revision, 1);
         assert_eq!(recorder.snapshot_counts(), (2, 2));
         if invalidate {
             recorder.invalidate();
-            assert!(recorder.snapshot(&|| Ok(())).is_err());
+            assert!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).is_err());
             assert!(owner.seal().is_err());
         } else {
             owner.seal().unwrap();
-            assert!(recorder.snapshot(&|| Ok(())).is_err());
+            assert!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).is_err());
         }
     }
+}
+
+#[test]
+fn buffered_prefix_has_exact_rows_and_bytes_without_claiming_durability() {
+    let dir = Directory::new();
+    let path = dir.path("readable.jsonl");
+    let owner = Owner::<Evidence>::start(path.clone(), |_| {}).unwrap();
+    let recorder = owner.recorder();
+    assert!(recorder.append(event(0, 10, Eligibility::Allowed)));
+    let first = recorder.snapshot(Flush::Buffered, &|| Ok(())).unwrap();
+    assert_eq!(first.bytes, fs::metadata(&path).unwrap().len());
+    assert_eq!(recorder.ingress.lock().unwrap().durable_revision, None);
+    assert_eq!(recorder.snapshot(Flush::Buffered, &|| Ok(())).unwrap().bytes, first.bytes);
+    assert_eq!(recorder.snapshot_counts(), (1, 1));
+    let durable = recorder.snapshot(Flush::Os, &|| Ok(())).unwrap();
+    assert_eq!(durable.bytes, first.bytes);
+    assert_eq!(recorder.snapshot_counts(), (2, 1));
+    assert!(recorder.append(event(0, 20, Eligibility::Forbidden)));
+    let second = recorder.snapshot(Flush::Buffered, &|| Ok(())).unwrap();
+    assert_eq!((first.revision(), second.revision()), (1, 2));
+    assert!(first.bytes < second.bytes);
+    assert_eq!(recorder.ingress.lock().unwrap().durable_revision, Some(1));
+    owner.seal().unwrap();
 }
 
 #[test]
@@ -332,7 +358,7 @@ fn older_flush_completion_cannot_claim_new_appends_or_regress_newer_ack() {
             let old = recorder.clone();
             let task = scope.spawn(move || {
                 let calls = std::cell::Cell::new(0);
-                old.snapshot(&|| {
+                old.snapshot(crate::package::journal::Flush::Os, &|| {
                     calls.set(calls.get() + 1);
                     // First check is before enqueue; the second is before receiving
                     // its acknowledgement. No ingress lock is held here.
@@ -344,7 +370,7 @@ fn older_flush_completion_cannot_claim_new_appends_or_regress_newer_ack() {
             assert_eq!(recorder.ingress.lock().unwrap().durable_revision, None);
             assert!(recorder.append(event(0, 20, Eligibility::Forbidden)));
             if newer_ack_first {
-                assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 2);
+                assert_eq!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap().records.revision, 2);
             }
             release.send(()).unwrap();
             assert_eq!(task.join().unwrap(), 1, "old flush only proves its captured prefix");
@@ -352,11 +378,11 @@ fn older_flush_completion_cannot_claim_new_appends_or_regress_newer_ack() {
         if !newer_ack_first {
             assert_eq!(recorder.ingress.lock().unwrap().durable_revision, Some(1), "old acknowledgement must not cover the new append");
             assert_eq!(recorder.snapshot_counts(), (1, 0));
-            assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 2);
+            assert_eq!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap().records.revision, 2);
             assert_eq!(recorder.snapshot_counts(), (2, 0));
         }
         assert_eq!(recorder.ingress.lock().unwrap().durable_revision, Some(2));
-        assert_eq!(recorder.snapshot(&|| Ok(())).unwrap().records.revision, 2);
+        assert_eq!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap().records.revision, 2);
         assert_eq!(recorder.snapshot_counts(), (2, 1));
         owner.seal().unwrap();
     }
@@ -368,12 +394,201 @@ fn cancelled_flush_wait_does_not_cache_unobserved_acknowledgement() {
     let owner = Owner::<Evidence>::start(dir.path("cancelled.jsonl"), |_| {}).unwrap();
     let recorder = owner.recorder();
     let calls = std::cell::Cell::new(0);
-    assert!(recorder.snapshot(&|| {
+    assert!(recorder.snapshot(crate::package::journal::Flush::Os, &|| {
         calls.set(calls.get() + 1);
         if calls.get() == 2 { Err(io::Error::from(io::ErrorKind::Interrupted)) } else { Ok(()) }
     }).is_err());
     assert_eq!(recorder.ingress.lock().unwrap().durable_revision, None);
-    recorder.snapshot(&|| Ok(())).unwrap();
+    recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap();
     assert_eq!(recorder.snapshot_counts(), (2, 0));
     owner.seal().unwrap();
+}
+
+fn with_correction_source<R>(raw: &Path, prefix: ReadablePrefix,
+    clock: crate::protocol::ClockOrigin, directory: &Path, check: &dyn Fn() -> io::Result<()>,
+    work: impl FnOnce(SourceOrder) -> io::Result<R>) -> io::Result<R> {
+    let source = Provisional { bytes: prefix.bytes, records: Sealed::<super::super::raw::Raw> {
+        path: raw.to_owned(), revision: prefix.rows, failed: Arc::new(AtomicBool::new(false)), _record: PhantomData,
+    } };
+    source.with_source(clock, directory, check, work)
+}
+
+#[test]
+fn correction_source_uses_native_prefix_source_order_and_cleans_job_files() {
+    use super::super::{raw::{Raw, Read, Source}, domains::Domain, history::{Permission, PermissionBatch}};
+    use crate::{package::{journal::ReadablePrefix, metadata::SelectedSourceKind}, protocol::{ClockOrigin, QpcFrequency, QpcTick}};
+    let dir = Directory::new();
+    let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap()) };
+    let raw = |revision, received, source| Raw { envelope: Evidence { revision, scope: Scope::Attempt,
+        bounds: Bounds::new(SessionTimeUs(received), SessionTimeUs(received)).unwrap(), received: SessionTimeUs(received),
+        eligibility: Eligibility::Unknown, settled_by: None }, staging_clock: clock, received: QpcTick(received), source };
+    let snapshot = |at| Source::Snapshot { read: Read { clock, before: QpcTick(at), after: QpcTick(at) },
+        admission: 1, permission: Some(Bounds::new(SessionTimeUs(0), SessionTimeUs(at)).unwrap()), generation: Some(1) };
+    let transition = |at| Source::Transition { foreground: true, prohibited: None, source_tick: None, anchor: None,
+        bounds: Some((QpcTick(at), QpcTick(at))) };
+    let input = [raw(1, 0, snapshot(0)), raw(2, 50, snapshot(50)), raw(3, 80, transition(20)), raw(4, 90, transition(40))];
+    let mut bytes = Vec::new();
+    for (index, item) in input.into_iter().enumerate() {
+        let mut row = serde_json::to_value(item).unwrap(); row["seq"] = serde_json::json!(index + 1);
+        write_row(&mut bytes, &row).unwrap();
+    }
+    let prefix = ReadablePrefix { rows: 4, bytes: bytes.len() as u64 };
+    // The later event must not leak into the writer-confirmed correction view.
+    let mut later = serde_json::to_value(raw(5, 95, Source::Barrier)).unwrap(); later["seq"] = serde_json::json!(5);
+    write_row(&mut bytes, &later).unwrap();
+    let path = dir.path("native.jsonl"); fs::write(&path, &bytes).unwrap();
+    let job = dir.path("job");
+    let domain = Domain { epoch: 1, span: span(0, 100), source: SelectedSourceKind::Ordinary };
+    with_correction_source(&path, ReadablePrefix { rows: 0, bytes: 0 }, clock, &job, &|| Ok(()), |source| {
+        let scratch = job.join("resolved");
+        source.with_resolved(1, &scratch, &|| Ok(()), |ordered| {
+            assert!(!scratch.exists());
+            let mut runs = Vec::new();
+            ordered.emit_allowed_checked(1, domain.span, |run| { runs.push(run); Ok(()) }, &|| Ok(()))?;
+            assert_eq!(runs, [domain.span]);
+            Ok(())
+        })
+    }).unwrap();
+    with_correction_source(&path, prefix, clock, &job, &|| Ok(()), |source| {
+        assert_eq!(source.revision(), 4);
+        source.with_resolved(1, &job.join("resolved"), &|| Ok(()), |ordered| {
+            let requests = [Permission::Capture(Bounds::new(SessionTimeUs(10), SessionTimeUs(10)).unwrap()),
+                Permission::Capture(Bounds::new(SessionTimeUs(30), SessionTimeUs(30)).unwrap()), Permission::Display(span(45, 46))];
+            let batch = PermissionBatch::build(domain, Some(ordered), requests.to_vec(), &|| Ok(()))?;
+            assert!(batch.permits(1, domain.source, requests[0])?);
+            assert!(!batch.permits(1, domain.source, requests[1])?);
+            assert!(batch.permits(1, domain.source, Permission::Display(span(40, 100)))?, "post-encode span may be wider than seed inside the same finalized run");
+            assert!(!batch.permits(1, domain.source, Permission::Capture(Bounds::new(SessionTimeUs(99), SessionTimeUs(100)).unwrap()))?);
+            assert!(batch.retained_runs() <= requests.len());
+            for entry in fs::read_dir(job.join("resolved"))? {
+                let path = entry?.path();
+                assert!(path == ordered.starts || path == ordered.ends);
+            }
+            Ok(())
+        })?;
+        assert!(!job.join("resolved").exists());
+        Ok(())
+    }).unwrap();
+    assert!(!job.exists()); assert_eq!(fs::read(path).unwrap(), bytes);
+    let failed = dir.path("failed-job");
+    let result: io::Result<()> = with_correction_source(&dir.path("native.jsonl"), prefix, clock, &failed, &|| Ok(()), |source| {
+        source.with_resolved(1, &failed.join("resolved"), &|| Ok(()), |_| Err(io::Error::other("injected correction failure")))
+    });
+    assert!(result.unwrap_err().to_string().contains("injected correction failure"));
+    assert!(!failed.exists());
+    let truncated = dir.path("truncated-job");
+    assert!(with_correction_source(&dir.path("native.jsonl"), ReadablePrefix { bytes: prefix.bytes - 1, ..prefix },
+        clock, &truncated, &|| Ok(()), |_| Ok(())).is_err());
+    assert!(!truncated.exists());
+}
+
+#[test]
+fn scoped_change_batch_resumes_before_a_stable_read_and_keeps_owner_cursors_independent() {
+    use super::super::raw::{Raw, Read, Source};
+    use crate::protocol::{ClockOrigin, QpcFrequency, QpcTick};
+    let dir = Directory::new();
+    let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap()) };
+    let limit = CHUNK_RECORDS as u64;
+    let path = dir.path("native.jsonl");
+    let mut writer = BufWriter::new(File::create_new(&path).unwrap());
+    // Repeat the last admission with the same grant across the chunk boundary,
+    // then change the first admission and a previously unseen one.
+    for (index, epoch) in (1..=limit).chain([limit, 1, limit + 1]).enumerate() {
+        let at = index as i64;
+        let point = SessionTimeUs(at);
+        let raw = Raw { envelope: Evidence { revision: index as u64 + 1, scope: Scope::Attempt,
+            bounds: Bounds::new(point, point).unwrap(), received: point, eligibility: Eligibility::Unknown,
+            settled_by: None }, staging_clock: clock, received: QpcTick(at), source: Source::Snapshot {
+            read: Read { clock, before: QpcTick(at), after: QpcTick(at) }, admission: epoch,
+            permission: Bounds::new(SessionTimeUs(0), point), generation: Some(epoch) } };
+        write_row(&mut writer, &raw).unwrap();
+    }
+    writer.flush().unwrap();
+    drop(writer);
+    let through = limit + 3;
+    let prefix = Provisional { bytes: fs::metadata(&path).unwrap().len(), records: Sealed {
+        path, revision: through, failed: Arc::new(AtomicBool::new(false)), _record: PhantomData } };
+    let mut store = incremental::Store::live(clock);
+    let mut video = incremental::ScopedChanges { start: store.native_cursor(), through };
+    let cancelled = store.advance_with(&prefix, &mut |read| {
+        assert!(read()?.is_some());
+        Err(io::Error::from(io::ErrorKind::Interrupted))
+    }, &|| Ok(()));
+    assert_eq!(cancelled.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert_eq!(store.revision(), 0);
+    store.advance_with(&prefix, &mut |read| { while read()?.is_some() {} Ok(()) }, &|| Ok(())).unwrap();
+    assert_eq!(store.revision(), through);
+    let mut png = video;
+    let (first, more) = video.take_batch(&prefix, clock, &|| Ok(())).unwrap();
+    assert!(more);
+    assert_eq!(first, (1..=limit).collect());
+    let (second, more) = video.take_batch(&prefix, clock, &|| Ok(())).unwrap();
+    assert!(!more);
+    assert_eq!(second, [1, limit + 1].into_iter().collect());
+    assert_eq!(png.take_batch(&prefix, clock, &|| Ok(())).unwrap(), (first, true));
+}
+
+#[test]
+fn correction_source_crosses_sort_chunks_without_an_extra_normalized_file() {
+    use super::super::raw::{Raw, Read, Source};
+    use crate::{package::journal::ReadablePrefix, protocol::{ClockOrigin, QpcFrequency, QpcTick}};
+    let dir = Directory::new();
+    let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap()) };
+    let count = CHUNK_RECORDS * (MERGE_FAN_IN as usize + 1) + 1;
+    let mut bytes = Vec::new();
+    for index in 0..count {
+        let at = (count - index) as i64;
+        let raw = Raw { envelope: Evidence { revision: index as u64 + 1, scope: Scope::Attempt,
+            bounds: Bounds::new(SessionTimeUs(at), SessionTimeUs(at)).unwrap(), received: SessionTimeUs(at),
+            eligibility: Eligibility::Unknown, settled_by: None }, staging_clock: clock, received: QpcTick(at),
+            source: Source::Snapshot { read: Read { clock, before: QpcTick(at), after: QpcTick(at) },
+                admission: 1, permission: Some(Bounds::new(SessionTimeUs(0), SessionTimeUs(at)).unwrap()), generation: Some(1) } };
+        let mut row = serde_json::to_value(raw).unwrap(); row["seq"] = serde_json::json!(index + 1);
+        write_row(&mut bytes, &row).unwrap();
+    }
+    let path = dir.path("native.jsonl"); fs::write(&path, &bytes).unwrap();
+    let job = dir.path("job");
+    with_correction_source(&path, ReadablePrefix { rows: count as u64, bytes: bytes.len() as u64 }, clock, &job, &|| Ok(()), |source| {
+        let mut records = Records::<Observation>::open_checked(&source.starts, &|| Ok(()))?;
+        let mut previous = None;
+        let mut read = 0;
+        while let Some(record) = records.read()? {
+            assert!(previous.is_none_or(|old| old < record.evidence.bounds.earliest));
+            previous = Some(record.evidence.bounds.earliest); read += 1;
+        }
+        assert_eq!(read, count);
+        assert_eq!(fs::read_dir(&job)?.count(), 1, "only the final existing source run remains");
+        Ok(())
+    }).unwrap();
+    assert!(!job.exists());
+}
+
+#[test]
+fn correction_permissions_retain_only_seeded_runs_and_preserve_endpoint_rules() {
+    use super::super::{domains::Domain, history::{Permission, PermissionBatch}};
+    use crate::package::metadata::SelectedSourceKind;
+    let dir = Directory::new();
+    let count = 4 * CHUNK_RECORDS;
+    let events = (0..count).map(|i| event(i as u64 + 1, (i * 10) as i64,
+        if i % 2 == 0 { Eligibility::Allowed } else { Eligibility::Forbidden })).collect::<Vec<_>>();
+    let sealed = fixture(&dir, &events, count as u64);
+    let ordered = sealed.order(&dir.path("ordered")).unwrap();
+    let domain = Domain { epoch: 1, span: span(0, (count * 10) as i64), source: SelectedSourceKind::Ordinary };
+    // Unordered, overlapping and duplicate-run seeds must still select just
+    // two runs; a seed crossing an exclusion must not retain a fabricated run.
+    let requests = [Permission::Display(span(23, 25)),
+        Permission::Capture(Bounds::new(SessionTimeUs(401), SessionTimeUs(402)).unwrap()),
+        Permission::Display(span(21, 24)), Permission::Capture(Bounds::new(SessionTimeUs(20), SessionTimeUs(29)).unwrap()),
+        Permission::Display(span(28, 41))];
+    let batch = PermissionBatch::build(domain, Some(&ordered), requests.to_vec(), &|| Ok(())).unwrap();
+    assert_eq!(batch.retained_runs(), 2, "unrelated allowed runs are not retained");
+    assert!(batch.permits(1, domain.source, Permission::Display(span(20, 30))).unwrap());
+    assert!(!batch.permits(1, domain.source, Permission::Capture(Bounds::new(SessionTimeUs(29), SessionTimeUs(30)).unwrap())).unwrap());
+    assert!(!batch.permits(1, domain.source, Permission::Display(span(20, 41))).unwrap());
+    assert!(batch.permits(2, domain.source, requests[0]).is_err());
+    let elevated = Domain { source: SelectedSourceKind::Elevated, ..domain };
+    let batch = PermissionBatch::build(elevated, None, requests.to_vec(), &|| Ok(())).unwrap();
+    assert_eq!(batch.retained_runs(), 0);
+    assert!(batch.permits(1, elevated.source, Permission::Display(span(20, 41))).unwrap());
+    assert!(!batch.permits(1, elevated.source, Permission::Capture(Bounds { earliest: SessionTimeUs(i64::MAX), latest: SessionTimeUs(i64::MAX) })).unwrap());
 }
