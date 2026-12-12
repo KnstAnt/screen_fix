@@ -13,7 +13,7 @@ pub(super) enum Stage {
     ReadyToDeliver, EncoderInput, SendInput,
     BusyGpuPending, BusyReadyUncollected, BusyProbeError, SoftwareInputLimit, Nv12TextureLimit,
     CapturePark, CaptureCopy, CapturePublicationApproval, CapturePublish, NoOutputResource, 
-    VideoNext, VideoPermission, VideoClose, VideoVerdict, VideoRegister, MftOutput, MftInput, CodecPark, PngCorrection, PngAttempt, PngHash, PngWrite, PngSync, PngProvenance, PngPark, HistoryIngest, VideoLate, VideoPressureEvidence, VideoQueueEvidence, VideoConversionEvidence, PngPendingRate, PngSaved, PngReused, PngDropped, PngFailed, PngQueueAge, PngSourceAge, PngQueued, PngBlockedRate, PngReady, WaitEpoch, WaitTime, BundleCorrection, RepairPark, PngRows, HistoryChange, HistorySnapshot,
+    VideoNext, VideoPermission, VideoClose, VideoRegister, MftOutput, MftInput, CodecPark, PngCorrection, PngAttempt, PngHash, PngWrite, PngSync, PngProvenance, PngPark, HistoryIngest, VideoLate, VideoPressureEvidence, VideoQueueEvidence, VideoConversionEvidence, PngPendingRate, PngSaved, PngReused, PngDropped, PngFailed, PngQueueAge, PngSourceAge, PngQueued, PngBlockedRate, PngReady, WaitEpoch, WaitTime, BundleCorrection, RepairPark, PngRows, HistoryChange, HistorySnapshot,
     CorrectionEvaluate, PngCorrectionQueueAge, PngCorrectionActive,
 }
 const N: usize = Stage::PngCorrectionActive as usize + 1;
@@ -25,7 +25,7 @@ const NAMES: [&str; N] = [
     "ready_to_deliver", "encoder_input", "send_input",
     "busy_gpu_pending", "busy_ready_uncollected", "busy_probe_error", "software_input_limit", "nv12_texture_limit",
     "capture_park", "capture_copy", "capture_publication_approval", "capture_publish", "no_output_resource", 
-    "video_next", "video_permission", "video_close", "video_verdict", "video_register", "mft_output", "mft_input", "codec_park", "png_correction", "png_attempt", "png_hash", "png_write", "png_sync", "png_provenance", "png_park", "history_ingest", "video_late", "video_pressure_evidence", "video_queue_evidence", "video_conversion_evidence", "png_pending_rate", "png_saved", "png_reused", "png_dropped", "png_failed", "png_queue_age", "png_source_age", "png_queued", "png_blocked_rate", "png_ready", "wait_epoch", "wait_time", "bundle_correction", "repair_park", "png_rows", "history_change", "history_snapshot",
+    "video_next", "video_permission", "video_close", "video_register", "mft_output", "mft_input", "codec_park", "png_correction", "png_attempt", "png_hash", "png_write", "png_sync", "png_provenance", "png_park", "history_ingest", "video_late", "video_pressure_evidence", "video_queue_evidence", "video_conversion_evidence", "png_pending_rate", "png_saved", "png_reused", "png_dropped", "png_failed", "png_queue_age", "png_source_age", "png_queued", "png_blocked_rate", "png_ready", "wait_epoch", "wait_time", "bundle_correction", "repair_park", "png_rows", "history_change", "history_snapshot",
     "correction_evaluate", "png_correction_queue_age", "png_correction_active",
 ];
 #[derive(Clone, Copy, Default)]

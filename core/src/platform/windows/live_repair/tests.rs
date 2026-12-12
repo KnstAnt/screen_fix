@@ -1680,11 +1680,31 @@ fn history_performance_samples() {
         let mut f = Fixture::new();
         let _disk = HealthyDisk::start(&f);
         let started = Instant::now();
-        for i in 0..size { let at = (i as i64) * 100; f.read(at, at, true); }
-        performance_samples("feed", size, &mut [started.elapsed().as_micros()]);
+        // Keep one FIFO slot for Prefix. Only the fixture waits between batches.
+        // Leave the last batch for cold adoption, without warming History.
+        let batch = crate::package::journal::JOURNAL_CAPACITY - 1;
+        let evidence = &f.handle.0.evidence;
+        let mut wait = std::time::Duration::ZERO;
+        for i in 0..size {
+            if i != 0 && i % batch == 0 {
+                let before = Instant::now();
+                let prefix = evidence.snapshot(crate::package::journal::Flush::Buffered, &|| Ok(()))
+                    .unwrap_or_else(|e| panic!("history={size} submitted={i} failed={}: {e}", evidence.failed()));
+                assert_eq!(prefix.readable_prefix().rows, i as u64, "history={size} incomplete batch");
+                wait += before.elapsed();
+            }
+            let at = (i as i64) * 100;
+            f.read(at, at, true);
+            assert!(!evidence.failed(), "history={size} evidence invalid after read {i}, batch={batch}");
+        }
+        let feed = started.elapsed().saturating_sub(wait);
+        eprintln!("PERF history={size} batch={batch} prefix_wait_us={}", wait.as_micros());
+        performance_samples("feed", size, &mut [feed.as_micros()]);
         let adopt = |history: &mut cache::History| {
-            let snapshot = f.handle.snapshot(false).unwrap();
-            f.advance(history, &snapshot).unwrap();
+            let snapshot = f.handle.snapshot(false)
+                .unwrap_or_else(|e| panic!("history={size} snapshot failed, evidence_failed={}: {e}", evidence.failed()));
+            f.advance(history, &snapshot).unwrap_or_else(|e| panic!(
+                "history={size} advance failed, rows={}: {e}", snapshot.prefix.readable_prefix().rows));
         };
         let started = Instant::now();
         adopt(&mut history);

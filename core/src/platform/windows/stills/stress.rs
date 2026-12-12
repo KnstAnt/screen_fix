@@ -109,8 +109,20 @@ fn large_frame_stress_matrix() {
                     let elapsed = started.elapsed().as_micros();
                     service_total += elapsed; service_max = service_max.max(elapsed);
                     collect(&mut f, &mut saved, &mut dropped, &mut latency);
-                    assert!(Instant::now() < deadline,
-                        "{mode} write deadline exceeded: saved={saved}, dropped={dropped}, generated={generated}; {}", f.root.display());
+                    if Instant::now() >= deadline {
+                        let elapsed = start.elapsed();
+                        let pending = f.stills.public.len();
+                        drop(stop);
+                        // The current encode can finish after the deadline.
+                        let (c, steps, total, max) = writer.join().expect("PNG worker panicked");
+                        panic!("{mode} {width}x{height} base_fps={base_fps} deadline at {elapsed:?}: \
+                            generated={generated} saved={saved} dropped={dropped} pending={pending} \
+                            feed={feed:?} service_max_us={service_max} max_saved_latency_us={latency}; \
+                            after join elapsed={:?} new={} failed={} processing_drops={} queue_max_us={} \
+                            processing_max_us={} steps={steps} worker_us={total} step_max_us={max}; {}",
+                            start.elapsed(), c.new_images, c.failed_jobs, c.dropped_at_processing,
+                            c.queue_wait_max_us, c.processing_max_us, f.root.display());
+                    }
                     thread::sleep(Duration::from_millis(1));
                 }
                 drop(stop);
