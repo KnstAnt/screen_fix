@@ -61,7 +61,7 @@ fn read_inner(
     if !valid() { return State::Unknown; }
     let open = send(window, IMC_GETOPENSTATUS, expires);
     let conversion = (open == Some(1) && valid()).then(|| send(window, IMC_GETCONVERSIONMODE, expires)).flatten();
-    if Instant::now() > expires || !valid() || !active(foreground, Some(focus)) {
+    if !valid() || !active(foreground, Some(focus)) || Instant::now() >= expires {
         return State::Unknown;
     }
     match (open, conversion) {

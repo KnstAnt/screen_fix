@@ -6,7 +6,7 @@ pub(crate) mod windows;
 
 pub use screen_fix_elevated::restrict_dll_search as restrict_release_dll_search;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct WindowsEvidence {
     pub product: String,
     pub product_type: u8,
@@ -18,7 +18,7 @@ pub struct WindowsEvidence {
     pub security: SecuritySupport,
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SecuritySupport {
     Eligible,
@@ -97,7 +97,7 @@ pub use windows::hotkeys::RecorderHotkeys;
 
 pub fn start_recording_with_hotkeys(
     config: ResolvedCaptureConfig,
-    hotkeys: &RecorderHotkeys,
+    hotkeys: &mut RecorderHotkeys,
     trigger: Option<crate::session::hotkey::HotkeyActivation>,
 ) -> Result<SessionHandle, CaptureError> {
     use crate::platform::windows::controller;
@@ -110,5 +110,5 @@ pub fn start_recording_with_hotkeys(
     if !hotkeys.available() {
         return Err(CaptureError::owned(crate::package::diagnostics::FailureComponent::Controller, "Register recorder hotkeys", None, "The recorder hotkey owner is unavailable.".into()));
     }
-    controller::spawn(config, hotkeys.claim()?, trigger, windows::record_attempt)
+    controller::spawn(config, hotkeys.claim()?, trigger)
 }

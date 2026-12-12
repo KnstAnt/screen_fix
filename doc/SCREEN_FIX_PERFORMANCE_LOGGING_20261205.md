@@ -35,7 +35,7 @@ Timing stages are inclusive: `video_next` includes permission work; `history_loo
 | history_busy | Reservation unavailable; count only, not wait duration |
 | bundle_correction, repair_park | Live video correction pass and owner sleep |
 | png_correction, png_rows, png_park | Existing correction pass, journal servicing and owner sleep |
-| png_attempt, png_permission, png_hash | Every attempt including Pending, permission and hashing; item is PNG job ID |
+| png_attempt, png_hash | PNG attempts including Pending, and hashing; item is PNG job ID |
 | png_write, png_sync, png_provenance | Encoding/writing, file sync and provenance persistence; item is frame sequence |
 | png_pending_permission, png_pending_rate, png_saved, png_reused, png_dropped, png_failed | Attempt outcome counts and durations |
 | wait_history, wait_epoch, wait_time | Returned proof dependency flags; flags can overlap, zero duration; not independent jobs |

@@ -26,10 +26,9 @@ Exit: implementation/test preparation for every item accepted statically; final 
 
 | Audit item | New check | Production operations exercised |
 | --- | --- | --- |
-| A1 | e5_capture_pending_approval_services_other_work | approval_decision under real policy write contention; CaptureOwner::service_ready; thumbnail/readback completion; real PNG worker; unchanged conversion deadline |
+| A1 | e5_capture_pending_approval_services_other_work | existing work under policy write contention; CaptureOwner::service_ready; thumbnail/readback completion; real PNG worker; unchanged conversion deadline |
 | A2 | e5_capture_three_video_routes | Resources::publish, Resources::release_staged, VideoFeed::release_waiting/deliver; preceding readable result remains uncollected; hardware texture and software NV12 memory inputs; exactly-once observation identities; service_and_stale_video additionally checks unavailable-video discard |
 | A3 | e5_capture_pause_resume_and_stop_drain | CaptureOwner::on_pause/finish; finish_stills; real PNG write held at process entry; control acknowledgement/reopening; Native/Readback/Encoding boundary cases |
-| A3 | e5_wgc_pending_source_lifecycle | Real WGC BorrowedFrame owned by Intake; same-admission retention and Pause/Stop/format/epoch cancellation; bounded capture close |
 | A3 | e5_capture_retirement_format_and_fault | on_format_reply barrier, retire_destinations and actual replace_resources; weak ownership checks before new pool allocation |
 | A4 | e5_capture_service_and_stale_video; e5_capture_revoked_png_cannot_publish | production policy/epoch checks at VideoFeed::deliver and real PNG authorization after revocation while its worker owns pixels |
 | A5 | e5_capture_retirement_format_and_fault; e5_capture_pause_resume_and_stop_drain | update_retirement with suspend marks; suspend/resume during actual finish_stills wait with PNG still held; two observed waits retain original input/progress deadlines and no early pause acknowledgement |

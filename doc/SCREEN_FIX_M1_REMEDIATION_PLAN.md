@@ -675,7 +675,8 @@ Ties are broken by (`recv_t_us`, monitor, slot). D-10 A changes only d_k and whi
     - After Stop, monitors stay Closed.
   - **Monitor absence and return.** These need no merge registration. Real-time slot rows keep X Open with an advancing mark for the whole admission epoch. The former "removed monitor stops constraining" rule is withdrawn.
 - **Release rule.** The journal owner releases the smallest lane-head row r (by key) when r < c_X for every selected monitor X.
-- **Segment flush.** When a segment's outcome is final, its worker asks the journal owner to flush the frames journal through the segment's last row. The flush waits until the merge has released that row; a segment with no rows requests the prefix written so far immediately. Requests still pending when the merge finishes are flushed then.
+- On actual MP4 rotation the monitor worker notifies the journal owner directly. It drains its bounded intake for Input, Context and Stills in stream order and synchronizes their files under REL-1.
+- Frames receives a transient flush marker on the last row of each closed segment, including a withdrawn row. After appending that row in journal order, Frames synchronizes the written prefix to disk before releasing the next row. Packet eviction drops its markers. An empty segment requests an immediate sync of the written prefix. Periodic and final syncs also cover surviving unmarked rows.
 - **No deadlock.**
   - Let r_min be the smallest lane-head row, in monitor X's lane. Then r_min < p_X, so for Open X, r_min < c_X.
   - Every monitor Y with a non-empty lane has c_Y ≥ p_Y > head_Y ≥ r_min. If Y is still at floor F, its lane is empty.

@@ -2,7 +2,7 @@
 //! still endpoints, and the elevated Saves deferred until their receipt is
 //! certified.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 
 use crate::{
     capture::save::{
@@ -10,7 +10,7 @@ use crate::{
         SaveWindowContext,
     },
     platform::windows::controller::{FixtureNotice, MAX_FIXTURE_SAVES, Receipt},
-    protocol::{QpcTick, RecordTime, RequestId, SessionTimeUs, ipc::elevated::VisitBinding},
+    protocol::{QpcFrequency, QpcTick, RecordTime, RequestId, SessionTimeUs, ipc::elevated::VisitBinding},
 };
 
 use super::{ContextWriter, ProbeError, PumpEnv, unavailable};
@@ -18,7 +18,12 @@ use super::super::{context::Context, stills};
 
 /// A deferred elevated Save not certified within this time is answered
 /// without a selected context.
-const DEFERRED_SAVE_TIMEOUT_US: i64 = 250_000;
+const DEFERRED_SAVE_TIMEOUT: Duration = Duration::from_millis(250);
+
+fn save_expired(frequency: QpcFrequency, at: QpcTick, observed: QpcTick) -> bool {
+    u64::try_from(observed.ticks_since(at))
+        .is_ok_and(|ticks| frequency.duration(ticks) >= DEFERRED_SAVE_TIMEOUT)
+}
 
 /// The Saves of an elevated visit, answered once the certified prefix
 /// covers their receipts.
@@ -35,7 +40,7 @@ impl ElevatedSaves {
         if self.fixtures.len() < MAX_FIXTURE_SAVES {
             self.fixtures.push_back(notice);
         } else {
-            let _ = notice.reply.try_send(Err(FixtureSaveError::Busy));
+            notice.finish(Err(FixtureSaveError::Busy));
         }
     }
 
@@ -47,6 +52,15 @@ impl ElevatedSaves {
         }
     }
 
+    /// Include accepted checkpoints first seen in the closing control batch in the final poll.
+    pub(super) fn closing_checkpoints(&mut self, controls: &super::ControlPrefix) {
+        for notice in controls.notices() {
+            if notice.outcome == super::ControlOutcome::CheckpointRequested {
+                self.checkpoint(notice.activation.checkpoint().id, notice.activation.at);
+            }
+        }
+    }
+
     /// Resolve deferred Saves against the certified prefix. When `closing`
     /// (Pause or Stop, E4), this is the final poll: every remaining item gets
     /// its terminal outcome, `admission_closed`.
@@ -54,8 +68,8 @@ impl ElevatedSaves {
         &mut self, certified: Option<(VisitBinding, QpcTick)>, receipt: Receipt, observed: QpcTick, env: PumpEnv<'_>,
         native: &mut Context<'_>, context: &mut ContextWriter, closing: bool,
     ) -> Result<(), ProbeError> {
-        let now = receipt.clock.time(observed)?;
-        let expired = |at| receipt.clock.time(at).is_ok_and(|at| now.0.saturating_sub(at.0) >= DEFERRED_SAVE_TIMEOUT_US);
+        receipt.clock.time(observed)?;
+        let expired = |at| save_expired(receipt.clock.qpc_frequency, at, observed);
         for _ in 0..self.fixtures.len() {
             let Some(notice) = self.fixtures.pop_front() else { break; };
             let received = notice.receipt.qpc;
@@ -71,7 +85,7 @@ impl ElevatedSaves {
                 self.fixtures.push_back(notice);
                 continue;
             };
-            let _ = notice.reply.try_send(result);
+            notice.finish(result);
         }
         let Some(timing) = ContextWriter::timing(receipt, observed)? else { return Ok(()) };
         let mut row = |id: RequestId, at: QpcTick, selected: Result<SaveWindowContext, CheckpointUnavailable>| {
@@ -84,13 +98,14 @@ impl ElevatedSaves {
         }
         for _ in 0..self.checkpoints.len() {
             let Some((id, at)) = self.checkpoints.pop_front() else { break; };
-            let available = certified.filter(|(_, before)| at < *before && !expired(at));
-            if available.is_none() && !expired(at) && !closing {
+            let timed_out = expired(at);
+            let available = certified.filter(|(_, before)| at < *before && !timed_out);
+            if available.is_none() && !timed_out && !closing {
                 self.checkpoints.push_back((id, at));
                 continue;
             }
             let selected = available.and_then(|(binding, _)| native.checkpoint_context(at, Some(binding)))
-                .ok_or_else(|| if expired(at) { CheckpointUnavailable::TimedOut } else { CheckpointUnavailable::AdmissionClosed });
+                .ok_or_else(|| if timed_out { CheckpointUnavailable::TimedOut } else { CheckpointUnavailable::AdmissionClosed });
             row(id, at, selected)?;
         }
         Ok(())
@@ -100,7 +115,7 @@ impl ElevatedSaves {
     /// when no admitted epoch closed, so no checkpoint can be pending.
     pub(super) fn close(&mut self) {
         for notice in self.fixtures.drain(..) {
-            let _ = notice.reply.try_send(Err(FixtureSaveError::AdmissionClosed));
+            notice.finish(Err(FixtureSaveError::AdmissionClosed));
         }
         self.checkpoints.clear();
         self.refused.clear();
@@ -208,6 +223,29 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn deferred_save_timeout_preserves_submicrosecond_receipt() {
+        let frequency = QpcFrequency(std::num::NonZeroU64::new(10_000_000).unwrap());
+        let received = QpcTick(9);
+        assert!(!save_expired(frequency, received, QpcTick(8)));
+        assert!(!save_expired(frequency, received, QpcTick(2_500_008)));
+        assert!(save_expired(frequency, received, QpcTick(2_500_009)));
+    }
+
+    #[test]
+    fn closing_checkpoint_uses_original_id_and_receipt() {
+        use crate::session::hotkey::{ControlNotice, ControlOutcome, HotkeyActivation, RecorderAction};
+        use crate::protocol::MessageTickMs;
+        let activation = HotkeyActivation { action: RecorderAction::Checkpoint, sequence: 7,
+            at: QpcTick(21), message_tick: MessageTickMs(3), virtual_key: 0 };
+        let mut saves = ElevatedSaves::default();
+        for outcome in [ControlOutcome::CheckpointRequested, ControlOutcome::AlreadyStopping] {
+            saves.closing_checkpoints(&super::super::ControlPrefix::from(ControlNotice { activation, outcome }));
+        }
+        assert_eq!(saves.checkpoints.pop_front(), Some((activation.checkpoint().id, activation.at)));
+        assert!(saves.checkpoints.is_empty());
+    }
 
     #[test]
     fn checkpoint_context_bytes() -> serde_json::Result<()> {

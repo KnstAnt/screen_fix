@@ -52,6 +52,11 @@ impl EnvironmentChange {
         }
     }
 
+    /// Session end cancels a display check still pending in the same batch.
+    pub const fn pending_checks(bits: u32) -> u32 {
+        if bits & Self::SessionEnding.bit() != 0 { bits & !Self::Display.bit() } else { bits }
+    }
+
     pub const ALL: [Self; 4] = [Self::Display, Self::Session, Self::Settings, Self::SessionEnding];
 
     pub const ALL_BITS: u32 = Self::Display.bit() | Self::Session.bit()

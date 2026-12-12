@@ -1,20 +1,18 @@
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     num::NonZeroU32,
-    sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}},
-    thread,
-    time::{Duration, Instant},
+    sync::Arc,
 };
 
 use crate::{
     config::DisplayKey,
     package::metadata::MonitorCapture,
     protocol::{GeometryId, MonitorId, PhysicalRect, QpcTick},
-    platform::windows::controller::WorkerSession,
 };
 
 use super::{AdapterId, Monitor, Survey, survey};
-use crate::platform::windows::{ProbeError, clock, io_error, stage};
+use crate::platform::windows::{ProbeError, clock, stage};
 
 #[derive(Clone, PartialEq, Eq)]
 pub(in crate::platform::windows) struct Output {
@@ -65,17 +63,21 @@ pub(in crate::platform::windows) struct Snapshot {
 
 impl Snapshot {
     fn new(received: QpcTick, survey: Result<Survey, ProbeError>) -> Self {
-        let read = survey.and_then(|survey| {
-            let outputs = survey.monitors.iter().map(Output::from_native).collect::<Result<Vec<_>, _>>()?;
-            Ok((outputs, survey.unreadable.into_iter().map(|(key, _)| key).collect::<Vec<_>>()))
-        });
-        match read {
-            Ok((outputs, unreadable)) if unreadable.is_empty() => {
-                Self { received, outputs: Some(outputs), partial: Vec::new(), unreadable }
+        let Ok(survey) = survey else {
+            return Self { received, outputs: None, partial: Vec::new(), unreadable: Vec::new() };
+        };
+        let mut unreadable: Vec<_> = survey.unreadable.into_iter().map(|(key, _)| key).collect();
+        let mut outputs = Vec::with_capacity(survey.monitors.len());
+        for monitor in &survey.monitors {
+            match Output::from_native(monitor) {
+                Ok(output) => outputs.push(output),
+                Err(_) => unreadable.push(monitor.key.clone()),
             }
-            Ok((partial, unreadable)) => Self { received, outputs: None, partial, unreadable },
-            // A failed enumeration carries no proof of removal.
-            Err(_) => Self { received, outputs: None, partial: Vec::new(), unreadable: Vec::new() },
+        }
+        if unreadable.is_empty() {
+            Self { received, outputs: Some(outputs), partial: Vec::new(), unreadable }
+        } else {
+            Self { received, outputs: None, partial: outputs, unreadable }
         }
     }
 
@@ -104,84 +106,117 @@ impl Route {
     }
 }
 
-#[derive(Default)]
+use super::super::pipeline::{Notify, Wake, channel};
+
+struct LatestSurvey {
+    input: channel::Receiver<Arc<Snapshot>>,
+    current: Option<Arc<Snapshot>>,
+}
+
+impl LatestSurvey {
+    fn read(&mut self) -> Option<Arc<Snapshot>> {
+        if let Ok(snapshot) = self.input.try_recv() { self.current = Some(snapshot); }
+        self.current.clone()
+    }
+}
+
+pub(in crate::platform::windows) struct SurveyOwner {
+    capture: channel::Sender<Arc<Snapshot>>,
+    context: channel::Sender<Arc<Snapshot>>,
+    notify: Notify,
+}
+
 pub(in crate::platform::windows) struct Topology {
-    snapshot: RwLock<Option<Arc<Snapshot>>>,
-    notifications: super::super::pipeline::Notify,
-    routes: RwLock<BTreeMap<MonitorId, Route>>,
-    routes_revision: AtomicU64,
+    survey: RefCell<LatestSurvey>,
+    routes: BTreeMap<MonitorId, RouteOutputs>,
+}
+
+pub(in crate::platform::windows) struct BufferTopology {
+    survey: RefCell<LatestSurvey>,
+    routes: RefCell<BTreeMap<MonitorId, channel::Receiver<Route>>>,
+    selected: RefCell<SelectedGeometry>,
+}
+
+struct RouteOutputs {
+    context: channel::Sender<Route>,
+    selected: channel::Sender<Option<GeometryId>>,
+}
+
+struct SelectedGeometry {
+    inputs: BTreeMap<MonitorId, channel::Receiver<Option<GeometryId>>>,
+    current: BTreeMap<MonitorId, Option<GeometryId>>,
+    revision: u64,
+}
+
+impl SurveyOwner {
+    pub fn connect(monitors: impl Iterator<Item = MonitorId>, notify: Notify, buffer: Arc<Wake>) -> (Self, Topology, BufferTopology) {
+        let (capture, capture_input) = channel::channel_with_capacity(Default::default(), 1);
+        let (context, context_input) = channel::channel_with_capacity(buffer.clone(), 1);
+        let mut routes = BTreeMap::new();
+        let mut inputs = BTreeMap::new();
+        let mut selected_inputs = BTreeMap::new();
+        for monitor in monitors {
+            let (send, receive) = channel::channel(buffer.clone());
+            let (selected, latest) = channel::channel_with_capacity(buffer.clone(), 1);
+            routes.insert(monitor, RouteOutputs { context: send, selected });
+            selected_inputs.insert(monitor, latest);
+            inputs.insert(monitor, receive);
+        }
+        let view = |input| RefCell::new(LatestSurvey { input, current: None });
+        (Self { capture, context, notify }, Topology { survey: view(capture_input), routes },
+            BufferTopology { survey: view(context_input), routes: RefCell::new(inputs),
+                selected: RefCell::new(SelectedGeometry { inputs: selected_inputs, current: BTreeMap::new(), revision: 0 }) })
+    }
+
+    pub fn refresh(&self) {
+        let Ok(received) = clock::qpc() else { return };
+        let snapshot = Arc::new(Snapshot::new(received, survey()));
+        self.capture.send(snapshot.clone());
+        self.context.send(snapshot);
+        self.notify.publish(super::super::pipeline::Event::Topology);
+    }
 }
 
 impl Topology {
-    pub fn with_notifications(notifications: super::super::pipeline::Notify) -> Self {
-        Self { notifications, ..Self::default() }
-    }
-    pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
-        self.snapshot.try_read().ok()?.clone()
-    }
+    pub fn snapshot(&self) -> Option<Arc<Snapshot>> { self.survey.borrow_mut().read() }
 
-    pub fn capture(&self, capture: MonitorCapture) {
-        self.set_route(capture.geometry.id.monitor, Route::Active(capture));
-    }
-
-    pub fn missing(&self, geometry: GeometryId) {
-        self.set_route(geometry.monitor, Route::Missing(geometry));
-    }
-
-    pub fn reconfiguring(&self, geometry: GeometryId) {
-        self.set_route(geometry.monitor, Route::Reconfiguring(geometry));
-    }
+    pub fn capture(&self, capture: MonitorCapture) { self.set_route(capture.geometry.id.monitor, Route::Active(capture)); }
+    pub fn missing(&self, geometry: GeometryId) { self.set_route(geometry.monitor, Route::Missing(geometry)); }
+    pub fn reconfiguring(&self, geometry: GeometryId) { self.set_route(geometry.monitor, Route::Reconfiguring(geometry)); }
 
     fn set_route(&self, monitor: MonitorId, route: Route) {
-        self.routes.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(monitor, route);
-        self.routes_revision.fetch_add(1, Ordering::Release);
-        self.notifications.publish(super::super::pipeline::Event::Topology);
+        if let Some(output) = self.routes.get(&monitor) {
+            output.selected.send(route.capture().map(|capture| capture.geometry.id));
+            output.context.send(route);
+        }
     }
+}
+
+impl BufferTopology {
+    pub fn snapshot(&self) -> Option<Arc<Snapshot>> { self.survey.borrow_mut().read() }
 
     pub fn revision(&self) -> u64 {
-        self.routes_revision.load(Ordering::Acquire)
-    }
-
-    pub fn geometry(&self, monitor: MonitorId) -> Result<Option<GeometryId>, ()> {
-        let routes = self.routes.try_read().map_err(|_| ())?;
-        Ok(routes.get(&monitor).and_then(Route::capture).map(|capture| capture.geometry.id))
-    }
-
-    /// The active capture geometry of a monitor, with its bounds.
-    pub fn capture_geometry(&self, monitor: MonitorId) -> Result<Option<crate::capture::frame::MonitorGeometry>, ()> {
-        let routes = self.routes.try_read().map_err(|_| ())?;
-        Ok(routes.get(&monitor).and_then(Route::capture).map(|capture| capture.geometry))
-    }
-
-    pub fn routes(&self) -> Option<BTreeMap<MonitorId, Route>> {
-        Some(self.routes.try_read().ok()?.clone())
-    }
-
-    pub fn spawn<'scope>(
-        &'scope self, scope: &'scope thread::Scope<'scope, '_>, worker: &'scope WorkerSession,
-        stop: &'scope std::sync::atomic::AtomicBool,
-    ) -> Result<(), ProbeError> {
-        use std::sync::atomic::Ordering::Acquire;
-        thread::Builder::new().name("recording-display-topology".into()).spawn_scoped(scope, move || {
-            let mut next = Instant::now();
-            let mut revision = worker.display_revision();
-            while !stop.load(Acquire) {
-                let now = Instant::now();
-                let observed = worker.display_revision();
-                if now >= next || revision != observed {
-                    let received = clock::qpc();
-                    let surveyed = survey();
-                    if let Ok(received) = received {
-                        let snapshot = Arc::new(Snapshot::new(received, surveyed));
-                        *self.snapshot.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
-                        self.notifications.publish(super::super::pipeline::Event::Topology);
-                    }
-                    revision = observed;
-                    next = Instant::now() + Duration::from_secs(1);
-                }
-                thread::park_timeout(Duration::from_millis(50));
+        let mut selected = self.selected.borrow_mut();
+        let SelectedGeometry { inputs, current, revision } = &mut *selected;
+        for (monitor, input) in inputs {
+            if let Ok(update) = input.try_recv() {
+                current.insert(*monitor, update);
+                *revision = revision.wrapping_add(1);
             }
-        }).map_err(|error| io_error("Start the recording display topology owner", error))?;
-        Ok(())
+        }
+        *revision
+    }
+
+    pub fn drain_routes(&self, mut receive: impl FnMut(MonitorId, Route)) {
+        for (monitor, input) in self.routes.borrow_mut().iter_mut() {
+            for _ in 0..channel::CAPACITY {
+                let Ok(route) = input.try_recv() else { break };
+                receive(*monitor, route);
+            }
+        }
+    }
+
+    pub fn geometry(&self, monitor: MonitorId) -> Option<GeometryId> {
+        self.selected.borrow().current.get(&monitor).copied().flatten()
     }
 }

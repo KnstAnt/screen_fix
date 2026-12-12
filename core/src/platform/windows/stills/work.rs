@@ -11,7 +11,7 @@ use crate::protocol::SessionTimeUs;
 use super::super::{ProbeError, native::{HeldFrame, NativeFrame, NativeImages}, readback, still_png, still_rows, still_time::Missing};
 use super::{
     NEXT_US, Stills,
-    slot::{DropReason, Public, Role, Selected, SlotOutcome, State},
+    slot::{DropReason, Public, Role, Selected, SlotOutcome, State, Trigger},
 };
 
 #[cfg(feature = "dev-log")]
@@ -40,7 +40,7 @@ pub(in crate::platform::windows) struct FrameWork {
 
 enum WorkStage {
     Native { frame: NativeFrame, _bytes: readback::Bytes },
-    Ready(Option<readback::Pixels>),
+    Ready(std::sync::Arc<readback::Pixels>),
     Readback(readback::Ticket),
     Encoding(still_png::Ticket),
     /// The slot outcome; `withdrawn` clears each slot's frame evidence.
@@ -53,19 +53,25 @@ impl FrameWork {
             stage: WorkStage::Native { frame, _bytes: bytes } }
     }
 
+    pub(in crate::platform::windows) fn downloaded(pixels: std::sync::Arc<readback::Pixels>, priority: still_png::Priority) -> Self {
+        Self { category: Some(pixels.category()), retained_at: Instant::now(), publishable: false, selected: false,
+            consumer_at: pixels.metadata.source_t_us, priority, exempt: false, coverage: None, stage: WorkStage::Ready(pixels) }
+    }
+
     pub(in crate::platform::windows) fn native_pending(&self) -> bool {
         matches!(self.stage, WorkStage::Native { .. })
     }
 
     pub(in crate::platform::windows) fn raise_priority(&mut self, priority: still_png::Priority) {
-        self.priority = self.priority.max(priority);
+        if priority <= self.priority { return; }
+        self.priority = priority;
         if let WorkStage::Encoding(ticket) = &self.stage {
             ticket.promote(self.priority, self.exempt, self.coverage.clone());
         }
     }
 
-    /// Advance the work. Without the PNG inbox only a finished job is collected.
-    fn advance(&mut self, png: Option<&still_png::Inbox>) {
+    /// Poll existing work. A ready buffer is submitted only when its slot supplies the PNG inbox.
+    fn advance(&mut self, png: Option<(&still_png::Inbox, Option<&readback::Downloads>)>) {
         let done = |outcome: SlotOutcome, withdrawn: bool| WorkStage::Done { outcome, withdrawn };
         let png_dropped = |reason: still_png::Dropped| SlotOutcome::dropped(DropReason::Png(reason));
         self.stage = match &mut self.stage {
@@ -73,24 +79,24 @@ impl FrameWork {
             WorkStage::Readback(ticket) => {
                 let Some(result) = ticket.try_result() else { return };
                 match result {
-                    Ok(pixels) if pixels.metadata.covered() => WorkStage::Ready(Some(pixels)),
+                    Ok(pixels) if pixels.metadata.covered() => WorkStage::Ready(pixels),
                     Ok(_) => done(SlotOutcome::dropped(DropReason::ElevatedFrameUncertified), true),
                     Err(reason) => done(SlotOutcome::dropped(reason.into()), false),
                 }
             }
             WorkStage::Ready(pixels) => {
                 if !self.publishable { return; }
-                let Some(png) = png else { return };
-                let pixels = pixels.take().expect("ready still work owns pixels");
-                match png.request(pixels, self.priority, self.exempt, self.coverage.clone()) {
+                let Some((png, downloads)) = png else { return };
+                let pixels = std::sync::Arc::clone(pixels);
+                match png.request_selected(pixels, self.priority, self.exempt, self.coverage.clone(), downloads) {
                     Ok(ticket) => WorkStage::Encoding(ticket),
                     Err(reason) => done(png_dropped(reason), false),
                 }
             }
             WorkStage::Encoding(ticket) => match ticket.poll() {
                 None => return,
-                Some(still_png::Outcome::Saved { reference, reused }) => done(SlotOutcome::Saved {
-                    image: reference.journal_file(), deduplicated: reused,
+                Some(still_png::Outcome::Saved { reference, reused, capture_revision }) => done(SlotOutcome::Saved {
+                    image: reference.journal_file(), deduplicated: reused, capture_revision,
                 }, false),
                 Some(still_png::Outcome::Dropped(reason)) => done(png_dropped(reason),
                     matches!(reason, still_png::Dropped::ApprovalSuppressed)),
@@ -103,7 +109,7 @@ impl FrameWork {
     }
 
     fn owns_ram(&self) -> bool {
-        matches!(self.stage, WorkStage::Readback(_) | WorkStage::Ready(Some(_)) | WorkStage::Encoding(_))
+        matches!(self.stage, WorkStage::Readback(_) | WorkStage::Ready(_) | WorkStage::Encoding(_))
     }
 
     fn drop_payload(&mut self, reason: DropReason) {
@@ -146,15 +152,20 @@ fn attach(slot: &mut Public, work: &Rc<HeldFrame>) {
 }
 
 impl Stills {
+    pub fn clear_watch(&mut self) {
+        self.selected_since = None;
+        if self.watch_state.take().is_some() && let Some(watch) = &self.watch { watch.send(None); }
+    }
+
     pub fn has_selected_work(&self) -> bool {
         self.public.iter().any(|slot| matches!(&slot.state,
-            State::Selected(Selected::Retained(_)) | State::Work(_)))
+            State::Selected(Selected::Retained(_) | Selected::Buffer(..)) | State::Work(_)))
     }
 
     pub fn expire_native_epoch(&mut self) {
         for row in &mut self.public {
             let reading = matches!(&row.state, State::Work(work) if matches!(work.work.borrow().stage, WorkStage::Readback(_)));
-            if reading || matches!(row.state, State::Selected(Selected::Retained(_))) {
+            if reading || matches!(row.state, State::Selected(Selected::Retained(_) | Selected::Buffer(..))) {
                 row.state = State::dropped(DropReason::NativeCaptureEpochClosed);
             }
         }
@@ -187,32 +198,51 @@ impl Stills {
         images: &NativeImages, readbacks: &mut readback::Readbacks, png: &still_png::Inbox,
         now: SessionTimeUs, ticking: Instant,
     ) -> Result<(), ProbeError> {
-        self.rows.heartbeat();
-        // Refresh only selected work whose bounded pipeline still progresses.
-        // Private/next/settled selection keeps its original deadlines.
-        if ticking < png.progress_deadline() {
-            for slot in &self.public {
-                if matches!(slot.state, State::Selected(Selected::Retained(_)) | State::Work(_)) {
-                    if let Some(reservation) = &slot.reservation { reservation.keep_alive(); }
-                }
+        for slot in &mut self.public {
+            if matches!(slot.state, State::Selected(Selected::Retained(_) | Selected::Buffer(..)) | State::Work(_))
+                && let Some(reservation) = &mut slot.reservation {
+                reservation.selected();
             }
         }
+        self.public.retain_mut(|slot| {
+            if let State::Selected(selection) = &mut slot.state {
+                self.holds.resolve_buffer(selection, &images.history);
+                if matches!(selection, Selected::SkipObservation) {
+                    if let Some(ticket) = slot.reservation.take() { ticket.suppress(); }
+                    return false;
+                }
+                if let Some((prefix, reason)) = slot.closed_selection {
+                    let outside_prefix = match selection {
+                        Selected::Retained(frame) => {
+                            let meta = &frame.metadata;
+                            meta.admission != prefix.epoch || meta.source_t_us >= prefix.time || meta.recv_t_us >= prefix.time
+                        }
+                        Selected::AwaitNext(_) | Selected::Waiting => true,
+                        _ => false,
+                    };
+                    if outside_prefix { slot.state = State::dropped(reason); }
+                }
+            }
+            true
+        });
         self.select_waiting(images, now);
         self.attach_shared_work();
-        self.refresh_confirmation();
+        self.refresh_confirmation(&images.cpu);
         for frame in self.holds.frames() {
             let native = frame.work.borrow().native_pending();
             if native { images.keep(frame); }
         }
-        for frame in self.holds.frames() { frame.work.borrow_mut().advance(Some(png)); }
-        self.advance_slots(png);
-        self.start_readback(device, images, readbacks, png, ticking)?;
+        for frame in self.holds.frames() { frame.work.borrow_mut().advance(None); }
+        self.submit_png(png, readbacks.downloads.as_ref().map(|(downloads, _)| downloads));
+        self.advance_slots();
+        self.start_readback(device, images, readbacks, ticking)?;
         self.finish_rows();
         self.sample_occupancy(images);
-        if !self.public.is_empty() && ticking >= png.progress_deadline()
-            && self.public.iter().any(|slot| matches!(&slot.state, State::Work(frame) if frame.work.borrow().outcome().is_none()))
-        {
-            return Err(super::super::unavailable("The still pipeline made no readback or PNG write progress for 15 seconds"));
+        if self.has_selected_work() { self.selected_since.get_or_insert(ticking); } else { self.selected_since = None; }
+        let active = self.selected_since.map(|since| since.max(self.progress.borrow().0));
+        if active != self.watch_state {
+            if let Some(watch) = &self.watch { watch.send(active); }
+            self.watch_state = active;
         }
         Ok(())
     }
@@ -222,32 +252,68 @@ impl Stills {
     fn select_waiting(&mut self, images: &NativeImages, now: SessionTimeUs) {
         for index in 0..self.public.len() {
             let slot = &self.public[index];
-            let (Some(interval), State::Selected(Selected::Waiting)) = (slot.interval, &slot.state) else { continue };
+            let (Some(interval), State::Selected(selection @ (Selected::Waiting | Selected::AwaitNext(_)))) =
+                (slot.interval, &slot.state) else { continue };
             let at = slot.at;
-            let selected = if now.0.saturating_sub(at.0) >= NEXT_US {
+            // The deadline ends waiting for new captures. Service a history
+            // advance already delivered, even when this poll was delayed.
+            let expired = now.0.saturating_sub(at.0) >= NEXT_US;
+            let selected = if selection.needs_next(&images.history) {
+                match self.select_next(&images.history, interval, at) {
+                    Selected::Waiting | Selected::AwaitNext(_) if expired => Selected::Missing(Missing::NoEligibleFrame),
+                    selected => selected,
+                }
+            } else if expired {
                 Selected::Missing(Missing::NoEligibleFrame)
-            } else {
-                self.select_next(images, interval, at)
-            };
+            } else { continue };
             self.public[index].state = State::Selected(selected);
         }
     }
 
+    /// Submit from the public event slots. A held frame can predate the event
+    /// that selected it, and its pixels can become ready before an older source.
+    fn submit_png(&self, png: &still_png::Inbox, downloads: Option<&readback::Downloads>) {
+        loop {
+            let mut deferred = false;
+            let mut advanced = false;
+            for slot in &self.public {
+                let State::Work(frame) = &slot.state else { continue };
+                {
+                    let work = frame.work.borrow();
+                    if !work.publishable || !matches!(work.stage, WorkStage::Ready(_)) { continue; }
+                }
+                if slot.operation.is_some() && self.public.iter().any(|other| {
+                    if other.operation != slot.operation { return false; }
+                    if matches!(other.state, State::Selected(Selected::Buffer(..))) { return true; }
+                    let State::Work(earlier) = &other.state else { return false };
+                    if earlier.metadata.source_t_us >= frame.metadata.source_t_us { return false; }
+                    let work = earlier.work.borrow();
+                    work.publishable && matches!(work.stage, WorkStage::Native { .. } | WorkStage::Readback(_) | WorkStage::Ready(_))
+                }) { deferred = true; continue; }
+                frame.work.borrow_mut().advance(Some((png, downloads)));
+                advanced = true;
+            }
+            if !deferred || !advanced { break; }
+        }
+    }
+
     /// Resolve slots without a usable frame and collect finished work.
-    fn advance_slots(&mut self, png: &still_png::Inbox) {
+    fn advance_slots(&mut self) {
         for slot in &mut self.public {
             match &mut slot.state {
                 State::Selected(Selected::Retained(frame)) if !frame.metadata.covered() => {
                     slot.state = State::dropped(DropReason::ElevatedFrameUncertified);
                 }
                 State::Selected(Selected::Capacity) => slot.state = State::dropped(DropReason::RetentionCapacity),
+                State::Selected(Selected::Missing(Missing::NoEligibleFrame)) if matches!(slot.trigger, Trigger::Final) => {
+                    slot.state = State::dropped(DropReason::NoEligibleFinalFrameInCaptureEpoch);
+                }
                 State::Selected(Selected::Missing(reason)) => {
                     slot.state = State::Done(SlotOutcome::Unavailable { reason: *reason });
                 }
                 State::Work(work) => {
                     let work = Rc::clone(work);
-                    let mut work = work.work.borrow_mut();
-                    work.advance(Some(png));
+                    let work = work.work.borrow();
                     if let Some((outcome, withdrawn)) = work.outcome() {
                         if withdrawn { slot.withdraw_frame(); }
                         slot.state = State::Done(outcome);
@@ -270,7 +336,7 @@ impl Stills {
 
     /// Recompute permission from live authorized consumers. History/private
     /// references are never permission to publish, including after revocation.
-    fn refresh_confirmation(&mut self) {
+    fn refresh_confirmation(&mut self, pool: &readback::CpuBuffers) {
         let mut classifications = Vec::new();
         for held in self.holds.frames() {
             let mut selected = false;
@@ -298,16 +364,6 @@ impl Stills {
             if let Some(quiet) = self.quiet.candidate() && Rc::ptr_eq(&quiet.frame, &held) {
                 rank(still_png::Priority::Settled, quiet.since);
             }
-            for entry in &self.pending {
-                let same = |selection: &Selected| selection.retained().is_some_and(|frame| Rc::ptr_eq(frame, &held));
-                match &entry.selection {
-                    super::PrivateSelection::Preceding { before, seen, .. } if same(before) || same(seen) =>
-                        rank(still_png::Priority::BeforeSeen, entry.received()),
-                    super::PrivateSelection::Next(next) if same(next) => rank(still_png::Priority::Next, entry.received()),
-                    _ => {}
-                }
-                if same(&entry.scroll_next) { rank(still_png::Priority::Next, entry.received()); }
-            }
             let mut work = held.work.borrow_mut();
             if selected && !work.selected {
                 self.counters.promoted = self.counters.promoted.saturating_add(1);
@@ -324,7 +380,7 @@ impl Stills {
                 ticket.cancel();
             }
         }
-        readback::Category::update_all(&classifications);
+        pool.classify(&classifications);
     }
 
     pub fn sample_occupancy(&mut self, images: &NativeImages) {
@@ -352,7 +408,7 @@ impl Stills {
         }).min_by_key(|frame| (frame.work.borrow().priority, std::cmp::Reverse(frame.work.borrow().consumer_at)));
         let Some(victim) = victim else { return false };
         let mut work = victim.work.borrow_mut();
-        if !matches!(work.stage, WorkStage::Ready(Some(_))) { return false; }
+        if !matches!(work.stage, WorkStage::Ready(_)) { return false; }
         if work.selected { self.counters.selected_evicted = self.counters.selected_evicted.saturating_add(1); }
         else { self.counters.unconfirmed_evicted = self.counters.unconfirmed_evicted.saturating_add(1); }
         #[cfg(feature = "dev-log")]
@@ -361,44 +417,60 @@ impl Stills {
         true
     }
 
+    pub fn retained_sources(&self, images: &NativeImages,
+        sources: &mut Vec<(crate::protocol::AdmissionEpoch, crate::package::revocation::timeline::Bounds)>,
+    ) {
+        sources.extend(images.history.records.iter().filter(|frame| frame.native_pending())
+            .filter_map(|frame| frame.metadata.retained_source()));
+        sources.extend(self.holds.frames().filter_map(|held| held.metadata.retained_source()));
+        images.cpu.retained_sources(sources);
+    }
+
     /// Prepare a destination before dequeue/copy, rather than holding a fifth
     /// frame. Staging and real video Arc owners remain protected by the pool.
     pub fn prepare_capture(&mut self, device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
         images: &mut NativeImages, readbacks: &mut readback::Readbacks, png: &still_png::Inbox, ticking: Instant,
     ) -> Result<bool, ProbeError> {
         if let Some(before) = self.retire_before { images.retire_before(before, &self.holds); }
-        if images.has_destination() { return Ok(true); }
-        if let Some(frame) = images.oldest_native().cloned() {
-            let held = self.holds.retain(&frame, still_png::Priority::Idle);
-            if let Some(held) = held {
-                images.keep(held);
-                self.refresh_confirmation();
-                self.start_readback(device, images, readbacks, png, ticking)?;
-            }
+        let free = images.free_destinations();
+        // Start the oldest transfer as soon as staging and RAM are available.
+        // A busy download does not prevent capture into another native slot.
+        if free != 0 && (readbacks.has_pending() || !images.cpu.available()) {
+            return Ok(true);
         }
-        let ready = images.has_destination();
+        self.queue_oldest_readback(device, images, readbacks, png, ticking)?;
+        let ready = free != 0 || images.free_destinations() != 0;
         #[cfg(feature = "dev-log")]
         if !ready { self.diagnostics.note(LogEvent::GpuWait, Some(images.cpu.used())); }
         Ok(ready)
     }
 
-    /// Selected work first; otherwise transfer the oldest source. A source
+    pub fn queue_oldest_readback(&mut self, device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        images: &mut NativeImages, readbacks: &mut readback::Readbacks, _png: &still_png::Inbox, ticking: Instant,
+    ) -> Result<(), ProbeError> {
+        if let Some(frame) = images.oldest_native().cloned() {
+            let held = self.holds.retain(&frame, still_png::Priority::Idle);
+            if let Some(held) = held {
+                images.keep(held);
+                self.refresh_confirmation(&images.cpu);
+                self.start_readback(device, images, readbacks, ticking)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Transfer the oldest pending source. A source
     /// alias is released only after the ordered copy into the sole staging slot.
     fn start_readback(&mut self, device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
-        images: &NativeImages, readbacks: &mut readback::Readbacks, png: &still_png::Inbox, ticking: Instant,
+        images: &NativeImages, readbacks: &mut readback::Readbacks, ticking: Instant,
     ) -> Result<(), ProbeError> {
         if readbacks.has_pending() {
             #[cfg(feature = "dev-log")]
             self.diagnostics.note(LogEvent::ReadbackWait, Some(images.cpu.used()));
             return Ok(());
         }
-        let ready = self.holds.frames().enumerate()
-            .filter(|(_, frame)| frame.work.borrow().native_pending())
-            .max_by_key(|(index, frame)| {
-                let work = frame.work.borrow();
-                (work.selected, work.priority, std::cmp::Reverse(*index))
-            });
-        let Some((_, held)) = ready else { return Ok(()) };
+        let Some(held) = self.holds.frames().filter(|frame| frame.work.borrow().native_pending())
+            .min_by_key(|frame| frame.metadata.source_t_us) else { return Ok(()) };
         if !images.cpu.available() && !self.reclaim_ram(&held, images.cpu.used()) {
             let mut work = held.work.borrow_mut();
             if work.selected { self.counters.selected_rejected = self.counters.selected_rejected.saturating_add(1); }
@@ -430,7 +502,7 @@ impl Stills {
                         #[cfg(feature = "dev-log")]
                         self.diagnostics.note(LogEvent::Spill, Some(images.cpu.used()));
                     }
-                    png.progressed();
+                    self.progress.borrow_mut().0 = Instant::now();
                 }
                 work.stage = WorkStage::Readback(ticket);
             }
@@ -471,16 +543,16 @@ mod tests {
         let frame = Rc::new(HeldFrame { metadata: metadata.clone(), work: RefCell::new(FrameWork {
             category: None, retained_at: Instant::now(),
             publishable: false, selected: false, consumer_at: metadata.source_t_us, priority: still_png::Priority::Next, exempt: false, coverage: None,
-            stage: WorkStage::Ready(Some(pixels)),
+            stage: WorkStage::Ready(pixels.into()),
         }) });
         let (png, _rows, _worker) = still_png::Worker::new(1);
-        frame.work.borrow_mut().advance(Some(&png));
-        assert!(matches!(frame.work.borrow().stage, WorkStage::Ready(Some(_))));
+        frame.work.borrow_mut().advance(Some((&png, None)));
+        assert!(matches!(frame.work.borrow().stage, WorkStage::Ready(_)));
         let mut slot = Public::new(Trigger::Next, Role::Image, SessionTimeUs(51_000), metadata.geometry.id,
             metadata.admission, State::Selected(Selected::Retained(Rc::clone(&frame))));
         attach(&mut slot, &frame);
         frame.work.borrow_mut().publishable = true;
-        frame.work.borrow_mut().advance(Some(&png));
+        frame.work.borrow_mut().advance(Some((&png, None)));
         assert!(matches!(frame.work.borrow().stage, WorkStage::Encoding(_)));
         let mut before = Public::new(Trigger::PreAction, Role::Before, SessionTimeUs(52_000), metadata.geometry.id,
             metadata.admission, State::Selected(Selected::Retained(Rc::clone(&frame))));
@@ -494,8 +566,29 @@ mod tests {
         Rc::new(HeldFrame { metadata: metadata.clone(), work: RefCell::new(FrameWork {
             category: None, retained_at: Instant::now(),
             publishable: selected, selected, consumer_at: metadata.recv_t_us, priority,
-            exempt: false, coverage: None, stage: WorkStage::Ready(Some(pixels)),
+            exempt: false, coverage: None, stage: WorkStage::Ready(pixels.into()),
         }) })
+    }
+
+    #[test]
+    fn png_submission_orders_sources_within_each_event() {
+        use crate::protocol::ObservationId;
+        let (png, mut rows, _worker) = still_png::Worker::new(1);
+        let (_, mut stills) = Stills::new(rows.remove(0), std::sync::Arc::new(readback::Budget::default()));
+        let later = ready_frame(fixture_pixels(3), true, still_png::Priority::BeforeSeen);
+        let earlier = ready_frame(fixture_pixels(2), true, still_png::Priority::BeforeSeen);
+        let reused = ready_frame(fixture_pixels(1), true, still_png::Priority::Next);
+        for (frame, seq, role) in [(&later, 1, Role::Before), (&earlier, 1, Role::Seen), (&reused, 2, Role::Image)] {
+            let metadata = &frame.metadata;
+            let mut slot = Public::new(Trigger::PreAction, role, metadata.recv_t_us, metadata.geometry.id,
+                metadata.admission, State::Work(Rc::clone(frame)));
+            slot.operation = Some(ObservationId(seq));
+            stills.public.push_back(slot);
+        }
+        stills.submit_png(&png, None);
+        assert!(matches!(earlier.work.borrow().stage, WorkStage::Encoding(_)));
+        assert!(matches!(reused.work.borrow().stage, WorkStage::Encoding(_)));
+        assert!(matches!(later.work.borrow().stage, WorkStage::Encoding(_)));
     }
 
     fn empty_incoming(selected: bool, priority: still_png::Priority) -> Rc<HeldFrame> {
@@ -570,13 +663,13 @@ mod tests {
         }).collect();
         // A private alias cannot demote a frame that still has an authorized slot.
         let private_alias = frames[19].clone();
-        stills.refresh_confirmation();
+        stills.refresh_confirmation(&pool);
         assert!(private_alias.work.borrow().selected);
         assert_eq!(pool.used(), 20);
-        frames[19].work.borrow_mut().advance(Some(&png));
+        frames[19].work.borrow_mut().advance(Some((&png, None)));
         assert!(matches!(frames[19].work.borrow().stage, WorkStage::Encoding(_)));
         stills.public.pop_back();
-        stills.refresh_confirmation();
+        stills.refresh_confirmation(&pool);
         assert!(!private_alias.work.borrow().selected);
         // Cancellation is requested but the actual PNG owner still holds bytes.
         assert_eq!(pool.used(), 20);
@@ -585,21 +678,62 @@ mod tests {
     }
 
     #[test]
+    fn closing_input_preserves_completed_scroll_and_excludes_a_burst_ending_at_cutoff() {
+        use super::super::{FrameHistory, scroll::Scroll};
+        use crate::{protocol::QpcTick, session::AdmissionBoundary};
+        let history = FrameHistory {
+            records: Default::default(), last_evicted: None, change_revision: 0,
+            #[cfg(feature = "dev-log")] metadata_compactions: 0,
+        };
+        for stopping in [false, true] {
+            let (_, mut rows, _worker) = still_png::Worker::new(1);
+            let (_, mut stills) = Stills::new(rows.remove(0), Default::default());
+            let frame = ready_frame(fixture_pixels(1), false, still_png::Priority::Next);
+            let cutoff = AdmissionBoundary { epoch: frame.metadata.admission, qpc: QpcTick(60_000),
+                time: SessionTimeUs(60_000) };
+            stills.receipt = cutoff.time;
+            stills.scrolls.push(Scroll::fixture(frame.clone()));
+            stills.close_selection(cutoff, DropReason::AdmissionClosedBeforeSelection);
+            assert!(stills.public.is_empty());
+            assert_eq!(stills.scrolls.len(), 1);
+            stills.finish_scroll_prefix(&history, cutoff.time, stopping);
+            stills.close_selection(cutoff, DropReason::AdmissionClosedBeforeSelection);
+            assert!(matches!(&stills.public[0].state,
+                State::Selected(Selected::Retained(next)) if Rc::ptr_eq(next, &frame)));
+            assert_eq!(stills.public[0].closed_selection.map(|(prefix, _)| prefix.time), Some(cutoff.time));
+            assert!(matches!(stills.public[1].state, State::Done(SlotOutcome::Dropped { .. })));
+
+            let mut active = Scroll::fixture(frame.clone());
+            active.end = cutoff.time;
+            stills.scrolls.push(active);
+            stills.finish_scroll_prefix(&history, cutoff.time, stopping);
+            assert!(stills.scrolls.is_empty());
+            assert_eq!(stills.public.len(), 4);
+            for slot in stills.public.iter().skip(2) {
+                assert!(matches!((&slot.state, stopping),
+                    (State::Done(SlotOutcome::Dropped { reason: DropReason::StopBeforeScrollEnd }), true)
+                    | (State::Done(SlotOutcome::Dropped { reason: DropReason::PauseBeforeScrollEnd }), false)));
+            }
+        }
+    }
+
+    #[test]
     fn approved_scroll_protects_pixels_before_end_certification_without_publishing() {
         let budget = std::sync::Arc::new(readback::Budget::default());
         let (png, mut rows, _worker) = still_png::Worker::new(1);
-        let (_, mut stills) = Stills::new(rows.remove(0), budget);
-        let frame = ready_frame(fixture_pixels(1), false, still_png::Priority::Next);
+        let (_, mut stills) = Stills::new(rows.remove(0), budget.clone());
+        let pool = readback::CpuBuffers::new(8 * 6 * 4).unwrap_or_else(|e| panic!("{e}"));
+        let frame = ready_frame(readback::fixture_pixels_in(1, &pool, &budget), false, still_png::Priority::Next);
         stills.holds.register_fixture(&frame);
         stills.scrolls.push(super::super::scroll::Scroll::fixture(frame.clone()));
-        stills.refresh_confirmation();
+        stills.refresh_confirmation(&pool);
         assert!(frame.work.borrow().selected);
         assert!(!frame.work.borrow().publishable);
-        frame.work.borrow_mut().advance(Some(&png));
-        assert!(matches!(frame.work.borrow().stage, WorkStage::Ready(Some(_))));
+        frame.work.borrow_mut().advance(Some((&png, None)));
+        assert!(matches!(frame.work.borrow().stage, WorkStage::Ready(_)));
         assert!(!stills.reclaim_ram(&empty_incoming(false, still_png::Priority::BeforeSeen), 1));
         stills.scrolls.clear();
-        stills.refresh_confirmation();
+        stills.refresh_confirmation(&pool);
         assert!(!frame.work.borrow().selected);
         assert!(stills.reclaim_ram(&empty_incoming(false, still_png::Priority::Next), 1));
     }
@@ -654,7 +788,7 @@ mod tests {
             let id = metadata.id;
             expected.push((id, metadata.source_t_us, blake3::hash(&payload)));
             images.remember(texture, metadata);
-            let selected = observations.retain(Ok(images.history().back().unwrap()), still_png::Priority::Next);
+            let selected = observations.retain(Ok(images.history.records.back().unwrap()), still_png::Priority::Next);
             let Selected::Retained(frame) = selected else { panic!("a generated frame was not retained"); };
             retained.push(frame);
             observations.work(&device, &images, &mut readbacks, &png,
@@ -664,7 +798,7 @@ mod tests {
         assert!(start.elapsed() <= Duration::from_secs(1),
             "fixture generation itself exceeded one second; the throughput run is inconclusive");
         let limit = start + Duration::from_secs(5);
-        while retained.iter().any(|frame| !matches!(frame.work.borrow().stage, WorkStage::Ready(Some(_)))) {
+        while retained.iter().any(|frame| !matches!(frame.work.borrow().stage, WorkStage::Ready(_))) {
             assert!(Instant::now() < limit, "readback failed to drain");
             readbacks.poll(&images, Instant::now()).unwrap_or_else(|error| panic!("{error}"));
             observations.work(&device, &images, &mut readbacks, &png, SessionTimeUs(1_000_000), Instant::now()).unwrap_or_else(|error| panic!("{error}"));
@@ -677,23 +811,23 @@ mod tests {
             assert_eq!(frame.metadata.source_t_us, source_time);
             let work = frame.work.borrow();
             assert!(!work.publishable);
-            let WorkStage::Ready(Some(pixels)) = &work.stage else { panic!("private pixels were published or lost"); };
+            let WorkStage::Ready(pixels) = &work.stage else { panic!("private pixels were published or lost"); };
             assert_eq!(blake3::hash(pixels.bgra()), digest);
         }
         // The original selectors cross from recent GPU history into spilled
         // RAM with the exact IDs and original source times, without a new copy.
         let meta = &retained[6].metadata;
         let interval = super::super::super::still_time::Interval { geometry: meta.geometry.id,
-            capture: meta.id.epoch, admission: meta.admission, approval: meta.approval_generation, elevated_visit: None };
+            capture: meta.id.epoch, admission: meta.admission, elevated_visit: None };
         let adjustment = super::super::super::still_time::Adjustment::from_receipt(SessionTimeUs(300_001), None).unwrap();
-        let pair = super::super::super::still_time::preceding(&images, interval, adjustment, (60, 1));
+        let pair = super::super::super::still_time::preceding(&images.history, interval, adjustment, (60, 1));
         let Selected::Retained(before) = observations.retain(pair.before, still_png::Priority::BeforeSeen) else { panic!("lost spilled before"); };
         let Selected::Retained(seen) = observations.retain(pair.seen, still_png::Priority::BeforeSeen) else { panic!("lost spilled seen"); };
         assert!(Rc::ptr_eq(&before, &retained[6]));
         assert!(Rc::ptr_eq(&seen, &retained[5]));
         assert_eq!(images.cpu.used(), 20);
         before.work.borrow_mut().drop_payload(DropReason::RetentionLowerPriority);
-        let pair = super::super::super::still_time::preceding(&images, interval, adjustment, (60, 1));
+        let pair = super::super::super::still_time::preceding(&images.history, interval, adjustment, (60, 1));
         assert_eq!(pair.before.unwrap().metadata.id, retained[6].metadata.id);
         let Selected::Retained(lost) = observations.retain(pair.before, still_png::Priority::BeforeSeen) else { panic!("lost tombstone"); };
         assert!(lost.work.borrow().outcome().is_some());
@@ -701,9 +835,11 @@ mod tests {
         drop(retained);
         images.clear_history();
         assert!(images.cpu.available());
-        // Actual replacement without any early event: four native frames,
-        // then spill into the same RAM pool and select them after GPU reuse.
+        // Even the first native source starts transferring without an input event.
         for index in 100..108_u64 {
+            if index == 101 {
+                assert_eq!(images.free_destinations(), GPU_IMAGES - 1);
+            }
             let limit = Instant::now() + Duration::from_secs(3);
             while !observations.prepare_capture(&device, &mut images, &mut readbacks, &png, Instant::now())
                 .unwrap_or_else(|e| panic!("{e}"))
@@ -714,6 +850,11 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{e}"));
                 thread::sleep(Duration::from_millis(1));
             }
+            if index == 101 {
+                assert!(readbacks.has_pending());
+                assert!(!images.history.records.front().unwrap().native_pending());
+                assert!(images.free_destinations() > 0);
+            }
             for pixel in payload.chunks_exact_mut(4) { pixel.copy_from_slice(&[index as u8, 17, 93, 255]); }
             unsafe { images.context().UpdateSubresource(&source, 0, None, payload.as_ptr().cast(), 3000 * 4, 0); }
             let texture = images.copy(&source, None).unwrap_or_else(|e| panic!("{e}")).unwrap();
@@ -722,11 +863,11 @@ mod tests {
             metadata.geometry.bounds = crate::protocol::PhysicalRect::new(0, 0, 3000, 2000).unwrap();
             images.remember(texture, metadata);
         }
-        let frame = images.history().iter().find(|f| f.metadata.id.sequence.0 == 101).unwrap();
+        let frame = images.history.records.iter().find(|f| f.metadata.id.sequence.0 == 101).unwrap();
         assert!(!frame.native_pending());
         let Selected::Retained(late) = observations.retain(Ok(frame), still_png::Priority::BeforeSeen) else { panic!("spill lost late event"); };
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !matches!(late.work.borrow().stage, WorkStage::Ready(Some(_))) {
+        while !matches!(late.work.borrow().stage, WorkStage::Ready(_)) {
             assert!(Instant::now() < deadline);
             readbacks.poll(&images, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
             observations.work(&device, &images, &mut readbacks, &png, SessionTimeUs(6_000_000), Instant::now())
@@ -734,7 +875,7 @@ mod tests {
         }
         {
             let work = late.work.borrow();
-            let WorkStage::Ready(Some(pixels)) = &work.stage else { unreachable!() };
+            let WorkStage::Ready(pixels) = &work.stage else { unreachable!() };
             assert!(pixels.bgra().chunks_exact(4).all(|p| p == [101, 17, 93, 255]));
             assert_eq!(pixels.metadata.source_t_us, SessionTimeUs(5_050_000));
         }
@@ -753,12 +894,12 @@ mod tests {
             let texture = images.copy(&source, None).unwrap_or_else(|e| panic!("{e}")).unwrap();
             video_aliases.push(Arc::clone(&texture));
             images.remember(texture, fixture_pixels(index).metadata);
-            images.history().back().unwrap().release_native();
+            images.history.records.back().unwrap().release_native();
         }
-        assert!(!images.has_destination());
+        assert_eq!(images.free_destinations(), 0);
         assert!(images.copy(&source, None).unwrap_or_else(|e| panic!("{e}")).is_none());
         video_aliases.pop();
-        assert!(images.has_destination());
+        assert!(images.free_destinations() > 0);
     }
 
 }

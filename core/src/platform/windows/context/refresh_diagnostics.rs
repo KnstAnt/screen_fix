@@ -1,27 +1,24 @@
 //! Feature-only observation of the existing context poll. No extra foreground reads. Optional QPC samples do not affect decisions.
-use std::{sync::{Arc, Mutex}, time::Instant};
+use std::time::Instant;
 
 #[derive(Default)]
-struct State { sequence: u64, end: Option<Instant>, published: Option<Instant>, tail_us: Option<u128> }
-#[derive(Default)]
-pub(super) struct History(Arc<Mutex<State>>);
+pub(super) struct History { sequence: u64, end: Option<Instant>, published: Option<Instant>, tail_us: Option<u128> }
 impl History {
-    pub fn begin(&self) -> Trace {
+    pub fn begin(&mut self) -> Trace<'_> {
         let now = Instant::now();
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.sequence = state.sequence.saturating_add(1);
-        Trace { history: self.0.clone(), sequence: state.sequence, start: now, checkpoint: now,
-            outside_poll_us: state.end.map(|end| now.duration_since(end).as_micros()),
-            previous_tail_us: state.tail_us, previous_publish: state.published, publish: None,
+        self.sequence = self.sequence.saturating_add(1);
+        Trace { sequence: self.sequence, start: now, checkpoint: now,
+            outside_poll_us: self.end.map(|end| now.duration_since(end).as_micros()),
+            previous_tail_us: self.tail_us, previous_publish: self.published, history: self, publish: None,
             stages: [("", 0); 16], count: 0, notices: 0, lost: 0, interrupted: false, complete: false }
     }
 }
-pub(super) struct Trace {
-    history: Arc<Mutex<State>>, sequence: u64, start: Instant, checkpoint: Instant,
+pub(super) struct Trace<'a> {
+    history: &'a mut History, sequence: u64, start: Instant, checkpoint: Instant,
     outside_poll_us: Option<u128>, previous_tail_us: Option<u128>, previous_publish: Option<Instant>, publish: Option<Instant>,
     stages: [(&'static str, u128); 16], count: usize, notices: usize, lost: u64, interrupted: bool, complete: bool,
 }
-impl Trace {
+impl Trace<'_> {
     pub fn mark(&mut self, stage: &'static str) {
         let now = Instant::now();
         if self.count < self.stages.len() {
@@ -56,13 +53,13 @@ fn delay_bounds(source: Option<(i64, i64)>, end: Option<i64>) -> Option<(i128, i
 fn elapsed(start: Option<i64>, end: Option<i64>) -> Option<i128> {
     Some(i128::from(end?) - i128::from(start?))
 }
-impl Drop for Trace {
+impl Drop for Trace<'_> {
     fn drop(&mut self) {
         let end = Instant::now();
         let total = end.duration_since(self.start).as_micros();
         let gap = self.previous_publish.zip(self.publish).map(|(old, now)| now.duration_since(old).as_micros());
         {
-            let mut state = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            let state = &mut self.history;
             state.end = Some(end);
             state.published = self.publish.or(state.published);
             state.tail_us = self.publish.map(|at| end.duration_since(at).as_micros());
@@ -84,7 +81,7 @@ mod tests {
         assert_eq!(delay_bounds(Some((90, 110)), Some(105)), Some((-5, 15)));
         assert_eq!(delay_bounds(None, Some(105)), None);
         assert_eq!(delay_bounds(Some((110, 90)), Some(105)), None);
-        let history = History::default();
+        let mut history = History::default();
         let log = crate::devlog::capture_fixture(|| {
             let mut trace = history.begin();
             trace.notice_latency(2, "foreground", Some((90, 110)), Some(120), Some(150), Some(170), false, 0);
@@ -101,7 +98,7 @@ mod tests {
     }
     #[test]
     fn refresh_log_reports_partial_poll_without_private_payload() {
-        let history = History::default();
+        let mut history = History::default();
         let log = crate::devlog::capture_fixture(|| {
             let mut trace = history.begin();
             trace.mark("read_foreground");
@@ -112,6 +109,6 @@ mod tests {
         assert!(log.contains("outside_poll_us=None"));
         assert!(!log.contains("window="));
         assert!(!log.contains("process="));
-        assert!(history.0.lock().unwrap().end.is_some());
+        assert!(history.end.is_some());
     }
 }

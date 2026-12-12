@@ -82,39 +82,19 @@ claim the complete capture pipeline is event-only.
 
 ## E3 WGC execution and return timing
 
-Enabled only by dev-log. Three bounded series emit first occurrence, at most once
-per second thereafter, and pending summary at executor exit:
+With dev-log enabled, the capture thread records native Close and final COM
+interface release separately. `wgc_return` reports the number of returns and
+the maximum duration of each operation in microseconds since the previous
+report. The first return and each failure emit immediately. Subsequent
+successful returns emit at most once per second. The monitor and generation
+identify the frame that triggered the report. These CPU timings do not
+measure GPU completion.
 
-- `wgc_intake`: batch/acquired counts, request_wait_max_us (request publication to
-  intake work start, including waits for source arrival/capacity), work_max_us
-  (bounded native batch), matched work_sample=(monitor,generation,request,wait,work).
-  Existing gpu_detail `wgc_try_next` now executes on intake and measures each
-  native dequeue CPU call, independently of request waiting.
-- `wgc_return`: counts/failures, handoff_max_us (forward publication to GPU pickup),
-  held_max_us (dequeue to return-ready transfer, including approval/source copy),
-  return_queue_max_us (return-ready to Close start), close_max_us (native Close
-  only), close_sample=(monitor,generation,request,lease,source_100ns,receipt_qpc,
-  close_us,queue_us). Failed metadata acquisition is represented by None in the
-  sample's source/receipt fields. Never interpret separate maxima as one job.
-- `wgc_release`: interface_release_max_us (final interface destruction after
-  Close), capacity_return_max_us (permit release and notifications), matched
-  release_sample=((monitor,generation,request,lease),release_us,capacity_us).
+### Capture processing
 
-These intervals distinguish a slow Close from a slow final COM release or a
-queued return. GPU work/approval timing retains the existing GPU-owner diagnostics;
-none of the WGC CPU timings claims actual GPU completion. Callback and dispatcher
-code do not log. Fixed metadata samples contain no pixels, window title or input
-payload. No per-frame log stream is added. Clock/aggregate/sample fields and
-measurement work compile out without dev-log; ownership ids/permits remain functional.
-
-### E4 approval residence
-
-With dev-log, video_capture_timing stage=capture_approval_wait measures the
-wall-clock residence of the single pending WGC approval lease until its decision
-or cancellation, excluding take_frame processing. capture_approval measures the
-nonblocking policy lookup; capture_take retains copy/publication processing time.
-These are CPU/owner intervals, not GPU execution timings. Existing bounded
-count/total/max aggregation and compile-time exclusion apply.
+With dev-log enabled, `capture_take` measures native copy and publication.
+`capture_publication_approval` measures the elevated source binding check
+immediately before publication. Both measurements use CPU wall time.
 
 ## Destination event service (2026-12-03)
 
@@ -166,11 +146,9 @@ is raw evidence revision. Preparation and finalization must be read alongside
 `history_sync`, `history_ingest`, `history_prove`, `history_index` and `history_footprint`;
 subtracting or summing their inclusive totals does not establish exclusive CPU cost.
 
-`history_snapshot` covers snapshot setup including acknowledged-prefix acquisition;
-`history_snapshot_directory` counts actual directory-create attempts. `history_epoch_read`
-counts registration-file reads. `history_head_read` counts epoch-state resolver calls
-on permission/proof paths; `history_domain_read` counts prove-path domain lookup.
-These are named logical metadata operations, not individual low-level read syscalls.
+`history_snapshot` covers snapshot setup including acknowledged-prefix acquisition.
+`history_head_read` counts epoch-state resolver calls on permission and proof paths.
+Epoch and domain lookup use the live in-memory period tables.
 `history_positive_query` counts the cache's PositiveOnly `permits_capture` calls;
 `permission_capture_query` counts actual fallback image-permission/occurrence predicates.
 P2's `permission_capture_reuse` measures the current cancellation/health check and

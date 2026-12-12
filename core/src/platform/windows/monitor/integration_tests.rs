@@ -6,6 +6,12 @@ use super::super::{context::identity::WindowProcess, pipeline};
 use std::{collections::BTreeMap, num::NonZeroU32};
 
 const SIZE: SizeInt32 = SizeInt32 { Width: 128, Height: 64 };
+fn boundary_now(open: Receipt, epoch: AdmissionEpoch) -> Receipt {
+    let qpc = clock::qpc().unwrap_or_else(|e| panic!("{e}"));
+    let time = open.clock.time(qpc).unwrap_or_else(|e| panic!("{e}"));
+    Receipt { qpc, boundary: AdmissionBoundary { qpc, time, epoch }, ..open }
+}
+
 fn current(open: Receipt) -> SessionTimeUs { open.clock.time(clock::qpc().unwrap_or_else(|e| panic!("{e}"))).unwrap_or_else(|e| panic!("{e}")) }
 fn window() -> WindowProcess {
     WindowProcess { window: WindowId(1), process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 }, thread: NonZeroU32::MIN }
@@ -36,8 +42,8 @@ fn authorize(owner: &CaptureOwner<'_>, open: Receipt) {
 struct PngGate { observed: Receiver<()>, release: SyncSender<()> }
 impl Drop for PngGate { fn drop(&mut self) { let _ = self.release.try_send(()); } }
 
-fn with_owner(software: bool, gate_png: bool, test: impl FnOnce(CaptureOwner<'_>, Receipt, Receiver<video::Observation>, Receiver<()>, Option<PngGate>)) {
-    let _ = with_owner_options(software, gate_png, false, |owner, open, receive, controls, gate, _| test(owner, open, receive, controls, gate));
+fn with_owner(software: bool, gate_png: bool, test: impl FnOnce(CaptureOwner<'_>, Receipt, pipeline::channel::Receiver<video::Observation>, Receiver<()>, Option<PngGate>)) {
+    let _ = with_owner_options(software, gate_png, false, |owner, open, receive, controls, gate, _, _| test(owner, open, receive, controls, gate));
 }
 struct LiveFixture {
     #[cfg(feature = "dev-log")] root: std::path::PathBuf,
@@ -50,7 +56,7 @@ struct OwnerResult {
     #[cfg(feature = "dev-log")] phases: Vec<(&'static str, usize)>,
 }
 fn with_owner_options(software: bool, gate_png: bool, joint: bool,
-    test: impl FnOnce(CaptureOwner<'_>, Receipt, Receiver<video::Observation>, Receiver<()>, Option<PngGate>, Option<LiveFixture>)) -> OwnerResult {
+    test: impl FnOnce(CaptureOwner<'_>, Receipt, pipeline::channel::Receiver<video::Observation>, Receiver<()>, Option<PngGate>, Option<LiveFixture>, slots::CaptureMarks)) -> (OwnerResult, CaptureCounters) {
     let _apartment = com_apartment().unwrap_or_else(|e| panic!("{e}"));
     let parent = if joint { std::env::var_os("SCREEN_FIX_PERF_ROOT").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir) } else { std::env::temp_dir() };
     std::fs::create_dir_all(&parent).unwrap();
@@ -72,7 +78,7 @@ fn with_owner_options(software: bool, gate_png: bool, joint: bool,
     worker.fixture_boundary(open, false);
     let evidence = joint.then(|| crate::package::revocation::journal::Owner::<crate::package::revocation::raw::Raw>::start(root.join("raw/evidence.jsonl"), |_| {}).unwrap());
     let policy = match &evidence {
-        Some(evidence) => FramePolicy::with_evidence(dispatcher.pipeline.notifier(), crate::package::revocation::raw::Capture { clock, recorder: evidence.recorder() }),
+        Some(evidence) => FramePolicy::with_evidence(dispatcher.pipeline.notifier(), crate::package::revocation::raw::Capture { observer_qpc: clock.origin_qpc, frequency: clock.qpc_frequency, recorder: evidence.recorder() }),
         None => FramePolicy::with_notifications(dispatcher.pipeline.notifier()),
     };
     let disk_gate = Arc::new(std::sync::Mutex::new(()));
@@ -80,7 +86,7 @@ fn with_owner_options(software: bool, gate_png: bool, joint: bool,
     let live = evidence.as_ref().map(|evidence| {
         let handle = super::super::live_repair::Handle::fixture_create(&root, &worker, evidence.recorder()).unwrap();
         assert!(policy.attach_live(handle.clone()));
-        handle.epoch(open.boundary, crate::package::metadata::SelectedSourceKind::Ordinary, None).unwrap_or_else(|e| panic!("{e}"));
+        handle.fixture_epoch(open.boundary, crate::package::metadata::SelectedSourceKind::Ordinary, None).unwrap_or_else(|e| panic!("{e}"));
         LiveFixture { #[cfg(feature = "dev-log")] root: root.clone(), #[cfg(feature = "dev-log")] handle, #[cfg(feature = "dev-log")] disk_gate: disk_gate.clone() }
     });
     if joint { joint_refresh(&policy, &worker, open, &disk_gate); }
@@ -88,19 +94,19 @@ fn with_owner_options(software: bool, gate_png: bool, joint: bool,
     // Keep the initial generation while refreshing its observed time.
     let device = super::super::event_api_tests::device();
     let encoding = gpu::Encoding { format: gpu::VideoFormat::fit([128, 64], 128, 30).unwrap_or_else(|e| panic!("{e}")), software };
-    let (send, receive) = sync_channel(if joint { video::OBSERVATION_QUEUE } else { 16 });
-    let (format_send, _format_receive) = sync_channel(1);
-    let (_probe_send, probes) = sync_channel(1);
+    let (send, receive) = pipeline::channel::channel(Arc::new(pipeline::Wake::default()));
+    let (format_send, _format_receive) = super::super::pipeline::channel::channel(Default::default());
+    let (_probe_send, probes) = super::super::pipeline::channel::channel(Default::default());
     let bounds = PhysicalRect::new(0, 0, 128, 64).unwrap();
-    let timeline = slots::Timeline::new(SessionTimeUs(0), 30).unwrap_or_else(|e| panic!("{e}"));
-    let target = VideoTarget { send, device: device.clone(), adapter: windows::Win32::Foundation::LUID::default().into(),
+    let (mark_send, mark_receive) = pipeline::channel::channel_with_capacity(Default::default(), 256);
+    let (geometry_updates, _geometry) = pipeline::channel::channel_with_capacity(Default::default(), 1);
+    let mut target = VideoTarget { geometry_updates, send, device: device.clone(), adapter: windows::Win32::Foundation::LUID::default().into(),
         source_bounds: bounds, encoding, rejected: 0, unavailable: Arc::new(AtomicBool::new(false)),
-        evidence: Arc::new(slots::Evidence::new(256)), reconfigure: format_send, probes,
-        pacing: Arc::new(RwLock::new(Some((AdmissionEpoch(1), timeline)))) };
+        evidence: mark_send, reconfigure: format_send, probes };
     let selected = SelectedMonitor { id: MonitorId(1), key: crate::config::DisplayKey::new("owner-fixture").unwrap() };
     let output = Output { key: selected.key.clone(), identity: 1, adapter: target.adapter, bounds,
         dpi_x: None, dpi_y: None, refresh: None, rotation: 0, primary: true, hdr: false, sdr_white: None, unavailable: BTreeMap::new() };
-    let topology = display::topology::Topology::with_notifications(dispatcher.pipeline.notifier());
+    let (_survey, topology, _routes) = display::topology::SurveyOwner::connect(std::iter::once(selected.id), dispatcher.pipeline.notifier(), Default::default());
     let completion = super::super::gpu_completion::Owner::new(dispatcher.pipeline.notifier());
     let _retirement = CompletionGuard { owner: completion.clone(), worker: &worker };
     let painter = pixels::Painter::new(&device).unwrap_or_else(|e| panic!("{e}"));
@@ -114,7 +120,7 @@ fn with_owner_options(software: bool, gate_png: bool, joint: bool,
         border_visible: true, cursor_in_pixels: false, video_connected: true, counters: Default::default(), unavailable: BTreeMap::new() };
     topology.capture(mode.clone());
     let (png, mut rows, mut writer) = still_png::Worker::new(1);
-    if joint { writer.attach_live(policy.clone()); joint_refresh(&policy, &worker, open, &disk_gate); }
+    if joint { writer.attach_live(&policy).unwrap_or_else(|e| panic!("{e}")); joint_refresh(&policy, &worker, open, &disk_gate); }
     let (requests, observations) = stills::Stills::new(rows.remove(0), budget.clone());
     requests.connect_notifications(dispatcher.pipeline.notifier());
     let (ingress, journal) = crate::package::journal::JournalOwner::spawn(crate::protocol::StreamId::Stills,
@@ -149,19 +155,21 @@ fn with_owner_options(software: bool, gate_png: bool, joint: bool,
     let mut readbacks = readback::Readbacks::new(budget);
     readbacks.completion = Some(completion.clone());
     let mut counters = CaptureCounters::default();
+    counters.native_texture_bytes_peak = images.native.allocation_bytes();
+    counters.still_cpu_bytes_reserved_peak = images.native.cpu_allocation_bytes();
     let mut epochs = vec![mode.clone()];
-    let owner = CaptureOwner { retirement: None, retirement_suspends: SuspendWatch::new(worker.suspend_marks()),
+    let owner = CaptureOwner { media: policy.connect_media(Default::default()), input_prefix: worker.pipeline_notify().connect_capture_prefix(selected.id).unwrap(), retirement: None, retirement_suspends: SuspendWatch::new(worker.suspend_marks()),
         pipeline: Some(dispatcher.pipeline.register(MonitorId(1)).unwrap()), completion, format: FormatState::default(),
-        native_capture: None, observations, readbacks,
-        video: VideoFeed { target: &target, worker: &worker, suspends: SuspendWatch::new(worker.suspend_marks()),
-            converter: Some(converter), pending: None, waiting: TimelineWait::default(), pressure: PressureLog::default(),
+        native_capture: None, retiring_capture: None, observations, readbacks,
+        video: VideoFeed { target: &mut target, worker: &worker, suspends: SuspendWatch::new(worker.suspend_marks()),
+            converter: Some(converter), pending: None, pressure: PressureLog::default(),
             #[cfg(feature = "dev-log")] diagnostics: super::super::video_diagnostics::Timings::new("owner_test") },
         output, mode, images: ResourceSlot(Some(images)), painter, device,
         interop: core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().unwrap(),
         selected: &selected, worker: &worker, frame_policy: &policy, topology: &topology, borderless: false,
         png: &png, counters: &mut counters, epochs: &mut epochs, reopen_after: None, reconfiguring: false, frozen_final: None, replacement_hook: None };
     let mut guard = super::super::event_api_tests::ProbeGuard(true);
-    test(owner, open, receive, controls, png_gate, live);
+    test(owner, open, receive, controls, png_gate, live, slots::CaptureMarks { receive: mark_receive, future: None });
     guard.0 = false;
     drop(requests); drop(png);
     let (outcome, result) = result.recv_timeout(Duration::from_secs(if joint { 300 } else { 5 })).expect("PNG worker exit notification");
@@ -176,7 +184,7 @@ fn with_owner_options(software: bool, gate_png: bool, joint: bool,
         }).sum::<u64>();
         println!("PERF_EVIDENCE {}", serde_json::json!({"case":"joint","repeat":0,"accepted_snapshot_rows":snapshots,"setup_read_attempts":2}));
     }
-    result
+    (result, counters)
 }
 fn joint_refresh(policy: &FramePolicy, worker: &WorkerSession, open: Receipt, disk_gate: &std::sync::Mutex<()>) {
     // Same test-only gate as HealthyDisk: a try-lock publication must not be
@@ -198,7 +206,8 @@ fn try_image(owner: &CaptureOwner<'_>, open: Receipt, sequence: u64, age: i64) -
     metadata.extent = owner.images.extent; metadata.geometry = owner.mode.geometry;
     metadata.source_t_us = SessionTimeUs(current(open).0 - age); metadata.recv_t_us = metadata.source_t_us;
     let approval = owner.frame_policy.current(open.boundary.epoch, current(open)).expect("fixture policy");
-    metadata.approval_generation = approval.generation; metadata.coverage = approval.coverage.clone();
+    metadata.capture_source = if owner.worker.elevated_epoch(open.boundary.epoch) { crate::package::metadata::SelectedSourceKind::Elevated } else { crate::package::metadata::SelectedSourceKind::Ordinary };
+    metadata.approval_generation = approval.elevated_visit().map(|_| approval.generation); metadata.coverage = approval.coverage.clone();
     Some((owner.images.native.copy(&source, None).unwrap_or_else(|e| panic!("{e}"))?, metadata))
 }
 fn wait_gpu(owner: &CaptureOwner<'_>) {
@@ -215,7 +224,7 @@ fn deliver(owner: &mut CaptureOwner<'_>, open: Receipt) {
     while owner.video.pending.is_some() {
         assert!(Instant::now() < deadline);
         wait_gpu(owner); refresh(owner, open);
-        owner.video.deliver(&open, owner.frame_policy, &owner.images.native, owner.video.timeline(open.boundary.epoch),
+        owner.video.deliver(&open, &owner.images.native,
             Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
     }
 }
@@ -236,17 +245,16 @@ impl Drop for UnblockPause {
 }
 
 #[test]
-#[ignore = "manual E5 production direct/staged/timeline video routes in hardware and software input modes"]
+#[ignore = "manual E5 ordinary/elevated/early video routes in hardware and software input modes"]
 fn e5_capture_three_video_routes() {
     for software in [false, true] {
         for route in 0..3 {
-            with_owner(software, false, |mut owner, open, receive, _, _| {
+            with_owner(software, false, |mut owner, open, mut receive, _, _| {
                 // Establish a fresh, older approval interval before generated content.
                 authorize(&owner, open);
                 if route == 1 { elevated(&owner, open, 0); }
-                let timeline = owner.video.timeline(open.boundary.epoch).unwrap();
                 let (first, a) = image(&owner, open, 1, 100_000);
-                owner.video.submit(&first, &a, Some(timeline), SIZE, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
+                owner.video.submit(&first, &a, SIZE, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
                 assert!(owner.video.pending.is_some());
                 prime_input(&mut owner);
                 assert!(receive.try_recv().is_err());
@@ -257,28 +265,17 @@ fn e5_capture_three_video_routes() {
                 refresh(&owner, open);
                 match route {
                     0 => owner.images.publish(second, b.clone(), &owner.painter, &mut owner.video,
-                        Some(timeline), SIZE, Instant::now(), owner.counters, &open, owner.frame_policy),
-                    1 => {
-                        elevated(&owner, open, 50_000);
-                        owner.images.native.stage(second, b.clone());
-                        let private = owner.frame_policy.current(open.boundary.epoch, current(open));
-                        owner.images.release_staged(private.as_ref(), current(open), &owner.painter, &mut owner.video,
-                            Some(timeline), SIZE, Instant::now(), owner.counters, &open, owner.frame_policy).unwrap_or_else(|e| panic!("{e}"));
-                        assert!(owner.images.native.staged().is_some(), "uncertified elevated pixels published");
-                        assert!(receive.try_recv().is_err());
-                        elevated(&owner, open, 0);
-                        let approval = owner.frame_policy.current(open.boundary.epoch, current(open));
-                        owner.images.release_staged(approval.as_ref(), current(open), &owner.painter, &mut owner.video,
-                            Some(timeline), SIZE, Instant::now(), owner.counters, &open, owner.frame_policy)
-                    }
+                        SIZE, Instant::now(), owner.counters, &open),
+                    1 => owner.images.publish(second, b.clone(), &owner.painter, &mut owner.video,
+                        SIZE, Instant::now(), owner.counters, &open),
                     _ => {
-                        owner.video.submit(&second, &b, None, SIZE, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
-                        owner.video.release_waiting(timeline, open.boundary.epoch, SIZE, Instant::now(), owner.counters,
-                            &open, owner.frame_policy, &owner.images.native)
+                        owner.video.deliver(&open, &owner.images.native, Instant::now(), owner.counters)
+                            .unwrap_or_else(|e| panic!("{e}"));
+                        owner.video.submit(&second, &b, SIZE, Instant::now(), owner.counters)
                     }
                 }.unwrap_or_else(|e| panic!("{e}"));
                 deliver(&mut owner, open); wait_gpu(&owner);
-                let outputs: Vec<_> = receive.try_iter().collect();
+                let outputs: Vec<_> = std::iter::from_fn(|| receive.try_recv().ok()).collect();
                 assert_eq!(outputs.len(), 2, "route={route} software={software}");
                 assert_eq!(outputs[0].metadata.id, a.id); assert_eq!(outputs[1].metadata.id, b.id);
                 for output in &outputs {
@@ -287,7 +284,7 @@ fn e5_capture_three_video_routes() {
                         super::super::encode::Input::Texture(_) => assert!(!software),
                     }
                 }
-                owner.video.deliver(&open, owner.frame_policy, &owner.images.native, Some(timeline), Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
+                owner.video.deliver(&open, &owner.images.native, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
                 assert!(receive.try_recv().is_err(), "duplicate delivery");
                 owner.images.thumbnails.cancel();
                 owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
@@ -301,13 +298,12 @@ fn e5_capture_three_video_routes() {
 fn e5_capture_service_and_stale_video() {
     for elevated_source in [false, true] {
       for change in 0..3 {
-        with_owner(true, false, |mut owner, open, receive, _, _| {
+        with_owner(true, false, |mut owner, open, mut receive, _, _| {
             authorize(&owner, open);
             if elevated_source { elevated(&owner, open, 0); }
             let (texture, metadata) = image(&owner, open, 1, 0);
-            let timeline = owner.video.timeline(open.boundary.epoch);
             owner.images.publish(texture, metadata.clone(), &owner.painter, &mut owner.video,
-                timeline, SIZE, Instant::now(), owner.counters, &open, owner.frame_policy).unwrap_or_else(|e| panic!("{e}"));
+                SIZE, Instant::now(), owner.counters, &open).unwrap_or_else(|e| panic!("{e}"));
             owner.observations.fixture_select(&owner.images.native, &metadata);
             assert!(owner.video.pending.is_some());
             // Close current intake before servicing this already admitted payload.
@@ -329,24 +325,24 @@ fn e5_capture_service_and_stale_video() {
                 assert!(Instant::now() < deadline, "capture service did not drain");
                 owner.pipeline.as_ref().unwrap().service();
                 owner.completion.service().unwrap_or_else(|e| panic!("{e}"));
-                owner.service_ready(active, SIZE, Instant::now(), current(active)).unwrap_or_else(|e| panic!("{e}"));
+                owner.service_ready(active, owner.worker.elevated_epoch(active.boundary.epoch), Instant::now(), current(active)).unwrap_or_else(|e| panic!("{e}"));
                 if let Some(pending) = &owner.video.pending { assert_eq!(pending.deadline, original); }
                 if owner.video.pending.is_some() || owner.readbacks.has_pending() || !owner.observations.drained() || owner.images.thumbnails.has_pending() {
                     owner.pipeline.as_ref().unwrap().wait(Some(deadline));
                 }
             }
-            if change == 0 && !elevated_source {
-                let output = receive.try_recv().expect("ordinary payload must survive until temporal repair");
+            if change == 0 && metadata.covered() {
+                let output = receive.try_recv().expect("admitted payload must survive until temporal repair");
                 assert_eq!(output.metadata.id, metadata.id);
                 assert_eq!(output.metadata.admission, metadata.admission);
                 assert_eq!(output.metadata.approval_generation, metadata.approval_generation);
                 assert_eq!(output.metadata.source_t_us, metadata.source_t_us);
                 assert_eq!(output.metadata.source_uncertainty_us, metadata.source_uncertainty_us);
-                assert!(output.metadata.elevated_visit().is_none());
+                assert_eq!(output.metadata.elevated_visit(), metadata.elevated_visit());
                 drop(output);
                 assert!(receive.try_recv().is_err(), "duplicate provisional delivery");
             } else {
-                assert!(receive.try_recv().is_err(), "obsolete epoch/elevated permission or unavailable video delivered");
+                assert!(receive.try_recv().is_err(), "obsolete epoch, withdrawn frame or unavailable video delivered");
             }
             if change == 2 { assert!(owner.video.converter.is_none(), "unavailable video retained its converter"); }
             wait_gpu(&owner);
@@ -361,12 +357,11 @@ fn e5_capture_service_and_stale_video() {
 fn e5_capture_pause_resume_and_stop_drain() {
     for stopping in [false, true] {
       for stage in 0..3 {
-        with_owner(true, stage == 2, |mut owner, open, receive, controls, gate| {
+        with_owner(true, stage == 2, |mut owner, open, mut receive, controls, gate| {
             authorize(&owner, open);
             let (texture, metadata) = image(&owner, open, 1, 0);
-            let timeline = owner.video.timeline(open.boundary.epoch);
             owner.images.publish(texture, metadata.clone(), &owner.painter, &mut owner.video,
-                timeline, SIZE, Instant::now(), owner.counters, &open, owner.frame_policy).unwrap_or_else(|e| panic!("{e}"));
+                SIZE, Instant::now(), owner.counters, &open).unwrap_or_else(|e| panic!("{e}"));
             owner.observations.fixture_select(&owner.images.native, &metadata);
             if stage > 0 {
                 owner.observations.work(&owner.device, &owner.images.native, &mut owner.readbacks, owner.png,
@@ -380,7 +375,7 @@ fn e5_capture_pause_resume_and_stop_drain() {
                     if gate.observed.try_recv().is_ok() { break; }
                     refresh(&owner, open);
                     owner.pipeline.as_ref().unwrap().service();
-                    owner.service_ready(open, SIZE, Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
+                    owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
                     if gate.observed.try_recv().is_ok() { break; }
                     owner.pipeline.as_ref().unwrap().wait(Some(until));
                 }
@@ -403,13 +398,14 @@ fn e5_capture_pause_resume_and_stop_drain() {
                 }));
             }
             // Outcomes delivered before the boundary are not pause publications.
-            let _: Vec<_> = receive.try_iter().collect();
-            let mut cutoff = open.boundary; cutoff.time = current(open);
-            let closed = Receipt { boundary: cutoff, ..open };
+            let _: Vec<_> = std::iter::from_fn(|| receive.try_recv().ok()).collect();
+            let closed = boundary_now(open, open.boundary.epoch);
+            let cutoff = closed.boundary;
             owner.worker.fixture_boundary(closed, true);
             if stopping {
                 let root = owner.worker.config().output_root().to_owned();
-                owner.worker.fixture_stop(closed);
+                let stopped = boundary_now(open, open.boundary.epoch);
+                owner.worker.fixture_stop(stopped);
                 owner.finish(Ok(Some(cutoff))).unwrap_or_else(|e| panic!("{e}"));
                 if stage == 2 { assert!(observed_waits.load(Ordering::SeqCst) >= 2); }
                 assert_eq!(std::fs::read_dir(root.join("raw/images")).unwrap().count(), 1,
@@ -417,8 +413,7 @@ fn e5_capture_pause_resume_and_stop_drain() {
                 return;
             }
             let control = owner.worker.clone();
-            let reopened = Receipt { boundary: AdmissionBoundary { epoch: AdmissionEpoch(2), time: cutoff.time,
-                qpc: clock::qpc().unwrap_or_else(|e| panic!("{e}")) }, ..open };
+            let reopened = boundary_now(open, AdmissionEpoch(2));
             // Use the real finish_pause wake, not a sleep-based test release.
             let resume = thread::spawn(move || {
                 let mut guard = UnblockPause { worker: control.clone(), receipt: closed, armed: true };
@@ -429,7 +424,19 @@ fn e5_capture_pause_resume_and_stop_drain() {
                 control.fixture_boundary(reopened, false);
                 guard.armed = false;
             });
-            assert!(owner.on_pause(cutoff).unwrap_or_else(|e| panic!("{e}")));
+            let mut pause = owner.begin_pause(cutoff);
+            loop {
+                if let Some(pipeline) = &owner.pipeline { pipeline.service(); }
+                match owner.poll_pause(cutoff, &mut pause, open.clock).unwrap_or_else(|e| panic!("{e}")) {
+                    PausePoll::Resumed(start) => {
+                        assert_eq!(start.boundary, reopened.boundary);
+                        assert_eq!(start.clock, open.clock);
+                        break;
+                    }
+                    PausePoll::Stopped => panic!("stopped before resume"),
+                    PausePoll::Wait(deadline) => wait_pipeline(owner.pipeline.as_ref(), deadline),
+                }
+            }
             resume.join().unwrap();
             if stage == 2 { assert!(observed_waits.load(Ordering::SeqCst) >= 2); }
             // Remove the test observer before the independent final stop below.
@@ -464,11 +471,13 @@ fn e5_capture_retirement_format_and_fault() {
         assert_eq!(owner.retirement, Some(adjusted));
         let (reply, result) = sync_channel(1);
         assert!(reply.send(FormatReply::ChangedAgain).is_ok());
-        owner.format.pending = Some(PendingFormat { retired_raw_since: None, reply: result, probe_device: None });
+        owner.format.pending = Some(PendingFormat { probe: None, retired_raw_since: None, reply: result, probe_device: None });
         let mut intake = Intake::new(owner.worker);
         assert!(owner.on_format_reply(None, None, &mut intake).unwrap_or_else(|e| panic!("{e}")).is_none());
         assert!(owner.format.pending.is_some(), "format reply consumed before old registrations retired");
-        owner.retire_destinations().unwrap_or_else(|e| panic!("{e}"));
+        wait_gpu(&owner);
+        owner.update_retirement().unwrap_or_else(|e| panic!("{e}"));
+        assert!(owner.retirement.is_none());
         owner.on_format_reply(None, None, &mut intake).unwrap_or_else(|e| panic!("{e}"));
         assert!(owner.format.pending.is_none());
         let released = owner.images.native.fixture_released();
@@ -491,20 +500,15 @@ fn e5_capture_retirement_format_and_fault() {
 }
 
 #[test]
-#[ignore = "manual E5 policy contention leaves approval pending while real readback/thumbnail/PNG progress"]
+#[ignore = "manual E5 readback, thumbnail and PNG progress during policy contention"]
 fn e5_capture_pending_approval_services_other_work() {
-    with_owner(true, true, |mut owner, open, receive, _, gate| {
+    with_owner(true, true, |mut owner, open, mut receive, _, gate| {
         authorize(&owner, open); elevated(&owner, open, 0);
         let (texture, metadata) = image(&owner, open, 1, 10_000);
-        let timeline = owner.video.timeline(open.boundary.epoch);
         owner.images.publish(texture, metadata.clone(), &owner.painter, &mut owner.video,
-            timeline, SIZE, Instant::now(), owner.counters, &open, owner.frame_policy).unwrap_or_else(|e| panic!("{e}"));
+            SIZE, Instant::now(), owner.counters, &open).unwrap_or_else(|e| panic!("{e}"));
         owner.observations.fixture_select(&owner.images.native, &metadata);
         let original = owner.video.pending.as_ref().unwrap().deadline;
-        let now = current(open);
-        let source = Admitted { receipt: open, wgc_time_100ns: 1, source_time: now,
-            dequeued_time: now, recv_time: now };
-        let until = SessionTimeUs(now.0 + MAX_POLICY_CONTENTION_US);
         let policy = owner.frame_policy;
         let gate = gate.unwrap();
         policy.fixture_with_write(|| {
@@ -512,13 +516,11 @@ fn e5_capture_pending_approval_services_other_work() {
             let mut encoding = false;
             loop {
                 assert!(Instant::now() < deadline);
-                assert!(matches!(approval_decision(policy, &source, until, current(open), &mut AdmissionLog::default()), ApprovalDecision::Waiting));
                 owner.pipeline.as_ref().unwrap().service();
-                owner.service_ready(open, SIZE, Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
-                assert_eq!(owner.video.pending.as_ref().unwrap().deadline, original);
-                assert!(receive.try_recv().is_err());
+                owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
+                if let Some(pending) = &owner.video.pending { assert_eq!(pending.deadline, original); }
                 encoding |= gate.observed.try_recv().is_ok();
-                if encoding && !owner.readbacks.has_pending() && !owner.images.thumbnails.has_pending() { break; }
+                if encoding && owner.video.pending.is_none() && !owner.readbacks.has_pending() && !owner.images.thumbnails.has_pending() { break; }
                 owner.pipeline.as_ref().unwrap().wait(Some(deadline));
             }
             assert!(owner.images.native.cpu.used() > 0);
@@ -529,10 +531,10 @@ fn e5_capture_pending_approval_services_other_work() {
             assert!(Instant::now() < deadline);
             refresh(&owner, open);
             owner.pipeline.as_ref().unwrap().service();
-            owner.service_ready(open, SIZE, Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
+            owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
             if owner.video.pending.is_some() || !owner.observations.drained() { owner.pipeline.as_ref().unwrap().wait(Some(deadline)); }
         }
-        assert_eq!(receive.try_iter().count(), 1);
+        assert_eq!(std::iter::from_fn(|| receive.try_recv().ok()).count(), 1);
         wait_gpu(&owner);
         owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
     });
@@ -541,12 +543,11 @@ fn e5_capture_pending_approval_services_other_work() {
 #[test]
 #[ignore = "manual E5 elevated permission revoked while a real PNG job owns the pixels"]
 fn e5_capture_revoked_png_cannot_publish() {
-    with_owner(true, true, |mut owner, open, receive, _, gate| {
+    with_owner(true, true, |mut owner, open, mut receive, _, gate| {
         authorize(&owner, open); elevated(&owner, open, 0);
         let (texture, metadata) = image(&owner, open, 1, 10_000);
-        let timeline = owner.video.timeline(open.boundary.epoch);
         owner.images.publish(texture, metadata.clone(), &owner.painter, &mut owner.video,
-            timeline, SIZE, Instant::now(), owner.counters, &open, owner.frame_policy).unwrap_or_else(|e| panic!("{e}"));
+            SIZE, Instant::now(), owner.counters, &open).unwrap_or_else(|e| panic!("{e}"));
         owner.observations.fixture_select(&owner.images.native, &metadata);
         let gate = gate.unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -568,7 +569,7 @@ fn e5_capture_revoked_png_cannot_publish() {
         while !owner.observations.drained() || owner.video.pending.is_some() {
             assert!(Instant::now() < deadline);
             owner.pipeline.as_ref().unwrap().service();
-            owner.service_ready(open, SIZE, Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
+            owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
             if !owner.observations.drained() || owner.video.pending.is_some() { owner.pipeline.as_ref().unwrap().wait(Some(deadline)); }
         }
         assert!(receive.try_recv().is_err());
@@ -577,33 +578,6 @@ fn e5_capture_revoked_png_cannot_publish() {
         owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
     });
 }
-
-/// Used by the real WGC fixture with a move-only source lease. These are the
-/// same Intake transitions called by CaptureOwner::run, not a copied model.
-pub(in crate::platform::windows) fn cancel_source_approval(frame: wgc::BorrowedFrame, change: u8) {
-    let worker = WorkerSession::still_fixture(std::env::temp_dir());
-    let mut intake = Intake::new(&worker);
-    let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: clock::frequency().unwrap_or_else(|e| panic!("{e}")) };
-    let open = Receipt { clock, qpc: frame.received(), boundary: AdmissionBoundary {
-        epoch: AdmissionEpoch(1), qpc: QpcTick(0), time: SessionTimeUs(0) }, tick_anchor: None };
-    let stamp = clock.time(frame.received()).unwrap();
-    intake.approval = Some(ApprovalPending { borrowed: frame, until: SessionTimeUs(stamp.0 + MAX_POLICY_CONTENTION_US),
-        frame: Admitted { receipt: open, wgc_time_100ns: 1, source_time: stamp, dequeued_time: stamp, recv_time: stamp },
-        #[cfg(feature = "dev-log")]
-        wait: super::super::video_diagnostics::Timings::new("pending_source_test").span(super::super::video_diagnostics::Stage::CaptureApprovalWait),
-    });
-    intake.observe_admission(&Admission::Open(open));
-    assert!(intake.approval.is_some());
-    match change {
-        0 => intake.observe_admission(&Admission::Closed(Some(open.boundary))), // Pause
-        1 => intake.observe_admission(&Admission::Closed(None)), // Stop
-        2 => intake.cancel_approval(), // format/lost item
-        _ => intake.observe_admission(&Admission::Open(Receipt { boundary: AdmissionBoundary {
-            epoch: AdmissionEpoch(2), ..open.boundary }, ..open })),
-    }
-    assert!(intake.approval.is_none());
-}
-
 
 #[cfg(feature = "dev-log")]
 #[test]
@@ -614,21 +588,15 @@ fn e5_history_selection_diagnostics() {
         let (texture, metadata) = image(&owner, open, 1, 100_000);
         owner.images.native.remember(texture, metadata.clone());
         let interval = super::super::still_time::Interval { geometry: metadata.geometry.id,
-            capture: metadata.id.epoch, admission: metadata.admission, approval: metadata.approval_generation,
-            elevated_visit: metadata.elevated_visit() };
+            capture: metadata.id.epoch, admission: metadata.admission, elevated_visit: metadata.elevated_visit() };
         let adjustment = super::super::still_time::Adjustment::from_receipt(current(open), None).unwrap();
-        // Ordinary payloads survive a generation change until temporal repair;
-        // a different admission must still be rejected by the same selector.
-        let mut later_generation = interval;
-        later_generation.approval = crate::capture::frame::ApprovalGeneration(interval.approval.0 + 1);
-        assert!(super::super::still_time::preceding(&owner.images.native, later_generation, adjustment, (60, 1)).before.is_ok());
         let mut mismatch = interval;
         mismatch.admission = AdmissionEpoch(interval.admission.0 + 1);
         let mut holds = native::Holds::new(owner.readbacks.budget().clone());
         let output = crate::devlog::capture_fixture(|| {
-            let pair = super::super::still_time::preceding(&owner.images.native, mismatch, adjustment, (60, 1));
+            let pair = super::super::still_time::preceding(&owner.images.native.history, mismatch, adjustment, (60, 1));
             assert!(matches!(pair.before, Err(super::super::still_time::Missing::NoEligibleFrame)));
-            let pair = super::super::still_time::preceding(&owner.images.native, interval, adjustment, (60, 1));
+            let pair = super::super::still_time::preceding(&owner.images.native.history, interval, adjustment, (60, 1));
             let frame = pair.before.unwrap();
             frame.note_release("diagnostic_fixture_release".to_owned());
             frame.release_native();

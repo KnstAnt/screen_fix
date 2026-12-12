@@ -6,9 +6,9 @@ This change instruments the existing algorithm and adds manual Windows fixtures.
 
 The supplied attempt showed expensive registration of segments containing hundreds of frame rows and long `png_correction` calls before queued PNG work. Earlier registration scaling tests used one row per segment; native PNG burst/stress fixtures used `fixture_step` without attached live correction. They do not execute this combined path. These new fixtures execute those paths deterministically; they cannot guarantee a particular number of seconds or reproduce every capture/driver/disk condition on every machine.
 
-`registration_dependency_stress_matrix` calls actual `Handle::register_video` with 1, 128, 589 and 1000 rows, distinct/repeated frame IDs, three independent repetitions. It checks moved bytes, every journal row, READY/CURRENT/dependency presence, unique frame links and committed generation. Input media is the existing released-file handoff fixture, not codec output: this measures durable ownership transfer and metadata, not media encoding or verifier correctness. Each frame has the same deterministic workload identity across repetitions. No random generator is used (seed field is 0).
+`registration_dependency_stress_matrix` calls actual `Handle::register_video` with 1, 128, 589 and 1000 rows, distinct/repeated frame IDs, three independent repetitions. It checks moved bytes and every complete journal mapping against its input row, including source identity, times, repeated status and physical mapping; it rejects missing/extra rows. Marker files, unique link counts and internal generation increments are not performance-workload acceptance conditions. Input media is the existing released-file handoff fixture, not codec output: this measures durable ownership transfer and metadata, not media encoding or verifier correctness. Each frame has the same deterministic workload identity across repetitions. No random generator is used (seed field is 0).
 
-`png_live_correction_stress_matrix` runs actual `Worker::run`, attaches the real live policy/history and preloads 1, 20 or 80 committed occurrences. Twenty queued jobs enter before initial correction. Initial occurrence states must become Allowed. At the existing AFTER-correction iteration seam, the fixture supplies either stable evidence or a genuinely invalidating late event (source 120 after last accepted read 100, image source 150). New jobs have source 420 and remain allowed after reads at 300/400. The next correction must remove old images/withdraw IDs in the late case while preserving them in the stable case, before draining the remaining nineteen jobs. The fixture checks all twenty saves, zero failures/drops/pending jobs, final complete provenance count, and nonzero real history/correction/PNG stages. Seed inventory is loaded and must remain in the stable case and disappear in the late case.
+`png_live_correction_stress_matrix` runs actual `Worker::run`, attaches the real live policy/history and preloads 1, 20 or 80 committed occurrences. Twenty queued jobs enter before initial correction. Initial occurrence states must become Allowed (the existing read-only test seam remains until P3/P4 replaces the private backend). At the existing AFTER-correction iteration seam, the fixture supplies either stable evidence or a genuinely invalidating late event (source 120 after last accepted read 100, image source 150). New jobs have source 420 and remain allowed after reads at 300/400. The next correction must remove old images/withdraw IDs in the late case while preserving them in the stable case, at every subsequent post-correction gate before permitting the next queued publication. The fixture checks all twenty saves, zero failures/drops/pending jobs, final complete provenance count, without requiring a particular internal phase decomposition or count. Seed inventory is loaded and must remain in the stable case and disappear in the late case.
 
 Preloaded image bytes are released-image stand-ins: correction does not decode them. New jobs use the existing 8x6 CPU pixel fixture and actual PNG encode/sync/publication. This isolates ownership/history disk work; it is not a 4K PNG codec benchmark. Use the existing `large_frame_stress_matrix` alongside it when investigating pixel-size costs. The resume helper validates every committed provenance sequence and EOF offset and the complete inventory/file sizes before adopting the same journal for append; it cannot fabricate progress.
 
@@ -119,13 +119,13 @@ published or deduplicated image. Workload coverage failures use `workload_*` lab
 separate from data-accounting failures. No minimum correction calls, exact internal
 phase names, minimum delay, positive overlap or mandatory overflow is required.
 
-`PERF_JOINT` reports capture counters and contract labels before normal owner closure.
+`PERF_JOINT` reports feed/queue evidence and contract labels before normal owner closure; its capture-counter field directs the reader to the final result.
 `PERF_JOINT_FEED` is one bounded scope-exit record with the last work phase, panic flag,
 source losses, offered/retained quarter counts, missed PNG windows and count/total/max
 microseconds for feed service, feed policy refresh, image creation, publication and
 separately drain policy refresh.
 `PERF_JOINT_PNG_EXIT` reports worker counters and its error before propagating it.
-`PERF_JOINT_RESULT` reports PNG outcomes/overlap and all collected contract failures
+`PERF_JOINT_RESULT` reports final capture counters, PNG outcomes/overlap and all collected contract failures
 before the final assertion, after ordinary closure. Early operational failures retain
 scope diagnostics where Rust unwinding occurs; process termination, hung OS calls or
 failed output are not claimed to deliver a final record. The native-resource abort
@@ -168,3 +168,56 @@ coverage. Unexpected runner exceptions report interrupted/incomplete coverage wi
 claiming the unvisited test count is known. Native output and source fingerprints remain.
 
 R4 has not been built or executed. No new performance or correctness results are claimed.
+
+
+## Migration P1 baseline correction — 2026-12-06
+
+The supplied R4 Windows run reached 35/36 stages; the joint failure is not proof of
+production frame loss. Its fixture omitted `Stills::prepare_capture`, which the real
+capture loop calls before native copy. Without this handoff, old native history could
+occupy the pool even though the consumer dropped each received input. P1 uses that
+same existing call before each fixed offer, allowing its existing readback/release
+path to progress. A busy pool does not wait or replay a missed source slot.
+
+The 600 slots at 60 fps, 60 ten-slot PNG windows, 128-observation handoff batches,
+registration sizes/repeats and PNG sizes/20-job schedule are unchanged. `prepare_blocked`
+counts offers denied before copy; `native_missed` now counts only copy attempts that
+returned no destination. Both are included in `missed_source_slots`, together with
+scheduler misses. These are fixture-source omissions, separate from actual generated
+video observations lost by queue/conversion/approval. Use the corrected P1 run as the
+before/after baseline; R4's fixture-starved throughput is not directly comparable.
+
+The native consumer still drops each input before metadata IO. No forced native release,
+GPU wait or extra pool was added. Existing completion/readback service and owner finish
+remain responsible for release. Capture counters are returned after owner finish;
+allocation peaks are sampled through the same existing methods as production startup.
+The final result therefore includes actual still-buffer/readback counters, not a
+pre-finish default snapshot. PNG counters remain collected after PNG owner exit.
+
+The registration/joint workload reads transferred bytes and complete rows at the current
+backend location. Those access paths must move with the backend in P3/P4; no future API
+or new recorder is introduced in P1. Joint validation now reads transferred bytes and
+rows on the consumer between registrations, outside the timed register call; this added
+validation IO is another reason to establish a fresh P1 baseline rather than compare
+R4 joint totals as identical implementations. Initial PNG Allowed STATE remains a
+read-only observation of the worker result: the existing permission API can itself build
+proof and would mask a skipped correction pass. Replace this seam with the backend in
+P3/P4; do not delete the initial-work oracle in advance. Timing phase
+samples are retained as observations, without requiring redundant scans, marker writes,
+sync counts or a specific loop count. PNG source-age must still have no samples because
+the fixture uses a synthetic clock. Late correction remains checked at every existing
+post-correction gate before allowing further queued publication, plus final inventory,
+withdrawal, job balances and provenance completeness.
+
+Existing low-level registration race/corruption tests in `live_repair/tests.rs` still
+exercise the current private protocol (READY/commit generation, dirty claims, invalid
+catalogs); simply deleting those assertions would remove their fault-injection oracle.
+They remain until the corresponding P3/P4 implementation replaces that protocol and
+its tests together. `repair_groups_tests.rs`, journal/revocation and still tests retain
+their current algorithm/outcome coverage. P1 does not claim that every existing unit
+test is already backend-independent. Plan section 4 assigns new FIFO/eviction,
+flushed-prefix, concurrent-tail rewrite and cross-stage loss contracts to the stages
+that implement them; they cannot be executed against nonexistent APIs now.
+
+No build, check, formatter, test, application or benchmark was run for P1. These are
+static fixture/contract corrections only; no runtime success or speedup is claimed.

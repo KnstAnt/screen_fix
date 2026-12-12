@@ -2,6 +2,7 @@
 //! A child is launched once, in the recorder's Windows session and token.
 
 use std::{
+    collections::VecDeque,
     io,
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -28,7 +29,7 @@ use windows_sys::Win32::{
     },
 };
 
-use screen_fix_native_observation::{channel::RecorderEndpoint, wake::WakeEvent};
+use screen_fix_native_observation::{channel::{EVIDENCE_SLOTS, RecorderEndpoint}, wake::WakeEvent};
 
 use crate::devlog::devlog;
 
@@ -42,8 +43,6 @@ use crate::protocol::{
 const WAIT_ONLY: u32 = 0x0010_0000;
 const CLEANUP_WAIT: Duration = Duration::from_millis(750);
 pub(super) const READY_WAIT: Duration = Duration::from_secs(5);
-const POLL_BATCH: usize = 512;
-const WAIT_SLICE: Duration = Duration::from_millis(4);
 const HELPER_NAME: &str = "screen-fix-input-helper.exe";
 
 #[derive(Debug)]
@@ -59,10 +58,24 @@ pub(super) enum HelperError {
     ProducerStalled(Producer),
 }
 
+/// The startup owner waits for actual child cleanup after the buffer releases its job.
+pub(super) struct HelperExit(std::sync::Arc<OwnedHandle>);
+
+impl Drop for HelperExit {
+    fn drop(&mut self) {
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), CLEANUP_WAIT.as_millis() as u32) };
+    }
+}
+
+pub(super) struct HelperShutdown {
+    deadline: Instant,
+}
+
 pub(super) struct InputHelper {
     channel: RecorderEndpoint,
+    batch: VecDeque<HelperToCore>,
     wake: WakeEvent,
-    process: OwnedHandle,
+    process: std::sync::Arc<OwnedHandle>,
     // Closing this is the last-resort process cleanup, including parent crash.
     job: Option<OwnedHandle>,
     received: [Option<(SourceSequence, QpcTick)>; Producer::ALL.len()],
@@ -73,8 +86,23 @@ pub(super) struct InputHelper {
     logged_devices: std::collections::BTreeSet<DeviceId>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Intake { Deferred, Full, Empty }
+
+/// Keep a batch in place when admission changes during intake. A retained
+/// batch consumes its original share of the ring-sized processing budget.
+fn stage_batch<T>(batch: &mut VecDeque<T>, mut receive: impl FnMut() -> Result<Option<T>, PacketError>,
+    dispatch: impl FnOnce() -> bool) -> Result<Intake, PacketError> {
+    let mut state = Intake::Full;
+    for _ in batch.len()..EVIDENCE_SLOTS {
+        let Some(record) = receive()? else { state = Intake::Empty; break; };
+        batch.push_back(record);
+    }
+    Ok(if dispatch() { state } else { Intake::Deferred })
+}
+
 impl InputHelper {
-    pub(super) fn start(config: ConfigureInput) -> Result<Self, HelperError> {
+    pub(super) fn start(config: ConfigureInput) -> Result<(HelperExit, Self), HelperError> {
         let exe = std::env::current_exe().map_err(|error|
             HelperError::Windows("Find the recorder executable", error))?.with_file_name(HELPER_NAME);
         let executable = super::wide(&exe);
@@ -129,14 +157,15 @@ impl InputHelper {
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(native_error("Resume the input helper"));
         }
-        Ok(Self {
-            channel, wake, process, job: Some(job), received: [None; Producer::ALL.len()], progress: [None; Producer::ALL.len()], registration: None,
+        let process = std::sync::Arc::new(process);
+        Ok((HelperExit(process.clone()), Self {
+            channel, batch: VecDeque::new(), wake, process, job: Some(job), received: [None; Producer::ALL.len()], progress: [None; Producer::ALL.len()], registration: None,
             logged_devices: Default::default(),
-        })
+        }))
     }
 
-    pub(super) fn poll(&mut self, consume: impl FnMut(HelperToCore)) -> Result<(), HelperError> {
-        self.drain(consume)?;
+    pub(super) fn poll(&mut self, dispatch: impl FnOnce() -> bool, consume: impl FnMut(HelperToCore)) -> Result<(), HelperError> {
+        if self.drain(dispatch, consume)? == Intake::Deferred { return Ok(()); }
         self.poll_status()?;
         if let Some(code) = self.exit_code()? {
             self.poll_status()?;
@@ -159,14 +188,20 @@ impl InputHelper {
         }
     }
 
-    fn drain(&mut self, mut consume: impl FnMut(HelperToCore)) -> Result<bool, HelperError> {
-        for _ in 0..POLL_BATCH {
-            let Some(record) = self.channel.receive().map_err(HelperError::Protocol)? else { return Ok(true) };
-            self.validate(&record)?;
+    fn drain(&mut self, dispatch: impl FnOnce() -> bool, mut consume: impl FnMut(HelperToCore))
+        -> Result<Intake, HelperError> {
+        let intake = stage_batch(&mut self.batch, || self.channel.receive(), dispatch);
+        if matches!(intake, Ok(Intake::Deferred)) { return Ok(Intake::Deferred); }
+        // On protocol failure still dispatch the valid prefix before reporting it.
+        while let Some(record) = self.batch.pop_front() {
+            if let Err(error) = self.validate(&record) {
+                self.batch.clear();
+                return Err(error);
+            }
             if crate::devlog::ENABLED { devlog_record(&record, &mut self.logged_devices); }
             consume(record);
         }
-        Ok(false)
+        intake.map_err(HelperError::Protocol)
     }
 
     fn validate(&mut self, record: &HelperToCore) -> Result<(), HelperError> {
@@ -191,8 +226,12 @@ impl InputHelper {
         };
         let index = producer.index();
         let previous = &mut self.received[index];
-        let expected = previous.map_or(Some(1), |(seq, _)| seq.0.checked_add(1));
-        if Some(first.0) != expected || first_qpc.0 < 0
+        let next = previous.map_or(Some(1), |(seq, _)| seq.0.checked_add(1));
+        let ordered = next.is_some_and(|next| match producer {
+            Producer::RawInput | Producer::DeviceNotifications | Producer::OptionalHid => first.0 >= next,
+            Producer::KeyboardHook | Producer::PointerHook => first.0 == next,
+        });
+        if !ordered || first_qpc.0 < 0
             || self.progress[index].is_some_and(|bound| first_qpc < bound)
             || previous.is_some_and(|(_, at)| first_qpc < at)
         {
@@ -203,11 +242,7 @@ impl InputHelper {
     }
 
     pub(super) fn exit_code(&self) -> Result<Option<u32>, HelperError> {
-        self.wait_for_exit(Duration::ZERO)
-    }
-
-    fn wait_for_exit(&self, timeout: Duration) -> Result<Option<u32>, HelperError> {
-        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), timeout.as_millis() as u32) } {
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
             WAIT_TIMEOUT => Ok(None),
             WAIT_OBJECT_0 => {
                 let mut code = 0;
@@ -230,40 +265,31 @@ impl InputHelper {
         drop(self.job.take());
     }
 
-    pub(super) fn shutdown(
-        &mut self, limit: Option<Instant>, mut consume: impl FnMut(HelperToCore),
-    ) -> Result<(), HelperError> {
+    pub(super) fn begin_shutdown(&mut self, limit: Option<Instant>) -> Result<HelperShutdown, HelperError> {
         self.channel.request_stop();
         self.signal()?;
         let normal = Instant::now() + CLEANUP_WAIT;
-        let deadline = limit.map_or(normal, |limit| normal.min(limit));
-        loop {
-            self.drain(&mut consume)?;
-            if let Some(code) = self.wait_for_exit(WAIT_SLICE)? {
-                while !self.drain(&mut consume)? {
-                    if Instant::now() >= deadline { return Err(HelperError::ShutdownTimeout); }
-                }
-                self.poll_status()?;
-                return if code == 0 { Ok(()) } else { Err(HelperError::UnexpectedExit(code)) };
-            }
-            if Instant::now() >= deadline {
-                drop(self.job.take());
-                return Err(HelperError::ShutdownTimeout);
-            }
+        Ok(HelperShutdown { deadline: limit.map_or(normal, |limit| normal.min(limit)) })
+    }
+
+    pub(super) fn poll_shutdown(&mut self, stop: &HelperShutdown, consume: impl FnMut(HelperToCore))
+        -> Result<bool, HelperError> {
+        // An empty ring certifies the tail only when exit was observed before reading.
+        let exited = self.exit_code()?;
+        let empty = self.drain(|| true, consume)? == Intake::Empty;
+        if let Some(code) = exited && empty {
+            self.poll_status()?;
+            return if code == 0 { Ok(true) } else { Err(HelperError::UnexpectedExit(code)) };
         }
+        if Instant::now() >= stop.deadline {
+            drop(self.job.take());
+            return Err(HelperError::ShutdownTimeout);
+        }
+        Ok(false)
     }
 
     fn signal(&self) -> Result<(), HelperError> {
         self.wake.set().map_err(|error| HelperError::Windows("Wake the input helper", error))
-    }
-}
-
-impl Drop for InputHelper {
-    fn drop(&mut self) {
-        // Closing the job kills the helper; the wait for its exit keeps the
-        // ordinary cleanup bound (A2).
-        drop(self.job.take());
-        unsafe { WaitForSingleObject(self.process.as_raw_handle(), CLEANUP_WAIT.as_millis() as u32) };
     }
 }
 
@@ -470,4 +496,24 @@ impl From<HelperError> for super::ProbeError {
             .with_raw_input_registration(error.raw_input_registration())
             .owned_by(crate::package::diagnostics::FailureComponent::InputHelper)
     }
+}
+
+#[test]
+fn resume_during_intake_keeps_the_batch_in_fifo_order() {
+    let mut batch = VecDeque::new();
+    let paused = std::cell::Cell::new(true);
+    let mut first = [1_usize, 2].into_iter();
+    let intake = stage_batch(&mut batch, || {
+        let item = first.next();
+        if item == Some(2) { paused.set(false); }
+        Ok(item)
+    }, || paused.get()).unwrap();
+    assert_eq!(intake, Intake::Deferred);
+    assert_eq!(batch.len(), 2);
+
+    let mut next = 3..;
+    assert_eq!(stage_batch(&mut batch, || Ok(next.next()), || true).unwrap(), Intake::Full);
+    assert!(batch.drain(..).eq(1..=EVIDENCE_SLOTS));
+    assert_eq!(next.next(), Some(EVIDENCE_SLOTS + 1));
+    assert_eq!(stage_batch(&mut batch, || Ok(None), || true).unwrap(), Intake::Empty);
 }

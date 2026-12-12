@@ -48,8 +48,8 @@ impl MotionSampler {
         self.expire(t);
         self.emit_ready(&mut resolve);
         if self.prefix.len() == MAX_PENDING {
-            resolve(Sampled::Dropped(input));
-            return;
+            let lost = self.prefix.pop_front().expect("full motion prefix");
+            resolve(Sampled::Dropped(lost.input));
         }
         let sample = match &first.packet.sample {
             InputSample::Hid(report) if report.is_pen() => {
@@ -144,11 +144,6 @@ impl MotionSampler {
         }
     }
 
-    pub fn discard_pending(&mut self) -> impl Iterator<Item = HeldInput> + '_ {
-        self.movement.clear();
-        self.prefix.drain(..).map(|slot| slot.input)
-    }
-
     pub fn unresolved_before(&self) -> Option<SessionTimeUs> {
         self.prefix.front().map(|slot| slot.input.receipt())
     }
@@ -232,6 +227,27 @@ mod tests {
         let mut out = Vec::new();
         sampler.advance(SessionTimeUs(bound), |sampled| out.push(outcome(sampled)));
         out
+    }
+
+    #[test]
+    fn full_motion_prefix_preserves_survivors_and_the_new_button() {
+        let mut sampler = MotionSampler::default();
+        let mut held = PhysicalHeld::default();
+        for at in 0..MAX_PENDING as i64 {
+            let input = observe(&mut held, hook_pointer(WM_MOUSEMOVE, 0), at, None);
+            sampler.prefix.push_back(Slot { input, pending: (at == 0).then_some(Lane::Pointer), thinned: false });
+        }
+        sampler.movement.insert(Lane::Pointer, Movement { at: SessionTimeUs(0), switches: 0 });
+        let button = observe(&mut held, hook_pointer(WM_LBUTTONDOWN, 0), MAX_PENDING as i64, None);
+        let mut events = Vec::new();
+        sampler.push(button, |sample| events.push(match sample {
+            Sampled::Dropped(row) => (true, row.receipt().0),
+            Sampled::Retained(row) => (false, row.receipt().0),
+            Sampled::Thinned(_) => panic!("unexpected thinning"),
+        }));
+        assert_eq!(events[0], (true, 0));
+        assert!(events[1..].iter().copied().eq((1..=MAX_PENDING as i64).map(|at| (false, at))));
+        assert!(sampler.unresolved_before().is_none());
     }
 
     #[test]

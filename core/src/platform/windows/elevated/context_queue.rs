@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use screen_fix_native_observation::LossSpan;
 use screen_fix_protocol::{QpcTick, ipc::elevated::{
     ContextEvidence, NativeObservation, ReadBinding, ReadUnavailable, VisitBinding, WindowNotice,
-    runtime::{ContextGap, ContextGapCause, ContextProducer, Observation},
+    runtime::{ContextProducer, Observation},
 }};
 
 use crate::util::keep_earlier;
@@ -24,7 +24,7 @@ pub(in crate::platform::windows) enum ContextDelivery {
 #[derive(Default)]
 pub(super) struct ContextQueue {
     items: VecDeque<(QpcTick, ContextDelivery)>,
-    pressure: Option<ContextGap>,
+    pressure: Option<LossSpan>,
     optional_dropped: Option<LossSpan>,
 }
 
@@ -32,34 +32,32 @@ impl ContextQueue {
     /// Stage `delivery`, received at `arrived`. A notice the staging cannot
     /// hold restricts its visit before its first possible receipt.
     pub(super) fn push(&mut self, arrived: QpcTick, delivery: ContextDelivery, restrict: impl Fn(VisitBinding, QpcTick)) {
-        if self.items.len() < CONTEXT_CAPACITY {
-            self.items.push_back((arrived, delivery));
-            return;
-        }
-        match delivery {
+        let displaced = (self.items.len() == CONTEXT_CAPACITY)
+            .then(|| self.items.pop_front().expect("full context queue").1);
+        self.items.push_back((arrived, delivery));
+        let Some(oldest) = displaced else { return };
+        match oldest {
             ContextDelivery::Observation(Observation::Item {
-                producer: ContextProducer::Notices, position, evidence: ContextEvidence::Notice(notice),
+                producer: ContextProducer::Notices, evidence: ContextEvidence::Notice(notice), ..
             }) => {
                 restrict(notice.visit, notice.first_qpc);
-                merge_context_gap(&mut self.pressure, ContextGap {
-                    visit: notice.visit, producer: ContextProducer::Notices, cause: ContextGapCause::Overflow,
-                    first_position: position, last_position: position,
-                    first_qpc: notice.first_qpc, last_qpc: notice.observed_qpc,
+                merge_loss(&mut self.pressure, LossSpan {
+                    first: notice.first_qpc, last: notice.observed_qpc, count: 1,
                 });
             }
-            ContextDelivery::Observation(Observation::Gap(gap)) if gap.producer == ContextProducer::Notices =>
-                merge_context_gap(&mut self.pressure, gap),
-            ContextDelivery::Observation(Observation::Item { evidence, .. }) => self.drop_optional(evidence.source().1),
-            ContextDelivery::Observation(Observation::Gap(gap)) => self.drop_optional(gap.first_qpc),
-            ContextDelivery::Rejected(read, _) => self.drop_optional(read.requested_qpc),
+            ContextDelivery::Observation(Observation::Gap(gap)) => {
+                let pending = if gap.producer == ContextProducer::Notices {
+                    &mut self.pressure
+                } else {
+                    &mut self.optional_dropped
+                };
+                merge_loss(pending, LossSpan { first: gap.first_qpc, last: gap.last_qpc, count: gap.count() });
+            }
+            ContextDelivery::Observation(Observation::Item { evidence, .. }) =>
+                merge_loss(&mut self.optional_dropped, LossSpan::at(evidence.source().1)),
+            ContextDelivery::Rejected(read, _) =>
+                merge_loss(&mut self.optional_dropped, LossSpan::at(read.requested_qpc)),
             ContextDelivery::Observation(_) => {}
-        }
-    }
-
-    fn drop_optional(&mut self, at: QpcTick) {
-        match &mut self.optional_dropped {
-            Some(span) => span.note(at),
-            None => self.optional_dropped = Some(LossSpan::at(at)),
         }
     }
 
@@ -140,27 +138,68 @@ impl ContextQueue {
     }
 
     pub(super) fn pressure_first(&self) -> Option<QpcTick> {
-        self.pressure.map(|gap| gap.first_qpc)
+        self.pressure.map(|span| span.first)
     }
 
-    pub(super) fn take_pressure(&mut self) -> Option<ContextGap> {
-        self.pressure.take()
-    }
-
-    pub(super) fn take_optional_loss(&mut self) -> Option<LossSpan> {
-        self.optional_dropped.take()
+    /// Classify each source before merging. Only lost notices invalidate input.
+    pub(super) fn take_losses(&mut self, cutoff: Option<QpcTick>) -> (bool, Option<LossSpan>) {
+        let admitted = |at| cutoff.is_none_or(|end| at <= end);
+        let notice = self.pressure.take().filter(|span| admitted(span.first));
+        let optional = self.optional_dropped.take().filter(|span| admitted(span.first));
+        let mut loss = notice;
+        if let Some(span) = optional { merge_loss(&mut loss, span); }
+        (notice.is_some(), loss)
     }
 }
 
-/// Extend the pending notice pressure gap with a later one, or start it. The
-/// pending gap keeps its visit, cause and first position.
-fn merge_context_gap(pending: &mut Option<ContextGap>, gap: ContextGap) {
+// Position ranges can be disjoint or restart on a new visit.
+fn merge_loss(pending: &mut Option<LossSpan>, loss: LossSpan) {
     match pending {
-        Some(previous) => {
-            previous.last_position = gap.last_position;
-            previous.first_qpc = previous.first_qpc.min(gap.first_qpc);
-            previous.last_qpc = previous.last_qpc.max(gap.last_qpc);
-        }
-        None => *pending = Some(gap),
+        Some(span) => span.merge(loss),
+        None => *pending = Some(loss),
     }
+}
+
+#[test]
+fn pressure_tracks_the_displaced_producer_and_preserves_survivor_order() {
+    use std::num::{NonZeroU32, NonZeroU64};
+    use screen_fix_protocol::ipc::elevated::runtime::{ContextGap, ContextGapCause};
+    use screen_fix_protocol::{AdmissionEpoch, FocusGeneration, WindowId, ipc::{ProcessInstance, elevated::WindowInstance}};
+    let visit = VisitBinding {
+        epoch: AdmissionEpoch(1), source_generation: NonZeroU64::MIN, grant: NonZeroU64::MIN, witness_revision: 0,
+        foreground: WindowInstance { window: WindowId(1), thread: NonZeroU32::MIN,
+            process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 } },
+        focus_generation: FocusGeneration(1), focus_revision: 0, resync_revision: NonZeroU64::MIN,
+    };
+    let mut queue = ContextQueue::default();
+    let push = |queue: &mut ContextQueue, index: usize| {
+        let stamp = QpcTick(index as i64 * 10);
+        let position = NonZeroU64::new(index as u64 * 10).unwrap();
+        let gap = ContextGap {
+            visit, producer: if matches!(index, 2 | 3) { ContextProducer::Notices } else { ContextProducer::Automation },
+            cause: ContextGapCause::Overflow, first_position: position,
+            last_position: NonZeroU64::new(position.get() + 2).unwrap(),
+            first_qpc: stamp, last_qpc: QpcTick(stamp.0 + 5),
+        };
+        queue.push(stamp, ContextDelivery::Observation(Observation::Gap(gap)), |_, _| unreachable!());
+    };
+    for index in 1..=CONTEXT_CAPACITY { push(&mut queue, index); }
+    assert_eq!(queue.take_losses(None), (false, None));
+    push(&mut queue, CONTEXT_CAPACITY + 1);
+    assert_eq!(queue.take_losses(None), (false, Some(LossSpan { first: QpcTick(10), last: QpcTick(15), count: 3 })));
+    push(&mut queue, CONTEXT_CAPACITY + 2);
+    assert_eq!(queue.take_losses(Some(QpcTick(20))), (true, Some(LossSpan { first: QpcTick(20), last: QpcTick(25), count: 3 })));
+    assert_eq!(queue.take_losses(None), (false, None));
+    assert!(queue.items.iter().map(|(at, _)| at.0).eq((3..=CONTEXT_CAPACITY as i64 + 2).map(|i| i * 10)));
+
+    let mut sparse = ContextQueue::default();
+    for index in 2..=CONTEXT_CAPACITY + 3 { push(&mut sparse, index); }
+    assert_eq!(sparse.pressure_first(), Some(QpcTick(20)));
+    assert_eq!(sparse.take_losses(None), (true, Some(LossSpan { first: QpcTick(20), last: QpcTick(35), count: 6 })));
+    assert_eq!(sparse.pressure_first(), None);
+
+    let mut closing = ContextQueue::default();
+    for index in 1..=CONTEXT_CAPACITY + 2 { push(&mut closing, index); }
+    assert_eq!(closing.take_losses(Some(QpcTick(15))), (false, Some(LossSpan { first: QpcTick(10), last: QpcTick(15), count: 3 })));
+    assert_eq!(closing.take_losses(None), (false, None));
 }

@@ -2,17 +2,15 @@
 //! copied out of native bitmaps, then a bounded PNG owner publishes assets.
 
 use std::{
+    collections::VecDeque,
     fs::{self, OpenOptions},
     io,
     mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
     ptr::null_mut,
     sync::{
         Arc, atomic::{AtomicBool, Ordering::{Acquire, Release}},
-        mpsc::{Receiver, SyncSender, sync_channel},
     },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -28,7 +26,8 @@ use windows_sys::Win32::{
 
 use crate::{package::{ArtifactKind, ArtifactRef, ImageDigest, metadata::{AttemptLayout, ImageFile}},
     protocol::{ClockOrigin, PhysicalPoint, QpcTick}};
-use super::super::{ProbeError, clock, io_error};
+use super::super::{clock, pipeline::{channel, Wake}};
+use concurrent_queue::PopError;
 
 const POLL: Duration = Duration::from_millis(50);
 const MAX_EDGE: usize = 256;
@@ -46,10 +45,10 @@ pub(super) struct Tracker {
     previous: Option<State>,
     standards: Vec<(usize, &'static str)>,
     next_poll: Instant,
-    sender: Option<SyncSender<Job>>,
-    owner: Option<thread::JoinHandle<Vec<ImageFile>>>,
-    returned: Receiver<Completion>,
-    pending: Vec<Observed>,
+    sender: channel::Sender<Job>,
+    returned: channel::Receiver<Completion>,
+    // A withdrawn job still occupies its FIFO slot until the PNG owner replies.
+    pending: VecDeque<Option<Observed>>,
     cancelled: Arc<AtomicBool>,
     /// Set once by the asset owner when it stopped after an unexpected exit.
     owner_lost: Arc<AtomicBool>,
@@ -58,37 +57,54 @@ pub(super) struct Tracker {
     unqueued: Option<usize>,
 }
 
-impl Tracker {
-    pub fn start(layout: &AttemptLayout) -> Result<Self, ProbeError> {
-        let layout = layout.clone();
-        let (sender, jobs) = sync_channel::<Job>(QUEUE);
-        let (returning, returned) = sync_channel(QUEUE);
+pub(in crate::platform::windows) struct Port {
+    sender: channel::Sender<Job>,
+    returned: channel::Receiver<Completion>,
+    cancelled: Arc<AtomicBool>,
+    owner_lost: Arc<AtomicBool>,
+}
+
+pub(in crate::platform::windows) struct Writer {
+    jobs: channel::Receiver<Job>,
+    returning: channel::Sender<Completion>,
+    cancelled: Arc<AtomicBool>,
+    owner_lost: Arc<AtomicBool>,
+    failed: bool,
+    pub inventory: Vec<ImageFile>,
+}
+
+impl Writer {
+    pub fn connect(png: Arc<Wake>, buffer: Arc<Wake>) -> (Self, Port) {
+        let (sender, jobs) = channel::channel_with_capacity(png, QUEUE);
+        let (returning, returned) = channel::channel_with_capacity(buffer, QUEUE);
         let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
         let owner_lost = Arc::new(AtomicBool::new(false));
-        let worker_lost = Arc::clone(&owner_lost);
-        let owner = thread::Builder::new().name("context-cursor-assets".into()).spawn(move || {
-            let mut inventory = Vec::new();
-            let mut lost = false;
-            while let Ok(job) = jobs.recv() {
-                if worker_cancelled.load(Acquire) { break; }
-                // An unexpected exit of the asset owner is an auxiliary activity
-                // loss (§6.2): later assets are unavailable, and the assets it
-                // already published stay in the inventory.
-                let resolved = if lost { None } else {
-                    match catch_unwind(AssertUnwindSafe(|| write_assets(&layout, job.image, &worker_cancelled, &mut inventory))) {
-                        Ok(result) => result.ok(),
-                        Err(_) => {
-                            lost = true;
-                            worker_lost.store(true, Release);
-                            None
-                        }
-                    }
-                };
-                let _ = returning.try_send(Completion { observed: job.observed, resolved, kind: ResultKind::Asset });
+        let port = Port { sender, returned, cancelled: cancelled.clone(), owner_lost: owner_lost.clone() };
+        (Self { jobs, returning, cancelled, owner_lost, failed: false, inventory: Vec::new() }, port)
+    }
+
+    pub fn pending(&self) -> bool { !self.jobs.is_empty() }
+
+    pub fn service(&mut self, layout: &AttemptLayout) {
+        let Ok(job) = self.jobs.try_recv() else { return };
+        if self.cancelled.load(Acquire) { return; }
+        let resolved = if self.failed { None } else {
+            match catch_unwind(AssertUnwindSafe(|| write_assets(layout, job.image, &self.cancelled, &mut self.inventory))) {
+                Ok(result) => result.ok(),
+                Err(_) => {
+                    self.failed = true;
+                    self.owner_lost.store(true, Release);
+                    None
+                }
             }
-            inventory
-        }).map_err(|error| io_error("Start cursor asset owner", error))?;
+        };
+        self.returning.send(Completion { observed: job.observed, resolved, kind: ResultKind::Asset });
+    }
+}
+
+impl Tracker {
+    pub fn start(port: Port) -> Self {
+        let Port { sender, returned, cancelled, owner_lost } = port;
         let standards = [
             (IDC_ARROW, "arrow"), (IDC_IBEAM, "ibeam"), (IDC_WAIT, "wait"), (IDC_CROSS, "crosshair"),
             (IDC_UPARROW, "up_arrow"), (IDC_SIZENWSE, "size_nwse"), (IDC_SIZENESW, "size_nesw"),
@@ -98,13 +114,17 @@ impl Tracker {
             let cursor = unsafe { LoadCursorW(null_mut(), id) };
             (!cursor.is_null()).then_some((cursor as usize, name))
         }).collect();
-        Ok(Self {
-            previous: None, standards, next_poll: Instant::now(), sender: Some(sender), owner: Some(owner), returned,
-            pending: Vec::with_capacity(QUEUE), cancelled, owner_lost, unqueued: None,
-        })
+        Self {
+            previous: None, standards, next_poll: Instant::now(), sender, returned,
+            pending: VecDeque::with_capacity(QUEUE), cancelled, owner_lost, unqueued: None,
+        }
     }
 
-    pub fn reset_observation(&mut self) {
+    pub fn reset_observation(&mut self, cutoff: QpcTick) {
+        for entry in &mut self.pending {
+            if entry.is_some_and(|observed| observed.at >= cutoff) { *entry = None; }
+        }
+        self.unqueued = None;
         self.previous = None;
         self.next_poll = Instant::now();
     }
@@ -134,28 +154,33 @@ impl Tracker {
             handle: if approved { info.hCursor as usize } else { 0 },
             visible: info.flags & CURSOR_SHOWING != 0, suppressed: info.flags & CURSOR_SUPPRESSED != 0, approved,
         };
+        self.observe(state, || clock::qpc().ok(), || Pixels::read(info.hCursor))
+    }
+
+    fn observe(&mut self, state: State, stamp: impl FnOnce() -> Option<QpcTick>,
+        pixels: impl FnOnce() -> Option<Pixels>) -> Option<Completion> {
         let retry = self.previous == Some(state);
         if retry && self.unqueued != Some(state.handle) {
             return None;
         }
+        let at = stamp()?;
         self.previous = Some(state);
-        let at = clock::qpc().ok()?;
         let standard = self.standards.iter().find(|(handle, _)| *handle == state.handle).map(|(_, name)| *name);
         let observed = Observed { at, state, standard };
-        if !approved || standard.is_some() || state.handle == 0 || !state.visible {
+        if !state.approved || standard.is_some() || state.handle == 0 || !state.visible {
             self.unqueued = None;
             return Some(Completion::state(observed, CustomAsset::NotNeeded));
         }
-        let Some(image) = Pixels::read(info.hCursor) else {
-            self.unqueued = None;
-            return (!retry).then_some(Completion::state(observed, CustomAsset::Unavailable("pixels_unavailable")));
-        };
-        if self.pending.len() < QUEUE
-            && self.sender.as_ref().is_some_and(|sender| sender.try_send(Job { observed, image }).is_ok())
-        {
-            self.unqueued = None;
-            self.pending.push(observed);
-            return Some(Completion::state(observed, CustomAsset::Pending));
+        if self.pending.len() < QUEUE {
+            let Some(image) = pixels() else {
+                self.unqueued = None;
+                return (!retry).then_some(Completion::state(observed, CustomAsset::Unavailable("pixels_unavailable")));
+            };
+            if matches!(self.sender.send_counted(Job { observed, image }, |_| ()), channel::Delivery::Queued) {
+                self.unqueued = None;
+                self.pending.push_back(Some(observed));
+                return Some(Completion::state(observed, CustomAsset::Pending));
+            }
         }
         // A retry that fails again adds no row.
         self.unqueued = Some(state.handle);
@@ -167,12 +192,15 @@ impl Tracker {
         for _ in 0..QUEUE {
             match self.returned.try_recv() {
                 Ok(completion) => {
-                    self.pending.retain(|entry| entry.at != completion.observed.at);
-                    results.push(completion);
+                    // The single PNG owner returns one result per job in FIFO order.
+                    // Distinct observations can have the same QPC stamp.
+                    if self.pending.pop_front().flatten().is_some() {
+                        results.push(completion);
+                    }
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    results.extend(self.pending.drain(..).map(|observed| Completion { observed, resolved: None, kind: ResultKind::Asset }));
+                Err(PopError::Empty) => break,
+                Err(PopError::Closed) => {
+                    results.extend(self.pending.drain(..).flatten().map(|observed| Completion { observed, resolved: None, kind: ResultKind::Asset }));
                     break;
                 }
             }
@@ -180,17 +208,18 @@ impl Tracker {
         results
     }
 
-    pub fn close(&mut self) -> Vec<Completion> {
-        let before = Instant::now() + Duration::from_millis(100);
+    pub async fn close(&mut self, wait: &std::cell::Cell<Duration>) -> Vec<Completion> {
+        self.close_until(wait, Instant::now() + Duration::from_millis(100)).await
+    }
+
+    async fn close_until(&mut self, wait: &std::cell::Cell<Duration>, before: Instant) -> Vec<Completion> {
         let mut results = self.results();
-        while !self.pending.is_empty() && Instant::now() < before {
-            let remaining = before.saturating_duration_since(Instant::now());
-            let Ok(result) = self.returned.recv_timeout(remaining) else { break };
-            self.pending.retain(|entry| entry.at != result.observed.at);
-            results.push(result);
+        while self.pending.iter().any(Option::is_some) && Instant::now() < before {
+            super::super::input::service_again(wait, before.saturating_duration_since(Instant::now())).await;
+            if Instant::now() < before { results.extend(self.results()); }
         }
         self.cancelled.store(true, Release);
-        results.extend(self.pending.drain(..).map(|observed| Completion { observed, resolved: None, kind: ResultKind::Asset }));
+        results.extend(self.pending.drain(..).flatten().map(|observed| Completion { observed, resolved: None, kind: ResultKind::Asset }));
         results
     }
 }
@@ -201,22 +230,10 @@ impl Tracker {
         self.owner_lost.swap(false, Acquire)
     }
 
-    /// Stop the asset owner and return every asset it published.
-    pub fn finish(&mut self) -> Option<Vec<ImageFile>> {
-        self.cancelled.store(true, Release);
-        drop(self.sender.take());
-        self.owner.take()?.join().ok()
-    }
 }
 
 impl Drop for Tracker {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Release);
-        drop(self.sender.take());
-        if let Some(owner) = self.owner.take() {
-            let _ = owner.join();
-        }
-    }
+    fn drop(&mut self) { self.cancelled.store(true, Release); }
 }
 
 #[derive(Clone, Copy)]
@@ -436,33 +453,45 @@ fn write_asset(layout: &AttemptLayout, width: u32, height: u32, rgba: &[u8], can
     hasher.update(rgba);
     let kind = ArtifactKind::CursorImage(ImageDigest(*hasher.finalize().as_bytes()));
     let destination = layout.path(kind);
-    let publish = match destination.metadata() {
-        Ok(meta) if meta.is_file() && meta.len() != 0 => false,
-        Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-        Err(error) => return Err(error),
-    };
     let artifact = ArtifactRef { attempt: layout.id().clone(), kind };
-    if publish {
-        let pending = destination.with_extension("pending");
-        let encoded = encode(&pending, width, height, rgba).and_then(|bytes| {
-            if cancelled.load(Acquire) {
-                Err(io::Error::from(io::ErrorKind::Interrupted))
-            } else {
-                fs::rename(&pending, &destination).map(|()| bytes)
+    let file = artifact.relative_uri();
+    let known = inventory.iter().position(|entry| entry.file == file);
+    match destination.metadata() {
+        Ok(meta) => {
+            // Gate 4 resolves both image and mask through this attempt's inventory.
+            if let Some(index) = known {
+                let entry = &inventory[index];
+                if meta.is_file() && entry.bytes != 0 && meta.len() == entry.bytes
+                    && (entry.width, entry.height) == (width, height)
+                {
+                    return Ok(artifact);
+                }
             }
-        });
-        if encoded.is_err() {
-            let _ = fs::remove_file(pending);
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        inventory.push(ImageFile { file: artifact.relative_uri(), bytes: encoded?, width, height });
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    let pending = destination.with_extension("pending");
+    // Clean up only a temporary file created by this job.
+    let output = OpenOptions::new().write(true).create_new(true).open(&pending)?;
+    let encoded = encode(output, width, height, rgba).and_then(|bytes| {
+        if cancelled.load(Acquire) {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        } else {
+            super::super::move_file(&pending, &destination, false).map(|()| bytes)
+        }
+    });
+    if encoded.is_err() {
+        let _ = fs::remove_file(pending);
+    }
+    let entry = ImageFile { file, bytes: encoded?, width, height };
+    if let Some(index) = known { inventory[index] = entry; } else { inventory.push(entry); }
     Ok(artifact)
 }
 
 /// Write the PNG and return its length.
-fn encode(path: &Path, width: u32, height: u32, rgba: &[u8]) -> io::Result<u64> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+fn encode(mut file: fs::File, width: u32, height: u32, rgba: &[u8]) -> io::Result<u64> {
     let mut encoder = png::Encoder::new(&mut file, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
@@ -471,4 +500,152 @@ fn encode(path: &Path, width: u32, height: u32, rgba: &[u8]) -> io::Result<u64> 
     writer.finish().map_err(io::Error::other)?;
     file.sync_all()?;
     Ok(file.metadata()?.len())
+}
+
+#[test]
+fn one_cursor_result_retires_only_one_observation_with_the_same_stamp() {
+    let (writer, port) = Writer::connect(Default::default(), Default::default());
+    let mut tracker = Tracker::start(port);
+    let observed = |handle| Observed {
+        at: QpcTick(50), standard: None,
+        state: State { handle, approved: true, visible: true, suppressed: false },
+    };
+    tracker.pending.extend([Some(observed(1)), Some(observed(2))]);
+    writer.returning.send(Completion { observed: observed(1), resolved: None, kind: ResultKind::Asset });
+    let first = tracker.results();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].observed.state.handle, 1);
+    assert_eq!(tracker.pending.len(), 1);
+    drop(writer);
+    let remaining = tracker.results();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].observed.state.handle, 2);
+    assert!(remaining[0].resolved.is_none());
+    assert!(tracker.results().is_empty());
+}
+
+#[test]
+fn pause_retires_late_assets_without_consuming_a_resumed_observation() {
+    let (writer, port) = Writer::connect(Default::default(), Default::default());
+    let mut tracker = Tracker::start(port);
+    let observed = |at| Observed {
+        at: QpcTick(at), standard: None,
+        state: State { handle: 1, approved: true, visible: true, suppressed: false },
+    };
+    tracker.pending.extend([Some(observed(9)), Some(observed(10)), Some(observed(11))]);
+    tracker.reset_observation(QpcTick(10));
+    assert_eq!(tracker.pending.len(), 3);
+    tracker.pending.push_back(Some(observed(20)));
+    for at in [9, 10, 11, 20] {
+        writer.returning.send(Completion { observed: observed(at), resolved: None, kind: ResultKind::Asset });
+    }
+    let times: Vec<_> = tracker.results().iter().map(Completion::received).collect();
+    assert_eq!(times, [QpcTick(9), QpcTick(20)]);
+    assert!(tracker.pending.is_empty());
+}
+
+#[test]
+fn cursor_assets_reuse_only_inventoried_files_and_keep_mask_failures_local() {
+    let root = std::env::temp_dir().join(format!("screen-fix-cursor-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    fs::create_dir_all(root.join(crate::package::RAW_CURSORS)).unwrap();
+    let layout = AttemptLayout::still_fixture(root.clone());
+    let cancelled = AtomicBool::new(false);
+    let mut inventory = Vec::new();
+    let image = || Pixels {
+        width: 2, height: 1, hotspot: (1, 0), rgba: vec![0, 0, 0, 255, 0, 0, 0, 0],
+        invert: Some(vec![0, 0, 0, 0, 255, 255, 255, 255]),
+    };
+    let first = write_assets(&layout, image(), &cancelled, &mut inventory).unwrap();
+    assert_eq!(first.hotspot, (1, 0));
+    let mask = first.xor_mask.unwrap().relative_uri();
+    assert_ne!(first.png.relative_uri(), mask);
+    let saved = inventory.clone();
+    assert_eq!(saved.len(), 2);
+    assert!(write_assets(&layout, image(), &cancelled, &mut inventory).is_ok());
+    assert_eq!(inventory, saved);
+    inventory.retain(|entry| entry.file != mask);
+    assert!(write_assets(&layout, image(), &cancelled, &mut inventory).is_err());
+    assert_eq!(inventory.len(), 1);
+    fs::remove_file(root.join(&mask)).unwrap();
+    let pending = root.join(&mask).with_extension("pending");
+    fs::write(&pending, b"existing").unwrap();
+    assert!(write_assets(&layout, image(), &cancelled, &mut inventory).is_err());
+    assert_eq!(fs::read(&pending).unwrap(), b"existing");
+    fs::remove_file(&pending).unwrap();
+    cancelled.store(true, Release);
+    assert!(write_assets(&layout, image(), &cancelled, &mut inventory).is_err());
+    assert!(!pending.exists() && !root.join(&mask).exists());
+    assert_eq!(inventory.len(), 1);
+    cancelled.store(false, Release);
+    assert!(write_assets(&layout, image(), &cancelled, &mut inventory).is_ok());
+    assert_eq!(inventory, saved);
+    fs::remove_file(root.join(&mask)).unwrap();
+    assert!(write_assets(&layout, image(), &cancelled, &mut inventory).is_ok());
+    assert_eq!(inventory, saved);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn standard_and_full_cursor_paths_skip_pixels_and_retry_only_when_space_returns() {
+    let (mut writer, port) = Writer::connect(Default::default(), Default::default());
+    let mut tracker = Tracker::start(port);
+    tracker.standards = vec![(1, "arrow")];
+    let state = |handle| State { handle, approved: true, visible: true, suppressed: false };
+    let pixels = || Some(Pixels { width: 1, height: 1, hotspot: (0, 0), rgba: vec![255; 4], invert: None });
+    let standard = tracker.observe(state(1), || Some(QpcTick(1)), || panic!()).unwrap();
+    assert_eq!(standard.observed.standard, Some("arrow"));
+    assert!(matches!(standard.kind, ResultKind::State { asset: CustomAsset::NotNeeded }));
+    assert!(tracker.observe(state(2), || None, || panic!()).is_none());
+    for id in 2..=QUEUE + 1 {
+        let row = tracker.observe(state(id), || Some(QpcTick(id as i64)), pixels).unwrap();
+        assert!(matches!(row.kind, ResultKind::State { asset: CustomAsset::Pending }));
+    }
+    let next = state(QUEUE + 2);
+    let full = tracker.observe(next, || Some(QpcTick(10)), || panic!()).unwrap();
+    assert!(matches!(full.kind, ResultKind::State { asset: CustomAsset::Unavailable("cursor_asset_queue") }));
+    assert!(tracker.observe(next, || Some(QpcTick(11)), || panic!()).is_none());
+    let first = writer.jobs.try_recv().unwrap();
+    writer.returning.send(Completion { observed: first.observed, resolved: None, kind: ResultKind::Asset });
+    assert_eq!(tracker.results().len(), 1);
+    let retried = tracker.observe(next, || Some(QpcTick(12)), pixels).unwrap();
+    assert_eq!(retried.received(), QpcTick(12));
+    assert!(matches!(retried.kind, ResultKind::State { asset: CustomAsset::Pending }));
+    assert_eq!(tracker.pending.len(), QUEUE);
+    assert!(tracker.observe(next, || panic!(), || panic!()).is_none());
+}
+
+#[test]
+fn stop_keeps_ready_cursor_and_expires_only_unfinished_work() {
+    use std::{cell::Cell, future::Future, pin::pin, task::{Context, Poll, Waker}};
+    let (writer, port) = Writer::connect(Default::default(), Default::default());
+    let mut tracker = Tracker::start(port);
+    let observed = |at| Observed {
+        at: QpcTick(at), standard: None,
+        state: State { handle: 1, approved: true, visible: true, suppressed: false },
+    };
+    tracker.pending.extend([Some(observed(1)), Some(observed(2))]);
+    let layout = AttemptLayout::still_fixture(std::env::temp_dir());
+    let png = ArtifactRef { attempt: layout.id().clone(), kind: ArtifactKind::CursorImage(ImageDigest([1; 32])) };
+    writer.returning.send(Completion {
+        observed: observed(1), resolved: Some(Assets { png, xor_mask: None, hotspot: (0, 0) }), kind: ResultKind::Asset,
+    });
+    let wait = Cell::new(Duration::ZERO);
+    let mut cx = Context::from_waker(Waker::noop());
+    let polled = {
+        let mut close = pin!(tracker.close_until(&wait, Instant::now()));
+        close.as_mut().poll(&mut cx)
+    };
+    let Poll::Ready(rows) = polled else {
+        panic!("expired cursor work must not suspend the buffer");
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].received(), QpcTick(1));
+    assert!(rows[0].resolved.is_some());
+    assert_eq!(rows[1].received(), QpcTick(2));
+    assert!(rows[1].resolved.is_none());
+    assert!(writer.cancelled.load(Acquire));
+    assert!(!writer.owner_lost.load(Acquire));
+    writer.returning.send(Completion { observed: observed(2), resolved: None, kind: ResultKind::Asset });
+    assert!(tracker.results().is_empty());
 }

@@ -859,7 +859,7 @@ deadline checks during normalization. No compilation, formatting or tests were r
 - Accepted FramePolicy publications record the original foreground-read QPC bracket,
   admission, generation and finite ordinary permission. Stale/rejected publications do
   not create an accepted snapshot. Current ordinary TTL and elevated admission remain.
-- An explicit staging origin permits journaling before the session origin exists.
+- Before Start, record the observer attachment QPC, original receipt QPC and writer revision. The writer keeps a nondecreasing journal QPC while preserving delayed callback receipts.
   Raw QPC/WinEvent timing is retained. After producers end and the foreground subscription
   closes, sealing checks accepted revisions and writer totals, then a streaming pass
   normalizes using the actual session origin. A different snapshot clock is rejected.

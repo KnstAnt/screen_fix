@@ -395,29 +395,48 @@ fn configure_types(
 
 /// Convert one self-check picture of `format` on the capture device. Only the
 /// owner of that device's immediate context calls this.
+pub(super) struct ProbeInput {
+    _source: ID3D11Texture2D,
+    converter: gpu::Converter,
+    sample: gpu::PendingSample,
+    pub deadline: Instant,
+}
+impl ProbeInput {
+    pub fn start(device: &ID3D11Device, encoding: gpu::Encoding,
+        completion: Option<std::rc::Rc<super::gpu_completion::Owner>>,
+        downloads: Option<(super::readback::Downloads, super::pipeline::Notify)>,
+    ) -> Result<Self, ProbeError> {
+        let [width, height] = encoding.format.source;
+        let mut converter = gpu::Converter::new(device, encoding)?;
+        converter.completion = completion;
+        converter.downloads = downloads;
+        let source = pixels::texture(device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_BIND_RENDER_TARGET.0 as u32, false)?;
+        let mut target: Option<ID3D11RenderTargetView> = None;
+        stage(unsafe { device.CreateRenderTargetView(&source, None, Some(&mut target)) }, "Create the startup encoder probe surface")?;
+        let target = target.ok_or_else(|| unavailable("The startup encoder probe surface is unavailable"))?;
+        let context = stage(unsafe { device.GetImmediateContext() }, "Get the startup encoder probe context")?;
+        unsafe { context.ClearRenderTargetView(&target, &[0.12, 0.30, 0.70, 1.0]) };
+        let pending = converter.submit(&source, width as i32, height as i32)?
+            .ok_or_else(|| unavailable("The startup encoder probe could not allocate an NV12 surface"))?;
+        Ok(Self { _source: source, converter, sample: pending, deadline: Instant::now() + monitor::CONVERSION_DEADLINE })
+    }
+    pub fn poll(&mut self) -> Result<Option<encode::Input>, ProbeError> {
+        if self.converter.ready(&self.sample)? {
+            if let Some(input) = self.converter.input(&self.sample)? { return Ok(Some(input)); }
+            if self.sample.copy_evicted.get() { return Err(unavailable("The encoder probe download was evicted")); }
+        }
+        if Instant::now() >= self.deadline { return Err(unavailable("The startup encoder probe conversion timed out")); }
+        Ok(None)
+    }
+}
+
 pub(super) fn probe_input(device: &ID3D11Device, encoding: gpu::Encoding) -> Result<encode::Input, ProbeError> {
-    let [width, height] = encoding.format.source;
-    let mut converter = gpu::Converter::new(device, encoding)?;
-    let source = pixels::texture(device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
-        D3D11_BIND_RENDER_TARGET.0 as u32, false)?;
-    let mut target: Option<ID3D11RenderTargetView> = None;
-    stage(unsafe { device.CreateRenderTargetView(&source, None, Some(&mut target)) }, "Create the startup encoder probe surface")?;
-    let target = target.ok_or_else(|| unavailable("The startup encoder probe surface is unavailable"))?;
-    let context = stage(unsafe { device.GetImmediateContext() }, "Get the startup encoder probe context")?;
-    unsafe { context.ClearRenderTargetView(&target, &[0.12, 0.30, 0.70, 1.0]) };
-    let pending = converter.submit(&source, width as i32, height as i32)?
-        .ok_or_else(|| unavailable("The startup encoder probe could not allocate an NV12 surface"))?;
-    let started = Instant::now();
-    let input = loop {
-        if converter.ready(&pending)? && let Some(input) = converter.input(&pending)? {
-            break input;
-        }
-        if started.elapsed() >= monitor::CONVERSION_DEADLINE {
-            return Err(unavailable("The startup encoder probe conversion timed out"));
-        }
+    let mut probe = ProbeInput::start(device, encoding, None, None)?;
+    loop {
+        if let Some(input) = probe.poll()? { return Ok(input); }
         thread::sleep(PROBE_POLL);
-    };
-    Ok(input)
+    }
 }
 
 /// The startup self-check: `SELF_CHECK_PICTURES` copies of one picture,

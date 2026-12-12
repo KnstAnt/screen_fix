@@ -2,16 +2,15 @@ use std::{
     collections::VecDeque,
     num::NonZeroU64,
     sync::{
-        Arc, Mutex,
+        Arc, mpsc,
         atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release}},
-        mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use screen_fix_native_observation::{
-    LossSpan, hung, identity::{MetadataScrubber, WindowProcess}, ime,
+    LossSpan, fifo, hung, identity::{MetadataScrubber, WindowProcess}, ime,
     uia::{self, Client}, uia_commits::{CommitLossReason, CommitScope, Queue as Commits},
     windows::{FocusSnapshot, WindowMetadata, window_dpi},
 };
@@ -21,32 +20,33 @@ use screen_fix_protocol::{
         CommitEvidence, CommitText, ContextEvidence, FocusEvidence, HungEvidence,
         ImeState, PointBinding, Query, ReadBinding, ReadEvidence, ReadOutcome, ReadUnavailable, TextClassification,
         UiaEvidence, VisitBinding, WindowEvidence, WindowInstance,
-        runtime::{ContextGap, ContextGapCause, ContextProducer, IdentityClaim, Observation},
+        runtime::{ContextGap, ContextGapCause, IdentityClaim, Observation},
     }},
 };
 
-use crate::{deadline::CLEANUP, win::{Failure, Result}};
+use crate::{deadline::{Cancellation, CLEANUP}, win::{Failure, Result}};
 use super::{
-    AtomicState, State, grant::Grant, outbox::Outbox, lifetime::{ProviderKind, qpc},
+    AtomicState, State, grant::Grant, outbox::{Outbox, Positions}, lifetime::{ProviderKind, qpc},
     timing::{IME_BUDGET, NATIVE_BUDGET, POLL, UIA_BUDGET}, witness::{Foreground, Target},
 };
 
-const MAX_SEEN_WINDOWS: usize = 64;
+pub(super) const MAX_SEEN_WINDOWS: usize = 64;
 
 #[derive(Default)]
-pub(super) struct SeenWindows(Mutex<VecDeque<WindowProcess>>);
+struct SeenWindows(VecDeque<WindowProcess>);
 
 impl SeenWindows {
-    pub(super) fn observe(&self, window: WindowProcess) -> Result<()> {
-        let mut seen = self.0.lock().map_err(|_| Failure::Supervisor)?;
-        seen.retain(|old| old.window != window.window);
-        if seen.len() == MAX_SEEN_WINDOWS { seen.pop_front(); }
-        seen.push_back(window);
-        Ok(())
+    fn receive(&mut self, updates: &mut fifo::Receiver<WindowProcess>) {
+        while let Ok(window) = updates.try_recv() {
+            if self.0.back() == Some(&window) { continue; }
+            self.0.retain(|old| old.window != window.window);
+            if self.0.len() == MAX_SEEN_WINDOWS { self.0.pop_front(); }
+            self.0.push_back(window);
+        }
     }
 
     fn find(&self, window: WindowInstance) -> Option<WindowProcess> {
-        self.0.lock().ok()?.iter().copied().find(|found| WindowInstance::from(*found) == window)
+        self.0.iter().copied().find(|found| WindowInstance::from(*found) == window)
     }
 }
 
@@ -58,10 +58,11 @@ enum ReadState {
     Running,
     HandedOff,
     TimedOut,
+    Returned,
 }
 
 impl State for ReadState {
-    const ALL: &'static [Self] = &[Self::Running, Self::HandedOff, Self::TimedOut];
+    const ALL: &'static [Self] = &[Self::Running, Self::HandedOff, Self::TimedOut, Self::Returned];
 
     fn raw(self) -> u8 { self as u8 }
 }
@@ -84,17 +85,6 @@ impl Slot {
         Self::Focus, Self::Pointer, Self::ImeFocus, Self::ImeKey,
         Self::Window, Self::NativeFocus, Self::Hung, Self::ClipboardFence,
     ];
-    /// The IME worker's queue holds one job per IME slot.
-    const IME: usize = {
-        let mut count = 0;
-        let mut index = 0;
-        while index < Self::ALL.len() {
-            if Self::ALL[index].ime() { count += 1; }
-            index += 1;
-        }
-        count
-    };
-
     fn of(query: &Query) -> Option<Self> {
         Some(match query {
             Query::Focus { .. } => Self::Focus,
@@ -116,12 +106,13 @@ impl Slot {
 
 #[derive(Clone)]
 struct Pending {
+    bound: super::grant::BoundFocus,
     read: ReadBinding,
     cancelled: Arc<AtomicBool>,
     state: Arc<AtomicState<ReadState>>,
 }
 
-type PendingReads = Arc<Mutex<[Option<Pending>; Slot::ALL.len()]>>;
+type Released = (Slot, ReadBinding);
 
 #[derive(Default)]
 struct Proof {
@@ -132,13 +123,14 @@ struct Proof {
 }
 
 pub(super) enum Delivery {
+    Held(mpsc::Sender<super::outbox::OwnerEvent>, Arc<fifo::Wake>),
     Read(ReadDelivery),
     Commit(CommitDelivery),
 }
 
 pub(super) struct ReadDelivery {
     pending: Pending,
-    slots: PendingReads,
+    released: mpsc::Sender<Released>,
     slot: Slot,
     proof: Proof,
 }
@@ -151,9 +143,10 @@ pub(super) struct CommitDelivery {
 }
 
 impl Delivery {
-    pub(super) fn gate(&self, grant: &Grant, record: &mut Observation) -> Result<()> {
+    pub(super) fn gate(&self, grant: &Grant, abort: &Cancellation, record: &mut Observation) -> Result<()> {
         let Observation::Item { producer, position, evidence } = record else { return Ok(()); };
         match self {
+            Self::Held(..) => {},
             Self::Read(read) => {
                 let now = qpc()?;
                 let status = if read.pending.cancelled.load(Acquire) {
@@ -172,7 +165,7 @@ impl Delivery {
                 }
             }
             Self::Commit(commit) => {
-                if commit.visit != grant.visit() || commit.revision.load(Acquire) != commit.expected_revision
+                if abort.check().is_err() || commit.revision.load(Acquire) != commit.expected_revision
                     || grant.native_focus() != Some(commit.focus) || commit.focus.password_style != Some(false)
                 {
                     let ContextEvidence::Commit(text) = evidence else { return Err(Failure::Protocol); };
@@ -189,7 +182,7 @@ impl Delivery {
 }
 
 impl Drop for ReadDelivery {
-    fn drop(&mut self) { clear_slot(&self.slots, self.slot, &self.pending); }
+    fn drop(&mut self) { let _ = self.released.send((self.slot, self.pending.read)); }
 }
 
 impl Proof {
@@ -200,14 +193,6 @@ impl Proof {
                 WindowInstance::from(hit) == intended && uia::window_root(hit).map(WindowInstance::from) == Some(point.root)
             }))
             && self.automation.as_ref().is_none_or(|(revision, expected)| revision.load(Acquire) == *expected)
-    }
-}
-
-fn clear_slot(slots: &PendingReads, slot: Slot, pending: &Pending) {
-    if let Ok(mut slots) = slots.lock() && slots[slot.index()].as_ref().is_some_and(|current| {
-        current.read == pending.read && Arc::ptr_eq(&current.cancelled, &pending.cancelled)
-    }) {
-        slots[slot.index()] = None;
     }
 }
 
@@ -230,27 +215,44 @@ fn read_span(evidence: &ContextEvidence) -> (Option<QpcTick>, Option<QpcTick>) {
 }
 
 struct Job {
+    released: mpsc::Sender<Released>,
+    known_window: Option<WindowProcess>,
     query: Query,
     secondary: Option<IdentityClaim>,
     pending: Pending,
     slot: Slot,
 }
 
+impl Drop for Job {
+    fn drop(&mut self) {
+        // The owner can be expiring reads after draining its release channel.
+        // Settle an unhanded job before notifying it that the slot is free.
+        let state = &self.pending.state;
+        if state.transition(ReadState::Running, ReadState::Returned)
+            || state.transition(ReadState::TimedOut, ReadState::Returned)
+        {
+            let _ = self.released.send((self.slot, self.pending.read));
+        }
+    }
+}
+
 pub(super) struct Owners {
-    uia: SyncSender<Job>,
-    ime: SyncSender<Job>,
-    pending: PendingReads,
+    uia: fifo::Sender<Job>,
+    ime: fifo::Sender<Job>,
+    pending: [Option<Pending>; Slot::ALL.len()],
+    releases: mpsc::Receiver<Released>,
+    released: mpsc::Sender<Released>,
     workers: [JoinHandle<Result<()>>; 2],
-    pub(super) seen: Arc<SeenWindows>,
+    seen: SeenWindows,
+    updates: fifo::Receiver<WindowProcess>,
 }
 
 impl Owners {
-    pub(super) fn start(grant: &Arc<Grant>, send: Outbox) -> Result<Self> {
-        let pending = Arc::new(Mutex::new(std::array::from_fn(|_| None)));
-        let seen = Arc::new(SeenWindows::default());
-        let (uia, uia_in) = mpsc::sync_channel(Slot::ALL.len() - Slot::IME);
-        let (ime, ime_in) = mpsc::sync_channel(Slot::IME);
-        let common = Worker { grant: Arc::clone(grant), send, pending: Arc::clone(&pending), seen: Arc::clone(&seen) };
+    pub(super) fn start(grant: &Arc<Grant>, send: Outbox, updates: fifo::Receiver<WindowProcess>) -> Result<Self> {
+        let (released, releases) = mpsc::channel();
+        let (uia, uia_in) = fifo::channel(Default::default());
+        let (ime, ime_in) = fifo::channel(Default::default());
+        let common = Worker { grant: Arc::clone(grant), send };
         let uia_service = common.clone();
         let ui_worker = thread::Builder::new().name("elevated-context-uia".into())
             .spawn(move || uia_service.run_uia(uia_in)).map_err(|_| Failure::Supervisor)?;
@@ -259,26 +261,38 @@ impl Owners {
         {
             Ok(worker) => worker,
             Err(_) => {
-                grant.abandon(|| { let _ = ui_worker.join(); })?;
+                // Preserve the spawn failure after revoking and joining the UIA worker.
+                let _ = grant.abandon(|| { let _ = ui_worker.join(); });
                 return Err(Failure::Supervisor);
             }
         };
-        Ok(Self { uia, ime, pending, workers: [ui_worker, ime_worker], seen })
+        Ok(Self { uia, ime, pending: std::array::from_fn(|_| None), released, releases, workers: [ui_worker, ime_worker], seen: SeenWindows::default(), updates })
     }
 
     pub(super) fn ended(&self) -> bool { self.workers.iter().any(JoinHandle::is_finished) }
 
     pub(super) fn stop(self) -> Result<()> {
+        // Both normal teardown and failed preparation revoke before joining.
+        self.ime.close();
+        self.uia.close();
         let [uia, ime] = self.workers;
         let uia = uia.join().map_err(|_| Failure::Supervisor).and_then(|result| result);
         let ime = ime.join().map_err(|_| Failure::Supervisor).and_then(|result| result);
         uia.and(ime)
     }
 
-    pub(super) fn submit(&self, query: Query, secondary: Option<IdentityClaim>) -> Result<()> {
+    fn release_completed(&mut self) {
+        for (slot, read) in self.releases.try_iter() {
+            let current = &mut self.pending[slot.index()];
+            if current.as_ref().is_some_and(|item| item.read == read) { *current = None; }
+        }
+    }
+
+    pub(super) fn submit(&mut self, query: Query, secondary: Option<IdentityClaim>, focus: &super::grant::BoundFocus) -> Result<()> {
         let read = query.binding();
         let slot = Slot::of(&query).ok_or(Failure::Protocol)?;
-        let mut pending = self.pending.lock().map_err(|_| Failure::Supervisor)?;
+        self.release_completed();
+        let pending = &mut self.pending;
         // A call still running past its request deadline blocks its provider
         // kind until it returns (E2).
         let blocked = Slot::ALL.iter().zip(pending.iter()).any(|(kind, item)| item.as_ref().is_some_and(|item| {
@@ -290,11 +304,15 @@ impl Owners {
             return Err(Failure::Busy);
         }
         let current = Pending {
-            read, cancelled: Arc::new(AtomicBool::new(false)), state: Arc::new(AtomicState::new(ReadState::Running)),
+            bound: focus.clone(), read, cancelled: Arc::new(AtomicBool::new(false)), state: Arc::new(AtomicState::new(ReadState::Running)),
         };
         pending[slot.index()] = Some(current.clone());
         let lane = if slot.ime() { &self.ime } else { &self.uia };
-        if lane.try_send(Job { query, secondary, pending: current, slot }).is_err() {
+        let known_window = if matches!(query, Query::Window(_) | Query::Hung(_)) {
+            self.seen.receive(&mut self.updates);
+            self.seen.find(read.target)
+        } else { None };
+        if matches!(lane.send_counted(Job { released: self.released.clone(), known_window, query, secondary, pending: current, slot }, |_| ()), fifo::Delivery::Closed) {
             // The worker has exited; the owner decides whether the grant
             // was revoked meanwhile.
             pending[slot.index()] = None;
@@ -306,8 +324,10 @@ impl Owners {
     /// Resolves every read still unresolved at its request deadline as timed
     /// out (E2). The worker discards its late return, and the slot stays
     /// occupied until the call actually returns.
-    pub(super) fn expire(&self, now: QpcTick) -> Result<Vec<ReadBinding>> {
-        let pending = self.pending.lock().map_err(|_| Failure::Supervisor)?;
+    pub(super) fn expire(&mut self, now: QpcTick) -> Result<Vec<ReadBinding>> {
+        self.release_completed();
+        self.seen.receive(&mut self.updates);
+        let pending = &self.pending;
         Ok(pending.iter().flatten().filter(|item| {
             item.read.deadline_qpc <= now && item.state.transition(ReadState::Running, ReadState::TimedOut)
         }).map(|item| {
@@ -316,8 +336,9 @@ impl Owners {
         }).collect())
     }
 
-    pub(super) fn cancel(&self, visit: VisitBinding, request: RequestId) -> Result<()> {
-        let pending = self.pending.lock().map_err(|_| Failure::Supervisor)?;
+    pub(super) fn cancel(&mut self, visit: VisitBinding, request: RequestId) -> Result<()> {
+        self.release_completed();
+        let pending = &self.pending;
         if let Some(found) = pending.iter().flatten().find(|item| item.read.visit == visit && item.read.request == request) {
             found.cancelled.store(true, Release);
         }
@@ -329,21 +350,23 @@ impl Owners {
 struct Worker {
     grant: Arc<Grant>,
     send: Outbox,
-    pending: PendingReads,
-    seen: Arc<SeenWindows>,
 }
 
 impl Worker {
-    fn run_uia(&self, queue: Receiver<Job>) -> Result<()> {
+    fn run_uia(&self, mut queue: fifo::Receiver<Job>) -> Result<()> {
+        queue.bind();
         let mut uia = Uia::new();
+        let mut positions = Positions::default();
         let scrubber = MetadataScrubber::new();
         let result = (|| {
             while !self.grant.stopped() {
                 self.commits(&mut uia)?;
-                let Ok(job) = queue.recv_timeout(POLL) else { continue };
-                let processed = self.read(&job, &mut uia, &scrubber);
-                self.complete(&job)?;
-                processed?;
+                let Ok(job) = queue.try_recv() else {
+                    if queue.is_closed() && queue.is_empty() { break; }
+                    queue.wait(Some(Instant::now() + POLL));
+                    continue;
+                };
+                self.read(&job, &mut uia, &scrubber, &mut positions)?;
             }
             Ok(())
         })();
@@ -355,34 +378,31 @@ impl Worker {
         result
     }
 
-    fn run_ime(&self, queue: Receiver<Job>) -> Result<()> {
+    fn run_ime(&self, mut queue: fifo::Receiver<Job>) -> Result<()> {
+        let mut positions = Positions::default();
+        queue.bind();
         while !self.grant.stopped() {
-            let Ok(job) = queue.recv_timeout(POLL) else { continue };
-            let result = self.ime(&job);
-            self.complete(&job)?;
-            result?;
-        }
-        Ok(())
-    }
-
-    fn complete(&self, job: &Job) -> Result<()> {
-        if job.pending.state.load() != ReadState::HandedOff {
-            clear_slot(&self.pending, job.slot, &job.pending);
+            let Ok(job) = queue.try_recv() else {
+                if queue.is_closed() && queue.is_empty() { break; }
+                queue.wait(None);
+                continue;
+            };
+            self.ime(&job, &mut positions)?;
         }
         Ok(())
     }
 
     fn live(&self, pending: &Pending) -> bool {
-        !pending.cancelled.load(Acquire) && pending.read.visit == self.grant.visit()
-            && self.grant.read_open(false).is_ok_and(|now| now < pending.read.deadline_qpc)
+        !pending.cancelled.load(Acquire) && pending.bound.abort.check().is_ok()
+            && self.grant.read_open_focus(false, pending.bound.native).is_ok_and(|now| now < pending.read.deadline_qpc)
     }
 
-    fn read(&self, job: &Job, uia: &mut Uia, scrubber: &MetadataScrubber) -> Result<()> {
-        if job.pending.cancelled.load(Acquire) || job.pending.read.visit != self.grant.visit()
+    fn read(&self, job: &Job, uia: &mut Uia, scrubber: &MetadataScrubber, positions: &mut Positions) -> Result<()> {
+        if job.pending.cancelled.load(Acquire) || job.pending.bound.abort.check().is_err()
             || self.grant.read_floor(false).is_err() { return Ok(()) }
         match job.query {
-            Query::Focus { expected, .. } => self.uia(job, uia, scrubber, Some(expected)),
-            Query::Pointer { .. } => self.uia(job, uia, scrubber, None),
+            Query::Focus { expected, .. } => self.uia(job, uia, scrubber, positions, Some(expected)),
+            Query::Pointer { .. } => self.uia(job, uia, scrubber, positions, None),
             Query::NativeFocus(_)
             | Query::Window(_)
             | Query::Hung(_)
@@ -391,14 +411,15 @@ impl Worker {
         }
     }
 
-    fn uia(&self, job: &Job, uia: &mut Uia, scrubber: &MetadataScrubber, expected: Option<FocusAtReceipt>) -> Result<()> {
+    fn uia(&self, job: &Job, uia: &mut Uia, scrubber: &MetadataScrubber, positions: &mut Positions, expected: Option<FocusAtReceipt>) -> Result<()> {
         let read = job.pending.read;
         let now = qpc()?;
         let build = |evidence: ReadEvidence<UiaEvidence>| match job.query {
             Query::Pointer { point, .. } => ContextEvidence::PointerUia { point, read: evidence },
             _ => ContextEvidence::FocusUia(evidence),
         };
-        let send_error = |reason| self.publish(job, build(unavailable(read, now, reason)));
+        let mut send_error = |reason| self.publish_item(job, build(unavailable(read, now, reason)),
+            Proof::default(), Some(positions)).map(|_| ());
         if !self.live(&job.pending) {
             return send_error(ReadUnavailable::TimedOut);
         }
@@ -421,13 +442,6 @@ impl Worker {
             // A new focus read replaces the subscription; its pending commits
             // and losses are delivered or counted first (E3).
             self.commits(uia)?;
-            // Draining may itself have created pending gaps. Do not replace
-            // the subscription while its next native batch must stay queued.
-            if let Some(subscription) = uia.subscriber.current
-                && !self.send.commits_ready(&self.grant, subscription.read.visit)?
-            {
-                return send_error(ReadUnavailable::Unavailable);
-            }
         }
         let expected_revision = uia.revision.load(Acquire);
         let invalid = |_: uia::Request| {
@@ -458,11 +472,11 @@ impl Worker {
             target: secondary.clone(), focus: expected,
             point: match job.query { Query::Pointer { point, .. } => Some(point), _ => None },
             automation: Some((Arc::clone(&uia.revision), expected_revision)),
-        })?;
+        }, Some(positions))?;
         if editable && returned && let Some(focus) = focus {
-            let subscription = Subscription { read, focus: focus.focus, revision: expected_revision };
+            let subscription = Subscription { bound: job.pending.bound.clone(), read, focus: focus.focus, revision: expected_revision };
             uia.subscriber.arm_commits(subscription, completed);
-            let scope = self.commit_scope(window, focus.focus, read.visit, Arc::clone(&uia.revision), expected_revision);
+            let scope = self.commit_scope(window, focus.focus, job.pending.bound.abort.clone(), Arc::clone(&uia.revision), expected_revision);
             client.finish_scoped_read(true, &invalid, &uia.subscriber.desired, &uia.revision, &uia.commits, Some(scope));
         }
         Ok(())
@@ -484,7 +498,7 @@ impl Worker {
             let secondary = self.resolve(window, job)?;
             return Ok((window, secondary, None, uia::Query::Pointer { point: point.point, window, root }));
         }
-        let window = self.foreground();
+        let window = job.pending.read.visit.foreground.into();
         if read.target != WindowInstance::from(window) || job.secondary.is_some() {
             return Err(Failure::TargetChanged);
         }
@@ -498,12 +512,12 @@ impl Worker {
         let start = qpc()?;
         let limited = self.deadline(read, NATIVE_BUDGET).ok().flatten();
         let _call = limited.and_then(|(until, _)| self.call(ProviderKind::Read, until));
-        let window = self.foreground();
+        let window = job.pending.read.visit.foreground.into();
         let live = self.live(&job.pending) && _call.is_some();
         let details = if live && read.target == WindowInstance::from(window) && job.secondary.is_none() {
             Some((window, None))
         } else if live && matches!(job.query, Query::Window(_) | Query::Hung(_)) {
-            self.seen.find(read.target).and_then(|local| self.resolve(local, job).ok().map(|target| (local, target)))
+            job.known_window.and_then(|local| self.resolve(local, job).ok().map(|target| (local, target)))
         } else { None };
         let post = || self.live(&job.pending) && details.as_ref().is_some_and(|(local, target)| {
             WindowProcess::read(local.hwnd()) == Some(*local)
@@ -550,7 +564,7 @@ impl Worker {
             automation: clipboard.map(|(_, revision)| (Arc::clone(&uia.revision), revision)),
             point: None,
         };
-        self.publish_item(job, outcome, proof).map(|_| ())
+        self.publish_item(job, outcome, proof, None).map(|_| ())
     }
 
     fn editable_fence(&self, job: &Job, uia: &mut Uia, window: WindowProcess, expires: Instant) -> bool {
@@ -568,7 +582,7 @@ impl Worker {
         uia.client.as_mut().is_some_and(|client| client.editable_focus(request, &invalid)) && invalid(request).is_none()
     }
 
-    fn ime(&self, job: &Job) -> Result<()> {
+    fn ime(&self, job: &Job, positions: &mut Positions) -> Result<()> {
         let (expected, key) = match job.query {
             Query::ImeFocus { expected, .. } => (expected, None),
             Query::ImeKey { expected, key, key_qpc, .. } => (expected, Some((key, key_qpc))),
@@ -577,10 +591,10 @@ impl Worker {
         let mut value = None;
         let start = qpc()?;
         let read = job.pending.read;
-        if self.live(&job.pending) && read.target == self.grant.visit().foreground && job.secondary.is_none()
+        if self.live(&job.pending) && read.target == read.visit.foreground && job.secondary.is_none()
             && key.is_none_or(|(_, key_qpc)| self.grant.read_floor(false).is_ok_and(|floor| key_qpc > floor))
         {
-            let foreground = self.foreground();
+            let foreground = read.visit.foreground.into();
             if let Some(focus) = FocusSnapshot::read(foreground).filter(|focus| focus.focus == expected)
                 && let Ok(Some((until, expires))) = self.deadline(read, IME_BUDGET)
                 && let Some(_call) = self.call(ProviderKind::Ime, until)
@@ -597,22 +611,19 @@ impl Worker {
         self.publish_item(job, match key {
             Some((key, key_qpc)) => ContextEvidence::ImeKey { key, key_qpc, read },
             None => ContextEvidence::ImeFocus(read),
-        }, Proof { focus: Some(expected), ..Proof::default() }).map(|_| ())
+        }, Proof { focus: Some(expected), ..Proof::default() }, Some(positions)).map(|_| ())
     }
 
     fn commits(&self, uia: &mut Uia) -> Result<()> {
-        let Some(Subscription { read, focus, revision }) = uia.subscriber.current else { return Ok(()) };
-        // Defer the whole bounded batch before taking counters or slots.
-        // A stale focus/revision is still gated if its exact visit is live.
-        if !self.send.commits_ready(&self.grant, read.visit)? { return Ok(()); }
+        let Some(Subscription { read, focus, revision, bound }) = uia.subscriber.current.clone() else { return Ok(()) };
         let now = qpc()?;
         // Commit losses reach the Recorder per reason (E3).
-        let lose = |cause, span: LossSpan| match NonZeroU64::new(span.count) {
-            Some(count) => self.send.lost(&self.grant, read.visit, ContextProducer::TextEdit, cause, span.first, span.last, count),
+        let lose = |positions: &mut Positions, cause, span: LossSpan| match NonZeroU64::new(span.count) {
+            Some(count) => self.send.lost_commits(positions, &self.grant, &bound, cause, span.first, span.last, count),
             None => Ok(()),
         };
         for loss in uia.commits.take_loss() {
-            lose(match loss.reason {
+            lose(&mut uia.commit_positions, match loss.reason {
                 CommitLossReason::Capacity => ContextGapCause::Overflow,
                 CommitLossReason::TooLong => ContextGapCause::CommitTooLong,
                 CommitLossReason::Parts => ContextGapCause::CommitParts,
@@ -620,10 +631,10 @@ impl Worker {
                 CommitLossReason::Stale => ContextGapCause::Stale,
             }, loss.span)?;
         }
-        if !self.commit_current(read.visit, focus, &uia.revision, revision) {
+        if !self.commit_current(read.visit.foreground.into(), &bound.abort, focus, &uia.revision, revision) {
             uia.subscriber.drop_subscription();
             for commit in uia.commits.take() {
-                lose(ContextGapCause::Stale, LossSpan::at(commit.receipt))?;
+                lose(&mut uia.commit_positions, ContextGapCause::Stale, LossSpan::at(commit.receipt))?;
             }
             if let Some(client) = uia.client.as_mut() {
                 let _call = self.grant.session().lifetime.teardown(now)?;
@@ -633,54 +644,55 @@ impl Worker {
         }
         for commit in uia.commits.take() {
             if commit.generation != read.visit.focus_generation || commit.revision != revision
-                || !self.commit_current(read.visit, focus, &uia.revision, revision)
+                || !self.commit_current(read.visit.foreground.into(), &bound.abort, focus, &uia.revision, revision)
             {
-                lose(ContextGapCause::Stale, LossSpan::at(commit.receipt))?;
+                lose(&mut uia.commit_positions, ContextGapCause::Stale, LossSpan::at(commit.receipt))?;
                 continue;
             }
             let Ok(text) = CommitText::new(&commit.text) else {
-                lose(ContextGapCause::CommitTooLong, LossSpan::at(commit.receipt))?;
+                lose(&mut uia.commit_positions, ContextGapCause::CommitTooLong, LossSpan::at(commit.receipt))?;
                 continue;
             };
-            self.send.publish_checked(&self.grant, read.visit, ContextEvidence::Commit(CommitEvidence {
+            self.send.commit(&mut uia.commit_positions, &self.grant, &bound, CommitEvidence {
                 binding: read, receipt_qpc: commit.receipt, text, valid: commit.valid,
-            }), false, Some(Delivery::Commit(CommitDelivery {
+            }, Delivery::Commit(CommitDelivery {
                 visit: read.visit, focus, revision: Arc::clone(&uia.revision), expected_revision: revision,
-            })))?;
+            }))?;
         }
         Ok(())
     }
 
     fn commit_scope(
-        &self, foreground: WindowProcess, focus: FocusAtReceipt, visit: VisitBinding,
+        &self, foreground: WindowProcess, focus: FocusAtReceipt, abort: Arc<Cancellation>,
         revision: Arc<AtomicU64>, expected: u64,
     ) -> CommitScope {
         let proof = self.clone();
         let sender_proof = self.clone();
         let sender_revision = Arc::clone(&revision);
+        let sender_abort = abort.clone();
         CommitScope {
             check_sender: Arc::new(move |sender, receipt| {
                 let lifetime = &sender_proof.grant.session().lifetime;
                 let Ok(deadline) = lifetime.after(receipt, NATIVE_BUDGET) else { return false };
                 let Some(_call) = lifetime.provider(ProviderKind::Callback, deadline) else { return false };
-                sender_proof.commit_current(visit, focus, &sender_revision, expected)
+                sender_proof.commit_current(foreground, &sender_abort, focus, &sender_revision, expected)
                     && uia::commit_sender(sender, foreground)
-                    && sender_proof.commit_current(visit, focus, &sender_revision, expected)
+                    && sender_proof.commit_current(foreground, &sender_abort, focus, &sender_revision, expected)
                     // A late return can fall between watchdog samples.
                     && qpc().is_ok_and(|now| now < deadline)
             }),
-            is_current: Arc::new(move || proof.callback_current(visit, &revision, expected)),
+            is_current: Arc::new(move || proof.callback_current(&abort, &revision, expected)),
         }
     }
 
-    fn callback_current(&self, visit: VisitBinding, revision: &AtomicU64, expected: u64) -> bool {
+    fn callback_current(&self, abort: &Cancellation, revision: &AtomicU64, expected: u64) -> bool {
         revision.load(Acquire) == expected && self.grant.hook_open() && !self.grant.stopped()
-            && self.grant.visit() == visit
+            && abort.check().is_ok()
     }
 
-    fn commit_current(&self, visit: VisitBinding, focus: FocusAtReceipt, revision: &AtomicU64, expected: u64) -> bool {
-        visit == self.grant.visit() && revision.load(Acquire) == expected
-            && self.grant.read_open(false).is_ok() && self.safe_focus(self.foreground(), focus)
+    fn commit_current(&self, foreground: WindowProcess, abort: &Cancellation, focus: FocusAtReceipt, revision: &AtomicU64, expected: u64) -> bool {
+        abort.check().is_ok() && revision.load(Acquire) == expected
+            && self.grant.read_open_focus(false, Some(focus)).is_ok() && self.safe_focus(foreground, focus)
     }
 
     fn safe_focus(&self, foreground: WindowProcess, focus: FocusAtReceipt) -> bool {
@@ -693,16 +705,12 @@ impl Worker {
         if job.pending.read.target != WindowInstance::from(local) {
             return Err(Failure::TargetChanged);
         }
-        if local == self.foreground() && job.secondary.is_none() {
+        if local == job.pending.read.visit.foreground.into() && job.secondary.is_none() {
             return Ok(None);
         }
         let claim = job.secondary.as_ref().ok_or(Failure::TargetChanged)?;
         let actual = Foreground::of(local.hwnd().0).ok_or(Failure::TargetChanged)?;
         Ok(Some(Arc::new(self.grant.prove_other(actual, claim)?)))
-    }
-
-    fn foreground(&self) -> WindowProcess {
-        self.grant.visit().foreground.into()
     }
 
     /// Registers a provider call with the supervisor. Its slot deadline is
@@ -725,25 +733,21 @@ impl Worker {
         Ok(Some((capped, lifetime.instant_of(remaining)?)))
     }
 
-    fn publish(&self, job: &Job, result: ContextEvidence) -> Result<()> {
-        self.publish_item(job, result, Proof::default()).map(|_| ())
-    }
-
-    fn publish_item(&self, job: &Job, result: ContextEvidence, proof: Proof) -> Result<bool> {
-        if job.pending.cancelled.load(Acquire) || job.pending.read.visit != self.grant.visit()
+    fn publish_item(&self, job: &Job, result: ContextEvidence, proof: Proof, positions: Option<&mut Positions>) -> Result<bool> {
+        let now = qpc()?;
+        if job.pending.cancelled.load(Acquire) || job.pending.bound.abort.check().is_err()
             || !job.pending.state.transition(ReadState::Running, ReadState::HandedOff)
         {
             return Ok(false);
         }
         // A call returning past its request deadline is stale (E2).
-        let now = qpc()?;
         let result = if now >= job.pending.read.deadline_qpc {
             ContextEvidence::Rejected(unavailable(job.pending.read, now, ReadUnavailable::TimedOut))
         } else { result };
         let delivery = Delivery::Read(ReadDelivery {
-            pending: job.pending.clone(), slots: Arc::clone(&self.pending), slot: job.slot, proof,
+            pending: job.pending.clone(), released: job.released.clone(), slot: job.slot, proof,
         });
-        self.send.publish_checked(&self.grant, job.pending.read.visit, result, false, Some(delivery))
+        self.send.publish_checked(&self.grant, &job.pending.bound, result, delivery, positions)
     }
 }
 
@@ -751,6 +755,7 @@ struct Uia {
     client: Option<Client>,
     revision: Arc<AtomicU64>,
     commits: Arc<Commits>,
+    commit_positions: Positions,
     subscriber: Subscriber,
 }
 
@@ -758,7 +763,7 @@ impl Uia {
     fn new() -> Self {
         Self {
             client: None, revision: Arc::new(AtomicU64::new(1)), commits: Arc::new(Commits::new()),
-            subscriber: Subscriber::default(),
+            commit_positions: Positions::default(), subscriber: Subscriber::default(),
         }
     }
 }
@@ -776,8 +781,9 @@ struct Subscriber {
 }
 
 /// The focus read whose editable element delivers commits.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Subscription {
+    bound: super::grant::BoundFocus,
     read: ReadBinding,
     focus: FocusAtReceipt,
     /// The automation revision of the read.
@@ -788,7 +794,7 @@ impl Subscriber {
     /// Subscribes to the commits of the editable element a focus read
     /// returned.
     fn arm_commits(&mut self, subscription: Subscription, completed: Option<QpcTick>) {
-        let Subscription { read, focus, revision } = subscription;
+        let Subscription { read, focus, revision, .. } = subscription;
         self.editable = completed.map(|_| (read.visit, focus, revision));
         self.desired.store(read.visit.focus_generation.0, Release);
         self.current = Some(subscription);
@@ -840,4 +846,39 @@ fn observed<T>(read: ReadBinding, start: QpcTick, value: Option<T>) -> Result<Re
         value.map_or(ReadOutcome::Unavailable(ReadUnavailable::Unavailable), ReadOutcome::Observed)
     };
     Ok(ReadEvidence { binding: read, started_qpc: Some(start), completed_qpc: Some(end), outcome })
+}
+
+#[cfg(test)]
+mod seen_window_tests {
+    use super::*;
+    use screen_fix_protocol::{WindowId, ipc::ProcessInstance};
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn context_replaces_reused_handles_and_keeps_only_surviving_updates() {
+        let (send, mut updates) = fifo::channel_with_capacity(Default::default(), MAX_SEEN_WINDOWS);
+        let mut seen = SeenWindows::default();
+        let original = WindowProcess {
+            window: WindowId(1), thread: NonZeroU32::MIN,
+            process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 },
+        };
+        send.send(original);
+        seen.receive(&mut updates);
+        let mut replacement = original;
+        replacement.process.creation_filetime = 2;
+        send.send(replacement);
+        send.send(replacement);
+        seen.receive(&mut updates);
+        assert_eq!(seen.0.len(), 1);
+        assert!(seen.find(original.into()).is_none());
+        assert!(seen.find(replacement.into()) == Some(replacement));
+        for id in 2..=MAX_SEEN_WINDOWS as u64 + 2 {
+            send.send(WindowProcess { window: WindowId(id), ..original });
+        }
+        drop(send);
+        seen.receive(&mut updates);
+        assert_eq!(seen.0.len(), MAX_SEEN_WINDOWS);
+        assert_eq!(seen.0.front().unwrap().window, WindowId(3));
+        assert!(seen.find(replacement.into()).is_none());
+    }
 }

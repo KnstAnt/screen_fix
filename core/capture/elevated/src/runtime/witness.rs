@@ -4,11 +4,12 @@ use std::{
     mem::{size_of, size_of_val},
     num::NonZeroU32,
     ptr::{null, null_mut},
-    sync::{Arc, Mutex, atomic::{AtomicI64, AtomicU64, Ordering::{Acquire, Release}}},
+    sync::{Arc, atomic::{AtomicI64, AtomicU64, Ordering::{Acquire, Release}}},
     thread::{self, JoinHandle},
     time::Duration,
 };
 
+use screen_fix_native_observation::fifo;
 use screen_fix_protocol::{
     MESSAGE_TICK_UNCERTAINTY_MS, MessageTickMs, QpcTick, WindowId, ipc::elevated::{VisitBinding, WindowInstance},
 };
@@ -85,27 +86,32 @@ impl Snapshot {
 pub(super) struct Witness {
     pub(super) progress: Arc<AtomicI64>,
     pub(super) view: View,
+    pub(super) history: HistoryInput,
+    pub(super) ready: Arc<crate::win::Handle>,
     worker: JoinHandle<Result<()>>,
 }
 
 impl Witness {
     pub(super) fn start(session: u32, stop: &Arc<Cancellation>, lifetime: Arc<super::lifetime::Lifetime>) -> Result<Self> {
         let view = View {
-            snapshot: Arc::new(Mutex::new(History::default())),
+            observed: Arc::new(AtomicI64::new(0)),
             revisions: Arc::new(AtomicU64::new(0)),
             serial: Arc::new(AtomicU64::new(1)),
             published: Arc::new(AtomicU64::new(0)),
         };
         let progress = Arc::new(AtomicI64::new(0));
+        let (changes, incoming) = fifo::channel_with_capacity(Default::default(), MAX_BOUNDARIES);
+        let ready = Arc::new(crate::deadline::event()?);
+        let first = Arc::clone(&ready);
         let output = view.clone();
         let stamp = Arc::clone(&progress);
         let cancel = Arc::clone(stop);
         let worker = thread::Builder::new().name("elevated-witness".into()).spawn(move || {
-            let result = observe(session, &cancel, &output, &stamp, &lifetime);
+            let result = observe(session, &cancel, &output, &stamp, &lifetime, changes, &first);
             if result.is_err() { cancel.cancel(); }
             result
         }).map_err(|_| Failure::Supervisor)?;
-        Ok(Self { progress, view, worker })
+        Ok(Self { progress, view, worker, ready, history: HistoryInput { incoming, latest: History::default() } })
     }
 
     pub(super) fn join(self) -> Result<()> {
@@ -115,7 +121,7 @@ impl Witness {
 
 #[derive(Clone)]
 pub(super) struct View {
-    snapshot: Arc<Mutex<History>>,
+    observed: Arc<AtomicI64>,
     serial: Arc<AtomicU64>,
     published: Arc<AtomicU64>,
     revisions: Arc<AtomicU64>,
@@ -124,14 +130,41 @@ pub(super) struct View {
 const MAX_BOUNDARIES: usize = 32;
 
 #[derive(Default)]
-struct History {
+pub(super) struct History {
     current: Option<Snapshot>,
     changes: VecDeque<(u64, QpcTick)>,
 }
 
+pub(super) struct HistoryInput {
+    incoming: fifo::Receiver<Snapshot>,
+    latest: History,
+}
+
+impl HistoryInput {
+    pub(super) fn latest(&mut self) -> &History {
+        while let Ok(sample) = self.incoming.try_recv() {
+            self.latest.publish(sample);
+        }
+        &self.latest
+    }
+}
+
 impl History {
+    pub(super) fn observation(&self) -> Result<Snapshot> { self.current.ok_or(Failure::Witness) }
+
+    pub(super) fn loss_since(&self, binding: VisitBinding, target: Foreground) -> Result<Option<super::grant::Cut>> {
+        let view = self.observation()?;
+        Ok(view.loss_reason(binding, target).map(|reason| super::grant::Cut {
+            reason, before: self.lower_since(binding.focus_revision),
+        }))
+    }
+
     fn publish(&mut self, next: Snapshot) {
         if self.current.is_none_or(|old| old.focus_revision != next.focus_revision) {
+            // Only a contiguous suffix can prove the lower bound for a visit.
+            if self.current.is_some_and(|old| old.focus_revision.checked_add(1) != Some(next.focus_revision)) {
+                self.changes.clear();
+            }
             if self.changes.len() == MAX_BOUNDARIES { self.changes.pop_front(); }
             self.changes.push_back((next.focus_revision, next.before_change));
         }
@@ -156,12 +189,21 @@ impl View {
         self.revisions.load(Acquire)
     }
 
-    pub(super) fn read(&self) -> Result<Option<Snapshot>> {
-        Ok(self.snapshot.lock().map_err(|_| Failure::Supervisor)?.current)
+    pub(super) fn observed_at(&self, revision: u64) -> Option<QpcTick> {
+        if self.revision() != revision { return None; }
+        let at = self.observed.load(Acquire);
+        (at > 0 && self.revision() == revision && !self.dirty()).then_some(QpcTick(at))
     }
 
-    pub(super) fn boundary_since(&self, focus_revision: u64) -> Result<QpcTick> {
-        Ok(self.snapshot.lock().map_err(|_| Failure::Supervisor)?.lower_since(focus_revision))
+}
+impl Snapshot {
+    pub(super) fn loss_reason(&self, binding: VisitBinding, target: Foreground) -> Option<screen_fix_protocol::ipc::elevated::runtime::Revocation> {
+        use screen_fix_protocol::ipc::elevated::runtime::Revocation;
+        if !self.safe { return Some(Revocation::Environment); }
+        if self.foreground != Some(target) || self.revision != binding.witness_revision {
+            return Some(Revocation::Foreground);
+        }
+        (self.focus_revision != binding.focus_revision).then_some(Revocation::Focus)
     }
 }
 
@@ -300,7 +342,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
 
 fn observe(
     session: u32, cancel: &Cancellation, output: &View, progress: &AtomicI64,
-    lifetime: &super::lifetime::Lifetime,
+    lifetime: &super::lifetime::Lifetime, changes: fifo::Sender<Snapshot>, ready: &crate::win::Handle,
 ) -> Result<()> {
     SERIAL.with(|slot| slot.replace(Some(Arc::clone(&output.serial))));
     let _window = Window::start()?;
@@ -362,11 +404,20 @@ fn observe(
             state.event_tick = None;
             state.time_unknown = false;
         });
+        let first = previous.revision == 0;
         previous = Snapshot { foreground, revision, focus_revision, safe, observed: started, before_change };
-        output.snapshot.lock().map_err(|_| Failure::Witness)?.publish(previous);
-        output.revisions.store(focus_revision, Release);
+        if changed || focus {
+            // Do not credit the previous sample to the newly published binding.
+            output.observed.store(0, Release);
+            output.revisions.store(focus_revision, Release);
+            changes.send(previous);
+        }
+        output.observed.store(started.0, Release);
         output.published.store(serial, Release);
         progress.store(finished.0, Release);
+        if first && unsafe { windows_sys::Win32::System::Threading::SetEvent(ready.raw()) } == 0 {
+            return Err(Failure::Witness);
+        }
         // Wake on a queued message or cancellation; the timeout bounds the
         // polling of state that changes without a notification.
         let handles = [cancel.handle().raw()];
@@ -524,5 +575,51 @@ impl Target {
             return Err(Failure::TargetChanged);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn sample(revision: u64, before: i64) -> Snapshot {
+        Snapshot {
+            foreground: None, revision: 1, focus_revision: revision, safe: true,
+            observed: QpcTick(100 + revision as i64), before_change: QpcTick(before),
+        }
+    }
+
+    #[test]
+    fn owner_retains_earliest_boundary_across_unread_updates_and_sender_exit() {
+        let (send, incoming) = fifo::channel_with_capacity(Default::default(), MAX_BOUNDARIES);
+        let mut input = HistoryInput { incoming, latest: History::default() };
+        send.send(sample(1, 0));
+        input.latest();
+        send.send(sample(2, 70));
+        send.send(sample(3, 40));
+        send.send(sample(4, 80));
+        drop(send);
+        let history = input.latest();
+        assert_eq!(history.observation().unwrap().focus_revision, 4);
+        assert_eq!(history.lower_since(1), QpcTick(40));
+        assert_eq!(history.lower_since(3), QpcTick(80));
+        assert_eq!(input.latest().lower_since(1), QpcTick(40));
+    }
+
+    #[test]
+    fn evicted_revision_breaks_the_old_history_but_keeps_the_known_suffix() {
+        let (send, incoming) = fifo::channel_with_capacity(Default::default(), MAX_BOUNDARIES);
+        let mut input = HistoryInput { incoming, latest: History::default() };
+        send.send(sample(1, 0));
+        send.send(sample(2, 60));
+        input.latest();
+        for revision in 3..=3 + MAX_BOUNDARIES as u64 {
+            send.send(sample(revision, revision as i64));
+        }
+        let history = input.latest();
+        assert_eq!(history.lower_since(1), QpcTick(0));
+        assert_eq!(history.lower_since(2), QpcTick(0));
+        assert_eq!(history.lower_since(3), QpcTick(4));
+        assert_eq!(history.changes.len(), MAX_BOUNDARIES);
     }
 }

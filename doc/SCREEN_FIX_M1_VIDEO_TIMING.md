@@ -3,7 +3,7 @@
 The initial revision added CPU/fence observations. The GPU-detail revision adds
 separate GPU timestamp intervals and queues video submission before thumbnail
 submission for the same approved native image. It preserves frame selection,
-software pacing, the single conversion, GPU4/RAM20 and publication approval.
+VID-4 slot selection, the single conversion, GPU4/RAM20 and publication approval.
 This ordering change is not a repair for ready-but-uncollected conversions.
 All new state, timers, formatting and extra fence probes are compiled only with
 `dev-log`. Use a release diagnostic build:
@@ -81,7 +81,6 @@ The existing log-line thread name identifies the monitor owner.
 | `fence_not_ready_until` | Last observed incomplete fence offset, once per completion |
 | `fence_ready_observed` | First observed complete fence offset, once per completion |
 | `ready_to_deliver` | Observed-ready to normal delivery processing, before input preparation; also sampled if approval rejects publication |
-| `approval_deferred` | Current observed-ready age on each elevated approval deferral |
 | `encoder_input` | Preparing texture input or software Map/packing |
 | `send_input` | Nonblocking send to the video owner's observation queue |
 
@@ -124,14 +123,12 @@ or run the recorder/tests. Existing successful stress tests predate this change.
 The user explicitly retained the existing functions and contract. Thumbnails
 continue for every admitted/publication-eligible image: Observe without input,
 settling, and changed-late evidence consume them. They cannot be limited to
-input-confirmed screenshots. Existing software per-slot selection already occurs
-before BGRA→NV12. Hardware selection must retain newest eligible converted-frame
-semantics; this revision does not replace it with first-frame-per-slot selection.
+input-confirmed screenshots. The video owner selects the newest converted frame by source time for both hardware and software encoding (§31).
 
 `Resources::publish` now submits video first, then the independent thumbnail.
 Both read the same native texture; history publication still follows both.
 A normal video refusal does not suppress thumbnails. On either submission error,
-the existing capture finish path clears pending conversion and timeline waiting
+the existing capture finish path clears pending conversion
 before closing capture. The optimization removes the same image's thumbnail from
 in front of its video conversion, without changing either consumer's coverage.
 

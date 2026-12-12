@@ -434,7 +434,7 @@ publisher; use a final call-site inventory to demonstrate coverage.
 
 Exit: all in-scope notification rows complete; no periodic readiness polling in
 the migrated path and no ready-state hot loop. Original selection, timestamps,
-privacy, software pacing and single video conversion remain unchanged. Real data
+privacy and single video conversion remain in force. Both encoders use VID-4 newest-frame selection (§31). Real data
 processing stays outside the dispatcher; no external helper/verifier rewrite.
 
 ### E5 — Integrated acceptance, diagnostics and documentation closure

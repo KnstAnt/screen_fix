@@ -1,14 +1,15 @@
 //! Existing selection deadlines exposed to the event-driven capture owner.
 use std::time::{Duration, Instant};
 use crate::protocol::SessionTimeUs;
-use super::{Stills, Command, NEXT_US, SETTLED_US, PRIVATE_SLOTS, slot::{State, Selected}};
-use super::super::{context::ELEVATED_FRAME_WAIT_US, still_png};
+use super::{Stills, Command, NEXT_US, SETTLED_US, slot::{State, Selected}};
+use super::super::still_png;
 
 impl Stills {
-    pub fn retirement_deadline(&self, session: SessionTimeUs, now: Instant, png: &still_png::Inbox) -> Option<Instant> {
-        self.pending.iter().map(|entry| now + Duration::from_micros(
-            entry.decision_deadline().0.saturating_sub(session.0).max(0) as u64))
-            .chain(self.has_selected_work().then(|| png.progress_deadline())).min()
+    pub fn retirement_deadline(&self, _png: &still_png::Inbox) -> Option<Instant> {
+        if !self.has_selected_work() { return None; }
+        let mut progress = self.progress.borrow_mut();
+        if let Some(at) = progress.1.as_mut().and_then(|input| input.try_recv().ok()) { progress.0 = progress.0.max(at); }
+        Some(progress.0.max(self.selected_since.unwrap_or_else(Instant::now)) + still_png::PROGRESS_WAIT)
     }
 
     pub fn next_deadline(&self, session: SessionTimeUs, now: Instant, png: &still_png::Inbox) -> Option<Instant> {
@@ -19,11 +20,10 @@ impl Stills {
         };
         if self.again { offer(session); }
         if let Some(start) = &self.start { offer(SessionTimeUs(start.at.0.saturating_add(SETTLED_US))); }
-        for entry in &self.pending { offer(entry.decision_deadline()); }
         for slot in &self.public {
             match slot.state {
                 State::Settling => offer(SessionTimeUs(slot.at.0.saturating_add(SETTLED_US))),
-                State::Selected(Selected::Waiting) => offer(SessionTimeUs(slot.at.0.saturating_add(NEXT_US))),
+                State::Selected(Selected::Waiting | Selected::AwaitNext(_)) => offer(SessionTimeUs(slot.at.0.saturating_add(NEXT_US))),
                 _ => {}
             }
         }
@@ -36,21 +36,16 @@ impl Stills {
             if at > session { offer(at); }
         }
         offer(self.observer.at);
-        if self.pending.len() < PRIVATE_SLOTS {
-            for command in &self.deferred {
-                let at = match command { Command::Opening(entry) => entry.request.time.recv_t_us, Command::Rest(rest) => rest.at };
-                let bound = if at > session { at } else { SessionTimeUs(at.0.saturating_add(ELEVATED_FRAME_WAIT_US)) };
-                // Already due commands can be fenced by an earlier deferred command.
-                // Their blocker supplies its own deadline or permission wake.
-                if bound > session { offer(bound); }
-            }
+        for command in &self.deferred {
+            let at = match command { Command::Opening(entry) => entry.request.time.recv_t_us, Command::Rest(rest) => rest.at };
+            if at > session { offer(at); }
         }
-        if let Some(save) = &self.deferred_save {
+        if let Some(save) = self.deferred_saves.front() {
             let at = save.confirmation.time().recv_t_us;
-            offer(if at > session { at } else { SessionTimeUs(at.0.saturating_add(ELEVATED_FRAME_WAIT_US)) });
+            offer(at);
         }
         drop(offer);
-        if self.has_selected_work() { next = Some(next.map_or(png.progress_deadline(), |at| at.min(png.progress_deadline()))); }
+        if let Some(deadline) = self.retirement_deadline(png) { next = Some(next.map_or(deadline, |at| at.min(deadline))); }
         next
     }
 }
@@ -79,7 +74,7 @@ mod tests {
         stills.public.clear();
         assert_eq!(stills.next_deadline(SessionTimeUs(200_000), now, &png), Some(now + Duration::from_micros(1_800_000)));
         // Missing/format mode must not wait on an unserviced Observe timer.
-        assert_eq!(stills.retirement_deadline(SessionTimeUs(3_000_000), now, &png), None);
+        assert_eq!(stills.retirement_deadline(&png), None);
     }
     #[test]
     fn e4_deferred_and_batch_work_cannot_lose_its_next_service() {
@@ -88,7 +83,7 @@ mod tests {
         stills.deferred.push_back(opening(ProvisionalInputKind::PreAction, 1, 100_000));
         assert_eq!(stills.next_deadline(SessionTimeUs(50_000), now, &png), Some(now + Duration::from_micros(50_000)));
         assert_eq!(stills.next_deadline(SessionTimeUs(100_000), now, &png),
-            Some(now + Duration::from_micros(ELEVATED_FRAME_WAIT_US as u64)));
+            Some(now + Duration::from_micros(1_900_000)));
         stills.again = true;
         assert_eq!(stills.next_deadline(SessionTimeUs(100_000), now, &png), Some(now));
     }

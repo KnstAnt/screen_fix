@@ -28,7 +28,7 @@ impl RecorderWindow {
 
     pub fn id(&self) -> WindowId { self.id }
 
-    pub fn observe(&mut self, session: &SessionHandle) -> Result<(), CaptureError> {
+    pub fn observe(&mut self, session: &std::rc::Rc<SessionHandle>) -> Result<(), CaptureError> {
         self.indicator.observe(session)
     }
 

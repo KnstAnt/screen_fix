@@ -144,11 +144,11 @@ pub struct EncoderNegotiation {
 }
 
 impl EncoderNegotiation {
+    pub(crate) const MAX_ATTEMPTS: usize = 4096;
     pub(crate) fn push(&mut self, monitor: MonitorId, attempt: EncoderAttempt) {
         // Independent of the health queue: failed capability probes are not
         // losses. Keep manifest size bounded on repeated topology changes.
-        const MAX_ATTEMPTS: usize = 4096;
-        if self.attempts.len() < MAX_ATTEMPTS {
+        if self.attempts.len() < Self::MAX_ATTEMPTS {
             self.attempts.push(MonitorEncoderAttempt { monitor, attempt });
         } else {
             self.omitted = self.omitted.saturating_add(1);
@@ -255,6 +255,11 @@ pub(crate) struct OpenInterval {
 }
 
 impl MonitorVideo {
+    /// New correction outputs are numbered above all input segments on this monitor.
+    pub(crate) fn last_segment_id(&self) -> Option<SegmentId> {
+        self.segments.iter().map(|segment| segment.segment).max()
+    }
+
     /// Account one published slot row to the present-and-admitted intervals.
     pub(crate) fn note_interval(
         &mut self, epoch: AdmissionEpoch, present: bool, encoded: bool,
@@ -311,8 +316,7 @@ pub struct PngCounters {
     pub queue_wait_max_us: u64,
     pub processing_max_us: u64,
     /// Image files in `images` that no journaled still row names in `file`
-    /// or `seen_file`, plus revoked images whose removal failed. The files
-    /// are kept.
+    /// or `seen_file` at the reported cleanup boundary.
     #[serde(default)]
     pub unreferenced_images: u64,
 }
@@ -353,15 +357,16 @@ pub struct CaptureCounters {
     pub thumbnail_pressure: u64,
     #[serde(default)]
     pub video_pressure: u64,
-    /// Frames held for the epoch timeline and not used when it was published.
+    #[serde(default)]
+    pub video_evidence_evicted: u64,
+    /// Historical manifests could report a frame held for timeline publication.
     #[serde(default)]
     pub timeline_pending: u64,
     /// Frames whose video conversion was discarded by a pause, a topology
     /// change, a rejected approval or an unavailable video worker.
     #[serde(default)]
     pub video_discarded: u64,
-    /// Frames not converted for the software encoder because their video
-    /// slot already had a converted frame: conversion runs at encoding pace.
+    /// Historical count of frames skipped by software first-frame pacing.
     #[serde(default)]
     pub video_software_paced: u64,
 }

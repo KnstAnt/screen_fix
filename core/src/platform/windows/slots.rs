@@ -1,6 +1,6 @@
 //! An integer encoding timeline tied to one admission epoch.
 
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::{cell::Cell, sync::Arc};
 
 use serde::Serialize;
 
@@ -96,24 +96,68 @@ impl Slot {
 const CAPTURE_PRESSURE: u64 = 1;
 const QUEUE_PRESSURE: u64 = 2;
 const CHANGED_LATE: u64 = 4;
-/// A frame of this slot waited for the epoch timeline and could not be used.
-const TIMELINE_PENDING: u64 = 8;
 const TAG_BITS: u32 = 4;
 const TAG_MASK: u64 = (1 << TAG_BITS) - 1;
 
+#[derive(Clone, Copy)]
+pub(super) enum CaptureMark { Conversion, Queue, Changed }
+
+pub(super) struct TimedMark {
+    epoch: AdmissionEpoch,
+    time: SessionTimeUs,
+    kind: CaptureMark,
+}
+
+impl CaptureMark {
+    pub(super) fn send(self, sender: &super::pipeline::channel::Sender<TimedMark>, epoch: AdmissionEpoch,
+        time: SessionTimeUs, counters: &mut crate::package::metadata::CaptureCounters) {
+        let mark = TimedMark { epoch, time, kind: self };
+        if matches!(sender.send_counted(mark, |_| ()), super::pipeline::channel::Delivery::Evicted(())) {
+            counters.video_evidence_evicted = counters.video_evidence_evicted.saturating_add(1);
+        }
+    }
+}
+
+pub(super) struct CaptureMarks {
+    pub receive: super::pipeline::channel::Receiver<TimedMark>,
+    pub future: Option<TimedMark>,
+}
+
+impl CaptureMarks {
+    pub(super) fn apply(&mut self, epoch: AdmissionEpoch, timeline: Timeline, evidence: &Evidence) -> Result<(), ProbeError> {
+        let start = timeline.slot(timeline.first())?.start;
+        for _ in 0..evidence.slots() {
+            let Some(mark) = self.future.take().or_else(|| self.receive.try_recv().ok()) else { break };
+            if mark.epoch > epoch {
+                self.future = Some(mark);
+                break;
+            }
+            if mark.epoch == epoch && mark.time >= start {
+                let slot = timeline.containing(mark.time)?;
+                match mark.kind {
+                    CaptureMark::Conversion => evidence.capture_pressure(slot),
+                    CaptureMark::Queue => evidence.queue_pressure(slot),
+                    CaptureMark::Changed => evidence.changed_late(slot),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Per-slot capture evidence in a ring that covers at least the staged slot bound.
-pub(super) struct Evidence(Box<[AtomicU64]>);
+pub(super) struct Evidence(Box<[Cell<u64>]>);
 
 impl Evidence {
     pub(super) fn new(slots: u64) -> Self {
-        Self((0..slots.max(1)).map(|_| AtomicU64::new(0)).collect())
+        Self((0..slots.max(1)).map(|_| Cell::new(0)).collect())
     }
 
     pub(super) fn slots(&self) -> u64 {
         self.0.len() as u64
     }
 
-    fn cell(&self, slot: u64) -> &AtomicU64 {
+    fn cell(&self, slot: u64) -> &Cell<u64> {
         &self.0[(slot % self.slots()) as usize]
     }
 
@@ -129,18 +173,12 @@ impl Evidence {
         self.mark(slot, CHANGED_LATE);
     }
 
-    pub(super) fn timeline_pending(&self, slot: u64) {
-        self.mark(slot, TIMELINE_PENDING);
-    }
-
     pub(super) fn pressure(&self, slot: u64) -> Option<Missing> {
         let tags = self.tags(slot);
         if tags & QUEUE_PRESSURE != 0 {
             Some(Missing::QueuePressure)
         } else if tags & CAPTURE_PRESSURE != 0 {
             Some(Missing::ConversionPressure)
-        } else if tags & TIMELINE_PENDING != 0 {
-            Some(Missing::TimelinePending)
         } else {
             None
         }
@@ -153,20 +191,17 @@ impl Evidence {
     fn mark(&self, slot: u64, tag: u64) {
         let Some(sequence) = slot.checked_add(1).filter(|&slot| slot <= (u64::MAX >> TAG_BITS)) else { return };
         let cell = self.cell(slot);
-        let _ = cell.try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-            let previous = old >> TAG_BITS;
-            if previous > sequence {
-                None
-            } else if previous == sequence {
-                Some(old | tag)
-            } else {
-                Some((sequence << TAG_BITS) | tag)
-            }
-        });
+        let old = cell.get();
+        let previous = old >> TAG_BITS;
+        if previous == sequence {
+            cell.set(old | tag);
+        } else if previous < sequence {
+            cell.set((sequence << TAG_BITS) | tag);
+        }
     }
 
     fn tags(&self, slot: u64) -> u64 {
-        let current = self.cell(slot).load(Ordering::Acquire);
+        let current = self.cell(slot).get();
         if Some(current >> TAG_BITS) == slot.checked_add(1) { current & TAG_MASK } else { 0 }
     }
 }
@@ -232,6 +267,10 @@ pub(super) struct Row {
     #[serde(skip)]
     pub(super) coverage: Option<Arc<FrameCoverage>>,
     #[serde(skip)]
+    pub(super) withdrawn_for_repair: bool,
+    #[serde(skip)]
+    pub(super) flush_after: bool,
+    #[serde(skip)]
     coverage_end: Option<SessionTimeUs>,
     /// The row's frames receipt, fixed at decision; withdrawal keeps it.
     #[serde(skip)]
@@ -249,10 +288,8 @@ impl Row {
             frame_in_segment: None, pts_100ns: None, duration_100ns: None,
             obs_id: source.map(|source| source.metadata.id.sequence.0),
             frame_id: source.map(|source| source.metadata.id),
-            approval_generation: source.map(|source| source.metadata.approval_generation),
-            capture_source: source.map(|source| if source.metadata.coverage.is_some() {
-                SelectedSourceKind::Elevated
-            } else { SelectedSourceKind::Ordinary }),
+            approval_generation: source.and_then(|source| source.metadata.approval_generation),
+            capture_source: source.map(|source| source.metadata.capture_source),
             source_uncertainty_us: source.and_then(|source| source.metadata.source_uncertainty_us),
             source_t_us: source.map(|source| source.metadata.source_t_us),
             capture_recv_t_us: source.map(|source| source.metadata.recv_t_us),
@@ -261,12 +298,24 @@ impl Row {
             repeated: source.map(|source| source.repeated),
             change: source.filter(|source| !source.repeated).and_then(|source| source.change),
             late: changed_arrived_late,
+            withdrawn_for_repair: false,
+            flush_after: false,
             coverage: source.and_then(|source| source.metadata.coverage.clone()), coverage_end: Some(slot.end),
             receipt,
         }
     }
 
     pub(super) fn limit_coverage(&mut self, end: SessionTimeUs) { self.coverage_end = Some(end); }
+
+    pub(super) fn ordinary_prohibited(&self, policy: &super::context::BanSnapshot) -> std::io::Result<bool> {
+        let invalid = || std::io::Error::other("Missing retained video slot provenance");
+        let source = self.source_t_us.ok_or_else(invalid)?;
+        let capture = super::repair::capture_bounds(source, self.source_uncertainty_us)?;
+        let end = self.coverage_end.ok_or_else(invalid)?;
+        let display = crate::package::revocation::timeline::Bounds::new(self.pts_us,
+            SessionTimeUs(end.0.checked_sub(1).ok_or_else(invalid)?)).ok_or_else(invalid)?;
+        Ok(policy.ordinary_prohibited(self.admission_epoch, capture) || policy.ordinary_prohibited(self.admission_epoch, display))
+    }
 
     pub(super) fn revoked(&self) -> bool {
         self.coverage.as_ref().and_then(|coverage| coverage.before()).is_some_and(|before|
@@ -322,31 +371,35 @@ mod tests {
         use crate::capture::frame::{CaptureColor, FrameExtent, MonitorGeometry};
         use crate::protocol::{CaptureEpoch, FrameSequence, GeometryId, PhysicalRect};
         let metadata = FrameMetadata {
+            capture_source: crate::package::metadata::SelectedSourceKind::Ordinary,
             id: FrameId { monitor: MonitorId(1), epoch: CaptureEpoch(2), sequence: FrameSequence(3) },
             geometry: MonitorGeometry { id: GeometryId { monitor: MonitorId(1), epoch: GeometryEpoch(4) },
                 bounds: PhysicalRect::new(0, 0, 8, 6).unwrap(), dpi_x: None, dpi_y: None },
-            admission: AdmissionEpoch(5), approval_generation: ApprovalGeneration(6), coverage: None,
+            admission: AdmissionEpoch(5), approval_generation: None, coverage: None,
             source_t_us: SessionTimeUs(75), recv_t_us: SessionTimeUs(90), source_uncertainty_us: Some(UncertaintyUs(2)),
             color: CaptureColor::Sdr, extent: FrameExtent::new(8, 6).unwrap(),
         };
-        for (index, repeated) in [(0, false), (1, true)] {
-            let start = SessionTimeUs(100 + index as i64 * 100);
-            let slot = Slot { index, start, end: SessionTimeUs(start.0 + 100) };
-            let mut row = Row::pending(MonitorId(1), metadata.admission, slot, slot.end, slot.end,
-                Some(Source { metadata: &metadata, change: Some(1.0), repeated }), None);
-            row.verified(SegmentId(1), index, start.0 * 10, 1000);
-            let written = serde_json::to_value(&row).unwrap();
-            assert_eq!(written["approval_generation"], 6);
-            assert_eq!(written["capture_source"], "ordinary");
-            assert_eq!(written["source_t_us"], 75);
-            assert_eq!(written["source_uncertainty_us"], 2);
-            assert_eq!(written["capture_recv_t_us"], 90);
-            assert_eq!(written["frame_id"], serde_json::to_value(metadata.id).unwrap());
-            assert_eq!(written["pts_us"], start.0, "display time does not replace capture time");
-            row.withdraw(Missing::ApprovalSuppressed);
-            let withdrawn = serde_json::to_value(&row).unwrap();
-            for field in ["frame_id", "approval_generation", "capture_source", "source_t_us", "source_uncertainty_us", "capture_recv_t_us"] {
-                assert!(withdrawn.get(field).is_none(), "withdrawn source retained {field}");
+        for kind in [SelectedSourceKind::Ordinary, SelectedSourceKind::Elevated] {
+            let metadata = FrameMetadata { capture_source: kind, ..metadata.clone() };
+            for (index, repeated) in [(0, false), (1, true)] {
+                let start = SessionTimeUs(100 + index as i64 * 100);
+                let slot = Slot { index, start, end: SessionTimeUs(start.0 + 100) };
+                let mut row = Row::pending(MonitorId(1), metadata.admission, slot, slot.end, slot.end,
+                    Some(Source { metadata: &metadata, change: Some(1.0), repeated }), None);
+                row.verified(SegmentId(1), index, start.0 * 10, 1000);
+                let written = serde_json::to_value(&row).unwrap();
+                assert!(written.get("approval_generation").is_none());
+                assert_eq!(written["capture_source"], serde_json::to_value(kind).unwrap());
+                assert_eq!(written["source_t_us"], 75);
+                assert_eq!(written["source_uncertainty_us"], 2);
+                assert_eq!(written["capture_recv_t_us"], 90);
+                assert_eq!(written["frame_id"], serde_json::to_value(metadata.id).unwrap());
+                assert_eq!(written["pts_us"], start.0, "display time does not replace capture time");
+                row.withdraw(Missing::ApprovalSuppressed);
+                let withdrawn = serde_json::to_value(&row).unwrap();
+                for field in ["frame_id", "approval_generation", "capture_source", "source_t_us", "source_uncertainty_us", "capture_recv_t_us"] {
+                    assert!(withdrawn.get(field).is_none(), "withdrawn source retained {field}");
+                }
             }
         }
     }
@@ -401,12 +454,10 @@ mod tests {
     fn evidence_ring_tags() {
         let evidence = Evidence::new(4);
         evidence.capture_pressure(1);
-        evidence.timeline_pending(1);
         assert_eq!(evidence.pressure(1), Some(Missing::ConversionPressure));
         evidence.queue_pressure(1);
         assert_eq!(evidence.pressure(1), Some(Missing::QueuePressure));
-        evidence.timeline_pending(2);
-        assert_eq!(evidence.pressure(2), Some(Missing::TimelinePending));
+        assert_eq!(evidence.pressure(2), None);
         evidence.changed_late(3);
         assert_eq!(evidence.pressure(3), None);
         assert!(evidence.late(3) && !evidence.late(2));

@@ -1,31 +1,25 @@
 //! Capture-owner selectors. Every comparison uses an actual capture's source time.
 
 use crate::{
-    capture::frame::{ApprovalGeneration, FrameMetadata},
+    capture::frame::FrameMetadata,
     config::DeviceCalibration,
     protocol::{AdmissionEpoch, CaptureEpoch, GeometryId, SessionTimeUs},
 };
 
-use super::{context::FrameApproval, native::{NativeFrame, NativeImages}};
+use super::native::{NativeFrame, FrameHistory};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Interval {
     pub geometry: GeometryId,
     pub capture: CaptureEpoch,
     pub admission: AdmissionEpoch,
-    pub approval: ApprovalGeneration,
     pub elevated_visit: Option<screen_fix_protocol::ipc::elevated::VisitBinding>,
 }
 
 impl Interval {
-    /// The interval of a capture under its frame approval.
-    pub fn approved(geometry: GeometryId, capture: CaptureEpoch, admission: AdmissionEpoch, approval: &FrameApproval) -> Self {
-        Self { geometry, capture, admission, approval: approval.generation, elevated_visit: approval.elevated_visit() }
-    }
-
     pub fn contains(self, frame: &FrameMetadata) -> bool {
         frame.geometry.id == self.geometry && frame.id.epoch == self.capture
-            && frame.admission == self.admission && (self.elevated_visit.is_none() || frame.approval_generation == self.approval)
+            && frame.admission == self.admission
             && frame.elevated_visit() == self.elevated_visit && frame.covered()
     }
 }
@@ -73,77 +67,113 @@ impl Adjustment {
     }
 }
 
-pub(super) struct BeforeSeen<'a> {
-    pub before: Result<&'a NativeFrame, Missing>,
-    pub seen: Result<&'a NativeFrame, Missing>,
+pub(super) struct BeforeSeen<T> {
+    pub before: Result<T, Missing>,
+    pub seen: Result<T, Missing>,
+}
+
+// Keep timeline matching independent of pixel storage. The position is used
+// immediately against the same immutably borrowed history.
+fn matching_position<'a>(
+    mut records: impl Iterator<Item = (usize, &'a FrameMetadata)>,
+    eligible: impl Fn(&FrameMetadata) -> bool,
+) -> Option<usize> {
+    records.find(|(_, frame)| eligible(frame))
+        .map(|(position, _)| position)
+}
+
+impl FrameHistory {
+    fn timeline(&self) -> impl DoubleEndedIterator<Item = (usize, &FrameMetadata)> {
+        self.records.iter().map(|frame| &frame.metadata).enumerate()
+    }
+
+    pub fn first_matching(&self, eligible: impl Fn(&FrameMetadata) -> bool) -> Option<&NativeFrame> {
+        matching_position(self.timeline(), eligible).map(|i| &self.records[i])
+    }
+
+    pub fn last_matching(&self, eligible: impl Fn(&FrameMetadata) -> bool) -> Option<&NativeFrame> {
+        matching_position(self.timeline().rev(), eligible).map(|i| &self.records[i])
+    }
+}
+
+/// Iterate newest first. Payload loss does not change the selected source.
+pub(super) fn preceding_records<'a, T: Copy>(
+    newest_first: impl Iterator<Item = (T, &'a FrameMetadata)>, compacted: bool,
+    interval: Interval, adjustment: Adjustment, refresh: (u32, u32),
+) -> BeforeSeen<T> {
+    let seen_boundary = adjustment.seen_boundary(refresh);
+    let mut before = None;
+    let mut seen = None;
+    for (record, frame) in newest_first {
+        if !interval.contains(frame) { continue; }
+        if before.is_none() && frame.source_t_us < adjustment.boundary {
+            before = Some(record);
+        }
+        if seen.is_none() && seen_boundary.is_ok_and(|at| frame.source_t_us <= at) {
+            seen = Some(record);
+        }
+        if before.is_some() && (seen.is_some() || seen_boundary.is_err()) { break; }
+    }
+    let missing = if compacted { Missing::HistoryLost } else { Missing::NoEligibleFrame };
+    BeforeSeen { before: before.ok_or(missing), seen: seen_boundary.and_then(|_| seen.ok_or(missing)) }
 }
 
 pub(super) fn preceding(
-    images: &NativeImages, interval: Interval, adjustment: Adjustment, refresh: (u32, u32),
-) -> BeforeSeen<'_> {
-    // Select metadata first, including internal holes. Retention then reports
-    // the missing payload instead of substituting an older image. Compacted
-    // metadata has unknown scope: conservatively report loss, never guess.
-    let select = |_role: &str, eligible: &dyn Fn(SessionTimeUs) -> bool| {
-        let selected = images.history().iter().rev()
-            .find(|frame| interval.contains(&frame.metadata) && eligible(frame.metadata.source_t_us))
-            .ok_or_else(|| {
-                if images.last_evicted().is_some() {
-                    Missing::HistoryLost
-                } else {
-                    Missing::NoEligibleFrame
-                }
-            });
-        #[cfg(feature = "dev-log")]
-        trace_selection(images, interval, _role, eligible, selected.as_ref().ok().copied(), selected.as_ref().err().copied());
-        selected
-    };
-    BeforeSeen {
-        before: select("before", &|at| at < adjustment.boundary),
-        seen: adjustment.seen_boundary(refresh).and_then(|boundary| select("seen", &|at| at <= boundary)),
+    history: &FrameHistory, interval: Interval, adjustment: Adjustment, refresh: (u32, u32),
+) -> BeforeSeen<&NativeFrame> {
+    let pair = preceding_records(history.records.iter().rev().map(|frame| (frame, &frame.metadata)),
+        history.last_evicted.is_some(), interval, adjustment, refresh);
+    #[cfg(feature = "dev-log")]
+    {
+        trace_selection(history, interval, "before", &|at| at < adjustment.boundary,
+            pair.before.ok(), pair.before.err());
+        if let Ok(boundary) = adjustment.seen_boundary(refresh) {
+            trace_selection(history, interval, "seen", &|at| at <= boundary, pair.seen.ok(), pair.seen.err());
+        }
     }
+    pair
 }
 
 /// No provisional frame/event identity or private source time is emitted.
 /// Counts are independent (a record can fail more than one eligibility check).
 #[cfg(feature = "dev-log")]
-fn trace_selection(images: &NativeImages, interval: Interval, selector: &str,
+fn trace_selection(history: &FrameHistory, interval: Interval, selector: &str,
     eligible: &dyn Fn(SessionTimeUs) -> bool, selected: Option<&NativeFrame>, missing: Option<Missing>) {
-    let records = images.history();
-    let mut rejected = [0usize; 7];
+    let records = &history.records;
+    let mut rejected = [0usize; 6];
     let mut same_interval = 0;
     let mut same_time = 0;
     for frame in records {
         let m = &frame.metadata;
         let checks = [m.geometry.id == interval.geometry, m.id.epoch == interval.capture,
-            m.admission == interval.admission, interval.elevated_visit.is_none() || m.approval_generation == interval.approval,
+            m.admission == interval.admission,
             m.elevated_visit() == interval.elevated_visit, m.covered(), eligible(m.source_t_us)];
         for (count, check) in rejected.iter_mut().zip(checks) { *count += usize::from(!check); }
         same_interval += usize::from(interval.contains(m));
         same_time += usize::from(eligible(m.source_t_us));
     }
-    let evicted = images.last_evicted();
+    let evicted = history.last_evicted.as_ref();
     crate::devlog::devlog!("still_selection",
-        "selector={} result={:?} selection_performed={} candidate={} candidate_native={} records={} metadata_compactions={} interval_matches={} time_matches={} reject_geometry={} reject_capture={} reject_admission={} reject_approval={} reject_visit={} reject_coverage={} reject_time={} prior_metadata_eviction={} evicted_matches_interval={} evicted_matches_time={} history_lost_is_conservative={}",
-        selector, missing, selector != "next", selected.is_some(), selected.is_some_and(NativeFrame::native_pending), records.len(), images.metadata_compactions,
-        same_interval, same_time, rejected[0], rejected[1], rejected[2], rejected[3], rejected[4], rejected[5], rejected[6],
-        evicted.is_some(), evicted.as_ref().is_some_and(|m| interval.contains(m)),
-        evicted.as_ref().is_some_and(|m| eligible(m.source_t_us)), matches!(missing, Some(Missing::HistoryLost)) && selected.is_none());
+        "selector={} result={:?} selection_performed={} candidate={} candidate_native={} records={} metadata_compactions={} interval_matches={} time_matches={} reject_geometry={} reject_capture={} reject_admission={} reject_visit={} reject_coverage={} reject_time={} prior_metadata_eviction={} evicted_matches_interval={} evicted_matches_time={} history_lost_is_conservative={}",
+        selector, missing, selector != "next", selected.is_some(), selected.is_some_and(NativeFrame::native_pending), records.len(), history.metadata_compactions,
+        same_interval, same_time, rejected[0], rejected[1], rejected[2], rejected[3], rejected[4], rejected[5],
+        evicted.is_some(), evicted.is_some_and(|m| interval.contains(m)),
+        evicted.is_some_and(|m| eligible(m.source_t_us)), matches!(missing, Some(Missing::HistoryLost)) && selected.is_none());
 }
 
 pub(super) fn next(
-    images: &NativeImages, interval: Interval, end: SessionTimeUs,
+    history: &FrameHistory, interval: Interval, end: SessionTimeUs,
 ) -> Result<Option<&NativeFrame>, Missing> {
-    if images.last_evicted().is_some_and(|frame| frame.source_t_us > end) {
+    if history.last_evicted.as_ref().is_some_and(|frame| frame.source_t_us > end) {
         #[cfg(feature = "dev-log")]
-        trace_selection(images, interval, "next", &|at| at > end, None, Some(Missing::HistoryLost));
+        trace_selection(history, interval, "next", &|at| at > end, None, Some(Missing::HistoryLost));
         return Err(Missing::HistoryLost);
     }
-    Ok(images.history().iter().find(|frame| interval.contains(&frame.metadata) && frame.metadata.source_t_us > end))
+    Ok(history.first_matching(|frame| interval.contains(frame) && frame.source_t_us > end))
 }
 
-pub(super) fn latest(images: &NativeImages, interval: Interval, cutoff: SessionTimeUs) -> Option<&NativeFrame> {
-    images.history().iter().rev().find(|frame| interval.contains(&frame.metadata) && frame.metadata.source_t_us < cutoff)
+pub(super) fn latest(history: &FrameHistory, interval: Interval, cutoff: SessionTimeUs) -> Option<&NativeFrame> {
+    history.last_matching(|frame| interval.contains(frame) && frame.source_t_us < cutoff)
 }
 
 #[cfg(test)]
@@ -158,6 +188,28 @@ mod tests {
         Some(DeviceCalibration {
             device: DeviceId(1), receipt_delay_p999_us: UncertaintyUs(delay), calibration_revision: NonZeroU16::new(3).expect("nonzero"),
         })
+    }
+
+    #[test]
+    fn preceding_metadata_respects_both_exact_boundaries() {
+        let sample = super::super::readback::fixture_pixels(1);
+        let mut metadata = sample.metadata.clone();
+        let interval = Interval { geometry: metadata.geometry.id, capture: metadata.id.epoch,
+            admission: metadata.admission, elevated_visit: None };
+        let mut records = Vec::new();
+        for time in [80_000, 90_000, 99_999, 100_000] {
+            metadata.source_t_us = SessionTimeUs(time);
+            records.push(metadata.clone());
+        }
+        let adjustment = Adjustment::from_receipt(SessionTimeUs(100_000), None).unwrap();
+        let pair = preceding_records(records.iter().rev().map(|m| (m.source_t_us, m)),
+            false, interval, adjustment, (100, 1));
+        assert_eq!(pair.before.unwrap(), SessionTimeUs(99_999));
+        assert_eq!(pair.seen.unwrap(), SessionTimeUs(90_000));
+        let pair = preceding_records(records.iter().rev().map(|m| (m.source_t_us, m)),
+            false, interval, adjustment, (0, 0));
+        assert_eq!(pair.before.unwrap(), SessionTimeUs(99_999));
+        assert!(matches!(pair.seen, Err(Missing::UnknownRefresh)));
     }
 
     #[test]

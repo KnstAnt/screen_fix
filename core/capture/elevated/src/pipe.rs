@@ -1,10 +1,10 @@
 mod security;
 
 use std::{
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     ptr::{null, null_mut},
     time::Instant,
-    sync::{Arc, Mutex, PoisonError, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, atomic::{AtomicUsize, Ordering}},
 };
 
 use windows_sys::Win32::{
@@ -72,15 +72,12 @@ impl Drop for Name {
 pub(crate) struct Pipe {
     handle: Arc<Handle>,
     server: bool,
-    /// The idle operation of each direction, kept for reuse. Connect and the
-    /// reads share the read direction.
-    reader: Mutex<Option<Box<Pending>>>,
-    writer: Mutex<Option<Box<Pending>>>,
+
 }
 
 impl Pipe {
     fn new(handle: Handle, server: bool) -> Self {
-        Self { handle: Arc::new(handle), server, reader: Mutex::default(), writer: Mutex::default() }
+        Self { handle: Arc::new(handle), server }
     }
 
     pub(crate) fn bootstrap(name: &Name, medium: &Sid, server_logon: &Sid) -> Result<Self> {
@@ -191,7 +188,7 @@ impl Pipe {
     ) -> Result<Outcome> {
         deadline.check()?;
         let mut pending = self.idle(kind)?;
-        pending.prepare(size, data);
+        pending.prepare(kind, size, data)?;
         // A closed scope here is known to have submitted no kernel write.
         if let Err(failure) = deadline.check() {
             self.recycle(kind, pending);
@@ -264,33 +261,28 @@ impl Pipe {
         Ok(Outcome { transferred, closed: false })
     }
 
-    fn slot(&self, kind: Operation) -> &Mutex<Option<Box<Pending>>> {
-        if kind == Operation::Write { &self.writer } else { &self.reader }
-    }
-
     fn idle(&self, kind: Operation) -> Result<Box<Pending>> {
-        match self.slot(kind).lock().ok().and_then(|mut idle| idle.take()) {
-            Some(pending) => Ok(pending),
-            None => Pending::new(&self.handle),
+        let slot = kind.idle_slot();
+        if let Ok(Some(mut pending)) = slot.try_with(Cell::take) {
+            pending.handle = Some(self.handle.clone());
+            Ok(pending)
+        } else {
+            Pending::new(&self.handle)
         }
     }
 
-    /// Keep an operation the kernel no longer references for the next one.
     fn recycle(&self, kind: Operation, mut pending: Box<Pending>) {
         erase(&mut pending.buffer);
-        if let Ok(mut idle) = self.slot(kind).lock() {
-            *idle = Some(pending);
-        }
+        pending.handle = None;
+        let _ = kind.idle_slot().try_with(|slot| slot.set(Some(pending)));
     }
+
 }
 
 impl Drop for Pipe {
     fn drop(&mut self) {
         // Idle operations hold no kernel I/O; only a deferred drain keeps
         // another reference to the handle.
-        for idle in [&mut self.reader, &mut self.writer] {
-            *idle.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
-        }
         if self.server && Arc::strong_count(&self.handle) != 1 {
             // A deferred kernel cancellation still holds the handle. Revoke the
             // connection now. On a normal close, preserve already queued bytes.
@@ -302,9 +294,18 @@ impl Drop for Pipe {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation { Connect, Read, Eof, Write }
 
+thread_local! {
+    static READ_OPERATION: Cell<Option<Box<Pending>>> = const { Cell::new(None) };
+    static WRITE_OPERATION: Cell<Option<Box<Pending>>> = const { Cell::new(None) };
+}
+
 enum Submission { Complete, Pending }
 
 impl Operation {
+    fn idle_slot(self) -> &'static std::thread::LocalKey<Cell<Option<Box<Pending>>>> {
+        if self == Self::Write { &WRITE_OPERATION } else { &READ_OPERATION }
+    }
+
     fn failure(self) -> Failure {
         match self {
             Self::Connect => Failure::PipeConnection,
@@ -319,7 +320,7 @@ struct Outcome {
 }
 
 struct Pending {
-    handle: Arc<Handle>,
+    handle: Option<Arc<Handle>>,
     overlap: UnsafeCell<OVERLAPPED>,
     event: Handle,
     buffer: Vec<u8>,
@@ -327,14 +328,18 @@ struct Pending {
 
 // A submitted operation is boxed at a stable address. Only its cleanup owner
 // uses it after handoff. The kernel may complete it on another thread. An
-// idle operation, kept by its pipe for reuse, references no kernel I/O.
+// idle operation, cached by its I/O thread, holds no pipe handle.
 unsafe impl Send for Pending {}
 
 impl Pending {
+    fn pipe(&self) -> &Handle {
+        self.handle.as_deref().expect("submitted pipe operation owns its handle")
+    }
+
     fn new(handle: &Arc<Handle>) -> Result<Box<Self>> {
         let done = event()?;
         Ok(Box::new(Self {
-            handle: Arc::clone(handle),
+            handle: Some(Arc::clone(handle)),
             overlap: UnsafeCell::new(OVERLAPPED { hEvent: done.raw(), ..Default::default() }),
             event: done,
             buffer: Vec::new(),
@@ -343,15 +348,16 @@ impl Pending {
 
     /// Reset an idle operation for `size` bytes starting with `data`. Its
     /// buffer was erased when it became idle.
-    fn prepare(&mut self, size: usize, data: &[u8]) {
+    fn prepare(&mut self, kind: Operation, size: usize, data: &[u8]) -> Result<()> {
+        if unsafe { ResetEvent(self.event.raw()) } == 0 { return Err(kind.failure()); }
         self.buffer.resize(size, 0);
         self.buffer[..data.len()].copy_from_slice(data);
         *self.overlap.get_mut() = OVERLAPPED { hEvent: self.event.raw(), ..Default::default() };
-        unsafe { ResetEvent(self.event.raw()) };
+        Ok(())
     }
 
     fn begin(&mut self, kind: Operation) -> std::result::Result<Submission, u32> {
-        let raw = self.handle.raw();
+        let raw = self.pipe().raw();
         let size = self.buffer.len() as u32;
         let overlap = self.overlap.get();
         let result = unsafe {
@@ -370,7 +376,7 @@ impl Pending {
 
     fn completion(&self) -> std::result::Result<usize, u32> {
         let mut bytes = 0;
-        if unsafe { GetOverlappedResult(self.handle.raw(), self.overlap.get(), &mut bytes, 0) } == 0 {
+        if unsafe { GetOverlappedResult(self.pipe().raw(), self.overlap.get(), &mut bytes, 0) } == 0 {
             return Err(last_error());
         }
         Ok(bytes as usize)
@@ -383,7 +389,7 @@ impl Pending {
     }
 
     fn request_cancel(&self) {
-        unsafe { CancelIoEx(self.handle.raw(), self.overlap.get()) };
+        unsafe { CancelIoEx(self.pipe().raw(), self.overlap.get()) };
     }
 
     fn drain_cancelled(self: Box<Self>, until: Instant) -> Option<std::result::Result<usize, u32>> {
@@ -418,11 +424,44 @@ impl Deferred {
     fn drain(mut self) {
         let mut bytes = 0;
         let pending: &Pending = &self.0;
-        let result = unsafe { GetOverlappedResult(pending.handle.raw(), pending.overlap.get(), &mut bytes, 1) };
+        let result = unsafe { GetOverlappedResult(pending.pipe().raw(), pending.overlap.get(), &mut bytes, 1) };
         if result == 0 && matches!(last_error(), ERROR_IO_INCOMPLETE | ERROR_IO_PENDING) {
             return;
         }
         unsafe { std::mem::ManuallyDrop::drop(&mut self.0) };
         DRAINING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod operation_tests {
+    use super::*;
+    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::SetEvent};
+
+    #[test]
+    fn preparing_a_reused_operation_clears_its_completion_event() {
+        // Only exercise ownership and event reuse. No pipe I/O is submitted.
+        let first = Pipe::new(event().unwrap(), false);
+        let mut pending = first.idle(Operation::Write).unwrap();
+        pending.prepare(Operation::Write, 4, b"data").unwrap();
+        let storage = pending.buffer.as_ptr();
+        let completion = pending.event.raw();
+        assert_ne!(unsafe { SetEvent(completion) }, 0);
+        first.recycle(Operation::Write, pending);
+        assert_eq!(Arc::strong_count(&first.handle), 1);
+
+        let next = Pipe::new(event().unwrap(), false);
+        let read = next.idle(Operation::Read).unwrap();
+        assert_ne!(read.event.raw(), completion);
+        next.recycle(Operation::Read, read);
+        let mut pending = next.idle(Operation::Write).unwrap();
+        assert!(Arc::ptr_eq(pending.handle.as_ref().unwrap(), &next.handle));
+        assert_eq!(pending.event.raw(), completion);
+        assert_eq!(pending.buffer.as_slice(), &[0u8; 4]);
+        assert_eq!(unsafe { WaitForSingleObject(completion, 0) }, WAIT_OBJECT_0);
+        pending.prepare(Operation::Write, 4, b"next").unwrap();
+        assert_eq!(pending.buffer.as_ptr(), storage);
+        assert_eq!(pending.buffer.as_slice(), b"next");
+        assert_eq!(unsafe { WaitForSingleObject(pending.event.raw(), 0) }, WAIT_TIMEOUT);
     }
 }

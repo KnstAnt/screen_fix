@@ -1,8 +1,7 @@
-//! Windows notifications have their own message loop. Session end can hold
-//! that window procedure briefly while the controller and owners drain.
+//! Windows notifications and CPU-buffer work share the attempt-lifetime message loop.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     io,
     ptr::{null, null_mut},
@@ -32,7 +31,7 @@ use windows_sys::{
             WindowsAndMessaging::{
                 CREATESTRUCTW, CreateWindowExW, DEVICE_NOTIFY_CALLBACK, DefWindowProcW, DestroyWindow, DispatchMessageW,
                 EVENT_SYSTEM_DESKTOPSWITCH, GWLP_USERDATA, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PM_REMOVE,
-                PeekMessageW, RegisterClassW, WINEVENT_OUTOFCONTEXT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+                PeekMessageW, PostQuitMessage, RegisterClassW, WINEVENT_OUTOFCONTEXT, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
                 WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION, WM_QUIT, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSW,
                 WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
             },
@@ -46,7 +45,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW
 #[cfg(target_pointer_width = "64")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
 
-use screen_fix_native_observation::wake::WakeEvent;
+use screen_fix_native_observation::{events, wake::WakeEvent};
 
 use crate::{
     CaptureError,
@@ -58,16 +57,14 @@ use crate::platform::windows::{clock, on_input_desktop};
 
 const CLASS_NAME: *const u16 = w!("ScreenFixControllerNotifications");
 const DESKTOP_POLL: Duration = Duration::from_millis(100);
-/// The poll period of the session-end hold and of the owner loop after a
-/// failed wait.
+/// Backoff after a failed native message wait.
 const PUMP_INTERVAL: Duration = Duration::from_millis(10);
 pub(super) const SESSION_END_BUDGET: Duration = Duration::from_millis(3800);
 pub(super) const SUSPEND_BUDGET: Duration = Duration::from_secs(2);
 const LOCK_SCREEN: u32 = 1;
 const SLEEP: u32 = 2;
 const SECURE_DESKTOP: u32 = 4;
-const EDGE_SHIFT: u32 = 8;
-const ASSERT_EDGES: u32 = (LOCK_SCREEN | SLEEP | SECURE_DESKTOP) << EDGE_SHIFT;
+pub(super) const REASON_CAPACITY: usize = 256;
 
 thread_local! {
     static DESKTOP_SIGNALS: Cell<*const Signals> = const { Cell::new(null()) };
@@ -98,6 +95,18 @@ pub(crate) enum AwakeElapsed {
 }
 
 impl SuspendMarks {
+    /// The cleanup budget starts at the native suspend callback. A missing
+    /// timestamp cannot certify any remaining time.
+    pub(super) fn cleanup_deadline(self) -> Instant {
+        let sampled = Instant::now();
+        let remaining = self.suspend.zip(clock::qpc().ok()).zip(clock::frequency().ok())
+            .and_then(|((at, now), frequency)| u64::try_from(now.0.checked_sub(at.0)?).ok()
+                .map(|ticks| SUSPEND_BUDGET.saturating_sub(frequency.duration(ticks))))
+            .unwrap_or_default();
+        sampled + remaining
+    }
+
+
     /// QPC time over `[from, to]` excluding the latest suspend interval.
     /// `since` is the suspend `sequence` read at or after `from`: a later suspend
     /// beyond the latest one leaves earlier suspends in the interval unmeasured.
@@ -158,6 +167,8 @@ impl SuspendWatch {
 /// is written, lets readers take consistent snapshots without a lock.
 #[derive(Default)]
 pub(crate) struct PowerMarks {
+    installation: InstallationWatch,
+    corrections: [CorrectionWatch; 4],
     version: AtomicU64,
     suspends: AtomicU64,
     suspend_qpc: AtomicI64,
@@ -167,7 +178,36 @@ pub(crate) struct PowerMarks {
     resume_qpc: AtomicI64,
 }
 
+type DeadlineSender = super::super::pipeline::channel::Sender<Instant>;
+
+/// One video installation can be outstanding. Its owner and Frames each receive
+/// the first suspend after registration, even when both are busy across resume.
+struct InstallationWatch(concurrent_queue::ConcurrentQueue<[DeadlineSender; 2]>);
+impl Default for InstallationWatch {
+    fn default() -> Self { Self(concurrent_queue::ConcurrentQueue::bounded(1)) }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::platform::windows) enum CorrectionOwner { History, Video, Png, Final }
+
+struct CorrectionWatch(concurrent_queue::ConcurrentQueue<Arc<OnceLock<Instant>>>);
+impl Default for CorrectionWatch {
+    fn default() -> Self { Self(concurrent_queue::ConcurrentQueue::bounded(1)) }
+}
+
 impl PowerMarks {
+    pub(super) fn watch_correction(&self, owner: CorrectionOwner) -> (Arc<OnceLock<Instant>>, Option<Instant>) {
+        let first = Arc::new(OnceLock::new());
+        let _ = self.corrections[owner as usize].0.force_push(first.clone());
+        let marks = self.snapshot();
+        let initial = (marks.sequence != 0 && marks.resume.is_none()).then(|| marks.cleanup_deadline());
+        (first, initial)
+    }
+
+    pub(super) fn watch_installation(&self, recipients: [DeadlineSender; 2]) {
+        let _ = self.installation.0.force_push(recipients);
+    }
+
     fn write(&self, update: impl FnOnce()) {
         // Windows delivers one registration's power notifications one at a
         // time, so this claim normally succeeds at once. It spins only across
@@ -195,11 +235,19 @@ impl PowerMarks {
     }
 
     fn suspended(&self, qpc: Option<QpcTick>) {
+        let observed = Instant::now();
+        let at = if qpc.is_some() { observed + SUSPEND_BUDGET } else { observed };
         self.write(|| {
             self.suspend_qpc.store(qpc.map_or(0, |qpc| qpc.0), Relaxed);
             self.suspend_known.store(qpc.is_some(), Relaxed);
             self.suspends.fetch_add(1, Relaxed);
+            for watch in &self.corrections {
+                if let Ok(first) = watch.0.pop() { let _ = first.set(at); }
+            }
         });
+        if let Ok(recipients) = self.installation.0.pop() {
+            for recipient in recipients { recipient.send(at); }
+        }
     }
 
     fn resumed(&self, qpc: Option<QpcTick>) {
@@ -235,68 +283,218 @@ impl PowerMarks {
     }
 }
 
+pub(super) struct SessionEnd {
+    pub(super) started: Instant,
+    pub(super) cutoff: Result<QpcTick, crate::error::CaptureCause>,
+}
+
+pub(in crate::platform::windows) struct BufferRequest {
+    pub service: events::BufferService,
+    pub ready: SyncSender<Result<events::ForegroundInbox, events::StartError>>,
+    pub stop: Arc<AtomicBool>,
+    pub done: SyncSender<()>,
+}
+
+pub(in crate::platform::windows) struct BufferEndpoint {
+    pub requests: SyncSender<BufferRequest>,
+    pub wake: Arc<WakeEvent>,
+}
+
+struct ActiveBuffer {
+    foreground: events::BufferForeground,
+    step: Box<dyn FnMut() -> Option<Duration>>,
+    stop: Arc<AtomicBool>,
+    done: SyncSender<()>,
+}
+
+struct BufferLoop {
+    requests: Receiver<BufferRequest>,
+    active: Option<ActiveBuffer>,
+}
+
+impl BufferLoop {
+    fn step(&mut self) -> Option<Duration> {
+        if let Ok(request) = self.requests.try_recv() {
+            let (observer, step) = (request.service)();
+            match events::BufferForeground::open(observer) {
+                Ok((foreground, inbox)) => {
+                    if request.ready.try_send(Ok(inbox)).is_ok() {
+                        self.active = Some(ActiveBuffer { foreground, step, stop: request.stop, done: request.done });
+                    }
+                }
+                Err(error) => { let _ = request.ready.try_send(Err(error)); }
+            }
+        }
+        let active = self.active.as_mut()?;
+        if active.stop.load(Acquire) {
+            let active = self.active.take()?;
+            drop(active.step);
+            active.foreground.finish();
+            let _ = active.done.try_send(());
+            return None;
+        }
+        active.foreground.flush();
+        (active.step)()
+    }
+}
+
+thread_local! {
+    // Window messages may reenter while the buffer service owns its mutable borrow.
+    static DISPLAY_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static BUFFER: RefCell<Option<BufferLoop>> = const { RefCell::new(None) };
+}
+
+pub(super) fn take_display_change() -> bool {
+    DISPLAY_CHANGED.with(Cell::take)
+}
+
+fn service_buffer() -> Option<Duration> {
+    // A native call within a service pass can dispatch a sent window message.
+    // The suspended pass retains exclusive ownership until that call returns.
+    BUFFER.with(|slot| slot.try_borrow_mut().ok()?.as_mut()?.step())
+}
+
 /// The environment facts that the notification owner publishes to the
 /// controller and the recording owners.
 #[derive(Default)]
 pub(super) struct EnvironmentSignals {
+    pub(super) buffer: OnceLock<BufferEndpoint>,
     /// Pending `EnvironmentChange` bits for the standard input helper.
     pub(super) input: AtomicU32,
     /// Pending `EnvironmentChange` bits for the elevated collector.
     pub(super) elevated: AtomicU32,
-    pub(super) display_revision: AtomicU32,
     /// When Windows announced that the session ends.
-    pub(super) session_end: OnceLock<Instant>,
+    pub(super) session_end: OnceLock<SessionEnd>,
     /// Written only by the power callback; read through `PowerMarks::snapshot`.
     pub(super) power: PowerMarks,
 }
 
 impl EnvironmentSignals {
     /// Publish environment changes to the standard and the elevated owner.
-    fn publish(&self, bits: u32) {
+    fn publish(&self, bits: u32) -> bool {
+        if bits == EnvironmentChange::Display.bit() && self.session_end.get().is_some() {
+            return false;
+        }
         self.input.fetch_or(bits, Release);
         self.elevated.fetch_or(bits, Release);
+        true
     }
 }
 
-/// One environment pause reason, read by `Notifications::reasons`.
+#[cfg(test)]
+#[test]
+fn helpers_consume_pending_environment_checks_independently() {
+    let signals = EnvironmentSignals::default();
+    let display = EnvironmentChange::Display.bit();
+    let settings = EnvironmentChange::Settings.bit();
+    signals.publish(display);
+    signals.publish(display);
+    assert_eq!(signals.input.swap(0, AcqRel), display);
+    signals.publish(settings);
+    assert_eq!(signals.elevated.swap(0, AcqRel), display | settings);
+    assert_eq!(signals.input.swap(0, AcqRel), settings);
+    assert_eq!(signals.elevated.swap(0, AcqRel), 0);
+
+    let ending = EnvironmentChange::SessionEnding.bit();
+    signals.publish(display);
+    signals.publish(settings);
+    signals.session_end.get_or_init(|| SessionEnd { started: Instant::now(), cutoff: Ok(QpcTick(5)) });
+    signals.publish(ending);
+    for pending in [&signals.input, &signals.elevated] {
+        assert_eq!(EnvironmentChange::pending_checks(pending.swap(0, AcqRel)), settings | ending);
+    }
+    assert!(!signals.publish(display));
+    assert!(signals.publish(settings));
+    for pending in [&signals.input, &signals.elevated] {
+        assert_eq!(pending.swap(0, AcqRel), settings);
+    }
+}
+
+/// One environment pause reason, delivered to the controller.
 #[derive(Clone, Copy)]
 pub(super) struct ReasonState {
     pub(super) reason: PauseReason,
-    /// The reason was asserted since the previous read, even if it has cleared.
-    pub(super) asserted: bool,
+    pub(super) observed: Option<QpcTick>,
+    pub(super) suspend: Option<SuspendMarks>,
     /// The reason holds now.
     pub(super) active: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn full_reason_queue_keeps_surviving_transitions_in_order() {
+    let queue = concurrent_queue::ConcurrentQueue::bounded(2);
+    for (tick, active) in [(10, true), (20, false), (30, true)] {
+        queue.force_push(ReasonState { reason: PauseReason::Sleep, active, observed: Some(QpcTick(tick)), suspend: None }).ok().unwrap();
+    }
+    let resumed = queue.pop().unwrap();
+    let suspended = queue.pop().unwrap();
+    assert_eq!((resumed.active, resumed.observed), (false, Some(QpcTick(20))));
+    assert_eq!((suspended.active, suspended.observed), (true, Some(QpcTick(30))));
+    assert!(queue.is_empty());
+}
+
+fn stop_admission_qpc(events: impl Iterator<Item = ReasonState>, opened: QpcTick, stopped: QpcTick) -> QpcTick {
+    events.filter(|event| event.active)
+        .filter_map(|event| event.observed)
+        .fold(stopped, |cutoff, observed| cutoff.min(observed.max(opened)))
+}
+
+#[cfg(test)]
+#[test]
+fn pending_lock_closes_admission_before_stop() {
+    let edge = |tick, active| ReasonState { reason: PauseReason::LockScreen,
+        observed: Some(QpcTick(tick)), active, suspend: None };
+    let cutoff = |events: Vec<ReasonState>| stop_admission_qpc(events.into_iter(), QpcTick(10), QpcTick(30));
+    assert_eq!(cutoff(vec![edge(20, true), edge(25, false)]), QpcTick(20));
+    assert_eq!(cutoff(vec![edge(20, false), edge(35, true)]), QpcTick(30));
+    assert_eq!(cutoff(vec![edge(5, true)]), QpcTick(10));
 }
 
 pub(super) struct Notifications {
     signals: Arc<Signals>,
     owner: thread::JoinHandle<()>,
+    // Windows invokes this callback independently of either window's message loop.
+    _power: PowerRegistration,
 }
 
 struct Signals {
     reasons: AtomicU32,
+    transitions: concurrent_queue::ConcurrentQueue<ReasonState>,
     shared: Arc<EnvironmentSignals>,
     complete: AtomicBool,
     wake: SyncSender<()>,
     pipeline: super::super::pipeline::Notify,
-    /// Manual-reset; set once `complete` is, so the owner's wait ends.
-    stop: WakeEvent,
+    /// Auto-reset wake for buffer work and completion.
+    stop: Arc<WakeEvent>,
 }
 
 impl Signals {
-    fn reason(&self, bit: u32, active: bool) {
+    fn reason(&self, bit: u32, active: bool) -> bool {
         let changed = if active {
-            self.reasons.try_update(AcqRel, Acquire, |before| {
-                (before & bit == 0).then_some(before | bit | (bit << EDGE_SHIFT))
-            }).is_ok()
+            self.reasons.fetch_or(bit, AcqRel) & bit == 0
         } else {
             self.reasons.fetch_and(!bit, AcqRel) & bit != 0
         };
         if changed {
-            self.shared.elevated.fetch_or(EnvironmentChange::Session.bit(), Release);
+            let reason = match bit {
+                SLEEP => PauseReason::Sleep,
+                LOCK_SCREEN => PauseReason::LockScreen,
+                SECURE_DESKTOP => PauseReason::SecureDesktop,
+                _ => unreachable!(),
+            };
+            let suspend = (bit == SLEEP && active).then(|| self.shared.power.snapshot());
+            let observed = match suspend {
+                Some(marks) => marks.suspend,
+                None if bit == SLEEP => self.shared.power.snapshot().resume,
+                None => clock::qpc().ok(),
+            };
+            let _ = self.transitions.force_push(ReasonState { reason, active, observed, suspend });
+            self.shared.publish(EnvironmentChange::Session.bit());
             let _ = self.wake.try_send(());
             self.pipeline.publish(super::super::pipeline::Event::Control);
         }
+        changed
     }
 }
 
@@ -304,12 +502,23 @@ impl Notifications {
     pub(super) fn spawn(
         shared: Arc<EnvironmentSignals>, wake: SyncSender<()>, pipeline: super::super::pipeline::Notify,
     ) -> Result<(Self, Receiver<Result<(), CaptureError>>), CaptureError> {
-        let stop = WakeEvent::new(true)
+        let stop = WakeEvent::new(false)
             .map_err(|error| window_error("Create the Windows notification stop event", error.raw_os_error()))?;
-        let signals = Arc::new(Signals { reasons: AtomicU32::new(0), shared, complete: AtomicBool::new(false), wake, pipeline, stop });
+        let stop = Arc::new(stop);
+        let (requests, incoming) = mpsc::sync_channel(1);
+        shared.buffer.set(BufferEndpoint { requests, wake: stop.clone() })
+            .map_err(|_| window_error("Attach the recording buffer twice", None))?;
+        let signals = Arc::new(Signals { reasons: AtomicU32::new(0), transitions: concurrent_queue::ConcurrentQueue::bounded(REASON_CAPACITY), shared, complete: AtomicBool::new(false), wake, pipeline, stop });
+        let power = PowerRegistration::open(&signals)?;
         let (ready, initialized) = mpsc::sync_channel(1);
         let owned = Arc::clone(&signals);
-        let owner = thread::Builder::new().name("recording-windows-notifications".into()).spawn(move || {
+        let owner = thread::Builder::new().name("capture-buffer".into()).spawn(crate::devlog::inherit(move || {
+            struct DetachBuffer;
+            impl Drop for DetachBuffer {
+                fn drop(&mut self) { BUFFER.with(|slot| slot.borrow_mut().take()); }
+            }
+            let _detach = DetachBuffer;
+            BUFFER.with(|slot| *slot.borrow_mut() = Some(BufferLoop { requests: incoming, active: None }));
             let owner = match Window::open(&owned) {
                 Ok(owner) => owner,
                 Err(error) => { let _ = ready.try_send(Err(error)); return; }
@@ -325,10 +534,10 @@ impl Notifications {
                     owned.reason(SECURE_DESKTOP, !on_input_desktop());
                     next_poll = now + DESKTOP_POLL;
                 }
-                // Wake on a message, on stop, or at the next desktop poll
-                // (at most DESKTOP_POLL away). The event is manual-reset, so
-                // a stop set before this wait ends it at once.
-                let timeout = next_poll.saturating_duration_since(Instant::now()).min(DESKTOP_POLL);
+                let next_buffer = service_buffer();
+                if owned.complete.load(Acquire) { break; }
+                let desktop = next_poll.saturating_duration_since(Instant::now());
+                let timeout = next_buffer.map_or(desktop, |delay| delay.min(desktop));
                 // Round up, so that less than a millisecond left does not spin.
                 let timeout_ms = u32::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(u32::MAX);
                 if owned.stop.wait_messages(timeout_ms).is_err() {
@@ -336,18 +545,17 @@ impl Notifications {
                 }
                 if owned.complete.load(Acquire) { break; }
             }
-        }).map_err(|error| window_error("Start the Windows notification owner", error.raw_os_error()))?;
-        Ok((Self { signals, owner }, initialized))
+        })).map_err(|error| window_error("Start the Windows notification owner", error.raw_os_error()))?;
+        Ok((Self { signals, owner, _power: power }, initialized))
     }
 
-    /// Take the assertion edges and read each environment reason: sleep, lock
-    /// screen, then secure desktop.
-    pub(super) fn reasons(&self) -> impl Iterator<Item = ReasonState> + use<> {
-        let reasons = self.signals.reasons.fetch_and(!ASSERT_EDGES, AcqRel);
-        let (active, asserted) = (reasons & !ASSERT_EDGES, (reasons & ASSERT_EDGES) >> EDGE_SHIFT);
-        [(SLEEP, PauseReason::Sleep), (LOCK_SCREEN, PauseReason::LockScreen), (SECURE_DESKTOP, PauseReason::SecureDesktop)]
-            .into_iter()
-            .map(move |(bit, reason)| ReasonState { reason, asserted: asserted & bit != 0, active: active & bit != 0 })
+    pub(super) fn next_reason(&self) -> Option<ReasonState> {
+        self.signals.transitions.pop().ok()
+    }
+
+    pub(super) fn stop_admission_qpc(&self, opened: QpcTick, stopped: QpcTick) -> QpcTick {
+        let pending = self.signals.transitions.len();
+        stop_admission_qpc((0..pending).map_while(|_| self.next_reason()), opened, stopped)
     }
 
     pub(super) fn running(&self) -> bool { !self.owner.is_finished() }
@@ -368,7 +576,6 @@ impl Drop for Notifications {
 struct Window {
     handle: HWND,
     hook: HWINEVENTHOOK,
-    power: Option<PowerRegistration>,
     wts: bool,
 }
 
@@ -396,7 +603,7 @@ impl Window {
         if handle.is_null() {
             return Err(native_error("Create the controller notification window"));
         }
-        let mut owner = Self { handle, hook: null_mut(), power: None, wts: false };
+        let mut owner = Self { handle, hook: null_mut(), wts: false };
         if unsafe { WTSRegisterSessionNotification(handle, NOTIFY_FOR_THIS_SESSION) } == 0 {
             return Err(native_error("Subscribe to Windows session notifications"));
         }
@@ -409,7 +616,6 @@ impl Window {
         if owner.hook.is_null() {
             return Err(native_error("Subscribe to Windows desktop switches"));
         }
-        owner.power = Some(PowerRegistration::open(signals)?);
         Ok(owner)
     }
 
@@ -426,7 +632,6 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        drop(self.power.take());
         DESKTOP_SIGNALS.set(null());
         unsafe {
             if !self.hook.is_null() { UnhookWinEvent(self.hook); }
@@ -492,13 +697,14 @@ unsafe extern "system" fn power_changed(context: *const c_void, event: u32, _set
 }
 
 unsafe extern "system" fn desktop_changed(
-    _: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32,
+    _: HWINEVENTHOOK, _: u32, window: HWND, object: i32, _: i32, thread: u32, tick: u32,
 ) {
     // A panic must not unwind into the WinEvent dispatcher.
     let _ = catch_unwind(|| {
         // Out-of-context callbacks are dispatched on this thread. The message
         // loop clears this pointer before removing the hook.
         if let Some(signals) = unsafe { DESKTOP_SIGNALS.get().as_ref() } {
+            events::buffer_desktop_switch(crate::protocol::WindowId(window as usize as u64), object, thread, tick);
             signals.reason(SECURE_DESKTOP, !on_input_desktop());
         }
     });
@@ -529,25 +735,49 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
         WM_SETTINGCHANGE => EnvironmentChange::Settings.bit(),
         WM_WTSSESSION_CHANGE => {
             if let Some(signals) = signals {
-                match u32::try_from(wparam) {
+                let delivered = match u32::try_from(wparam) {
                     Ok(WTS_SESSION_LOCK) => signals.reason(LOCK_SCREEN, true),
                     Ok(WTS_SESSION_UNLOCK) => signals.reason(LOCK_SCREEN, false),
-                    _ => {}
-                }
+                    _ => false,
+                };
+                if delivered { return 0; }
             }
             EnvironmentChange::Session.bit()
         }
         WM_ENDSESSION if wparam != 0 => {
             if let Some(signals) = signals {
-                let started = *signals.shared.session_end.get_or_init(Instant::now);
+                // Dispatch during shutdown can reenter this window procedure.
+                // Only the first confirmation owns the bounded drain.
+                if signals.shared.session_end.get().is_some() { return 0; }
+                let end = signals.shared.session_end.get_or_init(|| SessionEnd {
+                    started: Instant::now(),
+                    cutoff: super::controller_qpc().map_err(|error| error.cause().clone()),
+                });
                 signals.shared.publish(EnvironmentChange::SessionEnding.bit());
                 let _ = signals.wake.try_send(());
                 signals.pipeline.publish(super::super::pipeline::Event::Control);
-                while !signals.complete.load(Acquire) {
-                    let remaining = SESSION_END_BUDGET.saturating_sub(started.elapsed());
-                    if remaining.is_zero() { break; }
-                    thread::park_timeout(remaining.min(PUMP_INTERVAL));
+                let deadline = end.started + SESSION_END_BUDGET;
+                let mut pending = MSG::default();
+                let mut quit_code = None;
+                while !signals.complete.load(Acquire) && Instant::now() < deadline {
+                    let next_buffer = service_buffer();
+                    if signals.complete.load(Acquire) { break; }
+                    if unsafe { PeekMessageW(&mut pending, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                        if pending.message == WM_QUIT {
+                            quit_code.get_or_insert(pending.wParam as i32);
+                            continue;
+                        }
+                        unsafe { DispatchMessageW(&pending) };
+                        continue;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let timeout = next_buffer.map_or(remaining, |delay| delay.min(remaining));
+                    let timeout_ms = timeout.as_micros().div_ceil(1000) as u32;
+                    if signals.stop.wait_messages(timeout_ms).is_err() {
+                        thread::park_timeout(remaining.min(PUMP_INTERVAL));
+                    }
                 }
+                if let Some(code) = quit_code { unsafe { PostQuitMessage(code) }; }
             }
             return 0;
         }
@@ -555,10 +785,11 @@ unsafe fn handle_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPA
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     };
     if let Some(signals) = signals {
+        if !signals.shared.publish(bits) { return 0; }
         if matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE) {
-            signals.shared.display_revision.fetch_add(1, Release);
+            events::buffer_window_message(crate::protocol::WindowId(window as usize as u64), message);
+            DISPLAY_CHANGED.with(|pending| pending.set(true));
         }
-        signals.shared.publish(bits);
         signals.pipeline.publish(super::super::pipeline::Event::Control);
     }
     0
@@ -584,4 +815,17 @@ fn native_error(stage: &'static str) -> CaptureError {
 
 fn window_error(stage: &'static str, code: Option<i32>) -> CaptureError {
     CaptureError::owned(crate::package::diagnostics::FailureComponent::Controller, stage, code, stage.to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn suspend_without_a_timestamp_cannot_start_final_repair() {
+    let worker = super::WorkerSession::still_fixture(std::env::temp_dir());
+    worker.fixture_repair_ready();
+    let stop = worker.lifecycle.lock().stop_deadline;
+    worker.lifecycle.environment.power.suspended(None);
+    assert_eq!(worker.begin_repair().unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    let facts = worker.lifecycle.lock();
+    assert!(facts.repair.is_none());
+    assert_eq!(facts.stop_deadline, stop);
 }

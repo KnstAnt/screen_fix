@@ -320,16 +320,20 @@ impl InputMatcher {
             .or_insert(gap);
     }
 
-    pub fn remove_device(&mut self, id: DeviceId, receipt: Receipt, time: SessionTimeUs) {
+    /// Return whether a pending removal was lost, invalidating the device inventory.
+    pub fn remove_device(&mut self, id: DeviceId, receipt: Receipt, time: SessionTimeUs) -> bool {
         self.pen.forget_device(id);
         let producer = Producer::DeviceNotifications;
-        if self.removals.len() == crate::protocol::ipc::MAX_INPUT_DEVICES {
-            self.gap(InputGap::logical(producer, LossReason::MatcherCapacity, time));
-            return;
+        let full = self.removals.len() == crate::protocol::ipc::MAX_INPUT_DEVICES;
+        if full {
+            // Device notifications come from one producer in receipt order.
+            let (oldest, _) = self.removals.pop_first().expect("full removal queue");
+            self.gap(InputGap::logical(producer, LossReason::MatcherCapacity, oldest.time));
         }
         self.removals.insert(Order {
             time, qpc: receipt.qpc.0, producer: producer.index(), source: receipt.sequence, part: 0,
         }, id);
+        full
     }
 
     pub fn stage_synchronization(&mut self, qpc: QpcTick, at: SessionTimeUs, state: HeldSynchronization) {
@@ -418,15 +422,18 @@ impl InputMatcher {
                     _ => Evidence::Unavailable(UnavailableReason::NotObserved),
                 },
             });
+            if self.slots.len() == MAX_PENDING {
+                // IDs follow arrival. Order follows receipt time across independent producers.
+                let oldest = self.slots.iter().min_by_key(|(_, input)| input.id.0)
+                    .map(|(order, _)| *order).expect("full matcher");
+                let lost = self.take_slot(oldest).expect("oldest pending input");
+                if let Some(id) = lost.observation {
+                    stage(ProvisionalInputChange::Dropped(id));
+                }
+                self.gap(InputGap::logical(lost.packet.sample.producer(), LossReason::MatcherCapacity, oldest.time));
+            }
             if let Some(observation) = observation {
                 stage(ProvisionalInputChange::Opened(observation));
-            }
-            if self.slots.len() == MAX_PENDING {
-                if let Some(observation) = observation {
-                    stage(ProvisionalInputChange::Dropped(observation.id));
-                }
-                self.gap(InputGap::logical(producer, LossReason::MatcherCapacity, time.recv_t_us));
-                continue;
             }
             let order = Order {
                 time: time.recv_t_us,
@@ -1082,6 +1089,19 @@ mod tests {
     }
 
     #[test]
+    fn removal_pressure_reports_the_displaced_receipt_and_keeps_the_newest() {
+        let mut matcher = InputMatcher::new();
+        let limit = crate::protocol::ipc::MAX_INPUT_DEVICES as i64;
+        for at in 0..=limit {
+            let receipt = Receipt { sequence: SourceSequence(at as u64), qpc: QpcTick(at), message_tick_ms: None };
+            assert_eq!(matcher.remove_device(DeviceId(1), receipt, SessionTimeUs(at)), at == limit);
+        }
+        assert!(matcher.removals.keys().map(|order| order.time.0).eq(1..=limit));
+        assert!(matches!(matcher.discard().gaps.as_slice(), [gap] if gap.producer == Producer::DeviceNotifications
+            && gap.reason == LossReason::MatcherCapacity && gap.first() == SessionTimeUs(0)));
+    }
+
+    #[test]
     fn matcher_scenarios() {
         // A raw/hook pair matches within 20 ms inclusive, not one microsecond later.
         assert_eq!(rows(&steps(&mut matcher([raw(1_000), hook(21_000)]), 1_000_000)), [Some((Correlation::Matched, 2))]);
@@ -1121,14 +1141,20 @@ mod tests {
             Some(InputStep::Undecidable { records, since }) if records.len() == 1 && since == SessionTimeUs(1_000)));
         assert!(stalled.finish(SessionTimeUs(1_000)).is_none());
 
-        // At capacity a record is opened and dropped, and becomes a matcher-capacity gap.
-        let mut full = matcher((0..MAX_PENDING as i64).map(raw));
+        // A hook arrived first but has a later receipt than the following raw records.
+        let first = MAX_PENDING as i64 + 10;
+        let mut full = matcher([hook(first)].into_iter().chain((0..MAX_PENDING as i64 - 1).map(raw)));
+        let oldest = full.slots.last_key_value().unwrap().1.observation.unwrap();
         let changes = push(&mut full, raw_key(A, 0x1e, 0), MAX_PENDING as i64);
-        assert!(matches!(changes.as_slice(),
-            [ProvisionalInputChange::Opened(opened), ProvisionalInputChange::Dropped(dropped)] if opened.id == *dropped));
+        let [ProvisionalInputChange::Dropped(dropped), ProvisionalInputChange::Opened(opened)] = changes.as_slice()
+            else { panic!("expected replacement of the oldest observation") };
+        assert_eq!(*dropped, oldest);
         let discarded = full.discard();
         assert_eq!(discarded.pending.len(), MAX_PENDING);
+        assert_eq!(discarded.pending[0].time.recv_t_us, SessionTimeUs(0));
+        assert_eq!(discarded.pending.last().unwrap().observation, Some(opened.id));
         assert!(matches!(discarded.gaps.as_slice(), [gap] if gap.reason == LossReason::MatcherCapacity
-            && gap.count == LossCount::Known(std::num::NonZeroU64::MIN) && gap.first() == SessionTimeUs(MAX_PENDING as i64)));
+            && gap.producer == Producer::KeyboardHook && gap.count == LossCount::Known(std::num::NonZeroU64::MIN)
+            && gap.first() == SessionTimeUs(first)));
     }
 }

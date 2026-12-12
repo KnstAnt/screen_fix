@@ -9,7 +9,6 @@ use std::{
     cell::OnceCell,
     ptr::{null, null_mut},
     sync::{
-        Arc,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::{Acquire, Relaxed, Release}},
     },
 };
@@ -34,7 +33,7 @@ use windows_sys::Win32::{
 
 use crate::{StaticLease, focus::window_owner, owner::{self, OwnerThread, Startup, StartupError}};
 
-use super::{HookForeground, InputScope, NativeError, last_error};
+use super::{HookForeground, HookScope, NativeError, last_error};
 
 const HOOK_CAPACITY: usize = 4096;
 /// Words per ring slot (see `Entry::encode`).
@@ -57,7 +56,7 @@ pub(super) struct Hooks {
 }
 
 impl Hooks {
-    pub(super) fn start(scope: Option<Arc<dyn InputScope>>) -> Result<Self, NativeError> {
+    pub(super) fn start(scope: Option<HookScope>) -> Result<Self, NativeError> {
         let claim = StaticLease::claim(&RINGS_CLAIMED)
             .ok_or_else(|| NativeError::without_code(HelperFailureStage::Startup))?;
         KEYBOARD.reset();
@@ -131,10 +130,10 @@ impl ClosedHooks {
 thread_local! {
     /// Set once on the hook thread before the hooks are installed. The
     /// callbacks run on that thread and only read it (ARCH-2).
-    static SCOPE: OnceCell<Option<Arc<dyn InputScope>>> = const { OnceCell::new() };
+    static SCOPE: OnceCell<Option<HookScope>> = const { OnceCell::new() };
 }
 
-fn hook_loop(ready: Startup<(), NativeError>, scope: Option<Arc<dyn InputScope>>) -> Result<(), NativeError> {
+fn hook_loop(ready: Startup<(), NativeError>, scope: Option<HookScope>) -> Result<(), NativeError> {
     // Each hook thread is new, so its cell is still empty here.
     SCOPE.with(|state| { let _ = state.set(scope); });
     let mut message = MSG::default();
@@ -239,11 +238,11 @@ unsafe extern "system" fn pointer_callback(code: i32, message: WPARAM, data: LPA
 fn hook_foreground() -> Option<Option<HookForeground>> {
     SCOPE.with(|scope| {
         let Some(scope) = scope.get().and_then(Option::as_ref) else { return Some(None) };
-        let serial = scope.hook_open()?;
+        let serial = (scope.open)()?;
         let hwnd = unsafe { GetForegroundWindow() };
         let owner = window_owner(hwnd)?;
         let window = WindowId(hwnd as usize as u64);
-        let foreground = scope.foreground();
+        let foreground = scope.foreground;
         if window != foreground.window || owner.pid != foreground.process.pid || owner.thread != foreground.thread {
             return None;
         }

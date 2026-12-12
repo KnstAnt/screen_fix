@@ -4,6 +4,7 @@
 compile_error!("Screen Fix supports only Windows.");
 
 pub mod channel;
+pub mod fifo;
 pub mod focus;
 pub mod input;
 pub mod owner;

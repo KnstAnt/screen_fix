@@ -1,13 +1,11 @@
-//! Callback slots contain only bounded, finalized TextEdit evidence. Scoped
-//! callbacks check the sender and current authorization. The slot queue uses
-//! fixed storage and atomics, and the context owner alone publishes rows.
+//! Finalized TextEdit evidence is copied before the callback returns.
 
 use std::{
     mem::size_of,
     panic::RefUnwindSafe,
     sync::{
         Arc,
-        atomic::{AtomicI64, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}},
+        atomic::{AtomicU64, Ordering::Acquire},
     },
 };
 
@@ -30,50 +28,6 @@ use screen_fix_protocol::{
 };
 
 pub const CAPACITY: usize = 4;
-const IDLE: u8 = 0;
-const WRITING: u8 = 1;
-const READY: u8 = 2;
-
-struct Slot {
-    state: AtomicU8,
-    generation: AtomicU64,
-    revision: AtomicU64,
-    receipt: AtomicI64,
-    used: AtomicUsize,
-    units: [AtomicU16; MAX_UTF16],
-}
-
-impl Slot {
-    fn new() -> Self {
-        Self {
-            state: AtomicU8::new(IDLE), generation: AtomicU64::new(0), revision: AtomicU64::new(0),
-            receipt: AtomicI64::new(0), used: AtomicUsize::new(0),
-            units: [const { AtomicU16::new(0) }; MAX_UTF16],
-        }
-    }
-
-    fn take(&self) -> Option<Commit> {
-        if self.state.load(Acquire) != READY {
-            return None;
-        }
-        // The context owner is the only reader. A writer can claim the slot
-        // again only after this reader restores the idle state.
-        let used = self.used.load(Relaxed);
-        let generation = self.generation.load(Relaxed);
-        let revision = self.revision.load(Relaxed);
-        let receipt = self.receipt.load(Relaxed);
-        let mut units = [0_u16; MAX_UTF16];
-        for (target, source) in units[..used].iter_mut().zip(&self.units) {
-            *target = source.swap(0, Relaxed);
-        }
-        self.state.store(IDLE, Release);
-        // Invalid UTF-16 keeps its replacement characters and is marked (I7).
-        let valid = String::from_utf16(&units[..used]).is_ok();
-        let text = String::from_utf16_lossy(&units[..used]);
-        (!text.is_empty()).then_some(Commit { generation: FocusGeneration(generation), revision, receipt: QpcTick(receipt), text, valid })
-    }
-}
-
 /// Why a finalized TextEdit commit never reached a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitLossReason {
@@ -113,25 +67,6 @@ pub struct CommitLoss {
     pub span: LossSpan,
 }
 
-struct WriteReservation<'a> {
-    slot: &'a Slot,
-    length: usize,
-    published: bool,
-}
-
-impl Drop for WriteReservation<'_> {
-    fn drop(&mut self) {
-        if !self.published {
-            // A rejected or unwinding writer still owns the slot. Scrub the
-            // whole possibly written prefix before making it reusable.
-            for target in &self.slot.units[..self.length] {
-                target.store(0, Relaxed);
-            }
-            self.slot.state.store(IDLE, Release);
-        }
-    }
-}
-
 pub struct Commit {
     pub generation: FocusGeneration,
     pub revision: u64,
@@ -142,13 +77,13 @@ pub struct Commit {
 }
 
 pub struct Queue {
-    slots: [Slot; CAPACITY],
+    pending: concurrent_queue::ConcurrentQueue<Commit>,
     lost: [LossCounter; CommitLossReason::ALL.len()],
 }
 
 impl Queue {
     pub fn new() -> Self {
-        Self { slots: std::array::from_fn(|_| Slot::new()), lost: std::array::from_fn(|_| LossCounter::default()) }
+        Self { pending: concurrent_queue::ConcurrentQueue::bounded(CAPACITY), lost: std::array::from_fn(|_| LossCounter::default()) }
     }
 
     /// Drain on the single context owner, per reason.
@@ -162,9 +97,9 @@ impl Queue {
         self.lost[reason.index()].note(LossSpan::at(QpcTick(receipt)));
     }
 
-    /// Drain on the single context owner. Callback threads only write slots.
+    /// Drain on the single context owner. Callback threads only publish.
     pub fn take(&self) -> Vec<Commit> {
-        let mut commits: Vec<_> = self.slots.iter().filter_map(Slot::take).collect();
+        let mut commits: Vec<_> = (0..CAPACITY).map_while(|_| self.pending.pop().ok()).collect();
         commits.sort_by_key(|commit| commit.receipt);
         commits
     }
@@ -231,29 +166,27 @@ impl Handler {
         if length == 0 {
             return;
         }
-        let Some(slot) = self.queue.slots.iter().find(|slot| {
-            slot.state.compare_exchange(IDLE, WRITING, Acquire, Relaxed).is_ok()
-        }) else {
-            self.queue.lose(CommitLossReason::Capacity, receipt);
-            return;
-        };
-        let mut reservation = WriteReservation { slot, length, published: false };
-        for (target, unit) in slot.units.iter().zip(parts.iter().flat_map(|part| {
-            let units: &[u16] = part;
-            units.iter()
-        })) {
-            target.store(*unit, Relaxed);
+        let mut units = Vec::with_capacity(length);
+        for part in parts {
+            units.extend_from_slice(part);
         }
+        let decoded = String::from_utf16(&units);
+        let valid = decoded.is_ok();
+        let text = decoded.unwrap_or_else(|_| String::from_utf16_lossy(&units));
         if self.scope.as_ref().is_some_and(|scope| !(scope.is_current)()) {
             self.queue.lose(CommitLossReason::Stale, receipt);
             return;
         }
-        slot.generation.store(self.generation.0, Relaxed);
-        slot.revision.store(self.focus_revision, Relaxed);
-        slot.receipt.store(receipt, Relaxed);
-        slot.used.store(length, Relaxed);
-        slot.state.store(READY, Release);
-        reservation.published = true;
+        if self.desired.load(Acquire) != self.generation.0 || self.revision.load(Acquire) != self.focus_revision {
+            self.queue.lose(CommitLossReason::Stale, receipt);
+            return;
+        }
+        let commit = Commit { generation: self.generation, revision: self.focus_revision,
+            receipt: QpcTick(receipt), text, valid };
+        // This private queue is never closed during the subscription lifetime.
+        if let Ok(Some(displaced)) = self.queue.pending.force_push(commit) {
+            self.queue.lose(CommitLossReason::Capacity, displaced.receipt.0);
+        }
     }
 }
 
@@ -286,7 +219,7 @@ mod pressure_tests {
     use super::*;
 
     #[test]
-    fn deferred_batches_retain_fixed_slots_and_each_cause_count_and_receipt_bounds() {
+    fn deferred_batches_retain_latest_commits_and_each_cause_count_and_receipt_bounds() {
         for offered in [10_i64, 100, 10_000] {
             let queue = Arc::new(Queue::new());
             let handler = Handler { generation: FocusGeneration(1), focus_revision: 1,
@@ -298,7 +231,7 @@ mod pressure_tests {
                 handler.store(receipt, &[BSTR::from("x")]);
                 for reason in CommitLossReason::ALL { queue.lose(reason, receipt); }
             }
-            assert_eq!(queue.slots.iter().filter(|slot| slot.state.load(Acquire) == READY).count(), CAPACITY);
+            assert_eq!(queue.pending.len(), CAPACITY);
             assert_eq!(queue.lost.len(), 5);
             let losses = queue.take_loss();
             assert_eq!(losses.len(), 5);
@@ -313,7 +246,7 @@ mod pressure_tests {
             let commits = queue.take();
             assert_eq!(commits.len(), CAPACITY);
             assert_eq!(commits.iter().map(|commit| commit.receipt.0).collect::<Vec<_>>(),
-                ((offered - CAPACITY as i64 + 1)..=offered).collect::<Vec<_>>());
+                (1..=CAPACITY as i64).collect::<Vec<_>>());
             assert!(commits.iter().all(|commit| commit.text == "x" && commit.generation == FocusGeneration(1)));
             handler.store(offered + 1, &[BSTR::from("y")]);
             let next = queue.take();

@@ -1,7 +1,7 @@
 //! Ordered input publication. Windows approval and focus are evaluated
 //! against the private receipt proof before any per-input payload is built.
 
-use std::{collections::{BTreeMap, BTreeSet, VecDeque}, ops::ControlFlow, sync::mpsc};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, ops::ControlFlow};
 
 use serde_json::{Value, json};
 
@@ -23,7 +23,7 @@ use crate::{
         row::RowEnvelope,
     },
     protocol::{
-        AdmissionEpoch, DeviceId, EventRef, Evidence, FocusGeneration, GeometryId, ObservationId, QpcTick, RecordTime,
+        DeviceId, Evidence, FocusGeneration, QpcTick, RecordTime,
         SessionTimeUs, UnavailableReason,
         ipc::{
             DeviceDescriptor, ForegroundAtReceipt, HidReport, HidReportResult, HidUsage, HidValue, InputSample,
@@ -31,7 +31,7 @@ use crate::{
         },
     },
     platform::windows::controller::Receipt,
-    util::keep_earlier,
+    util::widen,
 };
 
 use super::super::{ProbeError, clock, unavailable, context::{ConfirmedText, Context, HookReceipt, ImeState, ReceiptFocus, Visit}};
@@ -45,7 +45,6 @@ use super::{
 };
 
 const MAX_SLOTS: usize = 1024;
-const MAX_CONFIRMATIONS: usize = 256;
 /// Confirmed text commits awaiting their place in the input order.
 const MAX_CONFIRMED_TEXT: usize = 16;
 const FOCUS_CONFIRM_US: i64 = 100_000;
@@ -59,7 +58,6 @@ const POINTER_MOVE_OBSERVATION_US: i64 = 300_000;
 
 pub(super) struct Gate {
     slots: VecDeque<Slot>,
-    in_flight: VecDeque<Confirmation>,
     held: PublishedHeld,
     modifier_knowledge: ModifierKnowledge,
     hid: HidPublication,
@@ -68,7 +66,8 @@ pub(super) struct Gate {
     touchpads: TouchpadInventory,
     redactions: Redactions,
     motion: Option<MotionCounts>,
-    overflow_at: Option<SessionTimeUs>,
+    // Close published holds at the first loss. Resynchronize after the last.
+    overflow_span: Option<(SessionTimeUs, SessionTimeUs)>,
     overflow: bool,
     active_key_visit: Option<VisitKey>,
     keyboard_text: KeyboardText,
@@ -113,17 +112,6 @@ impl Selection {
             Self::Modifiers(bits) => modifier_of(held).is_some_and(|modifier| bits & modifier_bit(modifier) != 0),
         }
     }
-}
-
-struct Confirmation {
-    observation: Option<ObservationId>,
-    geometry: Evidence<GeometryId>,
-    kind: ProvisionalInputKind,
-    admission: AdmissionEpoch,
-    proof: ForegroundAtReceipt,
-    device: Option<DeviceId>,
-    at: SessionTimeUs,
-    event: mpsc::Receiver<EventRef>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,12 +274,12 @@ impl RowDraft {
 impl Gate {
     pub fn new(injector_hints: Vec<ControllerHint>) -> Self {
         Self {
-            slots: VecDeque::with_capacity(MAX_SLOTS), in_flight: VecDeque::with_capacity(MAX_CONFIRMATIONS),
+            slots: VecDeque::with_capacity(MAX_SLOTS),
             hid: HidPublication::default(), pen: PenEvidence::default(),
             reference_key: reference_key(), touchpads: TouchpadInventory::default(),
             held: PublishedHeld::default(), modifier_knowledge: ModifierKnowledge::from_released(0),
             redactions: Redactions::new(),
-            motion: None, overflow_at: None, overflow: false, active_key_visit: None,
+            motion: None, overflow_span: None, overflow: false, active_key_visit: None,
             keyboard_text: KeyboardText::default(), last_text_key: None, last_pointer_move: None, confirmed_text: VecDeque::with_capacity(MAX_CONFIRMED_TEXT),
             ime_runs: ImeRuns::default(),
             outcomes: Outcomes::default(), injector_hints, suppression_log: SuppressionLog::default(),
@@ -411,25 +399,34 @@ impl Gate {
         Ok(())
     }
 
-    pub fn push(&mut self, input: ClassifiedControlInput, requests: &mut ProvisionalRequests) {
-        if self.slots.len() >= MAX_SLOTS || self.overflow_at.is_some() {
-            self.overflow = true;
-            self.overflow_at.get_or_insert(input.input.receipt());
-            // A row is one item; its partner and absorbed evidence belongs to it.
-            self.note_records_lost(LossReason::StagingPressure, [input.input.first()], None);
-            requests.retire_input(input.input);
-        } else {
-            self.slots.push_back(Slot::Input(input));
+    /// Closing boundaries are appended after all ordinary slots of this period.
+    /// The gap for a displaced prefix must precede every surviving slot.
+    fn make_room(&mut self, requests: &mut ProvisionalRequests) {
+        if self.slots.len() < MAX_SLOTS { return; }
+        self.overflow = true;
+        let at = self.first_slot().expect("full input gate");
+        widen(&mut self.overflow_span, at);
+        match self.slots.pop_front().expect("full input gate") {
+            Slot::Input(input) => {
+                // A row is one item, including its partner and absorbed evidence.
+                self.note_records_lost(LossReason::StagingPressure, [input.input.first()], None);
+                requests.retire_input(input.input);
+            }
+            Slot::Synchronization { edges, .. } => self.note_edges_lost(LossReason::StagingPressure, edges.len(), at),
+            // The lost removal cannot witness which touchpad is still active.
+            Slot::Boundary { kind: HeldBoundary::DeviceRemoved, .. } => self.note_device_inventory_loss(),
+            Slot::Boundary { .. } => {}
         }
     }
 
-    pub fn boundary(&mut self, at: SessionTimeUs, kind: HeldBoundary, selection: Selection) {
-        if !is_closing(kind) && (self.slots.len() >= MAX_SLOTS || self.overflow_at.is_some()) {
-            self.overflow = true;
-            keep_earlier(&mut self.overflow_at, at);
-        } else {
-            self.slots.push_back(Slot::Boundary { at, kind, selection });
-        }
+    pub fn push(&mut self, input: ClassifiedControlInput, requests: &mut ProvisionalRequests) {
+        self.make_room(requests);
+        self.slots.push_back(Slot::Input(input));
+    }
+
+    pub fn boundary(&mut self, at: SessionTimeUs, kind: HeldBoundary, selection: Selection, requests: &mut ProvisionalRequests) {
+        if !is_closing(kind) { self.make_room(requests); }
+        self.slots.push_back(Slot::Boundary { at, kind, selection });
     }
 
     /// Keep only the certified prefix before `before`. Rows outside it that
@@ -470,14 +467,9 @@ impl Gate {
 
     pub fn synchronize(
         &mut self, at: SessionTimeUs, visit: Visit, held_modifiers: u8, released_modifiers: u8,
-        edges: Vec<SyntheticHeldEdge>,
+        edges: Vec<SyntheticHeldEdge>, requests: &mut ProvisionalRequests,
     ) {
-        if self.slots.len() >= MAX_SLOTS || self.overflow_at.is_some() {
-            self.overflow = true;
-            self.overflow_at.get_or_insert(at);
-            self.note_edges_lost(LossReason::StagingPressure, edges.len(), at);
-            return;
-        }
+        self.make_room(requests);
         self.slots.push_back(Slot::Synchronization { at, visit, held_modifiers, released_modifiers, edges });
     }
 
@@ -526,29 +518,30 @@ impl Gate {
     }
 
     pub fn unresolved_before(&self) -> Option<SessionTimeUs> {
-        [self.first_slot(), self.overflow_at, self.confirmed_text.front().map(|(at, _)| *at)].into_iter().flatten().min()
+        [self.first_slot(), self.overflow_span.map(|span| span.0), self.confirmed_text.front().map(|(at, _)| *at)].into_iter().flatten().min()
     }
 
     pub fn stage_confirmed(&mut self, text: ConfirmedText, receipt: Receipt) {
         if text.callback_at < receipt.boundary.qpc { return; }
         let Ok(at) = receipt.clock.time(text.observed_at) else { return };
         if self.confirmed_text.len() >= MAX_CONFIRMED_TEXT {
-            // A lost commit of an IME run resolves it: the loss row stands for its text.
-            let callback = receipt.clock.time(text.callback_at).unwrap_or(at);
-            self.ime_runs.commit(text.visit.generation, callback, MAX_WAIT_US);
+            let (lost_at, lost) = self.confirmed_text.pop_front().expect("full confirmed text queue");
+            // The loss row stands for the displaced IME commit.
+            let callback = receipt.clock.time(lost.callback_at).unwrap_or(lost_at);
+            self.ime_runs.commit(lost.visit.generation, callback, MAX_WAIT_US);
             self.overflow = true;
-            self.note_loss(text_loss(LossReason::CommitCapacity, at));
-            return;
+            self.note_loss(text_loss(LossReason::CommitCapacity, lost_at));
         }
         self.confirmed_text.push_back((at, text));
     }
 
+    /// Return a consumed staging gap unless a later held snapshot already followed it.
     pub fn drain(
         &mut self, context: &mut Context<'_>, output: &mut InputWriter,
         requests: &mut ProvisionalRequests, blinds: &mut Blinds, receipt: Receipt, through: SessionTimeUs,
         certified_before: Option<SessionTimeUs>, final_boundary: bool,
-    ) -> Result<(), ProbeError> {
-        self.resolve_confirmed(requests);
+    ) -> Result<Option<SessionTimeUs>, ProbeError> {
+        let mut resync_after = None;
         let observed = if context.visit().is_some_and(Visit::is_elevated) {
             receipt.clock.time(receipt.qpc)?.max(through)
         } else {
@@ -562,8 +555,14 @@ impl Gate {
                 Some(ControlFlow::Break(())) => break,
                 None => {}
             }
-            let Some(at) = self.first_slot().filter(|at| *at <= through) else { break };
+            let Some(at) = self.overflow_span.map(|span| span.0).or_else(|| self.first_slot()).filter(|at| *at <= through) else { break };
             self.flush_motion(at, false, receipt, output)?;
+            if let Some((_, last)) = self.overflow_span {
+                self.close(at, HeldBoundary::InputGap, Selection::All, receipt, output)?;
+                self.overflow_span = None;
+                resync_after = Some(last);
+                continue;
+            }
             let Front::Publish { approval, ime, into_redaction, cause } = self.decide_front(context, receipt, observed, at, final_boundary)
             else { break };
             match self.slots.pop_front().expect("gate has a front slot") {
@@ -578,6 +577,7 @@ impl Gate {
                 }
                 Slot::Synchronization { at, visit, held_modifiers, released_modifiers, edges } => {
                     self.publish_synchronization(at, visit, held_modifiers, released_modifiers, edges, context, output, receipt)?;
+                    resync_after = None;
                 }
                 Slot::Input(classified) => match approval {
                     Ok((proof, focus)) => {
@@ -598,10 +598,6 @@ impl Gate {
             && receipt.clock.time(text.callback_at).unwrap_or(*at) >= first);
         while let Some(run) = self.ime_runs.due(observed, final_boundary, MAX_WAIT_US, pending) {
             publish_ime_unknown(output, run, receipt)?;
-        }
-        if self.slots.is_empty() && self.overflow_at.is_some_and(|at| at <= through)
-            && let Some(at) = self.overflow_at.take() {
-            self.close(at, HeldBoundary::InputGap, Selection::All, receipt, output)?;
         }
         if final_boundary || self.active_key_visit.is_some_and(|key| key.generation.is_some() && !context.is_current(key.proof, key.generation)) {
             let completion = if final_boundary { Some(through) } else {
@@ -635,12 +631,11 @@ impl Gate {
                 "admission_epoch": receipt.boundary.epoch });
             output.submit(at, row)?;
         }
-        self.resolve_confirmed(requests);
         context.note_held_buttons(self.held.buttons_down());
         if let Some(published) = output.published() {
             context.prune_visits(published, receipt.clock, self.active_key_visit.and_then(|visit| visit.generation));
         }
-        Ok(())
+        Ok(resync_after)
     }
 
     /// Decide the front confirmed text commit when it precedes every slot:
@@ -651,7 +646,7 @@ impl Gate {
         observed: SessionTimeUs, certified_before: Option<SessionTimeUs>, final_boundary: bool,
     ) -> Result<Option<ControlFlow<()>>, ProbeError> {
         let Some(&(at, ref text)) = self.confirmed_text.front() else { return Ok(None) };
-        if self.first_slot().is_some_and(|first| at >= first) || self.overflow_at.is_some_and(|overflow| at >= overflow) {
+        if self.first_slot().is_some_and(|first| at >= first) || self.overflow_span.is_some_and(|(first, _)| at >= first) {
             return Ok(None);
         }
         if text.source_read.is_some() && let Some(last) = output.published().filter(|last| *last > at) {
@@ -754,7 +749,8 @@ impl Gate {
             {
                 if !final_boundary && elapsed < MAX_WAIT_US {
                     let Some(state) = context.ime_for_key(visit, correlated.first.id,
-                        correlated.first.packet.receipt.qpc, std::time::Duration::from_micros(MAX_WAIT_US as u64))
+                        correlated.first.packet.receipt.qpc, std::time::Duration::from_micros(MAX_WAIT_US as u64),
+                        std::time::Duration::from_micros((MAX_WAIT_US - elapsed) as u64))
                     else { return Front::Wait };
                     ime = state;
                 }
@@ -892,26 +888,17 @@ impl Gate {
             Action::AltGrCompanion => None,
         };
         let permit_observation = draft.permit_observation;
-        let lacks_confirmation_capacity = permit_observation && kind.is_some() && self.in_flight.len() == MAX_CONFIRMATIONS;
-        let (disposition, confirmation) = if permit_observation && let Some(kind) = kind
-            && !lacks_confirmation_capacity
-        {
+        let links = if let Some(kind) = kind.filter(|_| permit_observation) {
             let observation = requests.choose(&input, geometry, proof, kind);
             let device = pointer.map_or(input.normalized.origin.device, |pointer| pointer.points.device).observed();
-            let (disposition, event) = output.submit_confirmed(at, row)?;
-            (disposition, Some(Confirmation { observation, geometry, kind, admission: first.admission, proof, device, at, event }))
+            requests.retire_except(&input, observation);
+            requests.complete_action(observation, geometry, proof, device, at, kind, first.admission)
         } else {
-            (output.submit(at, row)?, None)
+            requests.retire_except(&input, None);
+            None
         };
-        let capacity_gap = lacks_confirmation_capacity.then_some((geometry, kind));
-        self.after_submit(disposition, draft, &input, visit, proof, report_reference, capacity_gap, context, output, requests, receipt)?;
-        match (disposition, confirmation) {
-            (Submit::Queued, Some(confirmation)) => {
-                requests.retire_except(&input, confirmation.observation);
-                self.in_flight.push_back(confirmation);
-            }
-            _ => requests.retire_input(input),
-        }
+        let disposition = output.submit_linked(at, row, links)?;
+        self.after_submit(disposition, draft, &input, visit, proof, report_reference, context, output, requests, receipt)?;
         Ok(())
     }
 
@@ -1207,11 +1194,10 @@ impl Gate {
     }
 
     /// Apply a submitted row: the state it publishes once queued, or the
-    /// state it leaves unknown once dropped. `capacity_gap` is the geometry
-    /// and kind of an approved observation the gate had no capacity to confirm.
+    /// state it leaves unknown once dropped.
     fn after_submit(
         &mut self, disposition: Submit, draft: RowDraft, input: &HeldInput, visit: VisitKey, proof: ForegroundAtReceipt,
-        report_reference: Option<String>, capacity_gap: Option<(Evidence<GeometryId>, Option<ProvisionalInputKind>)>,
+        report_reference: Option<String>,
         context: &mut Context<'_>, output: &mut InputWriter, requests: &mut ProvisionalRequests, receipt: Receipt,
     ) -> Result<(), ProbeError> {
         let first = input.first();
@@ -1222,10 +1208,6 @@ impl Gate {
                     self.modifier_knowledge = knowledge;
                 }
                 requests.activity(at);
-                if let Some((geometry, kind)) = capacity_gap {
-                    let observation = kind.and_then(|kind| requests.choose(input, geometry, proof, kind));
-                    requests.approved_observation_gap(at, geometry, kind, observation);
-                }
                 if draft.publish_edge && let Some(edge) = input.edge {
                     self.held.published(edge);
                 }
@@ -1285,23 +1267,6 @@ impl Gate {
         }
         hash.update(&data);
         Some(hash.finalize().to_hex().as_str()[..32].to_owned())
-    }
-
-    pub fn resolve_confirmed(&mut self, requests: &mut ProvisionalRequests) {
-        while let Some(confirmation) = self.in_flight.front() {
-            let event = match confirmation.event.try_recv() {
-                Ok(event) => Some(event),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => None,
-            };
-            let confirmation = self.in_flight.pop_front().expect("confirmation was present");
-            if let Some(event) = event {
-                requests.published(confirmation.observation, confirmation.geometry, confirmation.proof,
-                    confirmation.device, confirmation.at, confirmation.kind, event, confirmation.admission);
-            } else if let Some(id) = confirmation.observation {
-                requests.resolve(id);
-            }
-        }
     }
 
     fn finish_redaction(&mut self, end: Option<SessionTimeUs>) {
@@ -1799,6 +1764,31 @@ mod tests {
         protocol::{WindowId, ipc::{HidReport, HidReportResult, ProcessInstance}},
     };
 
+    #[test]
+    fn confirmed_text_overflow_accounts_the_displaced_receipt() {
+        use crate::protocol::{AdmissionEpoch, ClockOrigin, FocusGeneration, QpcFrequency, QpcTick};
+        use crate::session::AdmissionBoundary;
+        let mut gate = Gate::new(Vec::new());
+        let clock = ClockOrigin { origin_qpc: QpcTick(100),
+            qpc_frequency: QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap()) };
+        let boundary = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: clock.origin_qpc, time: SessionTimeUs(0) };
+        let receipt = Receipt { clock, boundary, qpc: QpcTick(200), tick_anchor: None };
+        let oldest = FocusGeneration(1);
+        let newest = FocusGeneration(MAX_CONFIRMED_TEXT as u64 + 1);
+        assert!(gate.ime_runs.compose(Some(oldest), SessionTimeUs(1), MAX_WAIT_US).is_none());
+        assert!(gate.ime_runs.compose(Some(newest), SessionTimeUs(2), MAX_WAIT_US).is_none());
+        for index in 1..=MAX_CONFIRMED_TEXT + 1 {
+            let at = QpcTick(100 + index as i64);
+            let visit = crate::platform::windows::context::tests::visit(index as u64, 1, 1, 100);
+            gate.stage_confirmed(ConfirmedText { visit, revision: 1, source_read: None,
+                callback_at: at, observed_at: at, text: String::new(), valid: true }, receipt);
+        }
+        assert!(!gate.ime_runs.commit(oldest, SessionTimeUs(1), MAX_WAIT_US));
+        assert!(gate.ime_runs.commit(newest, SessionTimeUs(MAX_CONFIRMED_TEXT as i64 + 1), MAX_WAIT_US));
+        assert_eq!(gate.outcomes.ordinary, [text_loss(LossReason::CommitCapacity, SessionTimeUs(1))]);
+        assert!(gate.confirmed_text.iter().map(|(at, _)| at.0).eq(2..=MAX_CONFIRMED_TEXT as i64 + 1));
+    }
+
     /// A precision touchpad report (optional HID producer) with or without
     /// its receipt-time foreground proof.
     fn touchpad_report(proof: bool) -> HeldInput {
@@ -1812,6 +1802,41 @@ mod tests {
             window: WindowId(1), process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 }, focus: None,
         });
         observe_packet(&mut PhysicalHeld::default(), packet)
+    }
+
+    #[test]
+    fn full_gate_retires_the_oldest_slot_and_reserves_the_closing_boundary() {
+        let (mut lanes, _journal) = crate::platform::windows::still_rows::StillJournal::new(1, Default::default());
+        let mut requests = ProvisionalRequests::new(BTreeMap::new(), lanes.pop().unwrap());
+        let mut gate = Gate::new(Vec::new());
+        let input = || ClassifiedControlInput {
+            input: touchpad_report(true), disposition: ControlDisposition::Application, boundary: None,
+        };
+        gate.push(input(), &mut requests);
+        let device = DeviceId(2);
+        gate.touchpads.devices.insert(device);
+        gate.boundary(SessionTimeUs(101), HeldBoundary::DeviceRemoved, Selection::Removed(device), &mut requests);
+        for at in 102..100 + MAX_SLOTS as i64 {
+            gate.boundary(SessionTimeUs(at), HeldBoundary::InputGap, Selection::All, &mut requests);
+        }
+        let visit = crate::platform::windows::context::tests::visit(1, 1, 1, 1);
+        let last = SessionTimeUs(100 + MAX_SLOTS as i64);
+        gate.synchronize(last, visit, 0, 0, Vec::new(), &mut requests);
+        assert_eq!(gate.touchpads.sole(), Some(device));
+        gate.boundary(SessionTimeUs(last.0 + 1), HeldBoundary::InputGap, Selection::All, &mut requests);
+        assert!(gate.overflowed());
+        assert_eq!(gate.overflow_span, Some((SessionTimeUs(100), SessionTimeUs(101))));
+        assert!(gate.touchpads.uncertain);
+        assert_eq!(gate.touchpads.sole(), None);
+        assert_eq!(gate.slots.len(), MAX_SLOTS);
+        assert_eq!(gate.first_slot(), Some(SessionTimeUs(102)));
+        assert_eq!(gate.unresolved_before(), Some(SessionTimeUs(100)));
+        assert_eq!(gate.outcomes.ordinary, [record_loss(LossReason::StagingPressure, Producer::OptionalHid,
+            false, SessionTimeUs(100), SessionTimeUs(100))]);
+        assert!(matches!(&gate.slots[MAX_SLOTS - 2], Slot::Synchronization { at, .. } if *at == last));
+        gate.boundary(SessionTimeUs(last.0 + 2), HeldBoundary::Stop, Selection::All, &mut requests);
+        assert_eq!(gate.first_slot(), Some(SessionTimeUs(102)));
+        assert!(matches!(gate.slots.back(), Some(Slot::Boundary { kind: HeldBoundary::Stop, .. })));
     }
 
     /// An optional HID record supplies the proof like Raw Input; without one

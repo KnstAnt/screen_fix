@@ -1,7 +1,9 @@
 //! Destination completion registrations, owned by the existing capture executor.
 //! Cancelling an image never cancels the independent kernel event registration.
 use std::{cell::{Cell, RefCell}, ffi::c_void, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    rc::Rc, sync::atomic::{AtomicU64, Ordering}, time::Instant};
+    rc::Rc, sync::atomic::{AtomicU64, Ordering}};
+#[cfg(any(test, feature = "dev-log"))]
+use std::time::Instant;
 use windows::{core::Interface, Win32::{Foundation::HANDLE, Graphics::Direct3D11::*, System::Threading::{
     CloseThreadpoolWait, CreateThreadpoolWait, PTP_CALLBACK_INSTANCE, PTP_WAIT,
     SetThreadpoolWait, WaitForThreadpoolWaitCallbacks,
@@ -151,22 +153,6 @@ impl Owner {
         self.records.borrow_mut()[index] = Some(record);
         Ok(Prepared { owner: self.clone(), index, submitted: false,
             #[cfg(test)] failure: None })
-    }
-    /// One actual registered event, bounded by the lifecycle owner's deadline.
-    /// No mailbox is consumed here; its pending bits remain for normal service.
-    pub fn wait_until(&self, deadline: Instant) -> Result<bool, ProbeError> {
-        self.service()?;
-        let records = self.records.borrow();
-        let Some(record) = records.iter().flatten().next() else { return Ok(true) };
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() { return Ok(false); }
-        let millis = left.as_millis().saturating_add(1).min(u128::from(u32::MAX - 1)) as u32;
-        let result = unsafe { WaitForSingleObject(record.event.as_raw_handle(), millis) };
-        if result == windows_sys::Win32::Foundation::WAIT_TIMEOUT { return Ok(false); }
-        if result != WAIT_OBJECT_0 { return Err(unavailable("Wait for destination GPU retirement")); }
-        drop(records);
-        self.service()?;
-        Ok(!self.has_pending())
     }
     /// Terminal path only: the caller has requested Stop/failure first. No
     /// polling, detached reaper, abort or replacement pool can release this owner.

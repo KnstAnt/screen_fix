@@ -40,14 +40,14 @@ fn e5_event_burst_twenty_real_png_worker_and_journal() {
             let due = start + Duration::from_millis(id * 50);
             while Instant::now() < due {
                 f.service(false);
-                f.stills.advance_slots(&f.png);
+                f.stills.advance_slots();
                 f.stills.finish_rows();
                 f.wait_until(due);
             }
             f.generate(id, true);
             // Use the real ordered row merger, not fixture serialization.
             let slot = f.stills.public.back_mut().expect("generated selected slot");
-            slot.reservation = f.stills.rows.reserve_public(slot.at, slot.fallback(DropReason::StillOwnerClosed));
+            slot.reservation = f.stills.rows.reserve_public(slot.at, slot.fallback(DropReason::StillOwnerClosed), slot.link.take());
             assert!(slot.reservation.is_some());
             f.stills.rows.advance(SessionTimeUs(f.expected[&id].event_time + 1));
             assert!(start.elapsed() < Duration::from_secs(1), "twenty-frame source exceeded one second");
@@ -55,7 +55,7 @@ fn e5_event_burst_twenty_real_png_worker_and_journal() {
         while !f.stills.public.is_empty() || completion.has_pending() {
             assert!(Instant::now() < deadline, "event burst exceeded 1 second feed + 5 seconds drain");
             f.service(false);
-            f.stills.advance_slots(&f.png);
+            f.stills.advance_slots();
             f.stills.finish_rows();
             if !f.stills.public.is_empty() || completion.has_pending() { f.wait_until(deadline); }
         }

@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque, path::Path,
-    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender}},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     thread, time::{Duration, Instant},
 };
 
@@ -8,6 +8,8 @@ pub(in crate::platform::windows) use screen_fix_native_observation::identity::{
     MetadataScrubber, ProcessHandle, WindowProcess,
 };
 use screen_fix_native_observation::StaticLease;
+
+use super::super::pipeline::channel;
 
 use crate::{
     config::{ExecutableIdentity, ResolvedProfile},
@@ -79,36 +81,48 @@ pub(in crate::platform::windows) struct ApprovedProcesses<'a> {
     profile: &'a ResolvedProfile,
     cache: VecDeque<CachedApproval>,
     pending: VecDeque<(ProcessInstance, Instant)>,
-    requests: SyncSender<ProcessInstance>,
-    results: Receiver<(ProcessInstance, Result<Option<usize>, ResolutionError>)>,
+    requests: Arc<concurrent_queue::ConcurrentQueue<ProcessInstance>>,
+    completed: channel::Sender<(ProcessInstance, Result<Option<usize>, ResolutionError>)>,
+    owner: Option<thread::JoinHandle<()>>,
+    results: channel::Receiver<(ProcessInstance, Result<Option<usize>, ResolutionError>)>,
     stop: Arc<AtomicBool>,
     /// The resolver is blocked or gone (§6.2 row 15). Alternative spellings
     /// stay approval-unknown; no replacement thread is started.
     lost: bool,
+    start_failed: bool,
 }
 
 impl<'a> ApprovedProcesses<'a> {
-    pub fn new(profile: &'a ResolvedProfile) -> Result<Self, super::ProbeError> {
-        let lease = StaticLease::claim(&RESOLVER_ACTIVE)
-            .ok_or_else(|| super::unavailable("A previous executable path resolution owner is still active"))?;
-        let (requests, incoming) = mpsc::sync_channel::<ProcessInstance>(PROCESS_CACHE);
-        let (completed, results) = mpsc::sync_channel(PROCESS_CACHE);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
-        let approved = profile.approved_identities().to_vec();
-        thread::Builder::new().name("executable-path-resolution".into()).spawn(move || {
+    pub fn new(profile: &'a ResolvedProfile) -> Self {
+        let (completed, results) = channel::channel(Default::default());
+        Self { profile, cache: VecDeque::with_capacity(PROCESS_CACHE), pending: VecDeque::with_capacity(PROCESS_CACHE),
+            requests: Arc::new(concurrent_queue::ConcurrentQueue::bounded(channel::CAPACITY)), completed, results,
+            stop: Arc::new(AtomicBool::new(false)), owner: None, lost: false, start_failed: false }
+    }
+
+    fn start_pending(&mut self) -> Result<(), ()> {
+        if self.owner.as_ref().is_some_and(|owner| owner.is_finished()) {
+            self.owner.take().expect("finished resolver").join().map_err(|_| ())?;
+        }
+        if self.owner.is_some() || self.requests.is_empty() { return Ok(()); }
+        let Some(lease) = StaticLease::claim(&RESOLVER_ACTIVE) else { return Ok(()) };
+        let requests = self.requests.clone();
+        let completed = self.completed.clone();
+        let stop = self.stop.clone();
+        let approved = self.profile.approved_identities().to_vec();
+        self.owner = Some(thread::Builder::new().name("executable-path-resolution".into()).spawn(crate::devlog::inherit(move || {
             let _lease = lease;
-            while let Ok(proof) = incoming.recv() {
-                if stopping.load(Ordering::Acquire) { break; }
+            while !stop.load(Ordering::Acquire) {
+                let Ok(proof) = requests.pop() else { break };
                 let index = ProcessHandle::open_instance(proof)
                     .ok_or(ResolutionError::ProcessIdentityUnavailable)
                     .and_then(|process| approved_index(&process, &approved)
                         .map_err(|()| ResolutionError::ExecutablePathUnavailable));
-                if stopping.load(Ordering::Acquire) || completed.try_send((proof, index)).is_err() { break; }
+                if stop.load(Ordering::Acquire) { break; }
+                completed.send((proof, index));
             }
-        }).map_err(|error| super::super::io_error("Start executable path resolution", error))?;
-        Ok(Self { profile, cache: VecDeque::with_capacity(PROCESS_CACHE),
-            pending: VecDeque::with_capacity(PROCESS_CACHE), requests, results, stop, lost: false })
+        })).map_err(|_| ())?);
+        Ok(())
     }
 
     /// Apply resolver results. Returns the number of spellings that could not
@@ -117,11 +131,16 @@ impl<'a> ApprovedProcesses<'a> {
     /// context loop (C3).
     pub fn poll(&mut self) -> (u64, bool) {
         let mut unresolved = 0_u64;
-        let mut lost = false;
-        loop {
+        if self.lost { return (0, false); }
+        let mut lost = self.start_failed || self.pending.iter().any(|(_, submitted)| submitted.elapsed() >= RESOLUTION_WAIT);
+        while !lost {
             match self.results.try_recv() {
                 Ok((proof, index)) => {
-                    self.pending.retain(|(pending, _)| *pending != proof);
+                    // Both routes have one producer and preserve survivor order.
+                    // Earlier outstanding proofs had their replies evicted.
+                    if let Some(position) = self.pending.iter().position(|(pending, _)| *pending == proof) {
+                        self.pending.drain(..=position);
+                    }
                     let index = match index {
                         Ok(index) => index,
                         // A queued candidate may exit or its PID may be reused.
@@ -137,16 +156,18 @@ impl<'a> ApprovedProcesses<'a> {
                     let not_before = index.map(|_| super::clock::qpc().unwrap_or(QpcTick(i64::MAX)));
                     self.remember(proof, index, not_before);
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(concurrent_queue::PopError::Empty) => break,
+                Err(concurrent_queue::PopError::Closed) => {
                     lost = true;
                     break;
                 }
             }
         }
-        // A resolution pending past the bound means the resolver is blocked in a native call.
-        lost |= self.pending.iter().any(|(_, submitted)| submitted.elapsed() >= RESOLUTION_WAIT);
+        // A request queued as the previous thread exits remains in the queue.
+        // Only this owner may start another thread, after observing the exit.
+        if !lost { lost = self.start_pending().is_err(); }
         if lost {
+            self.stop.store(true, Ordering::Release);
             self.pending.clear();
         }
         let newly = lost && !self.lost;
@@ -176,11 +197,14 @@ impl<'a> ApprovedProcesses<'a> {
         let index = match approval_match(&process.image_path()?, self.profile.approved_identities()).ok()? {
             ApprovalMatch::Resolved(index) => index,
             ApprovalMatch::Canonicalize(_) => {
-                if !self.lost && self.pending.len() < PROCESS_CACHE
+                if !self.lost && !self.start_failed && self.pending.len() < PROCESS_CACHE
                     && !self.pending.iter().any(|(pending, _)| *pending == proof)
-                    && self.requests.try_send(proof).is_ok()
                 {
-                    self.pending.push_back((proof, Instant::now()));
+                    if let Ok(displaced) = self.requests.force_push(proof) {
+                        if let Some(old) = displaced { self.pending.retain(|(pending, _)| *pending != old); }
+                        self.pending.push_back((proof, Instant::now()));
+                        self.start_failed = self.start_pending().is_err();
+                    }
                 }
                 // Unknown approval remains private. A later result may admit
                 // current evidence, never packets from before confirmation.
@@ -197,5 +221,6 @@ impl Drop for ApprovedProcesses<'_> {
         // A blocked filesystem call retains only its own process handle and
         // immutable identities. Input and Stop never join that native call.
         self.stop.store(true, Ordering::Release);
+        self.requests.close();
     }
 }

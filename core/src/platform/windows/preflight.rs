@@ -208,6 +208,15 @@ pub(crate) struct ForegroundApproval {
 }
 
 impl ForegroundApproval {
+    #[cfg(test)]
+    pub(super) fn fixture_ordinary() -> Self {
+        let id = std::num::NonZeroU32::MIN;
+        Self { proof: WindowProcess {
+            window: crate::protocol::WindowId(1), thread: id,
+            process: ProcessInstance { pid: id, creation_filetime: 1 },
+        }, elevated: None }
+    }
+
     pub(crate) fn still_current(&self) -> bool {
         screen_fix_native_observation::held::on_input_desktop() && WindowProcess::foreground() == Some(self.proof)
     }

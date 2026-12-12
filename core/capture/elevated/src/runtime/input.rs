@@ -2,55 +2,79 @@ use std::{
     os::windows::io::BorrowedHandle,
     sync::{
         Arc,
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
 };
 
 use screen_fix_native_observation::{
-    held,
-    input::{self, Collector, HookForeground, InputScope, NativeError, Settings, loss::{Backlog, Sent}},
+    fifo, held,
+    input::{self, Collector, HookForeground, HookScope, RawScope, NativeError, Settings, loss::{Backlog, Sent}},
 };
 use screen_fix_protocol::{
     QpcFrequency, QpcTick,
     ipc::{
         HelperFailure, HelperFailureStage, HelperToCore, InputRegistration, Producer,
-        elevated::{GrantedInput, HeldSnapshot, InputEvidence, VisitBinding, WindowInstance, runtime::CoverageReason},
+        elevated::{GrantedInput, HeldSnapshot, InputEvidence, VisitBinding, runtime::CoverageReason},
     },
 };
 
 use crate::win::{Failure, Result};
 
-use super::{grant::{Grant, InputLoss}, timing::INPUT_HOLDBACK, witness::{HeldAccess, coarse_lower}};
+use super::{grant::{BoundFocus, Grant, InputLoss}, timing::INPUT_HOLDBACK, witness::{HeldAccess, coarse_lower}};
 
-pub(super) const SLOTS: usize = 256;
+pub(super) use screen_fix_native_observation::channel::EVIDENCE_SLOTS as SLOTS;
 
 pub(super) struct Item {
+    pub(super) focus: BoundFocus,
     pub(super) grant: Arc<Grant>,
     pub(super) record: GrantedInput,
 }
 
 pub(super) struct Native {
     pub(super) ready: Receiver<InputRegistration>,
+    focus: fifo::Sender<BoundFocus>,
+    raw_focus: fifo::Sender<BoundFocus>,
     worker: JoinHandle<std::result::Result<(), NativeError>>,
 }
 
 impl Native {
     pub(super) fn start(
-        grant: Arc<Grant>, frequency: QpcFrequency, pen_hid: bool, send: SyncSender<Item>,
+        grant: Arc<Grant>, initial: BoundFocus, frequency: QpcFrequency, pen_hid: bool, send: fifo::Sender<Item>, owner_wake: Arc<fifo::Wake>,
     ) -> Result<Self> {
         let (ready, registered) = mpsc::sync_channel(1);
+        let (focus, updates) = fifo::channel_with_capacity(Default::default(), 1);
+        let (raw_focus, mut raw_updates) = fifo::channel_with_capacity(Default::default(), 1);
         let worker = thread::Builder::new().name("elevated-native-input".into()).spawn(move || {
-            let scope: Arc<dyn InputScope> = Arc::new(Scope { foreground: grant.visit().foreground, grant: Arc::clone(&grant) });
+            let hooks = grant.clone();
+            let hook = HookScope { foreground: initial.visit.foreground, open: Box::new(move || hooks.hook_stamp()) };
+            let mut raw_bound = initial.clone();
+            let serial = grant.clone();
+            let raw_grant = grant.clone();
+            let raw = RawScope {
+                serial: Box::new(move || serial.scope_serial()),
+                allowed: Box::new(move |serial| {
+                    if let Ok(next) = raw_updates.try_recv() { raw_bound = next; }
+                    raw_bound.native.is_some() && raw_bound.abort.check().is_ok()
+                        && raw_grant.scope_serial() == serial
+                        && raw_grant.read_open_focus(false, raw_bound.native).is_ok()
+                        && raw_grant.scope_serial() == serial && raw_bound.abort.check().is_ok()
+                }),
+            };
             let owner = unsafe { BorrowedHandle::borrow_raw(grant.session().peer.raw()) };
             let wake = unsafe { BorrowedHandle::borrow_raw(grant.stop_event().raw()) };
             let mut output = Output {
-                sink: Sink { grant: Arc::clone(&grant), send, visit: None }, ready, backlog: Backlog::default(),
+                sink: Sink { grant: Arc::clone(&grant), send, focus: initial }, updates, ready, owner_wake, backlog: Backlog::default(),
                 raw_source: None,
             };
-            input::run_scoped(Settings { qpc_frequency: frequency, pen_hid }, owner, wake, &mut output, Some(scope))
+            input::run_with_scopes(Settings { qpc_frequency: frequency, pen_hid }, owner, wake, &mut output, Some((hook, raw)))
         }).map_err(|_| Failure::Supervisor)?;
-        Ok(Self { ready: registered, worker })
+        Ok(Self { ready: registered, focus, raw_focus, worker })
+    }
+
+    pub(super) fn update_focus(&self, focus: BoundFocus) {
+        self.raw_focus.send(focus.clone());
+        self.focus.send(focus);
     }
 
     pub(super) fn ended(&self) -> bool { self.worker.is_finished() }
@@ -61,36 +85,21 @@ impl Native {
     }
 }
 
-/// The grant's scope as the native input producers see it.
-struct Scope {
-    grant: Arc<Grant>,
-    /// The visit's foreground when the producers started.
-    foreground: WindowInstance,
-}
-
-impl InputScope for Scope {
-    fn foreground(&self) -> WindowInstance { self.foreground }
-
-    fn hook_open(&self) -> Option<u64> { self.grant.hook_stamp() }
-
-    fn raw_open(&self) -> bool { self.grant.read_open(false).is_ok() }
-
-    fn serial(&self) -> u64 { self.grant.scope_serial() }
-}
-
-pub(super) fn held(grant: &Grant) -> Result<(QpcTick, QpcTick, Option<HeldSnapshot>)> {
-    let start = grant.check(true)?;
+pub(super) fn held(grant: &Grant, focus: &BoundFocus) -> Result<(QpcTick, QpcTick, Option<HeldSnapshot>)> {
+    let start = grant.check_focus(focus.native)?;
     let access = HeldAccess::open(grant.target().window.thread)?;
     let state = held::read();
     if !access.current() { return Err(Failure::TargetAccess); }
-    let end = grant.check(true)?;
+    let end = grant.check_focus(focus.native)?;
     if end < start { return Err(Failure::Supervisor); }
     Ok((start, end, state))
 }
 
 struct Output {
     sink: Sink,
+    updates: fifo::Receiver<BoundFocus>,
     ready: SyncSender<InputRegistration>,
+    owner_wake: Arc<fifo::Wake>,
     /// Pending gaps and status records waiting for queue room (E3).
     backlog: Backlog,
     /// Source lower bound of the latest Raw Input record with a message time.
@@ -103,8 +112,8 @@ struct Output {
 /// which sends through it.
 struct Sink {
     grant: Arc<Grant>,
-    send: SyncSender<Item>,
-    visit: Option<VisitBinding>,
+    send: fifo::Sender<Item>,
+    focus: BoundFocus,
 }
 
 fn transport() -> NativeError { NativeError::without_code(HelperFailureStage::Transport) }
@@ -114,36 +123,56 @@ impl Collector for Output {
     fn take_environment(&mut self) -> u32 { 0 }
 
     fn ready(&mut self, registration: InputRegistration) -> std::result::Result<(), NativeError> {
-        self.ready.try_send(registration).map_err(|_| transport())
+        self.ready.try_send(registration).map_err(|_| transport())?;
+        self.owner_wake.publish();
+        Ok(())
     }
 
     fn offer_hook(&mut self, record: HelperToCore, proof: Option<HookForeground>) -> std::result::Result<(), NativeError> {
+        self.receive_focus();
         if matches!(&record, HelperToCore::Input(_)) {
             let grant = &self.sink.grant;
-            let visit = grant.visit();
+            let visit = self.sink.focus.visit;
             let serial = grant.scope_serial();
             if proof.is_some_and(|proof| proof.serial != serial) { return Ok(()); }
             let target = visit.foreground;
             if proof != Some(HookForeground { window: target.window, pid: target.process.pid.get(), thread: target.thread.get(), serial }) {
-                grant.mark_uncertain(visit, grant.armed_qpc());
+                grant.mark_uncertain(&self.sink.focus);
                 return Ok(());
             }
         }
-        self.offer(record)
+        self.offer_current(record)
     }
 
     fn offer(&mut self, record: HelperToCore) -> std::result::Result<(), NativeError> {
-        let grant = &self.sink.grant;
-        let visit = grant.visit();
-        let floor = grant.read_floor(false).ok().filter(|_| grant.visit() == visit);
-        if self.sink.visit != Some(visit) {
-            // The old binding's evidence is closed. Its pending gaps are kept
-            // and delivered first in the new binding, where gaps before the
-            // resync sample only count (E3).
-            self.backlog.discard_status();
-            self.raw_source = None;
-            self.sink.visit = Some(visit);
+        self.receive_focus();
+        self.offer_current(record)
+    }
+
+    fn flush(&mut self) -> std::result::Result<(), NativeError> {
+        self.receive_focus();
+        let sink = &self.sink;
+        if sink.grant.read_floor(false).is_err() || sink.focus.abort.check().is_err() { return Ok(()) }
+        self.backlog.flush(Producer::ALL, |record| sink.offer(record)).map(drop)
+    }
+
+    fn finish(&mut self, _: BorrowedHandle<'_>) -> std::result::Result<(), NativeError> { Ok(()) }
+}
+
+impl Output {
+    fn receive_focus(&mut self) {
+        if let Ok(next) = self.updates.try_recv() {
+            if next.visit != self.sink.focus.visit {
+                self.backlog.discard_status();
+                self.raw_source = None;
+            }
+            self.sink.focus = next;
         }
+    }
+
+    fn offer_current(&mut self, record: HelperToCore) -> std::result::Result<(), NativeError> {
+        let visit = self.sink.focus.visit;
+        let floor = self.sink.grant.read_floor(false).ok().filter(|_| self.sink.focus.native.is_some() && self.sink.focus.abort.check().is_ok());
         // A native gap is never dropped: outside the open scope it waits as a
         // pending loss (E3).
         let Some(floor) = floor else {
@@ -160,16 +189,6 @@ impl Collector for Output {
         self.backlog.offer(record, |record| sink.offer(record))
     }
 
-    fn flush(&mut self) -> std::result::Result<(), NativeError> {
-        let sink = &self.sink;
-        if sink.grant.read_floor(false).is_err() || sink.visit != Some(sink.grant.visit()) { return Ok(()) }
-        self.backlog.flush(Producer::ALL, |record| sink.offer(record)).map(drop)
-    }
-
-    fn finish(&mut self, _: BorrowedHandle<'_>) -> std::result::Result<(), NativeError> { Ok(()) }
-}
-
-impl Output {
     fn eligible(&mut self, record: &HelperToCore, visit: VisitBinding, floor: QpcTick) -> bool {
         let grant = &self.sink.grant;
         match record {
@@ -191,13 +210,13 @@ impl Output {
                         producer if producer.raw_input() => input.foreground_at_receipt.is_some_and(|foreground| {
                             let target = visit.foreground;
                             foreground.window == target.window && foreground.process == target.process
-                                && foreground.focus == grant.expected_focus(visit)
+                                && foreground.focus == self.sink.focus.native
                         }),
                         _ => true,
                     };
                 if !in_scope {
                     // No details or event counts from ambiguous input leave this process.
-                    grant.input_loss(visit, InputLoss {
+                    grant.input_loss(&self.sink.focus, InputLoss {
                         before: source.unwrap_or(grant.armed_qpc()).min(input.receipt.qpc),
                         reason: CoverageReason::UncertifiedSource,
                         gap: None,
@@ -216,20 +235,17 @@ impl Output {
 }
 
 impl Sink {
-    /// Queues `record`, or hands it back when the queue has no room.
+    /// Keep a binding refusal distinct from silent transport eviction.
     fn offer(&self, record: HelperToCore) -> std::result::Result<Sent, NativeError> {
-        let evidence = InputEvidence::try_from(record.clone()).map_err(|_| transport())?;
-        Ok(if self.enqueue(evidence)? { Sent::Accepted } else { Sent::Full(record) })
-    }
-
-    fn enqueue(&self, evidence: InputEvidence) -> std::result::Result<bool, NativeError> {
-        let Some(visit) = self.visit else { return Ok(false); };
-        if self.grant.evidence_cancel(visit).is_none() { return Ok(false); }
-        let record = GrantedInput { visit, evidence };
-        match self.send.try_send(Item { grant: Arc::clone(&self.grant), record }) {
-            Ok(()) => Ok(true),
-            Err(TrySendError::Full(_)) => Ok(false),
-            Err(TrySendError::Disconnected(_)) => Err(transport()),
+        let evidence = InputEvidence::try_from(record).map_err(|_| transport())?;
+        if self.grant.stopped() || self.focus.abort.check().is_err() {
+            return Ok(Sent::Full(evidence.into()));
+        }
+        let record = GrantedInput { visit: self.focus.visit, evidence };
+        let item = Item { focus: self.focus.clone(), grant: Arc::clone(&self.grant), record };
+        match self.send.send_counted(item, |_| ()) {
+            fifo::Delivery::Queued | fifo::Delivery::Evicted(()) => Ok(Sent::Accepted),
+            fifo::Delivery::Closed => Err(transport()),
         }
     }
 }

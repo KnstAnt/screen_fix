@@ -2,13 +2,11 @@ use std::{
     cell::Cell,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::{AtomicU8, Ordering}, mpsc::{Receiver, SyncSender}},
 };
 
 use windows::{
     Win32::{
         Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, WIN32_ERROR},
-        Graphics::Dxgi::IDXGIAdapter1,
         Media::MediaFoundation::*,
     },
     core::PCWSTR,
@@ -32,41 +30,28 @@ pub(super) struct Recording {
     path: PathBuf,
 }
 
-const CLAIM_OPEN: u8 = 0;
-const CLAIM_PUBLISHING: u8 = 1;
-const CLAIM_ABANDONED: u8 = 2;
+/// Marshalled after the last WriteSample; only the finishing owner resolves it.
+pub(super) struct FinishJob {
+    writer: windows::core::AgileReference<IMFSinkWriter>,
+    pending: PathBuf,
+    path: PathBuf,
+    segment: SegmentId,
+    expected: Vec<(i64, i64)>,
+    size: [u32; 2],
+    authorized: Box<dyn Fn(Option<i64>) -> bool + Send>,
+}
 
-/// The claim on a handed-off part: the verifier publishes it only if the
-/// video worker has not abandoned it, and the worker abandons it only if its
-/// publication has not begun.
-#[derive(Clone)]
-pub(super) struct Claim(Arc<AtomicU8>);
-
-impl Claim {
-    fn open() -> Self {
-        Self(Arc::new(AtomicU8::new(CLAIM_OPEN)))
-    }
-
-    /// The worker abandons the part: false once its publication began or
-    /// it was already abandoned.
-    pub(super) fn try_abandon(&self) -> bool {
-        self.0.compare_exchange(CLAIM_OPEN, CLAIM_ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_ok()
-    }
-
-    /// The verifier begins publication: false once the worker abandoned the part.
-    fn try_publish(&self) -> bool {
-        self.0.compare_exchange(CLAIM_OPEN, CLAIM_PUBLISHING, Ordering::AcqRel, Ordering::Acquire).is_ok()
-    }
-
-    pub(super) fn is_abandoned(&self) -> bool {
-        self.0.load(Ordering::Acquire) == CLAIM_ABANDONED
+impl FinishJob {
+    pub fn finish(self, deadline: impl FnMut() -> Option<std::time::Instant>) -> Result<Option<SegmentToVerify>, ProbeError> {
+        let writer = stage(self.writer.resolve(), "Resolve the MP4 writer on the PNG worker")?;
+        drop(self.writer);
+        finish_part(writer, self.pending, self.path, self.segment, self.expected, self.size, deadline, self.authorized)
     }
 }
 
 pub(super) const DEADLINE: &str = "The MP4 publication deadline expired";
-const ABANDONED: &str = "The video owner abandoned the overdue segment verification";
 
-/// A finalized and flushed `.part` handed to the segment verifier.
+/// A finalized, flushed part with its sample index and publication authorization.
 pub(super) struct SegmentToVerify {
     pub segment: SegmentId,
     pending: PathBuf,
@@ -76,20 +61,13 @@ pub(super) struct SegmentToVerify {
     size: [u32; 2],
     /// Whether the media, with the decoded end once known, is still authorized.
     authorized: Box<dyn Fn(Option<i64>) -> bool + Send>,
-    pub claim: Claim,
 }
 
-/// A verified and published segment: its decoded timing and extent.
+/// Published sample timing and byte extent.
 pub(super) struct Published {
     pub local_end_100ns: i64,
     pub bytes: u64,
     pub timing: Vec<(i64, i64)>,
-}
-
-pub(super) struct Verdict {
-    pub segment: SegmentId,
-    /// `Ok(None)`: the media was revoked and its part removed.
-    pub outcome: Result<Option<Published>, ProbeError>,
 }
 
 impl Recording {
@@ -128,37 +106,52 @@ impl Recording {
         remove_part(&self.pending)
     }
 
-    /// Finalize, release and flush the part on the video worker (the ALG
-    /// rotation steps). The returned part still needs verification before
-    /// publication. `None`: the media was revoked and its part removed.
+    /// Synchronous close for repair-generated parts. Recording rotation uses into_finish_job.
     pub(super) fn close(
         self, segment: SegmentId, expected: Vec<(i64, i64)>, size: [u32; 2],
         deadline: impl Fn() -> Option<std::time::Instant>, authorized: Box<dyn Fn(Option<i64>) -> bool + Send>,
     ) -> Result<Option<SegmentToVerify>, ProbeError> {
-        let pending = self.pending.clone();
-        let check = || {
-            if !authorized(None) {
-                return Err(revoked());
-            }
-            check_deadline(&deadline)
-        };
-        let closed = (|| {
-            check()?;
-            stage(unsafe { self.writer.Finalize() }, "Finalize the MP4")?;
-            drop(self.writer);
-            check()?;
-            fs::OpenOptions::new().write(true).open(&pending).and_then(|file| file.sync_all())
-                .map_err(|error| io_error("Flush the finalized MP4", error))?;
-            check()
-        })();
-        Ok(unless_revoked(closed, &pending)?.map(|()| SegmentToVerify {
-            segment, pending, path: self.path, expected, size, authorized, claim: Claim::open(),
-        }))
+        finish_part(self.writer, self.pending, self.path, segment, expected, size, deadline, authorized)
+    }
+
+    pub fn into_finish_job(self, segment: SegmentId, expected: Vec<(i64, i64)>, size: [u32; 2],
+        authorized: Box<dyn Fn(Option<i64>) -> bool + Send>,
+    ) -> Result<FinishJob, ProbeError> {
+        let writer = stage(windows::core::AgileReference::new(&self.writer), "Marshal the open MP4 writer")?;
+        Ok(FinishJob { writer, pending: self.pending, path: self.path, segment, expected, size, authorized })
     }
 }
 
+fn finish_part(writer: IMFSinkWriter, pending: PathBuf, path: PathBuf, segment: SegmentId,
+    expected: Vec<(i64, i64)>, size: [u32; 2], mut deadline: impl FnMut() -> Option<std::time::Instant>,
+    authorized: Box<dyn Fn(Option<i64>) -> bool + Send>,
+) -> Result<Option<SegmentToVerify>, ProbeError> {
+    let mut check = || {
+        if !authorized(None) {
+            return Err(revoked());
+        }
+        check_deadline_value(deadline())
+    };
+    let closed = (|| {
+        check()?;
+        stage(unsafe { writer.Finalize() }, "Finalize the MP4")?;
+        drop(writer);
+        check()?;
+        fs::OpenOptions::new().write(true).open(&pending).and_then(|file| file.sync_all())
+            .map_err(|error| io_error("Flush the finalized MP4", error))?;
+        check()
+    })();
+    Ok(unless_revoked(closed, &pending)?.map(|()| SegmentToVerify {
+        segment, pending, path, expected, size, authorized,
+    }))
+}
+
 fn check_deadline(deadline: &impl Fn() -> Option<std::time::Instant>) -> Result<(), ProbeError> {
-    if deadline().is_some_and(|limit| std::time::Instant::now() >= limit) {
+    check_deadline_value(deadline())
+}
+
+fn check_deadline_value(deadline: Option<std::time::Instant>) -> Result<(), ProbeError> {
+    if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
         return Err(unavailable(DEADLINE).with_kind(ProbeKind::PublicationDeadline));
     }
     Ok(())
@@ -176,59 +169,58 @@ fn unless_revoked<T>(result: Result<T, ProbeError>, pending: &Path) -> Result<Op
     }
 }
 
-/// The per-monitor segment verifier. It decodes each handed-off part, with a
-/// hardware decoder on its own D3D11 device when available, and publishes it
-/// by renaming it to `.mp4` only after verification. The video worker keeps
-/// at most two parts in flight.
-pub(super) fn verify_segments(
-    adapter: IDXGIAdapter1, parts: Receiver<SegmentToVerify>, verdicts: SyncSender<Verdict>,
-    deadline: impl Fn() -> Option<std::time::Instant>,
-) {
-    let _apartment = match super::com_apartment() {
-        Ok(apartment) => apartment,
-        Err(error) => {
-            // Without COM no part can be verified. The first part's verdict
-            // carries the cause; the worker then sees the verifier exit, and
-            // every part stays `.part`.
-            if let Ok(part) = parts.recv() {
-                let _ = verdicts.send(Verdict { segment: part.segment, outcome: Err(error) });
-            }
-            return;
-        }
-    };
-    let decoder = super::capture_device(&adapter).and_then(|device| {
-        let (token, manager) = mf::device_manager()?;
-        stage(unsafe { manager.ResetDevice(&device, token) }, "Attach the segment decoder D3D11 device")?;
-        Ok(manager)
-    }).ok();
-    for part in parts {
-        let segment = part.segment;
-        let outcome = part.publish(decoder.as_ref(), &deadline);
-        if verdicts.send(Verdict { segment, outcome }).is_err() {
-            return;
-        }
-    }
+/// Verified bytes remain in the existing .part until their bundled rows reach
+/// the publication owner. Dropping this value leaves an unpublished part, as
+/// the existing unverified/abandoned path does; no disk work runs in Drop.
+pub(super) struct Verified {
+    part: SegmentToVerify,
+    pub timing: Published,
+}
+
+#[cfg(test)]
+pub(super) fn verified_copy(original: &Path, path: PathBuf, segment: SegmentId,
+    expected: Vec<(i64, i64)>, size: [u32; 2]) -> Verified {
+    let pending = path.with_extension("part");
+    fs::copy(original, &pending).unwrap();
+    SegmentToVerify { segment, pending, path, expected, size, authorized: Box::new(|_| true) }
+        .for_recording(|| None).unwrap_or_else(|error| panic!("{error}")).unwrap()
 }
 
 impl SegmentToVerify {
+    pub(super) fn for_recording(mut self, deadline: impl FnOnce() -> Option<std::time::Instant>) -> Result<Option<Verified>, ProbeError> {
+        let &(pts, duration) = self.expected.last().ok_or_else(|| unavailable("The finalized MP4 has no samples"))?;
+        let end = pts.checked_add(duration).ok_or_else(|| unavailable("The MP4 sample end overflowed"))?;
+        if !(self.authorized)(Some(end)) {
+            remove_part(&self.pending)?;
+            return Ok(None);
+        }
+        check_deadline_value(deadline())?;
+        let bytes = fs::metadata(&self.pending).map_err(|error| io_error("Inspect the finalized MP4 extent", error))?.len();
+        if bytes == 0 { return Err(unavailable("The finalized MP4 file is empty")); }
+        let timing = Published { local_end_100ns: end, bytes, timing: std::mem::take(&mut self.expected) };
+        Ok(Some(Verified { part: self, timing }))
+    }
+
     pub(super) fn publish(
         self, decoder: Option<&IMFDXGIDeviceManager>, deadline: &impl Fn() -> Option<std::time::Instant>,
     ) -> Result<Option<Published>, ProbeError> {
-        // A rejected or abandoned part stays `.part`.
-        unless_revoked(self.verify_and_rename(decoder, deadline), &self.pending)
+        let Some(verified) = self.verify(decoder, deadline)? else { return Ok(None); };
+        verified.publish(deadline)
     }
 
-    fn verify_and_rename(
+    pub(super) fn verify(
+        self, decoder: Option<&IMFDXGIDeviceManager>, deadline: &impl Fn() -> Option<std::time::Instant>,
+    ) -> Result<Option<Verified>, ProbeError> {
+        let timing = unless_revoked(self.verify_media(decoder, deadline), &self.pending)?;
+        Ok(timing.map(|timing| Verified { part: self, timing }))
+    }
+
+    fn verify_media(
         &self, decoder: Option<&IMFDXGIDeviceManager>, deadline: &impl Fn() -> Option<std::time::Instant>,
     ) -> Result<Published, ProbeError> {
         let decoded_end = Cell::new(None);
         let check = || {
-            if self.claim.is_abandoned() {
-                return Err(unavailable(ABANDONED));
-            }
-            if !(self.authorized)(decoded_end.get()) {
-                return Err(revoked());
-            }
+            if !(self.authorized)(decoded_end.get()) { return Err(revoked()); }
             check_deadline(deadline)
         };
         let mut timing = self.expected.clone();
@@ -236,8 +228,6 @@ impl SegmentToVerify {
         let end = match hardware {
             Some(Ok(end)) => end,
             _ => {
-                // The software decoder decides when hardware decoding is
-                // unavailable or failed for a reason other than this check.
                 check()?;
                 timing.clone_from(&self.expected);
                 verify_decoded_frames(&self.pending, &mut timing, self.size, &check, None)?
@@ -245,29 +235,35 @@ impl SegmentToVerify {
         };
         decoded_end.set(Some(end));
         let bytes = fs::metadata(&self.pending).map_err(|error| io_error("Inspect the verified MP4 extent", error))?.len();
-        if bytes == 0 {
-            return Err(unavailable("The verified MP4 file is empty"));
-        }
+        if bytes == 0 { return Err(unavailable("The verified MP4 file is empty")); }
         check()?;
-        // Publication is the commit point: once claimed, the worker waits for
-        // this verdict, and a published file is never returned to `.part`.
-        if !self.claim.try_publish() {
-            return Err(unavailable(ABANDONED));
-        }
-        let mut retries = 0;
-        loop {
-            match fs::rename(&self.pending, &self.path) {
-                Ok(()) => return Ok(Published { local_end_100ns: end, bytes, timing }),
-                Err(error) if retries < RENAME_RETRIES && transient_lock(&error) => {
-                    retries += 1;
-                    check_deadline(deadline)?;
-                    let delay = deadline().map_or(RENAME_RETRY_DELAY,
-                        |limit| RENAME_RETRY_DELAY.min(limit.saturating_duration_since(std::time::Instant::now())));
-                    std::thread::sleep(delay);
+        Ok(Published { local_end_100ns: end, bytes, timing })
+    }
+}
+
+impl Verified {
+    pub(super) fn publish(self, mut deadline: impl FnMut() -> Option<std::time::Instant>) -> Result<Option<Published>, ProbeError> {
+        let Self { part, timing } = self;
+        let result = (|| {
+            if !(part.authorized)(Some(timing.local_end_100ns)) { return Err(revoked()); }
+            let mut retries = 0;
+            loop {
+                check_deadline_value(deadline())?;
+                match fs::rename(&part.pending, &part.path) {
+                    Ok(()) => return Ok(timing),
+                    Err(error) if retries < RENAME_RETRIES && transient_lock(&error) => {
+                        retries += 1;
+                        let limit = deadline();
+                        check_deadline_value(limit)?;
+                        let delay = limit.map_or(RENAME_RETRY_DELAY,
+                            |limit| RENAME_RETRY_DELAY.min(limit.saturating_duration_since(std::time::Instant::now())));
+                        std::thread::sleep(delay);
+                    }
+                    Err(error) => return Err(io_error("Publish the MP4", error)),
                 }
-                Err(error) => return Err(io_error("Publish the MP4", error)),
             }
-        }
+        })();
+        unless_revoked(result, &part.pending)
     }
 }
 

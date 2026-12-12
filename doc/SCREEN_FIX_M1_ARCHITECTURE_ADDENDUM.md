@@ -195,7 +195,7 @@ Use standard Rust threads and bounded channels for these native workloads. No as
 - File service adds the PDF two workers in M2; the adapter hub adds its own IO owner.
 - Post-Stop package processing, verifiers and upload use bounded jobs independent of capture owners.
 
-Queue overflow policies are contract-specific: input/context drop-newest with out-of-queue gap counters; stills use IMG priorities; video records skipped slots. Control/boundary delivery has reserved capacity or a separate bounded control queue so a full data queue cannot swallow Stop. This is lifecycle signaling, not a general internal RPC system.
+Loss-tolerant Input and Context FIFOs evict the oldest waiting record, including at local staging, under the [REL-2 amendment](SCREEN_FIX_M1_SPEC_ADDENDUM.md). Keep gap accounting outside the affected queue. Stills use IMG priorities for surviving jobs. Video records skipped slots. Preserve the dedicated delivery rules for Stop and mandatory boundaries in [R12](SCREEN_FIX_ARCHITECTURE_R12.md).
 
 Each admitted request has one terminal outcome or a recorded deadline/failure. Data counters distinguish offered, retained, suppressed, dropped and persisted. Progress/ordering markers are local to the stream, never a global barrier across all capture paths.
 

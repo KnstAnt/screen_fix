@@ -14,7 +14,7 @@ use windows::Win32::{
 use crate::{
     capture::context::TextTarget,
     package::outcome::UiaOutcome,
-    protocol::{FocusGeneration, GeometryId, PhysicalPoint, QpcTick, RequestId, ClockOrigin, ipc::ProcessInstance},
+    protocol::{FocusGeneration, GeometryId, PhysicalPoint, QpcTick, RequestId, ClockOrigin},
 };
 
 use super::{ImeState, Visit, hung::Hung,
@@ -93,6 +93,7 @@ pub(super) struct Queries {
     classification: Classification,
     pointer: Option<Request>,
     pointer_sent: bool,
+    pointer_blocked: Option<ReadUnavailable>,
     pointer_backend: PointerBackend,
     remote_pointer: Option<ReadBinding>,
     last_point: Option<PhysicalPoint>,
@@ -111,7 +112,7 @@ impl Queries {
             worker: Worker::start(scrubber)?,
             generation: FocusGeneration(0), revision: 0, next_id: 0, focus: None, focus_sent: false, focus_retried: false, remote_focus: None, remote_edit: None, remote: false,
             classification: Classification::Resolved(TextTarget::PossiblySensitive, None),
-            pointer: None, pointer_sent: false, pointer_backend: PointerBackend::Unavailable, remote_pointer: None, last_point: None, moved_at: now,
+            pointer: None, pointer_sent: false, pointer_blocked: None, pointer_backend: PointerBackend::Unavailable, remote_pointer: None, last_point: None, moved_at: now,
             pointer_rest_emitted: true, next_pointer_poll: now, cached_pointer: None, deferred_reads: Vec::new(), denied_target: false,
         })
     }
@@ -121,14 +122,23 @@ impl Queries {
     }
 
     pub fn update_hung(&mut self, hung: &Hung) {
-        self.worker.update_hung(hung);
-        if self.cached_pointer.is_some_and(|cached| self.blocked(cached.window.process).is_some()) {
+        if let Some(request) = self.pointer
+            && matches!(self.pointer_backend, PointerBackend::Ordinary)
+            && let Some(status) = hung.blocked(request.query.process())
+        {
+            self.pointer_blocked.get_or_insert(status);
+            self.worker.retain_pointer(None);
+        }
+        if self.cached_pointer.is_some_and(|cached| hung.blocked(cached.window.process).is_some()) {
             self.cached_pointer = None;
         }
     }
 
-    pub fn blocked(&self, process: ProcessInstance) -> Option<ReadUnavailable> {
-        self.worker.blocked(process)
+    fn request_blocked(&self, query: Query) -> Option<ReadUnavailable> {
+        match query {
+            Query::Focus(visit) => visit.uia_blocked,
+            Query::Pointer { .. } => self.pointer_blocked,
+        }
     }
 
     pub fn changed(&self) -> bool {
@@ -235,7 +245,7 @@ impl Queries {
 
     pub fn pointer(
         &mut self, point: PhysicalPoint, geometry: GeometryId, visit: Visit, window: WindowProcess, root: WindowProcess,
-        backend: PointerBackend, clock: ClockOrigin, at: QpcTick, action_at: Option<QpcTick>,
+        backend: PointerBackend, blocked: Option<ReadUnavailable>, clock: ClockOrigin, at: QpcTick, action_at: Option<QpcTick>,
     ) -> Result<Option<PointerLink>, ProbeError> {
         if self.changed() || self.generation != visit.generation {
             return Ok(None);
@@ -269,6 +279,7 @@ impl Queries {
         if self.remote && matches!(backend, PointerBackend::Ordinary) {
             request.focus_revision = self.worker.focus_revision();
         }
+        self.pointer_blocked = blocked;
         self.pointer_backend = backend;
         self.pointer = Some(request);
         self.worker.retain_pointer(Some(request.id));
@@ -455,7 +466,7 @@ impl Queries {
     }
 
     fn unfinished_status(&self, request: Request, now: Instant) -> Option<ReadUnavailable> {
-        if let Some(status) = self.blocked(request.query.process()) {
+        if let Some(status) = self.request_blocked(request.query) {
             Some(status)
         } else if matches!(request.query, Query::Focus(visit) if visit.native.is_some_and(|native| native.hung)) {
             Some(ReadUnavailable::Hung)
@@ -478,7 +489,7 @@ impl Queries {
             read.status = Err(ReadUnavailable::Stale);
             read.element = None;
         }
-        if (!self.remote || local_pointer) && let Some(status) = self.blocked(read.request.query.process()) {
+        if (!self.remote || local_pointer) && let Some(status) = self.request_blocked(read.request.query) {
             read.status = Err(status);
             read.element = None;
         }

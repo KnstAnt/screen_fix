@@ -105,8 +105,8 @@ impl ControlChords {
 
     pub fn confirm(&mut self, notice: ControlNotice, at: SessionTimeUs) {
         if self.confirmations.len() == MAX_NOTICES {
-            self.note_loss(at);
-            return;
+            let lost = self.confirmations.pop_front().expect("full control notice queue");
+            self.note_loss(lost.at);
         }
         self.confirmations.push_back(Confirmation { notice, at });
     }
@@ -125,18 +125,15 @@ impl ControlChords {
             self.confirmations.front().map(|notice| notice.at)].into_iter().flatten().min()
     }
 
-    pub fn stage(&mut self, input: HeldInput) -> Result<(), HeldInput> {
-        if self.pending.len() == MAX_PREFIX {
-            self.note_loss(input.receipt());
-            return Err(input);
-        }
+    /// Admit the new input and return any displaced prefix item for loss accounting.
+    pub fn stage(&mut self, input: HeldInput) -> Option<HeldInput> {
+        let displaced = if self.pending.len() == MAX_PREFIX {
+            let oldest = self.pending.pop_front().expect("full control prefix").input;
+            self.note_loss(oldest.receipt());
+            Some(oldest)
+        } else { None };
         self.pending.push_back(Staged { input, disposition: None, boundary: None });
-        Ok(())
-    }
-
-    pub fn discard_from(&mut self, at: SessionTimeUs) -> impl Iterator<Item = HeldInput> + '_ {
-        let first = self.pending.iter().position(|slot| slot.input.receipt() >= at).unwrap_or(self.pending.len());
-        self.pending.drain(first..).map(|slot| slot.input)
+        displaced
     }
 
     pub fn close_interval(&mut self, through: SessionTimeUs) {
@@ -371,7 +368,7 @@ mod tests {
         for &(vk, scan, up, at) in keys {
             let flags = if up { LLKHF_UP } else { 0 };
             let tick = TICK + u32::try_from(at / 1_000).expect("a small receipt");
-            chords.stage(observe(&mut held, hook_key(u32::from(vk), scan, flags), at, Some(tick))).ok().expect("staged");
+            assert!(chords.stage(observe(&mut held, hook_key(u32::from(vk), scan, flags), at, Some(tick))).is_none());
         }
         chords
     }
@@ -388,6 +385,36 @@ mod tests {
 
     const CTRL: (u16, u32) = (0xa2, 0x1d);
     const C: (u16, u32) = (0x43, 0x2e);
+
+    #[test]
+    fn full_prefix_displaces_only_the_oldest_inputs() {
+        let mut chords = ControlChords::new(KEYS);
+        let mut held = PhysicalHeld::default();
+        for at in 0..MAX_PREFIX as i64 + 2 {
+            let input = observe(&mut held, hook_key(u32::from(C.0), C.1, 0), at, None);
+            let lost = chords.stage(input).map(|input| input.receipt());
+            assert_eq!(lost, (at >= MAX_PREFIX as i64).then_some(SessionTimeUs(at - MAX_PREFIX as i64)));
+        }
+        assert_eq!(chords.lost_through, Some(SessionTimeUs(1)));
+        let retained = chords.release(None, SessionTimeUs(2_000), true);
+        assert!(retained.iter().map(|row| row.input.receipt().0).eq(2..MAX_PREFIX as i64 + 2));
+    }
+
+    #[test]
+    fn notice_pressure_preserves_the_latest_chord_and_original_loss_time() {
+        let mut chords = staged(&[
+            (CTRL.0, CTRL.1, false, 990_000), (F12, 0x58, false, 1_000_000),
+        ]);
+        for i in 0..MAX_NOTICES as i64 {
+            confirm(&mut chords, i * 1_000, i * 1_000 + 10);
+        }
+        confirm(&mut chords, 1_000_000, 1_002_000);
+        assert_eq!(chords.lost_through, Some(SessionTimeUs(10)));
+        assert_eq!(chords.confirmations.len(), MAX_NOTICES);
+        assert_eq!(chords.confirmations.front().unwrap().at, SessionTimeUs(1_010));
+        chords.progress(SessionTimeUs(1_300_000));
+        assert_eq!(release(&mut chords, Some(1_300_000), 1_300_000), vec![Recorder, Recorder]);
+    }
 
     #[test]
     fn hotkey_chords() {

@@ -1,9 +1,9 @@
 //! Native provenance before the recording's session origin exists. The journal
-//! envelope uses its own explicit staging origin; only normalization produces
+//! stores raw QPC receipts until normalization produces
 //! session-time evidence. No window identity or private payload is persisted.
 use serde::{Deserialize, Serialize};
 use crate::protocol::{ClockOrigin, MessageTickAnchor, MessageTickMs, QpcTick};
-use super::{journal::{Record, Recorder}, reconcile::{Observation, ObservationKind},
+use super::{journal::{JournalRecord, JournalReceipt, Recorder}, reconcile::{Observation, ObservationKind},
     timeline::{Bounds, Eligibility, Evidence, Scope}};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -18,6 +18,8 @@ pub(crate) struct Read {
 pub(crate) enum Source {
     Transition {
         foreground: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prohibited: Option<bool>,
         source_tick: Option<MessageTickMs>,
         anchor: Option<MessageTickAnchor>,
         bounds: Option<(QpcTick, QpcTick)>,
@@ -35,24 +37,55 @@ pub(crate) enum Source {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(try_from = "NativeRow")]
 pub(crate) struct Raw {
-    pub envelope: Evidence,
-    pub staging_clock: ClockOrigin,
+    #[serde(skip)]
+    pub(super) legacy_frequency: Option<crate::protocol::QpcFrequency>,
+    pub revision: u64,
+    pub observer_qpc: QpcTick,
     pub received: QpcTick,
     pub source: Source,
 }
-impl Record for Raw {
-    fn evidence(&self) -> &Evidence { &self.envelope }
-    fn evidence_mut(&mut self) -> &mut Evidence { &mut self.envelope }
-    fn valid_original(&self) -> bool {
-        self.envelope.scope == Scope::Attempt && self.envelope.eligibility == Eligibility::Unknown
-            && self.staging_clock.time(self.received).ok().is_some_and(|at|
-                self.envelope.received == at && self.envelope.bounds == Bounds { earliest: at, latest: at })
+/// Previous attempts serialized the staging receipt inside an evidence envelope.
+#[derive(Deserialize)]
+struct NativeRow {
+    revision: Option<u64>,
+    observer_qpc: Option<QpcTick>,
+    envelope: Option<Evidence>,
+    staging_clock: Option<ClockOrigin>,
+    received: QpcTick,
+    source: Source,
+}
+
+impl TryFrom<NativeRow> for Raw {
+    type Error = &'static str;
+
+    fn try_from(row: NativeRow) -> Result<Self, Self::Error> {
+        let (revision, observer_qpc, legacy_frequency) = match (row.revision, row.observer_qpc, row.envelope, row.staging_clock) {
+            (Some(revision), Some(observer), None, None) => (revision, observer, None),
+            (None, None, Some(event), Some(clock)) => {
+                let at = clock.time(row.received).map_err(|_| "Invalid staging receipt")?;
+                if event.scope != Scope::Attempt || event.eligibility != Eligibility::Unknown
+                    || event.settled_by.is_some() || event.received != at || event.bounds != (Bounds { earliest: at, latest: at }) {
+                    return Err("Invalid legacy native evidence envelope");
+                }
+                (event.revision, clock.origin_qpc, Some(clock.qpc_frequency))
+            }
+            _ => return Err("Incomplete native journal timing"),
+        };
+        Ok(Self { revision, observer_qpc, legacy_frequency, received: row.received, source: row.source })
+    }
+}
+
+impl JournalRecord for Raw {
+    fn assign_revision(&mut self, revision: u64) { self.revision = revision; }
+    fn receipt(&self) -> JournalReceipt { JournalReceipt::Native(self.received) }
+    fn valid_for_append(&self) -> bool {
+        self.observer_qpc <= self.received
             && match self.source {
                 Source::Transition { bounds, .. } => bounds.is_none_or(|(lo, hi)| lo <= hi && hi <= self.received),
                 Source::Snapshot { read, admission, permission, generation } => admission != 0
                     && read.before <= read.after && read.after == self.received
-                    && read.clock.qpc_frequency == self.staging_clock.qpc_frequency
                     && permission.is_some() == generation.is_some() && generation != Some(0)
                     && permission.is_none_or(|p| p.earliest <= p.latest
                         && read.clock.time(read.after).ok() == Some(p.latest)),
@@ -62,21 +95,31 @@ impl Record for Raw {
     }
 }
 
+pub(crate) fn unknown_source_bounds(observer: QpcTick, clock: ClockOrigin, received: QpcTick) -> Option<Bounds> {
+    Bounds::new(clock.time(observer.min(clock.origin_qpc)).ok()?, clock.time(received).ok()?)
+}
+
 impl Raw {
     pub fn normalize(self, clock: ClockOrigin) -> Option<Observation> {
-        if !self.valid_original() || clock.qpc_frequency != self.staging_clock.qpc_frequency { return None; }
+        if !self.valid_for_append() || self.legacy_frequency.is_some_and(|frequency| frequency != clock.qpc_frequency) { return None; }
         let received = clock.time(self.received).ok()?;
-        let mut evidence = Evidence { revision: self.envelope.revision, scope: Scope::Attempt,
-            bounds: Bounds::new(clock.time(self.staging_clock.origin_qpc.min(clock.origin_qpc)).ok()?, received)?,
+        let mut evidence = Evidence { revision: self.revision, scope: Scope::Attempt,
+            bounds: unknown_source_bounds(self.observer_qpc, clock, self.received)?,
             received, eligibility: Eligibility::Unknown, settled_by: None };
         let (observation, approval_generation) = match self.source {
-            Source::Transition { foreground, bounds, .. } => {
+            Source::Transition { foreground, prohibited, bounds, .. } => {
                 if let Some((lo, hi)) = bounds {
                     evidence.bounds = Bounds::new(clock.time(lo).ok()?, clock.time(hi).ok()?)?;
                 }
                 // Missing source timing cannot prove either a window transition
                 // or its chronology; do not infer allowed continuity across it.
-                (if foreground && bounds.is_some() { ObservationKind::Foreground } else { ObservationKind::Barrier }, None)
+                let kind = match prohibited {
+                    Some(false) => ObservationKind::Unchanged,
+                    Some(true) => ObservationKind::Prohibition,
+                    None if foreground && bounds.is_some() => ObservationKind::Foreground,
+                    None => ObservationKind::Barrier,
+                };
+                (kind, None)
             }
             Source::Snapshot { read, admission, permission, generation } => {
                 if read.clock != clock { return None; }
@@ -85,7 +128,10 @@ impl Raw {
                 evidence.eligibility = if permission.is_some() { Eligibility::Allowed } else { Eligibility::Unknown };
                 (ObservationKind::Snapshot { ordinary_permission: permission }, generation)
             }
-            Source::Loss { .. } => (ObservationKind::Barrier, None),
+            Source::Loss { first, .. } => {
+                evidence.bounds = Bounds::new(clock.time(first).ok()?, received)?;
+                (ObservationKind::Prohibition, None)
+            }
             Source::Barrier => {
                 evidence.bounds = Bounds { earliest: received, latest: received };
                 (ObservationKind::Barrier, None)
@@ -97,12 +143,13 @@ impl Raw {
 }
 
 #[derive(Clone)]
-pub(crate) struct Capture { pub clock: ClockOrigin, pub recorder: Recorder<Raw> }
+pub(crate) struct Capture {
+    pub observer_qpc: QpcTick,
+    pub frequency: crate::protocol::QpcFrequency,
+    pub recorder: Recorder<Raw>,
+}
 impl Capture {
     pub fn append(&self, received: QpcTick, source: Source) {
-        let Some(at) = self.clock.time(received).ok() else { self.recorder.invalidate(); return; };
-        self.recorder.append(Raw { envelope: Evidence { revision: 0, scope: Scope::Attempt,
-            bounds: Bounds { earliest: at, latest: at }, received: at, eligibility: Eligibility::Unknown, settled_by: None },
-            staging_clock: self.clock, received, source });
+        self.recorder.append(Raw { legacy_frequency: None, revision: 0, observer_qpc: self.observer_qpc, received, source });
     }
 }

@@ -3,14 +3,13 @@
 
 use std::time::Duration;
 
-use screen_fix_native_observation::LossSpan;
 use serde_json::json;
 
 use crate::{
     capture::input::HeldBoundary,
     package::{metadata::SourceBlindReason, outcome::{LossEvidence, LossReason}},
     platform::windows::controller::{Receipt, WorkerSession},
-    protocol::{QpcTick, SessionTimeUs, ipc::elevated::runtime::CoverageReason},
+    protocol::{QpcTick, SessionTimeUs, ipc::elevated::{VisitBinding, runtime::CoverageReason}},
     session::AdmissionBoundary,
 };
 
@@ -27,6 +26,45 @@ use super::super::{
 /// this much fails the source (witness).
 const MAX_ELEVATED_CERTIFICATION_LAG_US: i64 = 250_000;
 
+/// Publish the Input marker and Context `input_source_loss` row for the same visit.
+fn report_coverage_loss(receiver: &mut Receiver, context: &mut ContextWriter, loss: CoverageLossReport, receipt: Receipt, observed_at: QpcTick) -> Result<(), ProbeError> {
+    if loss.gap.is_some() {
+        receiver.note_native_gap();
+    }
+    let reason = match (loss.cause, loss.gap) {
+        (_, Some(gap)) => gap.cause.into(),
+        (CoverageReason::NativeGap, None) => LossReason::NativeQueueOverflow,
+        (CoverageReason::UncertifiedSource, None) => LossReason::UncertifiedSource,
+        (CoverageReason::Opening | CoverageReason::HeldUnknown, None) => LossReason::ResyncPending,
+    };
+    receiver.note_elevated_loss(reason, loss.gap, loss.before, receipt)?;
+    if let Some(timing) = ContextWriter::timing(receipt, observed_at)? {
+        let row = source_loss_row(loss.binding, loss.before, loss.cause, loss.gap)
+            .map_err(|_| unavailable("Encode an input source loss row"))?;
+        context.boundary(row, timing)?;
+    }
+    Ok(())
+}
+
+/// A closing poll can be the first consumer after local FIFO pressure.
+pub(super) fn close_context_losses(source: &mut Selector<'_>, receiver: &mut Receiver,
+    context: &mut ContextWriter, receipt: Receipt, cutoff: AdmissionBoundary,
+) -> Result<(), ProbeError> {
+    if let Some(report) = source.take_loss().filter(|report|
+        report.binding.epoch == cutoff.epoch && report.before <= cutoff.qpc)
+    {
+        report_coverage_loss(receiver, context, report, receipt, cutoff.qpc)?;
+    }
+    let (notice_lost, loss) = source.take_context_losses(Some(cutoff.qpc));
+    if notice_lost { receiver.note_native_gap(); }
+    if let Some(span) = loss && let Some(gap) = super::super::context::admitted_gap(
+        LossReason::StagingPressure, span, receipt, cutoff.qpc,
+    ) {
+        context.record_loss(gap, cutoff.time)?;
+    }
+    Ok(())
+}
+
 impl Pump<'_> {
     /// Service the elevated source in an open admission interval: its
     /// invalidations, losses and interruptions, the opening of a visit, and
@@ -34,32 +72,23 @@ impl Pump<'_> {
     pub(super) fn service_elevated(&mut self, receipt: Receipt, observed_at: QpcTick) -> Result<(), ProbeError> {
         let session = self.env.session;
         let epoch = receipt.boundary.epoch;
-        let admission = session.active_source(epoch);
         self.check_open_visit(receipt);
         let loss = self.source.take_loss();
         let staging_loss = self.source.take_staging_loss();
-        let context_pressure = self.source.take_context_pressure();
-        let overflowed = staging_loss.is_some() || context_pressure.is_some();
+        let (notice_lost, context_loss) = self.source.take_context_losses(None);
+        let overflowed = staging_loss.is_some() || notice_lost;
         if overflowed { self.receiver.note_native_gap(); }
-        if let Some(loss) = &staging_loss {
-            note_staging_loss(&mut self.receiver, loss, receipt)?;
-        }
-        for gap in self.source.take_prior_gaps() {
-            self.receiver.note_elevated_loss(gap.cause.into(), Some(gap), gap.first_qpc, receipt)?;
-        }
+        note_input_losses(&mut self.source, &mut self.receiver, staging_loss.as_ref(), receipt)?;
         // Elevated context evidence the Recorder's staging could not hold is a
         // typed context loss (E3, D-1).
-        if let Some(gap) = context_pressure {
-            self.native_context.note_loss(LossReason::StagingPressure, LossSpan { count: gap.count(), first: gap.first_qpc, last: gap.last_qpc });
-        }
-        if let Some(span) = self.source.take_optional_loss() {
+        if let Some(span) = context_loss {
             self.native_context.note_loss(LossReason::StagingPressure, span);
         }
         if let Some(loss) = staging_loss && let Some(timing) = ContextWriter::timing(receipt, observed_at)? {
             publish_staging_loss(&mut self.context, &loss, timing)?;
         }
         if let Some(loss) = loss {
-            self.report_coverage_loss(loss, receipt, observed_at)?;
+            report_coverage_loss(&mut self.receiver, &mut self.context, loss, receipt, observed_at)?;
         }
         if let Some(interrupted) = self.source.take_interruption() {
             self.interrupt_visit(interrupted, loss, overflowed, receipt, observed_at)?;
@@ -68,8 +97,11 @@ impl Pump<'_> {
         if !live && let Some(visit) = self.source.open_visit() {
             self.source.observe_focus_loss(self.source.certified_before().unwrap_or(visit.completed));
         }
-        let Some(opened) = self.source.open_visit().filter(|visit| live && visit.binding.epoch == epoch
-            && session.elevated_active(epoch)) else {
+        let Some(opened) = self.source.open_visit().filter(|visit| live && visit.binding.epoch == epoch) else {
+            self.leave_visit();
+            return Ok(());
+        };
+        let Some(admission) = self.source.elevated_proof(&mut self.boundaries, epoch) else {
             self.leave_visit();
             return Ok(());
         };
@@ -88,8 +120,11 @@ impl Pump<'_> {
         }
         if let Some(recovered) = self.source.take_recovered()
             && recovered.binding == opened.binding && let Some(visit) = self.native_context.visit()
+            && self.receiver.recovered_synchronization(
+                receipt, recovered.started, recovered.completed, recovered.snapshot, visit,
+            )?
         {
-            self.receiver.recovered_synchronization(receipt, recovered.completed, recovered.snapshot, visit)?;
+            self.source.held_installed(opened.binding);
         }
         let rows = match self.native_context.poll_elevated_queries(&mut self.source, observed_at, receipt, &admission) {
             Ok(rows) if self.visit_live(receipt) => rows,
@@ -134,7 +169,7 @@ impl Pump<'_> {
             self.source.observe_focus_loss(certificate.before);
             return Ok(());
         }
-        if !session.elevated_active(epoch) {
+        if !self.source.source_active(&mut self.boundaries, epoch, true) {
             self.leave_visit();
             return Ok(());
         }
@@ -163,7 +198,10 @@ impl Pump<'_> {
         }
         self.stage_confirmed_text(receipt, observed_at);
         self.receiver.publish(&mut self.native_context, &mut self.input, Receipt { qpc: observed_at, ..receipt }, through, false)?;
-        if self.source.media_open() && record_elevated_coverage(session, receipt, &self.receiver, certificate, through)? {
+        if self.receiver.needs_synchronization() {
+            self.source.require_held(opened.binding, observed_at);
+        }
+        if self.source.media_open() && record_elevated_coverage(&mut self.source, receipt, &self.receiver, certificate, through)? {
             self.source.finish_blind(receipt.boundary, receipt.clock, certificate.opening);
             self.source.certified_capture(epoch);
             session.source_enhanced(epoch);
@@ -177,8 +215,8 @@ impl Pump<'_> {
     }
 
     /// Whether the current visit is still the source's and its epoch's.
-    fn visit_live(&self, receipt: Receipt) -> bool {
-        self.source.current_visit() && self.env.session.elevated_active(receipt.boundary.epoch)
+    fn visit_live(&mut self, receipt: Receipt) -> bool {
+        self.source.current_visit() && self.source.source_active(&mut self.boundaries, receipt.boundary.epoch, true)
     }
 
     /// The visit is no longer live: no frame or clipboard evidence is kept for it.
@@ -197,8 +235,8 @@ impl Pump<'_> {
         match self.native_context.elevated_invalidation(opened.binding, opened.focus, opened.completed, receipt) {
             Ok(Some(Invalidation::Foreground(before))) => {
                 let closed = self.source.close(before.max(receipt.boundary.qpc));
+                self.source.require_source_change(receipt.boundary.epoch);
                 self.env.frame_policy.clear();
-                self.env.session.require_source_change(receipt.boundary.epoch);
                 if let Err(failure) = closed {
                     self.env.session.fail_source(self.source.stage(), failure);
                     self.source.cancel();
@@ -208,27 +246,6 @@ impl Pump<'_> {
             Err(failure) => self.env.fail_source(&mut self.source, failure),
             Ok(None) => {}
         }
-    }
-
-    /// The input-stream marker and the context `input_source_loss` row of an
-    /// open visit's coverage loss.
-    fn report_coverage_loss(&mut self, loss: CoverageLossReport, receipt: Receipt, observed_at: QpcTick) -> Result<(), ProbeError> {
-        if loss.gap.is_some() {
-            self.receiver.note_native_gap();
-        }
-        let reason = match (loss.cause, loss.gap) {
-            (_, Some(gap)) => gap.cause.into(),
-            (CoverageReason::NativeGap, None) => LossReason::NativeQueueOverflow,
-            (CoverageReason::UncertifiedSource, None) => LossReason::UncertifiedSource,
-            (CoverageReason::Opening | CoverageReason::HeldUnknown, None) => LossReason::ResyncPending,
-        };
-        self.receiver.note_elevated_loss(reason, loss.gap, loss.before, receipt)?;
-        if let Some(timing) = ContextWriter::timing(receipt, observed_at)? {
-            let row = source_loss_row(loss.binding, loss.before, loss.cause, loss.gap)
-                .map_err(|_| unavailable("Encode an input source loss row"))?;
-            self.context.boundary(row, timing)?;
-        }
-        Ok(())
     }
 
     /// The visit's input was interrupted at `interrupted`: a source blind
@@ -260,7 +277,7 @@ impl Pump<'_> {
             let before = close_failed_hooks(&mut self.source, &mut self.receiver, &mut self.native_context, session, receipt)?
                 .map_or(certificate.before, |hook| hook.min(certificate.before));
             let through = receipt.clock.time(before)?;
-            record_elevated_coverage(session, receipt, &self.receiver, certificate, through)?;
+            record_elevated_coverage(&mut self.source, receipt, &self.receiver, certificate, through)?;
             before
         } else {
             receipt.boundary.qpc
@@ -273,6 +290,9 @@ impl Pump<'_> {
         self.receiver.finish_still_prefix(through);
         self.native_context.pause(interrupted)?;
         if let Some(timing) = ContextWriter::timing(receipt, observed_at)? {
+            for event in self.native_context.paused_cursor_rows(interrupted, receipt.clock) {
+                self.context.event(event, timing)?;
+            }
             self.context.boundaries(self.native_context.close_hung_observation(), timing)?;
         }
         self.receiver.reopen(through, false);
@@ -286,38 +306,37 @@ impl Pump<'_> {
 }
 
 pub(super) fn record_elevated_coverage(
-    session: &WorkerSession, receipt: Receipt, receiver: &Receiver, certificate: InputCertificate, through: SessionTimeUs,
+    source: &mut Selector<'_>, receipt: Receipt, receiver: &Receiver, certificate: InputCertificate, through: SessionTimeUs,
 ) -> Result<bool, ProbeError> {
     let opening = receipt.clock.time(certificate.opening.max(receipt.boundary.qpc))?;
     let Some(start) = opening.0.checked_add(1).map(SessionTimeUs) else { return Ok(false); };
     let Some(before) = receiver.unresolved_before().map(|before| before.min(through)).filter(|before| *before > start)
         else { return Ok(false); };
-    session.record_source_coverage(receipt.boundary.epoch, Some(certificate.visit), start, before);
+    source.coverage.record(certificate.visit, start, before);
     Ok(true)
 }
 
 /// Accept the certified elevated prefix through `closing` at a pause or
-/// stop. The certified receipt; the admission boundary when none is.
+/// stop. Return the input prefix time and its accepted visit and exclusive QPC bound.
 pub(super) fn drain_elevated_prefix(
     source: &mut Selector<'_>, receiver: &mut Receiver, native: &mut Context<'_>,
     receipt: Receipt, closing: AdmissionBoundary, session: &WorkerSession,
-) -> Result<SessionTimeUs, ProbeError> {
+) -> Result<(SessionTimeUs, Option<(VisitBinding, QpcTick)>), ProbeError> {
     let Some(certificate) = source.input_certificate(Some(closing.qpc))
-        .filter(|_| !source.awaiting_close()) else { return Ok(receipt.boundary.time); };
+        .filter(|_| !source.awaiting_close()) else { return Ok((receipt.boundary.time, None)); };
     let time = receipt.clock.time(certificate.before)?;
     let closing = AdmissionBoundary { qpc: certificate.before, time, ..closing };
     if !accept_elevated_certificate(source, certificate, receiver, native, receipt, Some(closing))? {
-        return Ok(receipt.boundary.time);
+        return Ok((receipt.boundary.time, None));
     }
     receiver.advance(time);
-    let certified = match close_failed_hooks(source, receiver, native, session, receipt)? {
-        Some(before) => receipt.clock.time(before.min(certificate.before))?,
-        None => time,
-    };
-    if record_elevated_coverage(session, receipt, receiver, certificate, certified)? {
+    let before = close_failed_hooks(source, receiver, native, session, receipt)?
+        .map_or(certificate.before, |before| before.min(certificate.before));
+    let certified = receipt.clock.time(before)?;
+    if record_elevated_coverage(source, receipt, receiver, certificate, certified)? {
         source.finish_blind(receipt.boundary, receipt.clock, certificate.opening);
     }
-    Ok(certified)
+    Ok((certified, Some((certificate.visit, before))))
 }
 
 fn close_failed_hooks(
@@ -351,17 +370,33 @@ fn accept_elevated_certificate(
     Ok(true)
 }
 
-/// The input-stream markers of a Recorder staging overflow (E3): one per
-/// overflowed producer range, and the undecodable records.
-fn note_staging_loss(receiver: &mut Receiver, loss: &InputStagingLoss, receipt: Receipt) -> Result<(), ProbeError> {
+/// Collect once before the ordinary poll or final gate drain. The Context
+/// summary alone cannot account for lost producer records in Input.
+pub(super) fn note_input_losses(source: &mut Selector<'_>, receiver: &mut Receiver,
+    staging: Option<&InputStagingLoss>, receipt: Receipt,
+) -> Result<(), ProbeError> {
+    if let Some(loss) = staging {
+        staging_losses(loss, receipt, |evidence| receiver.note_loss(evidence))?;
+    }
+    for gap in source.take_prior_gaps() {
+        receiver.note_elevated_loss(gap.cause.into(), Some(gap), gap.first_qpc, receipt)?;
+    }
+    Ok(())
+}
+
+pub(super) fn staging_losses(loss: &InputStagingLoss, receipt: Receipt, mut emit: impl FnMut(LossEvidence)) -> Result<(), ProbeError> {
     for gap in loss.gaps.iter().flatten() {
-        receiver.note_elevated_loss(LossReason::StagingPressure, Some(*gap), loss.before, receipt)?;
+        if let Some(evidence) = Receiver::elevated_loss(LossReason::StagingPressure, Some(*gap), loss.before, receipt)? {
+            emit(evidence);
+        }
     }
     if let Some(count) = std::num::NonZeroU64::new(loss.malformed) && loss.before >= receipt.boundary.qpc {
         let at = receipt.clock.time(loss.before)?;
-        receiver.note_loss(LossEvidence::ordinary(LossReason::MalformedPacket, None, count, at, at));
-    } else if loss.gaps.iter().all(Option::is_none) {
-        receiver.note_elevated_loss(LossReason::StagingPressure, None, loss.before, receipt)?;
+        emit(LossEvidence::ordinary(LossReason::MalformedPacket, None, count, at, at));
+    } else if loss.gaps.iter().all(Option::is_none)
+        && let Some(evidence) = Receiver::elevated_loss(LossReason::StagingPressure, None, loss.before, receipt)?
+    {
+        emit(evidence);
     }
     Ok(())
 }

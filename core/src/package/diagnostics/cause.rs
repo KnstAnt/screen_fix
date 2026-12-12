@@ -102,13 +102,15 @@ fn serialize_optional_kind<S: Serializer>(kind: &Option<io::ErrorKind>, serializ
     }
 }
 
+impl std::error::Error for IoFailure {}
+
 impl IoFailure {
     pub(crate) fn from_io(error: io::Error) -> Self {
         let mut detail = Self::new(&error);
         // serde's Error::source does not expose a native io::Error itself.
         // Its public consuming conversion does, without formatting its payload.
         let native = error.into_inner().and_then(Self::json_native_from_inner);
-        if let IoCause::Json { native_code, .. } = &mut detail.cause { *native_code = native; }
+        if let (Some(code), IoCause::Json { native_code, .. }) = (native, &mut detail.cause) { *native_code = Some(code); }
         detail
     }
 
@@ -136,6 +138,7 @@ impl IoFailure {
     }
 
     pub(crate) fn new(error: &io::Error) -> Self {
+        if let Some(detail) = error.get_ref().and_then(|source| source.downcast_ref::<Self>()) { return *detail; }
         if let Some(journal) = error.get_ref().and_then(|source| source.downcast_ref::<super::super::journal::JournalError>()) {
             return Self::wrapped(error.kind(), journal.source.as_ref(), IoContext::Journal { stream: journal.stream, step: journal.step });
         }
@@ -160,7 +163,9 @@ impl IoFailure {
     }
 
     fn cause(error: &io::Error) -> IoCause {
-        if error.raw_os_error().is_some() {
+        if let Some(detail) = error.get_ref().and_then(|source| source.downcast_ref::<Self>()) {
+            detail.cause
+        } else if error.raw_os_error().is_some() {
             IoCause::System
         } else if let Some(message) = error.get_ref().and_then(|source| source.downcast_ref::<TechnicalMessage>()) {
             IoCause::Technical { message: message.0 }

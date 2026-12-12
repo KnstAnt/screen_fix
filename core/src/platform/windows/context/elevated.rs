@@ -191,7 +191,7 @@ impl Context<'_> {
                 continue;
             }
             if notice.receipt > at || context_before.is_none_or(|before| notice.receipt >= before) {
-                self.future_notices.push(notice);
+                self.future_notices.push_back(notice);
             } else if authorized_notice(notice, visit, receipt, at) {
                 self.elevated.forget_window(notice);
                 if window_notice_kind(notice).is_some() { self.queue_window_notice(notice); }
@@ -529,14 +529,13 @@ impl Context<'_> {
             self.text_losses.note(LossReason::LateCommit, LossSpan::at(commit.receipt_qpc));
             return;
         }
-        if self.elevated.commits.len() == COMMIT_CAPACITY {
-            self.text_losses.note(LossReason::CommitCapacity, LossSpan::at(commit.receipt_qpc));
-            return;
-        }
-        self.elevated.commits.push_back(ConfirmedText {
+        let confirmed = ConfirmedText {
             visit, revision: commit.binding.visit.focus_revision, source_read: Some(commit.binding),
             callback_at: commit.receipt_qpc, observed_at: arrived, text: commit.text.as_str().to_owned(), valid: commit.valid,
-        });
+        };
+        if let Some(span) = super::stage_latest(&mut self.elevated.commits, COMMIT_CAPACITY, confirmed, |old| old.callback_at) {
+            self.text_losses.note(LossReason::CommitCapacity, span);
+        }
     }
 
     pub(super) fn take_elevated_text(&mut self, now: QpcTick) -> Vec<ConfirmedText> {
@@ -590,10 +589,8 @@ impl Context<'_> {
     }
 
     fn queue_window_notice(&mut self, notice: Notice) {
-        if self.elevated.windows.len() == WINDOW_NOTICES {
-            self.losses.note(LossReason::NotificationOverflow, LossSpan::at(notice.receipt));
-        } else {
-            self.elevated.windows.push_back(notice);
+        if let Some(span) = super::stage_latest(&mut self.elevated.windows, WINDOW_NOTICES, notice, |old| old.receipt) {
+            self.losses.note(LossReason::NotificationOverflow, span);
         }
     }
 

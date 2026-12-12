@@ -45,6 +45,11 @@ impl Losses {
         self.lose(record, GapCause::Malformed);
     }
 
+    /// A native operation refused before it could produce its full record.
+    pub fn overflow(&mut self, producer: Producer, receipt: Receipt) {
+        self.absorb(gap(producer, GapCause::Overflow, receipt));
+    }
+
     /// A native packet rejected before it became a record still consumed its
     /// producer sequence number.
     pub fn malformed(&mut self, producer: Producer, receipt: Receipt) {
@@ -119,11 +124,6 @@ impl PendingStatus {
             record => return Err(record),
         }
         Ok(())
-    }
-
-    /// Drop a pending environment state that no longer applies.
-    pub fn discard_environment(&mut self) {
-        self.environment = None;
     }
 
     /// Deliver the pending records through `send`, which reports whether the
@@ -225,11 +225,6 @@ impl Backlog {
             if !self.flush_losses(producer, &mut send)? { return Ok(false); }
         }
         self.flush_status(send)
-    }
-
-    /// Drop a pending environment state that no longer applies.
-    pub fn discard_environment(&mut self) {
-        self.status.discard_environment();
     }
 
     /// Drop every pending status record; pending gaps stay (E3).

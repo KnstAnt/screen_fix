@@ -2,9 +2,7 @@
 
 The [specification](SCREEN_FIX_SPEC.md) describes the M1 capture scope. Use the [M1 architecture addendum](SCREEN_FIX_M1_ARCHITECTURE_ADDENDUM.md) for detailed ownership and extension boundaries, the [M1 algorithms](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md) for capture and ordering, and the [elevated capture specification addendum](SCREEN_FIX_ELEVATED_COMPONENT_SPEC_ADDENDUM.md) for protected scope and attachment.
 
-Current consolidated description: 2026-12-06. Source baseline:
-`screen_fix_stall_diagnostics_full_r2_20261206.zip`.
-This document describes the implemented M1 architecture, not proof of runtime acceptance.
+Recording and correction paths updated on 2026-12-08 by static source review.
 The original technical specification PDF is unchanged. Accepted specification addenda
 retain their authority; this consolidation introduces no new product requirements.
 Dated implementation reports remain historical evidence. Detailed algorithms are in
@@ -51,11 +49,11 @@ A required source failure follows the same bounded closure path and retains its 
 
 The read-only package API (v7 publication with v6 compatibility) validates stream, segment and asset relationships when called. The [M1 journal schema](SCREEN_FIX_M1_JOURNAL_SCHEMA.md) describes current v7 rows and legacy v6 compatibility. Stop uses owner-produced indexes and closed summaries, followed by the sealed-evidence correction and strict package validation described below. A complete attempt can include accounted losses. Windows capture, installed trust, hardware profiles, performance and end-to-end operator behavior require verification against the [M1 acceptance criteria](SCREEN_FIX_M1_SPEC_ADDENDUM.md#6-revised-m1-acceptance-mapping).
 
-## 5. Incremental live correction (2026-12-04)
+## 5. Live correction
 
-Existing video and PNG owners use one shared history store, with append progress, source ordering and affected-domain reconciliation on disk. A bounded immutable index cache reuses equivalent finite epoch/fence proofs; independent readers pin artifacts, and eviction does not revoke a proof or generate authority changes. Dependencies and dirty/pending claims are disk-backed. Resident readiness state is scalar; normal new-bundle/new-occurrence work does not revisit all old pending records. The PNG writer alone advances its committed provenance cursor, reduces touched shared digests and deletes images. Actual deletion facts reconcile inventory even when Stop interrupts a batch. No extra publisher, codec chain or thread is introduced.
+Ordinary frames enter processing immediately unless a prohibition covers their capture time. A later prohibition can withdraw published media. Queue eviction loses the message. Individual frame marks are swept once a minute using a strict capture-time cutoff. Closed intervals remain available while either Video or PNG can still use them, including repeated frames, sources retained for a later still selection and admitted PNG jobs.
 
-Registration retains the short shared control lock and the private writer reservation protocol: prepare durable descriptors outside the observer mutex, publish complete READY/epoch files atomically, then commit prechecked generation counters. Finish closes reservations and joins the existing owner. The final owner still closes/drains/seals accepted evidence and performs complete authorization and package checks. Live progress/caches never certify Complete. See [ALG §14](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md) and [the incremental correction design](SCREEN_FIX_ALGORITHM_RESULT_20261205.md) for keys, bounds, artifact lifetime and conservative invalidation. Authored regression and operation counters are not evidence of executed Windows validation.
+The history owner advances an in-memory cursor through the acknowledged raw evidence prefix. Video and PNG each receive the affected range. Video uses the released segment description and the published Frames mapping. The PNG writer follows committed provenance occurrences and reconciles shared digests. Source ordering for a fragmented history uses operation-scoped files. Stop compares provisional decisions against the sealed evidence before installing and validating the final package.
 
 ## 6. Runtime ownership and work delivery
 
@@ -71,7 +69,7 @@ the dispatcher signals available work and does not become a second publisher.
 | Per-monitor video owner | Bounded sample input, encoder, segment closure/verification, frame mapping and released-segment registration. |
 | Single PNG writer | Still/cursor publication, committed provenance progress, touched-digest reduction, correction and deletion facts. |
 | Live-video correction owner | Serial correction of registered closed bundles against shared history; immutable verified results for final installation. |
-| Shared history / immutable leases | Incremental accepted evidence, disk-backed dependencies and bounded resident indexes; readers pin immutable artifacts. This is not a new independent service thread. |
+| Shared correction state | Acknowledged evidence position and registration progress. The two correction consumers track outstanding changes separately. |
 | Journal and package owners | Individual ordered streams, manifest/inventory, final correction orchestration and Complete publication. |
 
 Event integration uses existing GPU execution destinations and the existing single
@@ -118,17 +116,10 @@ not require unconditional re-decoding of every unchanged completed segment.
 
 ## 8. Reuse, bounded state and remaining costs
 
-- Same-epoch incremental updates share a working Head. Epoch changes spill privately;
-  required history/dependency data is synced before publishing authoritative ROOT.
-- Immutable Head/Epoch metadata is reused in the bounded resident index. Current
-  ROOT/raw-prefix/registration/clock and lifecycle checks remain mandatory.
-- A positive capture proof is reusable only for the same immutable History and exact
-  source/epoch/query bounds. Other consumers retain the predicate; a proof cannot
-  authorize a different frame or replace final sealed validation.
-- Snapshot work directories are created only when needed. Cleanup ownership begins
-  only after successful creation; leases and cancellation checks remain independent.
-- Each video staging pass ingests its original frame journal once, using bounded
-  external sorting and a disk group index. Sort/merge passes still perform I/O.
+- Closed history classifies simple coverage inline. Fragmented coverage is streamed in bounded batches for the current operation.
+- Closed segment repair reads interleaved Frames in journal order, selects the current monitor and segment, and validates mapping identities. The main Frames pass retains whole-stream sequence and descriptor checks.
+- Each monitor has four native texture slots and twenty RAM buffers. Spill can begin with three occupied textures. PNG processes admitted jobs in FIFO order. Priority governs eviction.
+
 - Pause queries use an immutable sorted prefix-max index while preserving original
   pause endpoints and the original pause vector.
 
@@ -140,8 +131,7 @@ speedup is implied. See [implementation dispositions](SCREEN_FIX_ALGORITHM_RESUL
 
 Diagnostics distinguish source age, queue delay, active processing and publication;
 synthetic source age is unavailable where no native capture source exists. R2 adds
-initial/update/steady phase separation and state/dependency/repair I/O timings,
-including create/write/sync/replace. Correction fast returns are separated from active
+initial/update/steady phase separation. The current diagnostics cover evidence ingestion, snapshot adoption, PNG writes and synchronization. Correction fast returns are separated from active
 work. Shared-clock overlap observations do not by themselves prove causation.
 
 The joint workload exercises real VideoFeed queueing and PNG correction with synthetic

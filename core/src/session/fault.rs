@@ -83,6 +83,53 @@ impl FaultReport {
     }
 }
 
+/// Reports waiting for the controller. Activities have finite producer bounds.
+pub(crate) struct PendingFaults {
+    pub reports: Vec<FaultReport>,
+    attempts: usize,
+    omitted: Vec<Failure>,
+    untracked: u64,
+}
+
+impl PendingFaults {
+    pub fn one(report: FaultReport) -> Self {
+        Self { attempts: usize::from(report.class == FaultClass::Attempt), reports: vec![report], omitted: Vec::new(), untracked: 0 }
+    }
+
+    pub fn merge(&mut self, mut older: Self) {
+        for report in self.reports.drain(..) {
+            if report.class == FaultClass::Attempt {
+                if older.reports.iter().any(|old| old.class == FaultClass::Attempt && old.failure().same_cause(&report.failure())) { continue; }
+                if older.attempts == MAX_ATTEMPT_REPORTS {
+                    older.note_omitted(report.failure());
+                    continue;
+                }
+                older.attempts += 1;
+            }
+            older.reports.push(report);
+        }
+        for cause in self.omitted.drain(..) { older.note_omitted(cause); }
+        older.untracked = older.untracked.saturating_add(self.untracked);
+        *self = older;
+    }
+
+    fn note_omitted(&mut self, failure: Failure) {
+        if self.omitted.iter().any(|old| old.same_cause(&failure)) { return; }
+        if !push_bounded(&mut self.omitted, failure, MAX_OMITTED_CAUSES) {
+            self.untracked = self.untracked.saturating_add(1);
+        }
+    }
+
+    pub fn finish(self, log: &mut FaultLog) {
+        for cause in self.omitted {
+            if !log.reports.iter().any(|old| old.class == FaultClass::Attempt && old.failure().same_cause(&cause)) {
+                log.omit(cause);
+            }
+        }
+        log.omitted = log.omitted.saturating_add(self.untracked);
+    }
+}
+
 /// One selected cause of the fault log with the other retained causes.
 pub(crate) struct FaultOutcome {
     /// The selected cause as an error.
@@ -153,6 +200,7 @@ impl FaultLog {
     }
 
     /// The result when the attempt could not finish: the primary cause.
+    #[cfg(test)]
     pub(crate) fn primary_outcome(&self) -> FaultOutcome {
         self.select((!self.reports.is_empty()).then_some(0))
     }

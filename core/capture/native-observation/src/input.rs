@@ -6,6 +6,7 @@ mod raw_loop;
 pub mod loss;
 
 use std::{
+    collections::VecDeque,
     io,
     mem::size_of,
     os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
@@ -39,6 +40,7 @@ use self::{hooks::Hooks, raw_loop::RawOwner};
 
 const HOOK_PRODUCERS: [Producer; 2] = [Producer::KeyboardHook, Producer::PointerHook];
 const MAX_BATCH: usize = 512;
+pub(crate) const MAX_POLL_RECORDS: usize = MAX_BATCH * (1 + HOOK_PRODUCERS.len());
 const HOOK_POLL_MS: u32 = 4;
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +93,18 @@ pub trait InputScope: Send + Sync {
     fn raw_open(&self) -> bool;
     /// The current scope serial.
     fn serial(&self) -> u64;
+}
+
+/// The hook callback reads only the fixed foreground and the current serial.
+pub struct HookScope {
+    pub foreground: WindowInstance,
+    pub open: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+}
+
+/// Owned by the Raw Input thread, including any binding updates it receives.
+pub struct RawScope {
+    pub serial: Box<dyn Fn() -> u64 + Send>,
+    pub allowed: Box<dyn FnMut(u64) -> bool + Send>,
 }
 
 pub struct CaptureScope {
@@ -146,6 +160,26 @@ pub fn run_scoped(
     output: &mut impl Collector,
     scope: Option<Arc<dyn InputScope>>,
 ) -> Result<(), NativeError> {
+    let scopes = scope.map(|scope| {
+        let hooks = scope.clone();
+        let serial = scope.clone();
+        let hook = HookScope { foreground: scope.foreground(), open: Box::new(move || hooks.hook_open()) };
+        let raw = RawScope {
+            serial: Box::new(move || serial.serial()),
+            allowed: Box::new(move |serial| scope.serial() == serial && scope.raw_open()),
+        };
+        (hook, raw)
+    });
+    run_with_scopes(settings, owner, control_wake, output, scopes)
+}
+
+pub fn run_with_scopes(
+    settings: Settings,
+    owner: BorrowedHandle<'_>,
+    control_wake: BorrowedHandle<'_>,
+    output: &mut impl Collector,
+    scopes: Option<(HookScope, RawScope)>,
+) -> Result<(), NativeError> {
     let mut frequency = 0;
     if unsafe { QueryPerformanceFrequency(&mut frequency) } == 0 {
         return Err(last_error(HelperFailureStage::ClockMismatch));
@@ -173,8 +207,9 @@ pub fn run_scoped(
     // CreateEventW returned a new unnamed auto-reset event.
     let data_wake = unsafe { OwnedHandle::from_raw_handle(data_wake) };
     let raw_wake = data_wake.try_clone().map_err(|error| NativeError::io(HelperFailureStage::Startup, &error))?;
-    let mut hooks = Hooks::start(scope.clone())?;
-    let mut raw = match RawOwner::start(raw_wake, frequency, settings.pen_hid, scope) {
+    let (hook, raw_scope) = scopes.unzip();
+    let mut hooks = Hooks::start(hook)?;
+    let mut raw = match RawOwner::start(raw_wake, frequency, settings.pen_hid, raw_scope) {
         Ok(raw) => raw,
         Err(error) => { let _ = hooks.stop(); return Err(error); }
     };
@@ -184,16 +219,21 @@ pub fn run_scoped(
         keyboard_hook: true, pointer_hook: true, pen_hid: settings.pen_hid, touchpad, multi_axis, hook_timeout,
     };
     let handles = [owner.as_raw_handle(), control_wake.as_raw_handle(), data_wake.as_raw_handle()];
-    let result = output.ready(ready).and_then(|()| collect(output, &handles, &mut raw, &mut hooks));
+    let mut pending_raw = VecDeque::new();
+    let result = output.ready(ready).and_then(|()| collect(output, &handles, &mut raw, &mut hooks, &mut pending_raw));
 
     let stopped_hooks = hooks.stop();
     let stopped_raw = raw.finish(output.take_environment());
     if owner_exited(owner)? { return result; }
     // Stop both native owners first, then flush the records already collected.
     // The caller retains records already accepted before a producer failure.
-    let raw_result = stopped_raw.and_then(|raw| {
-        for record in raw.records.try_iter() { output.offer(record)?; }
-        for record in raw.backlog.finish() { output.offer(record)?; }
+    // These records already belong to the collector even if the raw thread
+    // could not be joined. Only its unread channel and producer gaps require RawExit.
+    let local_result = pending_raw.into_iter().try_for_each(|record| output.offer(record));
+    let raw_result = stopped_raw.and_then(|mut raw| {
+        local_result?;
+        while let Ok(record) = raw.records.try_recv() { output.offer(record)?; }
+        for gap in raw.losses.finish() { output.offer(HelperToCore::Gap(gap))?; }
         raw.result
     });
     let hooks_result = stopped_hooks.and_then(|mut hooks| {
@@ -208,10 +248,12 @@ pub fn run_scoped(
 
 fn collect(
     output: &mut impl Collector, handles: &[HANDLE; 3], raw: &mut RawOwner, hooks: &mut Hooks,
+    pending_raw: &mut VecDeque<HelperToCore>,
 ) -> Result<(), NativeError> {
     let mut next_progress = Instant::now();
     loop {
-        let wait = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, HOOK_POLL_MS) };
+        let timeout = if pending_raw.is_empty() { HOOK_POLL_MS } else { 0 };
+        let wait = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout) };
         if wait == WAIT_OBJECT_0 { return Ok(()); }
         if wait != WAIT_TIMEOUT && wait != WAIT_OBJECT_0 + 1 && wait != WAIT_OBJECT_0 + 2 {
             return Err(last_error(HelperFailureStage::Transport));
@@ -221,7 +263,16 @@ fn collect(
         if output.stop_requested() { return Ok(()); }
         let settings = output.take_environment();
         if settings != 0 { raw.notify(settings)?; }
-        for record in raw.records.try_iter().take(MAX_BATCH) { output.offer(record)?; }
+        for _ in 0..raw_loop::RAW_QUEUE_CAPACITY {
+            let Ok(record) = raw.records.try_recv() else { break; };
+            if pending_raw.len() == raw_loop::RAW_QUEUE_CAPACITY { pending_raw.pop_front(); }
+            pending_raw.push_back(record);
+        }
+        // Keep both hooks eligible on every pass, including during a raw burst.
+        for _ in 0..MAX_BATCH {
+            let Some(record) = pending_raw.pop_front() else { break; };
+            output.offer(record)?;
+        }
         for producer in HOOK_PRODUCERS {
             for _ in 0..MAX_BATCH {
                 let Some((record, proof)) = hooks.read(producer) else { break };

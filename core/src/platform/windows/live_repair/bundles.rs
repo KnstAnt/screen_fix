@@ -1,136 +1,533 @@
-//! Private version transactions. Local segment IDs have bundle-local paths;
-//! the final package owner assigns canonical IDs during exclusive installation.
+//! The correction worker prepares verified replacements; Frames installs them against its current journal.
 use super::*;
 use crate::package::{ArtifactKind, metadata::{SegmentSummary, MediaFragment},
-    revocation::{mapping::Mapping, rows::{Rows, Writer}}};
+    revocation::rows::Rows};
 use crate::protocol::{MonitorId, SegmentId};
-use serde_json::Value;
 
-#[derive(Serialize, Deserialize)]
-struct Ready { generation: u64, epoch: AdmissionEpoch }
-#[derive(Serialize, Deserialize)]
-struct Current { version: u64, fence: Option<SessionTimeUs>, video: MonitorVideo }
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct Dependency { generation: u64, epoch: AdmissionEpoch, capture: crate::package::revocation::timeline::Bounds, through: Option<SessionTimeUs> }
-fn identity(monitor: MonitorId, original: SegmentId) -> String { format!("{}-{}", monitor.0, original.0) }
-fn parse_identity(name: &str) -> io::Result<(MonitorId,SegmentId)> {
-    let (a,b) = name.split_once('-').ok_or_else(invalid)?;
-    let (monitor,segment) = (a.parse::<u32>().map_err(|_| invalid())?, b.parse::<u32>().map_err(|_| invalid())?);
-    let value = (MonitorId(monitor),SegmentId(segment));
-    // Display IDs are zero-based; only segment numbering starts at one.
-    if identity(value.0,value.1) != name || segment == 0 { return Err(invalid()); } Ok(value)
-}
-fn mark(path: &Path) -> io::Result<()> {
-    match crate::platform::windows::trace_result!(BundleMarkCreate, [0; 3], { fs::File::create_new(path) }) {
-        Ok(file) => crate::platform::windows::trace_result!(BundleMarkSync, [0; 3], { file.sync_all() }),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            #[cfg(feature = "dev-log")]
-            crate::platform::windows::video_diagnostics::owner_record(crate::platform::windows::video_diagnostics::Stage::BundleMarkExisting, std::time::Duration::ZERO, [0; 3]);
-            Ok(())
-        }, Err(error) => Err(error) }
-}
-pub(super) fn dirty(owner: &Handle, name: &str, withdrawal: bool) -> io::Result<()> {
-    parse_identity(name)?;
-    mark(&owner.0.root.join("dirty-video").join(format!("{name}-{}", if withdrawal { "w" } else { "h" })))
-}
-pub(super) fn dirty_epoch(root: &Path, epoch: u64, impact: Option<SessionTimeUs>) -> io::Result<()> {
-    let links = root.join("epoch-video").join(epoch.to_string());
-    if !links.try_exists()? { return Ok(()); }
-    for link in fs::read_dir(links)? {
-        let name = link?.file_name().into_string().map_err(|_| invalid())?; let (monitor,segment)=parse_identity(&name)?;
-        let dependency: Dependency = read_json(&root.join("bundles").join(identity(monitor,segment)).join("DEPENDENCY.json"))?;
-        if dependency.epoch.0 != epoch { return Err(invalid()); }
-        if impact.is_some_and(|at| dependency.through.is_some_and(|through| at >= through) && at > dependency.capture.latest) { continue; }
-        mark(&root.join("dirty-video").join(format!("{name}-h")))?;
+use crate::package::journal::ReadablePrefix;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Impact { Unchanged, From(SessionTimeUs) }
+type Inventory = BTreeMap<(MonitorId, SegmentId), SegmentSummary>;
+
+/// Resume by sequence when a journal rewrite has changed byte positions.
+#[derive(Clone, Copy, Default)]
+struct Cursor { seq: u64, bytes: u64, version: u64 }
+impl Cursor {
+    fn locate(&mut self, snapshot: &Snapshot, version: u64, end: ReadablePrefix) -> io::Result<()> {
+        if self.version != version {
+            self.bytes = Rows::after_sequence(&frames(snapshot.owner.root()), self.seq, end, &|| snapshot.check())?;
+            self.version = version;
+        }
+        Ok(())
     }
-    Ok(())
 }
-pub(super) fn frame_links(owner: &Handle, id: crate::protocol::FrameId) -> PathBuf {
-    owner.0.root.join("frame-links").join(format!("{}-{}-{}",id.monitor.0,id.epoch.0,id.sequence.0))
+
+pub(super) struct Candidate {
+    summary: SegmentSummary,
+    first: Cursor,
+    end: Cursor,
+    count: u64,
+    leading_tail: bool,
+    withdrawn: Withdrawals,
+    latest: SessionTimeUs,
 }
-fn publish_dependencies(owner: &Handle, root: &Path, monitor: MonitorId, segment: SegmentId,
-    generation: u64, epoch: AdmissionEpoch, rows: &[super::super::slots::Row]) -> io::Result<()> {
-    let mut envelope: Option<crate::package::revocation::timeline::Bounds> = None;
-    for row in rows {
-        let bounds = repair::capture_bounds(row.source_t_us.ok_or_else(invalid)?,row.source_uncertainty_us)?;
-        envelope = Some(match envelope { None => bounds, Some(old) => crate::package::revocation::timeline::Bounds {
-            earliest: old.earliest.min(bounds.earliest), latest: old.latest.max(bounds.latest) } });
+impl Candidate {
+    fn rows(&self, owner: &Handle) -> io::Result<Rows> {
+        Rows::resume_prefix(&frames(owner.root()), self.first.seq, self.first.bytes,
+            ReadablePrefix { rows: self.end.seq, bytes: self.end.bytes })
     }
-    write_json(&root.join("DEPENDENCY.json"),&Dependency { generation,epoch,capture: envelope.ok_or_else(invalid)?, through: None })?;
-    let name = identity(monitor,segment);
-    let epoch_links = owner.0.root.join("epoch-video").join(epoch.0.to_string()); fs::create_dir_all(&epoch_links)?;
-    mark(&epoch_links.join(&name))?;
-    for row in rows {
-        #[cfg(feature = "dev-log")]
-        let _link_timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::RegisterFrameLink, [monitor.0 as u64, epoch.0, segment.0 as u64]);
-        owner.check()?;
-        let id = row.frame_id.ok_or_else(invalid)?;
-        let links = frame_links(owner,id).join("video"); fs::create_dir_all(&links)?;
-        let before = owner.capture_revision(); mark(&links.join(&name))?;
-        // Descriptor first, then link, then tombstone/revision recheck closes
-        // both possible orderings with the independent PNG withdrawal writer.
-        if owner.image_withdrawn(id)? || owner.capture_revision() != before && owner.image_withdrawn(id)? {
-            dirty(owner,&name,true)?;
+}
+
+/// Each monitor emits a contiguous sequence of pictures in a physical segment.
+/// Interleaved rows from other monitors need at most one open group per lane.
+#[derive(Default)]
+pub(super) struct Scan {
+    cursor: Cursor,
+    starts_inside_journal: bool,
+    // Issued withdrawals matched to rows outside the live correction pass.
+    sealed_withdrawals: Withdrawals,
+    open: BTreeMap<MonitorId, Option<Candidate>>,
+}
+impl Scan {
+    pub(super) fn next(&mut self, snapshot: &Snapshot, inventory: &Inventory, version: u64, prefix: ReadablePrefix, through: u64,
+        withdrawn: impl Fn(crate::protocol::FrameId) -> bool, reader: &mut Option<Rows>) -> io::Result<Option<Candidate>> {
+        let owner = &snapshot.owner;
+        self.cursor.locate(snapshot, version, prefix)?;
+        if through > prefix.rows || self.cursor.seq > through { return Err(invalid()); }
+        if self.cursor.seq == through { return Ok(None); }
+        let rows = match reader {
+            Some(rows) => rows,
+            None => reader.insert(Rows::resume_prefix(&frames(owner.root()), self.cursor.seq, self.cursor.bytes, prefix)?),
+        };
+        while self.cursor.seq < through {
+            let first = self.cursor;
+            let row = rows.next(&|| snapshot.check())?.ok_or_else(invalid)?;
+            self.cursor.seq += 1;
+            self.cursor.bytes = self.cursor.bytes.checked_add(rows.last_size()).ok_or_else(invalid)?;
+            if self.cursor.seq == prefix.rows && self.cursor.bytes != prefix.bytes { return Err(invalid()); }
+            if row.get("encoded").is_none() && row["kind"].as_str().is_some() { continue; }
+            if !row["encoded"].as_bool().ok_or_else(invalid)? { continue; }
+            let source: SelectedSourceKind = serde_json::from_value(row["capture_source"].clone()).map_err(io::Error::other)?;
+            let monitor: MonitorId = serde_json::from_value(row["monitor"].clone()).map_err(io::Error::other)?;
+            let segment: SegmentId = serde_json::from_value(row["segment"].clone()).map_err(io::Error::other)?;
+            // The readable journal prefix can outlive an evicted inventory
+            // message. Only Frames owns the complete publication inventory.
+            let Some(summary) = inventory.get(&(monitor, segment))
+                .filter(|_| source == SelectedSourceKind::Ordinary) else {
+                let id = serde_json::from_value(row["frame_id"].clone()).map_err(io::Error::other)?;
+                if withdrawn(id) {
+                    let captured = serde_json::from_value(row["source_t_us"].clone()).map_err(io::Error::other)?;
+                    self.sealed_withdrawals.accept(id, captured);
+                }
+                continue;
+            };
+            let index = row["frame_in_segment"].as_u64().ok_or_else(invalid)?;
+            let bounds = repair::capture_bounds(serde_json::from_value(row["source_t_us"].clone()).map_err(io::Error::other)?,
+                serde_json::from_value(row["source_uncertainty_us"].clone()).map_err(io::Error::other)?)?;
+            // Only the first observed group on a retry lane may start mid-segment.
+            let leading_tail = index != 0 && self.starts_inside_journal && !self.open.contains_key(&monitor);
+            if index == 0 || leading_tail {
+                let lane = self.open.entry(monitor).or_default();
+                if lane.is_some() { return Err(invalid()); }
+                *lane = Some(Candidate { summary: summary.clone(), first, end: first, count: index,
+                    leading_tail, withdrawn: Withdrawals::default(), latest: bounds.latest });
+            }
+            let lane = self.open.get_mut(&monitor).ok_or_else(invalid)?;
+            let group = lane.as_mut().ok_or_else(invalid)?;
+            let encoding = group.summary.encoding.as_ref().ok_or_else(invalid)?;
+            if group.summary.segment != segment || group.count != index || Some(encoding.admission_epoch.0) != row["admission_epoch"].as_u64()
+                || group.summary.frame_count > encoding.capacity.segment_pictures { return Err(invalid()); }
+            if index >= group.summary.frame_count { return Err(invalid()); }
+            group.count += 1;
+            group.latest = group.latest.max(bounds.latest);
+            if !group.leading_tail {
+                let id = serde_json::from_value(row["frame_id"].clone()).map_err(io::Error::other)?;
+                if withdrawn(id) {
+                    let captured = serde_json::from_value(row["source_t_us"].clone()).map_err(io::Error::other)?;
+                    group.withdrawn.accept(id, captured);
+                }
+            }
+            if group.count == group.summary.frame_count {
+                let mut complete = lane.take().ok_or_else(invalid)?;
+                if complete.leading_tail { continue; }
+                complete.first.locate(snapshot, version, prefix)?;
+                complete.end = self.cursor;
+                return Ok(Some(complete));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    range: Option<(Cursor, u64)>,
+    withdrawals: Withdrawals,
+    wait: WaitFor,
+}
+impl Pending {
+    fn add(&mut self, candidate: &mut Candidate, wait: WaitFor) {
+        self.wait.merge(wait);
+        self.withdrawals.include(std::mem::take(&mut candidate.withdrawn));
+        let (first, last) = self.range.get_or_insert((candidate.first, candidate.end.seq));
+        if candidate.first.seq <= first.seq { *first = candidate.first; }
+        *last = (*last).max(candidate.end.seq);
+    }
+}
+
+#[derive(Default)]
+struct Review {
+    scan: Scan,
+    through: u64,
+    changes: Option<cache::Batch>,
+    withdrawals: Option<Withdrawals>,
+    retry: Option<(Cursor,u64)>,
+    last_impact: Option<(u64,Impact)>,
+}
+impl Review {
+    fn selects(&mut self, epochs: &Epochs, candidate: &Candidate) -> io::Result<bool> {
+        if !candidate.withdrawn.is_empty() || self.retry.is_some_and(|(first,last)| first.seq <= candidate.first.seq && candidate.end.seq <= last) {
+            return Ok(true);
+        }
+        let Some(range) = &self.changes else { return Ok(false); };
+        let epoch = candidate.summary.encoding.as_ref().ok_or_else(invalid)?.admission_epoch.0;
+        let change = match self.last_impact {
+            Some((prior, change)) if prior == epoch => change,
+            _ => {
+                let found = range.impact(epoch, epochs.entries.get(&AdmissionEpoch(epoch)));
+                self.last_impact = Some((epoch, found));
+                found
+            }
+        };
+        Ok(match change {
+            Impact::Unchanged => false,
+            Impact::From(at) => {
+                // Both verified MP4 endpoints can differ from their journal times
+                // by Gate 2 tolerance. Include the display permission guard too.
+                at <= candidate.latest || at < repair::segment_display_bound(&candidate.summary)?
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Progress {
+    inventory: Inventory,
+    replacement_numbers: BTreeMap<MonitorId, u32>,
+    prefix: Option<(u64, ReadablePrefix)>,
+    active: Withdrawals,
+    received: Withdrawals,
+    issued_through: u64,
+    installing: Withdrawals,
+    installation: Option<Installation>,
+    fresh: Scan,
+    review: Option<Review>,
+    pending: Pending,
+    epoch_revision: u64,
+    #[cfg(test)] pub(super) fixture_history: cache::History,
+    #[cfg(test)] pub pending_rows: u64,
+}
+struct Installation {
+    result: super::super::pipeline::channel::Receiver<BundleUpdate>,
+    budget: InstallationBudget,
+}
+
+/// The correction owner and Frames each keep the bound in force at handoff.
+struct InstallationBudget {
+    suspend: super::super::pipeline::channel::Receiver<Instant>,
+    deadline: Option<Instant>,
+}
+
+impl InstallationBudget {
+    fn check(&mut self) -> io::Result<()> {
+        if let Ok(at) = self.suspend.try_recv() {
+            self.deadline = Some(self.deadline.map_or(at, |old| old.min(at)));
+        }
+        if self.deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(technical_error(io::ErrorKind::TimedOut, "The prepared Frames correction deadline expired"));
+        }
+        Ok(())
+    }
+}
+
+impl Progress {
+    pub(super) fn installation_pending(&mut self, owner: &Handle) -> io::Result<bool> {
+        let Some(installation) = &mut self.installation else { return Ok(false); };
+        let result = installation.result.try_recv();
+        if result.is_ok() { owner.check()?; }
+        installation.budget.check()?;
+        if let Ok(result) = result {
+            self.receive(result);
+            self.installation = None;
+            self.installing = Withdrawals::default();
+            return Ok(false);
+        }
+        if installation.result.is_closed() && installation.result.is_empty() && !owner.0.worker.stop_requested() {
+            return Err(technical_error(io::ErrorKind::BrokenPipe, "The prepared Frames correction ended without an installation result"));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn installation_deadline(&self) -> Option<Instant> {
+        self.installation.as_ref()?.budget.deadline
+    }
+
+    pub(super) fn receive(&mut self, update: BundleUpdate) {
+        match update {
+            BundleUpdate::Published(segment) => {
+                self.inventory.insert((segment.monitor, segment.segment), segment);
+            }
+            BundleUpdate::Installed { monitor, obsolete, replacements, version, prefix } => {
+                self.receive_prefix(version, prefix);
+                self.inventory.remove(&(monitor, obsolete));
+                for segment in replacements {
+                    self.inventory.insert((monitor, segment.segment), segment);
+                }
+            }
+            BundleUpdate::Prefix { version, prefix } => self.receive_prefix(version, prefix),
+            BundleUpdate::PublishedWithdrawal { id, captured, through } => self.published_withdrawal(id, captured, through),
+            BundleUpdate::Media(MediaUpdate::Withdrawal { id, captured }) => self.receive_withdrawal(id, captured),
+            BundleUpdate::Media(MediaUpdate::Repair(_)) => (),
         }
     }
-    dirty(owner,&name,false)
+
+    fn receive_prefix(&mut self, version: u64, prefix: ReadablePrefix) {
+        if self.prefix.is_none_or(|(old, prior)| (version, prefix.rows) >= (old, prior.rows)) {
+            self.prefix = Some((version, prefix));
+        }
+    }
+
+    pub(super) fn receive_withdrawal(&mut self, id: crate::protocol::FrameId, captured: SessionTimeUs) {
+        self.received.accept(id, captured);
+        self.active.accept(id, captured);
+    }
+    pub(super) fn published_withdrawal(&mut self, id: crate::protocol::FrameId, captured: SessionTimeUs, through: u64) {
+        self.received.accept(id, captured);
+        self.issued_through = self.issued_through.max(through);
+    }
+
+    pub(super) fn expire(&mut self, cutoff: SessionTimeUs) {
+        self.active.expire(cutoff);
+    }
+
+    pub(super) fn finish(self, applying: bool) -> Withdrawals {
+        let mut result = self.active;
+        result.include(self.received);
+        result.include(self.pending.withdrawals);
+        if applying { result.include(self.installing); }
+        result.include(self.fresh.sealed_withdrawals);
+        if let Some(review) = self.review {
+            result.include(review.scan.sealed_withdrawals);
+            if let Some(marks) = review.withdrawals { result.include(marks); }
+        }
+        for group in self.fresh.open.into_values().flatten() {
+            result.include(group.withdrawn);
+        }
+        result
+    }
+
+    pub(super) fn needs_service(&self, epochs: &Epochs) -> bool {
+        // After handoff re-enter the installation branch before any idle park.
+        // That branch consumes the result or waits with the original budget.
+        if self.installation.is_some() { return true; }
+        self.prefix.is_some() && (self.review.is_some() || epochs.changes.is_some() || !self.received.is_empty()
+            || self.pending.wait.epoch_registration && self.epoch_revision != epochs.revision
+            || self.prefix.is_some_and(|(_, prefix)| self.fresh.cursor.seq < prefix.rows))
+    }
 }
-fn bundle(owner: &Handle, monitor: MonitorId, original: SegmentId) -> PathBuf {
-    owner.0.root.join("bundles").join(format!("{}-{}", monitor.0, original.0))
+pub(super) fn process(owner: &Handle, snapshot: &Snapshot, progress: &mut Progress, epochs: &mut Epochs) -> io::Result<WaitFor> {
+    if progress.installation_pending(owner)? { return Ok(progress.pending.wait); }
+    let (version, prefix, changes) = {
+        let Some((version, prefix)) = progress.prefix else { return Ok(WaitFor::default()); };
+        // Finish a finite correction before taking the next invalidation. The
+        // existing owner mailbox coalesces later changes while media is encoded.
+        let changes = if progress.review.is_none() { epochs.changes.take() } else { None };
+        (version, prefix, changes)
+    };
+    if progress.review.is_none() {
+        let changes = if let Some(changes) = changes {
+            let (batch, remainder) = changes.batch(snapshot)?;
+            if let Some(remainder) = remainder {
+                cache::Changes::include(&mut epochs.changes, remainder);
+            }
+            Some(batch)
+        } else { None };
+        let received = std::mem::take(&mut progress.received);
+        let has_received = !received.is_empty();
+        let wait = progress.pending.wait;
+        let retry = wait.reached(Some(snapshot.fence))
+            || wait.epoch_registration && progress.epoch_revision != epochs.revision;
+        if changes.is_some() || has_received || retry {
+            let mut issued = received;
+            let retry = if retry {
+                let pending = std::mem::take(&mut progress.pending);
+                issued.include(pending.withdrawals);
+                pending.range
+            } else { None };
+            let withdrawals = (!issued.is_empty()).then_some(issued);
+            let (cursor, last) = if changes.is_some() || has_received {
+                let published = std::mem::take(&mut progress.issued_through);
+                let through = if has_received { prefix.rows } else { progress.fresh.cursor.seq.max(published).min(prefix.rows) };
+                (Cursor { seq: 0, bytes: 0, version }, through)
+            } else {
+                // Scan::next relocates this cursor by sequence only after a journal rewrite.
+                retry.ok_or_else(invalid)?
+            };
+            progress.review = Some(Review { scan: Scan { cursor, starts_inside_journal: cursor.seq != 0, ..Default::default() }, through: last, changes,
+                withdrawals, retry, last_impact: None });
+        }
+        progress.epoch_revision = epochs.revision;
+    }
+    // The buffered reader belongs to one scan of this published prefix.
+    let mut reader = None;
+    let mut next = || loop {
+        let mut candidate = if let Some(review) = &mut progress.review {
+            if let Some(candidate) = review.scan.next(snapshot, &progress.inventory, version, prefix, review.through,
+                |id| progress.active.contains(id) || review.withdrawals.as_ref().is_some_and(|marks| marks.contains(id)), &mut reader)? {
+                #[cfg(test)] { progress.pending_rows += 1; }
+                if !review.selects(epochs, &candidate)? { continue; }
+                candidate
+            } else if progress.fresh.cursor.seq < review.through {
+                // A publication can arrive before the ordinary scan reaches its
+                // rows. Read that gap with the issued IDs still in scope.
+                reader = None;
+                let candidate = progress.fresh.next(snapshot, &progress.inventory, version, prefix, review.through,
+                    |id| progress.active.contains(id) || review.withdrawals.as_ref().is_some_and(|marks| marks.contains(id)), &mut reader)?;
+                reader = None;
+                let Some(candidate) = candidate else { continue; };
+                candidate
+            } else {
+                // A prefix can end in the middle of a segment on any lane.
+                // Keep its matched IDs with the open group until Frames publishes
+                // the remaining rows. A retry can start mid-group and does not
+                // own that leading tail.
+                for (monitor, reviewed) in std::mem::take(&mut review.scan.open) {
+                    let Some(reviewed) = reviewed else { continue; };
+                    if reviewed.leading_tail || reviewed.withdrawn.is_empty() { continue; }
+                    if let Some(Some(open)) = progress.fresh.open.get_mut(&monitor)
+                        && open.summary.segment == reviewed.summary.segment {
+                        open.withdrawn.include(reviewed.withdrawn);
+                    }
+                }
+                reader = None;
+                progress.fresh.sealed_withdrawals.include(std::mem::take(&mut review.scan.sealed_withdrawals));
+                progress.review = None;
+                continue;
+            }
+        } else {
+            let Some(candidate) = progress.fresh.next(snapshot, &progress.inventory, version, prefix, prefix.rows, |id| progress.active.contains(id), &mut reader)? else { return Ok(None); };
+            candidate
+        };
+        let original = &candidate.summary;
+        let encoding = original.encoding.as_ref().ok_or_else(invalid)?;
+        let Some(epoch) = epochs.get(encoding.admission_epoch) else {
+            progress.pending.add(&mut candidate, WaitFor::epoch());
+            continue;
+        };
+        let pending = WaitFor::capture(candidate.latest, snapshot.fence, epoch.end)?;
+        if pending.pending() { progress.pending.add(&mut candidate, pending); continue; }
+        let pictures = repair::current_pictures(owner.root(), candidate.rows(owner)?, original, &|| snapshot.check())?;
+        let pending = WaitFor::time(pictures.display_through, snapshot.fence, epoch.end);
+        if pending.pending() { progress.pending.add(&mut candidate, pending); continue; }
+        // This worker applies lifecycle events between correction passes.
+        let current = snapshot.refresh()?;
+        let end = epoch.end.unwrap_or(snapshot.fence).min(snapshot.fence).min(current.fence);
+        let span = crate::package::revocation::domains::closed_span(epoch.start, end)?;
+        let domain = Domain { epoch: epoch.epoch.0, source: epoch.source, span };
+        return Ok::<_, io::Error>(Some((candidate.summary, pictures, current, domain, candidate.withdrawn)));
+    };
+    let mut job = next()?;
+    let directory = owner.0.root.join("video-source");
+    while let Some((original, pictures, current, domain, issued)) = job.take() {
+        let revision = current.prefix.revision();
+        // Keep only this prefix's source order and the current admission's
+        // resolved views. Each segment still has its own cutoff and seeds.
+        let prefix = &current.prefix;
+        let clock = current.clock;
+        let mut pending = Some((original, pictures, domain, issued));
+        job = prefix.with_source(clock, &directory, &|| snapshot.check(), |source| {
+            while let Some((_, _, domain, _)) = &pending {
+                let epoch = domain.epoch;
+                let following = source.with_resolved(epoch, &directory.join("resolved"), &|| snapshot.check(), |ordered| {
+                    while let Some((original, pictures, domain, issued)) = pending.take() {
+                        if let Some((marks, installation)) = process_one(&mut progress.replacement_numbers, owner, snapshot, &original, pictures, domain, ordered, issued)? {
+                            progress.installing = marks;
+                            progress.installation = Some(installation);
+                            break;
+                        }
+                        let Some((original, pictures, current, domain, issued)) = next()? else { break; };
+                        if current.prefix.revision() != revision || domain.epoch != epoch {
+                            return Ok(Some((original, pictures, current, domain, issued)));
+                        }
+                        pending = Some((original, pictures, domain, issued));
+                    }
+                    Ok(None)
+                })?;
+                let Some((original, pictures, current, domain, issued)) = following else { break; };
+                if current.prefix.revision() != revision { return Ok(Some((original, pictures, current, domain, issued))); }
+                pending = Some((original, pictures, domain, issued));
+            }
+            Ok(None)
+        })?;
+    }
+    Ok(progress.pending.wait)
 }
+
 fn media(root: &Path, monitor: MonitorId, segment: SegmentId) -> PathBuf {
     root.join(ArtifactKind::VideoSegment { monitor, segment }.relative_uri())
 }
 fn frames(root: &Path) -> PathBuf { root.join(ArtifactKind::Journal(StreamId::Frames).relative_uri()) }
+pub(super) fn next_replacement_segment(numbers: &mut BTreeMap<MonitorId, u32>, monitor: MonitorId) -> io::Result<SegmentId> {
+    let last = numbers.entry(monitor).or_default();
+    *last = last.checked_add(2)
+        .ok_or_else(|| technical_error(io::ErrorKind::InvalidData, "The MP4 segment index overflowed"))?;
+    Ok(SegmentId(*last))
+}
+
 impl Handle {
-    pub fn register_video(&self, summary: &SegmentSummary, index: &[super::super::slots::Row], grace: i64) -> Result<(), super::super::ProbeError> {
-        crate::platform::windows::trace_result!(VideoRegister, [summary.monitor.0 as u64, 0, summary.segment.0 as u64], {
-        if index.iter().all(|row| row.capture_source == Some(SelectedSourceKind::Elevated)) { return Ok(()); }
-        self.check().map_err(|error| self.failure(error))?;
-        let epoch = summary.encoding.as_ref().ok_or_else(invalid).map_err(|error| self.failure(error))?.admission_epoch;
-        if index.is_empty() || index.len() as u64 != summary.frame_count
-            || index.iter().any(|row| !row.encoded || row.capture_source != Some(SelectedSourceKind::Ordinary)
-                || row.admission_epoch != epoch) { return Err(self.failure(invalid())); }
-        let transfer = crate::platform::windows::trace_result!(RegisterReserve, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { self.reserve(false) }).map_err(|error| self.failure(error))?;
-        let prepared = (|| -> io::Result<bool> {
-            let generation = transfer.generation;
-            let root = bundle(self, summary.monitor, summary.segment);
-            let version = root.join("0");
-            fs::create_dir_all(version.join(ArtifactKind::video_dir(summary.monitor)))?;
-            let mut writer = Writer::create(&frames(&version))?;
-            crate::platform::windows::trace_result!(RegisterRows, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], {
-            for (sequence, row) in index.iter().enumerate() {
-                self.check()?;
-                let mut value = serde_json::to_value(row).map_err(io::Error::other)?;
-                value["seq"] = Value::from(sequence as u64 + 1);
-                value["recv_t_us"] = Value::from(row.receipt.0);
-                value["decision_grace_us"] = Value::from(grace.unsigned_abs());
-                writer.row(&value)?;
-            }
-            Ok::<(), io::Error>(())
-            })?;
-            crate::platform::windows::trace_result!(RegisterRowsFinish, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { writer.finish(&|| self.check()) })?;
-            let video = MonitorVideo { monitor: summary.monitor, fps: summary.encoding.as_ref().ok_or_else(invalid)?.fps,
-                degraded: summary.encoding.as_ref().ok_or_else(invalid)?.software, slots: index.len() as u64,
-                encoded: index.len() as u64, repaired_samples: None, approval_suppressed: 0, unavailable: false,
-                counters: Default::default(), segments: vec![summary.clone()], intervals_without_video: 0,
-                short_intervals_without_video: 0, open_interval: None };
-            // The verifier already released/flushed this file. Ready is published
-            // only after it has moved and CURRENT plus all sidecars are durable.
-            crate::platform::windows::trace_result!(RegisterMediaMove, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { fs::rename(media(self.root(), summary.monitor, summary.segment), media(&version, summary.monitor, summary.segment)) })?;
-            crate::platform::windows::trace_result!(RegisterCurrent, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { write_json(&root.join("CURRENT.json"), &Current { version: 0, fence: None, video }) })?;
-            crate::platform::windows::trace_result!(RegisterDependencies, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { publish_dependencies(self,&root,summary.monitor,summary.segment,generation,epoch,index) })?;
-            // process reads READY before its generation filter, so publish the
-            // complete descriptor atomically even while its generation is future.
-            crate::platform::windows::trace_result!(RegisterReady, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { self.publish_registration(&root.join("READY.json"), &Ready { generation, epoch }) })?;
-            crate::platform::windows::trace_result!(RegisterDescriptor, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { write_json(&self.0.root.join("registrations").join(format!("{generation}.json")),
-                &Registered::Bundle { monitor: summary.monitor, segment: summary.segment }) })?;
-            Ok(true)
-        })();
-        crate::platform::windows::trace_result!(RegisterCommit, [summary.monitor.0 as u64, epoch.0, summary.segment.0 as u64], { transfer.finish(prepared) })?;
+    pub(in crate::platform::windows) fn record_segment(&self, segment: SegmentSummary) -> io::Result<()> {
+        self.0.mp4_updates.get().ok_or_else(invalid)?.send(BundleUpdate::Published(segment));
         Ok(())
-    
-        })
+    }
+
+    /// The Frames owner has already released these packets and no longer owns
+    /// their row buffers. Review exactly its latest advertised readable prefix.
+    pub(in crate::platform::windows) fn withdraw_published_prefix(&self, id: crate::protocol::FrameId, captured: SessionTimeUs, through: u64) {
+        if let Some(mp4) = self.0.mp4_updates.get() {
+            mp4.send(BundleUpdate::PublishedWithdrawal { id, captured, through });
+        }
+    }
+
+    pub fn register_written_video<'a, I>(&self, segments: I,
+        version: u64, prefix: ReadablePrefix) -> Result<(), super::super::ProbeError>
+    where I: IntoIterator<Item = (&'a SegmentSummary, &'a [super::super::slots::Row])>, I::IntoIter: Clone {
+        let written = (|| -> io::Result<()> {
+            let mut segments = segments.into_iter().peekable();
+            if segments.peek().is_none() { return Err(invalid()); }
+            for (summary, index) in segments.clone() {
+                self.check()?;
+                if !media(self.root(), summary.monitor, summary.segment).is_file() { return Err(invalid()); }
+                let epoch = summary.encoding.as_ref().ok_or_else(invalid)?.admission_epoch;
+                let source = index.first().and_then(|row| row.capture_source).ok_or_else(invalid)?;
+                if index.len() as u64 != summary.frame_count
+                    || index.iter().enumerate().any(|(i,row)| !row.encoded || row.capture_source != Some(source)
+                        || row.admission_epoch != epoch || row.frame_id.is_none_or(|id| id.monitor != summary.monitor)
+                        || row.segment != Some(summary.segment) || row.frame_in_segment != Some(i as u64)) {
+                    return Err(invalid());
+                }
+            }
+            #[cfg(test)]
+            {
+            let mut registry = self.0.registration.lock().unwrap_or_else(PoisonError::into_inner);
+            if registry.closed || version != registry.frames_version
+                || registry.frames.is_some_and(|prior| prior.rows > prefix.rows || prior.bytes > prefix.bytes) { return Err(invalid()); }
+            registry.frames = Some(prefix);
+            drop(registry);
+            }
+            if let Some(mp4) = self.0.mp4_updates.get() {
+                mp4.send(BundleUpdate::Prefix { version, prefix });
+                for (_, index) in segments {
+                    let mut previous = None;
+                    for row in index.iter().filter(|row| row.withdrawn_for_repair) {
+                        let id = row.frame_id.ok_or_else(invalid)?;
+                        if previous == Some(id) { continue; }
+                        previous = Some(id);
+                        mp4.send(BundleUpdate::PublishedWithdrawal { id, captured: row.source_t_us.ok_or_else(invalid)?, through: prefix.rows });
+                    }
+                }
+            }
+            self.wake();
+            Ok(())
+        })();
+        written.map_err(|error| self.failure(error))
+    }
+    #[cfg(all(test, feature = "dev-log"))]
+    pub(in crate::platform::windows) fn fixture_video_reader(&self)
+        -> impl FnMut(MonitorId, SegmentId) -> io::Result<(u64, Rows)> + '_ {
+        self.0.worker.bind_correction_input(super::super::controller::CorrectionOwner::Video);
+        let (send, mut input) = super::super::pipeline::channel::channel(Default::default());
+        assert!(self.0.mp4_updates.set(send).is_ok());
+        let mut progress = Progress::default();
+        move |monitor, segment| {
+            while let Ok(update) = input.try_recv() { progress.receive(update); }
+            self.fixture_segment_rows(&progress, monitor, segment)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_segment_rows(&self, progress: &Progress, monitor: MonitorId, segment: SegmentId) -> io::Result<(u64, Rows)> {
+        let (version, prefix) = progress.prefix.ok_or_else(invalid)?;
+        let mut scan = Scan::default();
+        let mut reader = None;
+        let snapshot = self.snapshot(false)?;
+        while let Some(candidate) = scan.next(&snapshot, &progress.inventory, version, prefix, prefix.rows, |_| false, &mut reader)? {
+            if candidate.summary.monitor == monitor && candidate.summary.segment == segment {
+                return Ok((candidate.first.seq, candidate.rows(self)?));
+            }
+        }
+        Err(invalid())
     }
     pub fn failure(&self, error: io::Error) -> super::super::ProbeError {
         let error = super::super::io_error("Maintain live correction ownership", error);
@@ -140,294 +537,142 @@ impl Handle {
     }
 }
 
-#[derive(Serialize,Deserialize)]
-struct Proof { version: u64, decision: u64, index_revision: u64, fence: Option<SessionTimeUs>, epoch_end: Option<SessionTimeUs> }
-fn save_proof(owner: &Handle, root: &Path, current: &Current, epoch: AdmissionEpoch, identity: Option<(u64,u64)>) -> io::Result<()> {
-    if let Some((decision,index_revision)) = identity {
-        replace_json(&root.join("PROOF.json"),&Proof { version: current.version,decision,index_revision,
-            fence: current.fence,epoch_end: owner.read_epoch(epoch)?.end },&|| owner.check())?;
+/// Evaluate the actual current physical segment. Its picture range, admission,
+/// authorizations and replacement identities are never recovered from sidecars.
+fn process_one(numbers: &mut BTreeMap<MonitorId, u32>, owner: &Handle, snapshot: &Snapshot, original: &SegmentSummary,
+    pictures: repair::CurrentPictures, domain: Domain, ordered: &crate::package::revocation::journal::Ordered, mut issued: Withdrawals) -> io::Result<Option<(Withdrawals, Installation)>> {
+    let stage = owner.0.root.join("video-stage");
+    fs::create_dir(&stage)?;
+    let monitor = original.monitor;
+    let repaired = repair::stage_current_segment(owner.root(), &stage, pictures, original, domain,
+        |requests| crate::package::revocation::history::PermissionBatch::for_live_requests(domain, ordered, requests, &|| snapshot.check()),
+        &snapshot.worker, |id, captured| owner.withdraw_capture(id, captured), &mut issued)?;
+    let Some(mut replacements) = repaired.segments else {
+        fs::remove_dir_all(&stage)?;
+        return Ok(None);
+    };
+    let mut mapping = repaired.mapping;
+    let mut installed = Vec::new();
+    let mut ids = std::collections::BTreeMap::new();
+    let obsolete = original.segment;
+    for segment in &mut replacements {
+        let local = segment.segment;
+        let canonical = next_replacement_segment(numbers, monitor)?;
+        ids.insert(local, canonical);
+        installed.push((local, canonical));
+        segment.segment = canonical;
     }
-    Ok(())
-}
-fn candidate(name: &str) -> io::Result<(&str,bool)> {
-    let (identity,reason) = name.rsplit_once('-').ok_or_else(invalid)?; parse_identity(identity)?;
-    match reason { "h" => Ok((identity,false)), "w" => Ok((identity,true)), _ => Err(invalid()) }
-}
-fn move_to_dirty(owner: &Handle, path: &Path, name: &str) -> io::Result<()> {
-    candidate(name)?; mark(&owner.0.root.join("dirty-video").join(name))?; fs::remove_file(path)
-}
-pub(super) fn dirty_pending(owner: &Handle) -> io::Result<bool> {
-    Ok(fs::read_dir(owner.0.root.join("dirty-video"))?.next().transpose()?.is_some())
-}
-pub(super) fn finish_pass(owner: &Handle, current: bool) -> io::Result<()> {
-    for entry in fs::read_dir(owner.0.root.join("work-video"))? {
-        owner.check()?; let entry=entry?; let name=entry.file_name().into_string().map_err(|_| invalid())?; candidate(&name)?;
-        if current { fs::remove_file(entry.path())?; } else { move_to_dirty(owner,&entry.path(),&name)?; }
+    replacements.sort_by_key(|item| item.segment);
+    for part in mapping.iter_mut().filter_map(|(_, part)| part.as_mut()) {
+        part.segment = *ids.get(&part.segment).ok_or_else(invalid)?;
     }
-    Ok(())
-}
-pub(super) fn drained(owner: &Handle) -> io::Result<bool> {
-    for directory in ["dirty-video","work-video","pending-video"] {
-        if fs::read_dir(owner.0.root.join(directory))?.next().transpose()?.is_some() { return Ok(false); }
-    }
-    Ok(true)
-}
-#[derive(Default)]
-pub(super) struct Progress {
-    wait: WaitFor, generation: u64, history: u64,
-    #[cfg(test)] pub pending_rows: u64,
-}
-#[derive(Serialize,Deserialize)]
-struct PendingCandidate { wait: WaitFor, registration: u64, history: u64 }
-pub(super) fn process(owner: &Handle, snapshot: &Snapshot, generation: u64, progress: &mut Progress) -> io::Result<WaitFor> {
-    let adopted = snapshot.prepare_history()?;
-    if adopted.pending() { return Ok(adopted); }
-    let mut waiting = progress.wait;
-    let history = owner.history_revision();
-    // New bundle arrivals do not reread unrelated time-pending metadata.
-    if waiting.reached(Some(snapshot.fence))
-        || waiting.epoch_registration && progress.generation != generation
-        || waiting.history && progress.history != history {
-    waiting = WaitFor::default();
-    for entry in fs::read_dir(owner.0.root.join("pending-video"))? {
-        owner.check()?; let entry=entry?; let name=entry.file_name().into_string().map_err(|_| invalid())?;
-        #[cfg(test)] { progress.pending_rows += 1; }
-        candidate(&name)?;
-        let pending: PendingCandidate = read_json(&entry.path())?;
-        if pending.wait.reached(Some(snapshot.fence))
-            || pending.wait.epoch_registration && pending.registration != generation
-            || pending.wait.history && pending.history != owner.history_revision() {
-            move_to_dirty(owner,&entry.path(),&name)?;
-        } else { waiting.merge(pending.wait); }
-    }
-    }
-    progress.generation = generation;
-    progress.history = history;
-    let mut pending_removed = false;
-    for entry in fs::read_dir(owner.0.root.join("dirty-video"))? {
-        owner.check()?; let entry=entry?; let name=entry.file_name().into_string().map_err(|_| invalid())?;
-        let (identity,withdrawal) = candidate(&name)?; let (monitor,segment)=parse_identity(identity)?;
-        let root=bundle(owner,monitor,segment);
-        let claim=owner.0.root.join("work-video").join(&name);
-        if claim.try_exists()? { continue; }
-        fs::rename(entry.path(),&claim)?;
-        let old_pending=owner.0.root.join("pending-video").join(&name);
-        if old_pending.try_exists()? { fs::remove_file(old_pending)?; pending_removed = true; }
-        let dependency: Dependency = read_json(&root.join("DEPENDENCY.json"))?;
-        let history_before = owner.history_revision();
-        let pending = if dependency.generation > generation { WaitFor::epoch() } else {
-            let ready: Ready = read_json(&root.join("READY.json"))?;
-            if ready.generation != dependency.generation || ready.epoch != dependency.epoch { return Err(invalid()); }
-            process_one(owner,snapshot,&root,ready,withdrawal)?
-        };
-        if pending.pending() {
-            waiting.merge(pending);
-            let path=owner.0.root.join("pending-video").join(&name);
-            write_json(&path,&PendingCandidate { wait: pending,registration:generation,history:history_before })?;
-            fs::remove_file(&claim)?;
-        }
-        // Successful claims remain until run reobserves its entire producer
-        // tuple. A recreated producer name is never cleared by this claim.
-    }
-    if pending_removed {
-        waiting = WaitFor::default();
-        for entry in fs::read_dir(owner.0.root.join("pending-video"))? {
-            owner.check()?;
-            #[cfg(test)] { progress.pending_rows += 1; }
-            let entry=entry?; let pending: PendingCandidate=read_json(&entry.path())?; waiting.merge(pending.wait);
-        }
-    }
-    progress.wait = waiting;
-    Ok(waiting)
-}
-fn process_one(owner: &Handle, snapshot: &Snapshot, root: &Path, ready: Ready, withdrawal: bool) -> io::Result<WaitFor> {
-        let mut current: Current = read_json(&root.join("CURRENT.json"))?;
-        let source = root.join(current.version.to_string());
-        let identity = owner.0.history.proof_identity(ready.epoch.0,None)?;
-        let proof_path = root.join("PROOF.json");
-        if !withdrawal && proof_path.try_exists()? {
-            let proof: Proof = read_json(&proof_path)?;
-            if proof.version == current.version && Some(proof.decision) == identity.map(|identity| identity.0)
-                && proof.fence == current.fence && proof.epoch_end == owner.read_epoch(ready.epoch)?.end { return Ok(WaitFor::default()); }
-        }
-        let epoch = owner.read_epoch(ready.epoch)?;
-        let needed = match current.fence {
-            Some(fence) => fence,
-            None => repair::required_fence(&source, &current.video, &|| owner.check())?,
-        };
-        let mut dependency: Dependency = read_json(&root.join("DEPENDENCY.json"))?;
-        if dependency.through.is_none() {
-            dependency.through = Some(needed);
-            replace_json(&root.join("DEPENDENCY.json"),&dependency,&|| owner.check())?;
-        }
-        let pending = WaitFor::time(needed, snapshot.fence, epoch.end);
-        if pending.pending() {
-            return Ok(pending);
-        }
-        let fence = current.fence.unwrap_or(snapshot.fence).min(snapshot.fence);
-        let next = current.version.checked_add(1).ok_or_else(invalid)?;
-        let stage = root.join(next.to_string());
-        // A leftover version is an unfinished transaction, not permission to
-        // overwrite or reuse an outcome whose commit status is unknown.
-        fs::create_dir(&stage)?;
-        fs::create_dir_all(stage.join("raw/video"))?;
-        fs::create_dir(stage.join("work"))?;
-        let mut history = match snapshot.history(owner, ready.epoch, fence, None)? {
-            cache::Lookup::Ready(history) => history.into_history(),
-            cache::Lookup::Pending(wait) => { fs::remove_dir_all(&stage)?; return Ok(wait); },
-        };
-        let proof_identity = owner.0.history.proof_identity(ready.epoch.0,Some(history.revision()))?;
-        if !withdrawal && proof_path.try_exists()? {
-            let proof: Proof = read_json(&proof_path)?;
-            if proof.version == current.version && Some(proof.decision) == proof_identity.map(|identity| identity.0)
-                && proof.fence == current.fence && proof.epoch_end == epoch.end {
-                drop(history); fs::remove_dir_all(&stage)?;
-                save_proof(owner,&root,&current,ready.epoch,proof_identity)?;
-                return Ok(WaitFor::default());
-            }
-        }
-        repair::withdraw_invalid_captures(&source, &mut history, &|| owner.check(), |id| owner.withdraw_capture(id))?;
-        let mut mapping = Mapping::create(&stage.join("work"))?;
-        let mut revised = vec![current.video.clone()];
-        repair::stage_video(&source, &stage, &mut revised, &mut history, &mut mapping, &owner.0.worker, std::slice::from_ref(&current.video), owner.root())?;
-        if !mapping.changed()? {
-            drop(mapping); drop(history);
-            fs::remove_dir_all(&stage)?;
-            if current.fence.is_none() {
-                current.fence = Some(fence);
-                replace_json(&root.join("CURRENT.json"), &current, &|| owner.check())?;
-            }
-            save_proof(owner,&root,&current,ready.epoch,proof_identity)?;
-            return Ok(WaitFor::default());
-        }
-        repair::stage_frames(&source, &stage, &mut revised, &mut mapping, &mut history, &owner.0.worker)?;
-        drop(mapping); drop(history);
-        let video = revised.pop().ok_or_else(invalid)?;
-        normalize_frames(&stage, &|| owner.check())?;
-        let next = Current { version: next, fence: Some(fence), video };
-        replace_json(&root.join("CURRENT.json"), &next, &|| owner.check())?;
-        // CURRENT now owns the verified replacements and their exact mapping.
-        // Physical removal is part of successful live correction, not deferred
-        // until Stop. Any failure propagates and forbids Complete.
-        fs::remove_dir_all(&source)?;
-        save_proof(owner,&root,&next,ready.epoch,proof_identity)?;
-        crate::devlog::devlog!("approval_repair", "action=live_committed monitor={} bundle={} version={} samples={}",
-            next.video.monitor.0, root.display(), next.version, next.video.repaired_samples.unwrap_or(next.video.encoded));
-    Ok(WaitFor::default())
+    let (reply, result) = super::super::pipeline::channel::channel_with_capacity(owner.0.wake.clone(), 1);
+    let (wake_owner, observe_owner) = super::super::pipeline::channel::channel_with_capacity(owner.0.wake.clone(), 1);
+    let (wake_frames, observe_frames) = super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+    owner.0.worker.watch_installation_suspend([wake_owner, wake_frames]);
+    let deadline = snapshot.worker.media_repair_deadline();
+    let mut budget = InstallationBudget { suspend: observe_owner, deadline };
+    budget.check()?;
+    let installation = Installation { result, budget };
+    let job = Prepared {
+        reply, budget: InstallationBudget { suspend: observe_frames, deadline }, owner: owner.clone(), stage, monitor, obsolete, installed, mapping,
+        replacements,
+    };
+    owner.submit(job)?;
+    Ok(Some((issued, installation)))
 }
 
-fn normalize_frames(root: &Path, check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
-    let input = frames(root);
-    let output = input.with_extension("direct.pending");
-    let mut rows = Rows::open(&input)?;
-    let mut writer = Writer::create(&output)?;
-    while let Some(mut row) = rows.next(check)? {
-        if let Some(value) = row.as_object_mut().ok_or_else(invalid)?.remove("media_fragments") {
-            let parts: Vec<MediaFragment> = serde_json::from_value(value).map_err(io::Error::other)?;
-            if parts.len() != 1 { return Err(invalid()); }
-            direct(&mut row, &parts[0])?;
-        }
-        writer.row(&row)?;
-    }
-    writer.finish(check)?;
-    drop(rows);
-    super::super::replace_manifest(&output, &input, check)
-}
-fn direct(row: &mut Value, part: &MediaFragment) -> io::Result<()> {
-    row["segment"] = serde_json::to_value(part.segment).map_err(io::Error::other)?;
-    row["frame_in_segment"] = part.frame_in_segment.into();
-    row["pts_100ns"] = part.pts_100ns.into();
-    row["duration_100ns"] = part.duration_100ns.into();
-    Ok(())
+/// A single verified job carries the exact old row identities and all replacement media.
+pub(in crate::platform::windows) struct Prepared {
+    budget: InstallationBudget,
+    reply: super::super::pipeline::channel::Sender<BundleUpdate>,
+    owner: Handle,
+    monitor: MonitorId,
+    stage: PathBuf,
+    obsolete: SegmentId,
+    installed: Vec<(SegmentId, SegmentId)>,
+    mapping: Vec<(u64, Option<MediaFragment>)>,
+    replacements: Vec<SegmentSummary>,
 }
 
-pub(super) fn install(owner: &Handle, video: &mut [MonitorVideo],
-    streams: &mut std::collections::BTreeMap<StreamId, StreamSummary>) -> io::Result<()> {
-    let check = || owner.check();
-    check()?;
-    let mut overlays = std::collections::BTreeMap::new();
-    for monitor in video.iter_mut() {
-        let mapping_dir = owner.0.root.join(format!("install-{}", monitor.monitor.0));
-        fs::create_dir(&mapping_dir)?;
-        let mut mapping = Mapping::create(&mapping_dir)?;
-        let originals = std::mem::take(&mut monitor.segments);
-        let mut next = originals.iter().map(|s| s.segment.0).max().unwrap_or(0);
-        for original in originals {
+impl Prepared {
+    pub(in crate::platform::windows) fn apply(self, file: crate::package::journal::JournalFile,
+        video: &mut [MonitorVideo]) -> io::Result<(crate::package::journal::JournalFile, ReadablePrefix)> {
+        let owner = &self.owner;
+        let budget = std::cell::RefCell::new(self.budget);
+        let check = || {
+            budget.borrow_mut().check()?;
+            owner.check()
+        };
+        check()?;
+        let monitor = self.monitor;
+        let lane = video.iter().position(|item| item.monitor == monitor).ok_or_else(invalid)?;
+        let obsolete = video[lane].segments.binary_search_by_key(&self.obsolete, |item| item.segment)
+            .map_err(|_| invalid())?;
+        if self.mapping.last().is_some_and(|(seq, _)| *seq > file.summary().rows) { return Err(invalid()); }
+        let mut mapping = self.mapping.into_iter().peekable();
+        for &(local, canonical) in &self.installed {
             check()?;
-            let root = bundle(owner, monitor.monitor, original.segment);
-            if !root.exists() {
-                // Elevated media retain their established publication owner.
-                if !media(owner.root(), monitor.monitor, original.segment).is_file() { return Err(invalid()); }
-                monitor.segments.push(original);
-                continue;
-            }
-            let _: Ready = read_json(&root.join("READY.json"))?;
-            let current: Current = read_json(&root.join("CURRENT.json"))?;
-            let source = root.join(current.version.to_string());
-            // Every successful version transaction removed its predecessor.
-            // A leftover version/pending descriptor forbids silent publication.
-            for entry in fs::read_dir(&root)? {
-                check()?;
-                let entry = entry?;
-                let name = entry.file_name().into_string().map_err(|_| invalid())?;
-                if name != "READY.json" && name != "CURRENT.json" && name != "DEPENDENCY.json" && name != "PROOF.json" && name != current.version.to_string() { return Err(invalid()); }
-            }
-            let mut ids = std::collections::BTreeMap::new();
-            for mut segment in current.video.segments {
-                check()?;
-                let local = segment.segment;
-                let canonical = if current.version == 0 && local == original.segment { original.segment } else {
-                    next = next.checked_add(1).ok_or_else(invalid)?;
-                    SegmentId(next)
-                };
-                let destination = media(owner.root(), monitor.monitor, canonical);
-                if destination.exists() { return Err(invalid()); }
-                fs::rename(media(&source, monitor.monitor, local), &destination)?;
-                ids.insert(local, canonical);
-                segment.segment = canonical;
-                monitor.segments.push(segment);
-            }
-            let mut rows = Rows::open(&frames(&source))?;
-            while let Some(row) = rows.next(&check)? {
-                let slot = row["slot"].as_u64().and_then(|slot| slot.checked_add(1)).ok_or_else(invalid)?;
-                mapping.withdraw(slot)?;
-                if row["encoded"] != false {
-                    let local: SegmentId = serde_json::from_value(row["segment"].clone()).map_err(io::Error::other)?;
-                    mapping.append(slot, MediaFragment { segment: *ids.get(&local).ok_or_else(invalid)?,
-                        frame_in_segment: row["frame_in_segment"].as_u64().ok_or_else(invalid)?,
-                        pts_100ns: row["pts_100ns"].as_i64().ok_or_else(invalid)?,
-                        duration_100ns: row["duration_100ns"].as_i64().ok_or_else(invalid)? })?;
-                }
-            }
+            let target = media(owner.root(), monitor, canonical);
+            if target.try_exists()? { return Err(invalid()); }
+            fs::rename(media(&self.stage, monitor, local), target)?;
         }
-        monitor.segments.sort_by_key(|s| s.segment);
-        monitor.repaired_samples = Some(monitor.segments.iter().try_fold(0_u64, |sum, s|
-            sum.checked_add(s.frame_count).ok_or_else(invalid))?);
-        overlays.insert(monitor.monitor, mapping);
-    }
-    let input = frames(owner.root());
-    let output = input.with_extension("live.pending");
-    let mut rows = Rows::open(&input)?;
-    let mut writer = Writer::create(&output)?;
-    repair::reset_frame_counts(video);
-    while let Some(mut row) = rows.next(&check)? {
-        let monitor: MonitorId = serde_json::from_value(row["monitor"].clone()).map_err(io::Error::other)?;
-        let slot = row["slot"].as_u64().and_then(|slot| slot.checked_add(1)).ok_or_else(invalid)?;
-        if let Some(parts) = overlays.get_mut(&monitor).ok_or_else(invalid)?.get(slot)? {
-            if parts.is_empty() { repair::withdraw_frame(&mut row)?; }
-            else if parts.len() == 1 { direct(&mut row, &parts[0])?; }
-            else { return Err(invalid()); }
+        repair::reset_frame_counts(video);
+        let mut corrected = file.rewrite(&frames(owner.root()).with_extension("live.pending"), |row| {
+            let seq = row["seq"].as_u64().ok_or_else(invalid)?;
+            let fragment = mapping.next_if(|(expected, _)| *expected == seq).map(|(_, part)| part);
+            let targeted = if row["encoded"] == true {
+                let lane: MonitorId = serde_json::from_value(row["monitor"].clone()).map_err(io::Error::other)?;
+                let prior: SegmentId = serde_json::from_value(row["segment"].clone()).map_err(io::Error::other)?;
+                lane == monitor && self.obsolete == prior
+            } else { false };
+            // A tail row referencing the old media without a prepared mapping
+            // would become dangling after cleanup. Reject it before replacement.
+            if targeted != fragment.is_some() { return Err(invalid()); }
+            if let Some(part) = fragment {
+                match part { Some(fragment) => repair::replace_frame_mapping(row, &fragment)?, None => repair::withdraw_frame(row)? }
+            }
+            repair::count_frame(row, video)
+        }, &check).map_err(io::Error::other)?;
+        let summary = &mut video[lane];
+        summary.segments.remove(obsolete);
+        summary.segments.extend(self.replacements.iter().cloned());
+        summary.segments.sort_by_key(|item| item.segment);
+        summary.repaired_samples = Some(summary.encoded);
+        let prefix = corrected.readable_prefix().map_err(io::Error::other)?;
+        check()?;
+        fs::remove_file(media(owner.root(), monitor, self.obsolete))?;
+        fs::remove_dir_all(&self.stage)?;
+        let version = corrected.rewrite_version();
+        #[cfg(test)]
+        {
+            let mut state = owner.0.registration.lock().unwrap_or_else(PoisonError::into_inner);
+            state.frames = Some(prefix);
+            state.frames_version = version;
         }
-        repair::count_frame(&row, video)?;
-        writer.row(&row)?;
+        self.reply.send(BundleUpdate::Installed { monitor, obsolete: self.obsolete, replacements: self.replacements, version, prefix });
+        owner.wake();
+        Ok((corrected, prefix))
     }
-    for monitor in video { monitor.close_interval(); }
-    writer.finish(&check)?;
-    drop(rows);
-    super::super::replace_manifest(&output, &input, &check)?;
-    let original = streams.get(&StreamId::Frames).ok_or_else(invalid)?.clone();
-    streams.insert(StreamId::Frames, crate::package::revocation::rows::summarize(&input, StreamId::Frames, original, &check)?);
-    // Keep image withdrawals until final accepted-tail repair consumes them.
-    fs::remove_dir_all(owner.0.root.join("bundles"))?;
-    check()
+}
+
+#[cfg(test)]
+#[test]
+fn installation_keeps_the_earlier_limit_on_both_sides_of_handoff() {
+    use super::super::pipeline::channel::channel_with_capacity;
+    let expired = Instant::now();
+    let later = expired + std::time::Duration::from_secs(30);
+    for (inherited, notified) in [(Some(expired), later), (Some(later), expired), (None, expired)] {
+        let (owner, owner_events) = channel_with_capacity(Default::default(), 1);
+        let (frames, frames_events) = channel_with_capacity(Default::default(), 1);
+        owner.send(notified);
+        frames.send(notified);
+        for suspend in [owner_events, frames_events] {
+            let mut budget = InstallationBudget { suspend, deadline: inherited };
+            assert_eq!(budget.check().unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(budget.deadline, Some(expired));
+            // Reading the notification once must not release a late installation.
+            assert_eq!(budget.check().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+    }
 }

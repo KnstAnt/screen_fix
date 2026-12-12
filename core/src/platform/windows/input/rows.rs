@@ -231,6 +231,28 @@ mod tests {
     }
 
     #[test]
+    fn closing_staging_loss_keeps_native_and_malformed_input_markers() {
+        use crate::{package::outcome::{LossCount, LossProducer, LossReason, LossScope},
+            platform::windows::controller::Receipt, protocol::{ClockOrigin, QpcFrequency}, session::AdmissionBoundary};
+        let receipt = Receipt {
+            qpc: QpcTick(500), tick_anchor: None,
+            clock: ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(NonZeroU64::new(1_000_000).unwrap()) },
+            boundary: AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(100), time: SessionTimeUs(100) },
+        };
+        let loss = InputStagingLoss { visit: visit(), before: QpcTick(400), gaps: [None, Some(gap()), None, None, None], malformed: 2 };
+        let mut markers = Vec::new();
+        assert!(super::super::elevated_lane::staging_losses(&loss, receipt, |item| markers.push(item)).is_ok());
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].reason, LossReason::StagingPressure);
+        assert_eq!(markers[0].producer, Some(LossProducer::RawInput));
+        assert_eq!(markers[0].count, LossCount::Known(NonZeroU64::new(3).unwrap()));
+        assert!(matches!(markers[0].scope, LossScope::Ordinary(range)
+            if range.source_seq == Some([3, 5]) && range.qpc == Some([QpcTick(400), QpcTick(450)])));
+        assert_eq!(markers[1].reason, LossReason::MalformedPacket);
+        assert_eq!(markers[1].count, LossCount::Known(NonZeroU64::new(2).unwrap()));
+    }
+
+    #[test]
     fn input_source_loss_bytes() -> serde_json::Result<()> {
         let row = source_loss_row(visit(), QpcTick(500), CoverageReason::NativeGap, Some(gap()))?;
         assert_eq!(serde_json::to_string(&row)?, format!(

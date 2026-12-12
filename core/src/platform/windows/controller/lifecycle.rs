@@ -1,13 +1,17 @@
 //! The lifecycle shared by the controller, the recording workers and the UI
 //! handle, and the UI's `Control` over it.
 
+#[cfg(test)]
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use std::{
+    cell::{Cell, RefCell},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender, TrySendError},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicI64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -15,7 +19,7 @@ use crate::{
     devlog::devlog,
     platform::windows::clock,
     protocol::SaveId,
-    session::{AdmissionBoundary, CommandError, PauseReason, SessionCommand, SessionPhase, SessionStatus},
+    session::{AdmissionBoundary, CommandError, PauseReason, SessionCommand},
     util::keep_earlier,
 };
 
@@ -28,33 +32,79 @@ use super::{
 
 const SESSION_END_CONTROLLER_BUDGET: Duration = Duration::from_millis(3750);
 
-/// The frames merge owner's opening endpoint (§6.5). The controller sends
-/// each opening boundary with an acknowledgement sender and publishes the
-/// boundary to the workers only after the acknowledgement.
-pub(in crate::platform::windows) type FramesOpening = SyncSender<(AdmissionBoundary, SyncSender<()>)>;
+/// Bounded, nonblocking delivery of opening boundaries to the frames owner.
+pub(in crate::platform::windows) type FramesOpening = super::super::pipeline::channel::Sender<super::super::video::FramesAdmission>;
+
+pub(super) struct FixtureInbox(pub concurrent_queue::ConcurrentQueue<FixtureNotice>);
+impl Default for FixtureInbox {
+    fn default() -> Self { Self(concurrent_queue::ConcurrentQueue::bounded(MAX_FIXTURE_SAVES)) }
+}
+
+// Disk and controller each replace only their own latest message.
+pub(super) struct CorrectionInbox {
+    pub disk: concurrent_queue::ConcurrentQueue<super::disk::Sample>,
+    pub limits: concurrent_queue::ConcurrentQueue<Option<super::PackageLimits>>,
+}
+
+impl Default for CorrectionInbox {
+    fn default() -> Self {
+        Self {
+            disk: concurrent_queue::ConcurrentQueue::bounded(1),
+            limits: concurrent_queue::ConcurrentQueue::bounded(1),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Lifecycle {
+    pub(super) fixture_opening: OnceLock<super::super::pipeline::channel::Sender<Option<AdmissionBoundary>>>,
+    pub(super) fixture_saves: FixtureInbox,
+    pub(super) first_source_failure: OnceLock<crate::session::SourceFailure>,
+    pub(super) first_attempt: Arc<OnceLock<crate::session::fault::FaultReport>>,
+    pub(super) disk_resume: super::disk::ResumeRequests,
+    pub(super) corrections: [CorrectionInbox; 4],
+    pub(super) origin: Arc<OnceLock<crate::protocol::ClockOrigin>>,
+    #[cfg(test)]
     pub(super) facts: Mutex<Facts>,
     pub(super) pipeline: OnceLock<Arc<super::super::pipeline::Pipeline>>,
-    pub(super) changed: Condvar,
+    pub(super) startup_checks: OnceLock<super::super::pipeline::channel::Sender<Option<super::startup::CheckReply>>>,
     stop: AtomicBool,
     pub(super) environment: Arc<EnvironmentSignals>,
-    pub(super) journal_flush_revision: AtomicU64,
     pub(super) controller_qpc: AtomicI64,
     pub(super) hotkey_keys: [u16; 4],
+    pub(super) repair_epochs: OnceLock<super::super::pipeline::channel::Sender<super::super::live_repair::Epoch>>,
     pub(super) frames_opening: OnceLock<FramesOpening>,
 }
 
 impl Lifecycle {
+    pub(super) fn for_controller(hotkey_keys: [u16; 4], facts: &Facts) -> Self {
+        Self {
+            hotkey_keys, first_attempt: facts.first_attempt.clone(),
+            origin: facts.bounds.origin.clone(), ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn new(hotkey_keys: [u16; 4]) -> Self {
-        Self { hotkey_keys, ..Self::default() }
+        let facts = Facts::default();
+        let mut lifecycle = Self::for_controller(hotkey_keys, &facts);
+        lifecycle.facts = Mutex::new(facts);
+        lifecycle
+    }
+
+    pub(super) fn publish_correction_limits(&self, facts: &Facts) {
+        use crate::session::SessionPhase::{Recording, Paused, Stopping};
+        let limits = (!facts.clock.failed && matches!(facts.status.phase, Recording | Paused | Stopping))
+            .then(|| super::PackageLimits::from_facts(facts));
+        for inbox in &self.corrections { let _ = inbox.limits.force_push(limits.clone()); }
+        self.pipeline_notify().correction_changed();
     }
 
     pub(super) fn pipeline_notify(&self) -> super::super::pipeline::Notify {
         self.pipeline.get().map_or_else(Default::default, |pipeline| pipeline.notifier())
     }
 
+    #[cfg(test)]
     pub(super) fn lock(&self) -> MutexGuard<'_, Facts> {
         self.facts.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -73,39 +123,36 @@ impl Lifecycle {
         self.stop_requested() || self.session_ending()
     }
 
+    /// Cancel startup verification without waiting for the input owner.
+    pub(super) fn close_startup_checks(&self) {
+        if let Some(requests) = self.startup_checks.get() { requests.close(); }
+    }
+
     /// Latch Stop. True when this call set the latch first.
     pub(super) fn latch_stop(&self, reason: &'static str) -> bool {
         let first = !self.stop.swap(true, Ordering::AcqRel);
         if first {
+            self.close_startup_checks();
             devlog!("session", "stop requested: {reason}");
         }
         if first { self.pipeline_notify().publish(super::super::pipeline::Event::Control); }
         first
     }
 
+    pub(super) fn session_end_stop_deadline(&self) -> Option<Instant> {
+        self.environment.session_end.get().map(|end| end.started + SESSION_END_CONTROLLER_BUDGET)
+    }
+
+    pub(super) fn session_end_segment_deadline(&self) -> Option<Instant> {
+        self.environment.session_end.get().map(|end| end.started + SUSPEND_BUDGET)
+    }
+
     pub(super) fn apply_session_end_deadlines(&self, facts: &mut Facts) {
-        let guards = facts.repair.as_mut().map(|repair| (&mut repair.suspend_sequence, &mut repair.hard_deadline))
-            .into_iter().chain(facts.live_repair.as_mut().map(|repair| (&mut repair.suspend_sequence, &mut repair.hard_deadline)));
-        for (sequence, deadline) in guards {
-            let marks = self.environment.power.snapshot();
-            if marks.sequence != *sequence {
-                *sequence = marks.sequence;
-                let remaining = marks.suspend.zip(clock::qpc().ok()).zip(clock::frequency().ok())
-                    .and_then(|((at, now), frequency)| u64::try_from(now.0.checked_sub(at.0)?).ok()
-                        .map(|ticks| SUSPEND_BUDGET.saturating_sub(frequency.duration(ticks))))
-                    .unwrap_or_default();
-                keep_earlier(deadline, std::time::Instant::now() + remaining);
-            }
-        }
-        if let Some(&started) = self.environment.session_end.get() {
-            let before = (facts.stop_deadline, facts.segment_deadline);
+        if let Some(end) = self.environment.session_end.get() {
+            let started = end.started;
             keep_earlier(&mut facts.stop_deadline, started + SESSION_END_CONTROLLER_BUDGET);
             keep_earlier(&mut facts.session_end_deadline, started + SESSION_END_CONTROLLER_BUDGET);
             keep_earlier(&mut facts.segment_deadline, started + SUSPEND_BUDGET);
-            // Workers waiting on `changed` re-read their deadline bound.
-            if (facts.stop_deadline, facts.segment_deadline) != before {
-                self.changed.notify_all();
-            }
         }
     }
 }
@@ -116,49 +163,38 @@ pub(super) fn request_stop(lifecycle: &Lifecycle, wake: &SyncSender<()>, reason:
     let _ = wake.try_send(());
 }
 
-/// A user pause applies only after Start and before Stop, so it never holds the countdown.
-pub(super) fn user_pause_available(phase: SessionPhase) -> bool {
-    matches!(phase, SessionPhase::Recording | SessionPhase::Paused)
-}
-
-#[derive(Clone)]
 pub(crate) struct Control {
+    pub(super) fixture_openings: RefCell<super::super::pipeline::channel::Receiver<Option<AdmissionBoundary>>>,
+    pub(super) opening: Cell<Option<AdmissionBoundary>>,
+    pub(super) next_save: Cell<u64>,
     pub(super) lifecycle: Arc<Lifecycle>,
-    pub(super) commands: SyncSender<SessionCommand>,
+    pub(super) commands: super::super::pipeline::channel::Sender<SessionCommand>,
     pub(super) wake: SyncSender<()>,
 }
 
 impl Control {
-    pub(in crate::platform::windows) fn stop_for_indicator_failure(&self) {
+    pub(crate) fn stop_for_indicator_failure(&self) {
         request_stop(&self.lifecycle, &self.wake, "indicator failure");
-    }
-
-    pub(crate) fn status(&self) -> Option<SessionStatus> {
-        self.lifecycle.facts.try_lock().ok().map(|facts| facts.status_view())
     }
 
     pub(crate) fn confirm_fixture_save(
         &self, signal: FixtureSave,
     ) -> Result<Receiver<FixtureSaveResult>, FixtureSaveError> {
-        let mut facts = self.lifecycle.facts.try_lock().map_err(|_| FixtureSaveError::Busy)?;
-        if facts.status.phase != SessionPhase::Recording || self.lifecycle.stop_requested() {
-            return Err(FixtureSaveError::AdmissionClosed);
-        }
-        if facts.fixture_saves.len() >= MAX_FIXTURE_SAVES {
-            return Err(FixtureSaveError::Busy);
-        }
-        let (Some(origin), Some(boundary)) = (facts.bounds.origin, facts.bounds.opened) else {
-            return Err(FixtureSaveError::ClockUnavailable);
-        };
         let qpc = clock::qpc().map_err(|_| FixtureSaveError::ClockUnavailable)?;
-        if qpc < boundary.qpc {
-            return Err(FixtureSaveError::ClockUnavailable);
-        }
-        let next = facts.next_save.checked_add(1).ok_or(FixtureSaveError::ControllerUnavailable)?;
+        if let Ok(opening) = self.fixture_openings.borrow_mut().try_recv() { self.opening.set(opening); }
+        let boundary = self.opening.get().filter(|_| !self.lifecycle.closing()).ok_or(FixtureSaveError::AdmissionClosed)?;
+        let origin = self.lifecycle.origin.get().copied().ok_or(FixtureSaveError::ClockUnavailable)?;
+        if qpc < boundary.qpc { return Err(FixtureSaveError::ClockUnavailable); }
+        let next = self.next_save.get().checked_add(1).ok_or(FixtureSaveError::ControllerUnavailable)?;
         let (reply, result) = mpsc::sync_channel(1);
-        let receipt = Receipt { qpc, clock: origin, boundary, tick_anchor: facts.clock.tick_anchor };
-        facts.next_save = next;
-        facts.fixture_saves.push_back(FixtureNotice { signal, id: SaveId(next), receipt, reply });
+        let receipt = Receipt { qpc, clock: origin, boundary, tick_anchor: None };
+        let notice = FixtureNotice { signal, id: SaveId(next), receipt, reply: Some(reply) };
+        self.lifecycle.fixture_saves.0.push(notice).map_err(|error| match error {
+            concurrent_queue::PushError::Full(_) => FixtureSaveError::Busy,
+            concurrent_queue::PushError::Closed(_) => FixtureSaveError::AdmissionClosed,
+        })?;
+        self.next_save.set(next);
+        self.lifecycle.pipeline_notify().wake_buffer();
         Ok(result)
     }
 
@@ -170,19 +206,22 @@ impl Control {
         if !matches!(command, SessionCommand::Pause(PauseReason::User) | SessionCommand::Resume(PauseReason::User)) {
             return Err(CommandError::PauseUnavailable);
         }
-        // The caller is the UI thread: a contended lock forwards the command,
-        // and the controller checks the phase again (`Controller::user_command`).
-        if command == SessionCommand::Pause(PauseReason::User)
-            && let Ok(facts) = self.lifecycle.facts.try_lock()
-            && !user_pause_available(facts.status.phase)
-        {
-            return Err(CommandError::PauseUnavailable);
+        if matches!(self.commands.send_counted(command, |_| ()), super::super::pipeline::channel::Delivery::Closed) {
+            return Err(CommandError::ControllerUnavailable);
         }
-        self.commands.try_send(command).map_err(|error| match error {
-            TrySendError::Full(_) => CommandError::Busy,
-            TrySendError::Disconnected(_) => CommandError::ControllerUnavailable,
-        })?;
         let _ = self.wake.try_send(());
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn controller_and_workers_share_the_same_start_and_first_failure() {
+    let facts = Facts::default();
+    let lifecycle = Lifecycle::for_controller([0; 4], &facts);
+    assert!(Arc::ptr_eq(&facts.bounds.origin, &lifecycle.origin));
+    assert!(Arc::ptr_eq(&facts.first_attempt, &lifecycle.first_attempt));
+    let _fixture = lifecycle.lock();
+    lifecycle.latch_stop("controller ownership fixture");
+    assert!(lifecycle.stop_requested());
 }

@@ -13,11 +13,11 @@
 //! (spec addendum A7.5).
 //!
 //! Each line is `<unix secs>.<micros> t_us=<session µs> [thread] tag: msg`;
-//! `t_us` is `-` until `set_origin` at Start and is on the journals' clock.
+//! `t_us` is `-` until the attempt clock is set at Start and is on the journals' clock.
 
 use std::{borrow::Cow, fmt::Arguments, path::Path, time::{Duration, Instant}};
 
-use crate::{config::ResolvedCaptureConfig, protocol::{QpcFrequency, QpcTick}};
+use crate::{config::ResolvedCaptureConfig, protocol::{ClockOrigin, QpcTick}};
 
 /// Whether the development log is compiled in.
 pub(crate) const ENABLED: bool = cfg!(feature = "dev-log");
@@ -39,60 +39,150 @@ pub(crate) use devlog;
 #[cfg(feature = "dev-log")]
 mod sink {
     use std::{
-        fmt,
-        fs::File,
-        io::{LineWriter, Write},
-        sync::{Mutex, atomic::{AtomicI64, AtomicU64, Ordering}},
-        time::{SystemTime, UNIX_EPOCH},
+        cell::RefCell, fmt, fs::File, io::{LineWriter, Write}, path::PathBuf,
+        sync::{Arc, OnceLock}, thread, time::{SystemTime, UNIX_EPOCH},
     };
+    use screen_fix_native_observation::fifo;
+    use super::{ClockOrigin, QpcTick};
 
-    pub(super) static SINK: Mutex<Option<LineWriter<File>>> = Mutex::new(None);
+    #[derive(Clone)]
+    struct Producer {
+        sender: fifo::Sender<String>,
+        clock: Arc<OnceLock<ClockOrigin>>,
+    }
+
+    thread_local! {
+        static PRODUCER: RefCell<Option<Producer>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn begin(capacity: usize, clock: Arc<OnceLock<ClockOrigin>>) -> super::LogInput {
+        let (sender, receiver) = fifo::channel_with_capacity(Default::default(), capacity);
+        PRODUCER.with(|slot| slot.replace(Some(Producer { sender, clock: clock.clone() })));
+        super::LogInput { receiver, clock }
+    }
+
+    pub(super) fn inherit<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        let attempt = PRODUCER.with(|slot| slot.borrow().clone());
+        move || {
+            PRODUCER.with(|slot| slot.replace(attempt));
+            work()
+        }
+    }
+
+    pub(super) fn start(path: PathBuf, input: super::LogInput) -> Option<thread::JoinHandle<()>> {
+        let super::LogInput { receiver: mut input, clock } = input;
+        thread::Builder::new().name("dev-log".into()).spawn(move || {
+            let file = match File::create(path) {
+                Ok(file) => file,
+                Err(error) => { let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic log could not be opened: {error}"); return; }
+            };
+            let mut log = LogFile { file: LineWriter::new(file), stats: Stats::default(), clock };
+            input.bind();
+            loop {
+                while let Ok(line) = input.try_recv() { append(&mut log, &line); }
+                if input.is_closed() && input.is_empty() { break; }
+                input.wait(None);
+            }
+            // The final line goes straight to the writer after the last sender
+            // has gone. It is an I/O call but never a submission to this FIFO.
+            let counts = input.counts();
+            let line = format_line("devlog", format_args!("evicted_lines={} transport={counts:?}", counts.evicted),
+                log.clock.get().copied());
+            append(&mut log, &line);
+            finish(log);
+        }).map_err(|error| { let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic writer could not start: {error}"); }).ok()
+    }
+
     #[derive(Default)]
-    struct Stats { since: Option<std::time::Instant>, count: u64, lock_us: u128, lock_max_us: u128,
+    struct Stats { since: Option<std::time::Instant>, count: u64,
         write_us: u128, write_max_us: u128, failed_lines: u64 }
-    static STATS: Mutex<Stats> = Mutex::new(Stats { since: None, count: 0, lock_us: 0, lock_max_us: 0,
-        write_us: 0, write_max_us: 0, failed_lines: 0 });
-    pub(super) fn reset_stats() { *STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Stats::default(); }
-    pub(super) fn stats(file: &mut LineWriter<File>, force: bool) {
-        let mut stats = STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    struct LogFile {
+        file: LineWriter<File>,
+        stats: Stats,
+        clock: Arc<OnceLock<ClockOrigin>>,
+    }
+
+    fn report(log: &mut LogFile, force: bool) {
+        let LogFile { file, stats, clock } = log;
         let elapsed = stats.since.map(|since| since.elapsed()).unwrap_or_default();
         if stats.count == 0 || !force && elapsed < std::time::Duration::from_secs(1) { return; }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        if writeln!(file, "{}.{:06} t_us={} [devlog] log_io: calls={} window_us={} lock_us={} lock_max_us={} write_us={} write_max_us={} failed_lines={}",
-            now.as_secs(), now.subsec_micros(), session_time(), stats.count, elapsed.as_micros(), stats.lock_us,
-            stats.lock_max_us, stats.write_us, stats.write_max_us, stats.failed_lines).is_ok() {
+        if writeln!(file, "{}.{:06} t_us={} [devlog] log_io: calls={} window_us={} write_us={} write_max_us={} failed_lines={}",
+            now.as_secs(), now.subsec_micros(), session_time(clock.get().copied()), stats.count, elapsed.as_micros(), stats.write_us, stats.write_max_us, stats.failed_lines).is_ok() {
             *stats = Stats::default();
         } else {
             if stats.failed_lines == 0 { let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("screen-fix: diagnostic log write failed; recording policy is unchanged\n")); }
             stats.failed_lines += 1;
         }
     }
-    // Tests temporarily own both the file and its accounting window. Restoring
-    // only SINK would attribute a previous fixture's unflushed tail to this one.
-    #[cfg(test)]
-    pub(super) struct FixtureSink { previous: Option<LineWriter<File>>, stats: Stats }
-    #[cfg(test)]
-    impl FixtureSink {
-        pub(super) fn new(file: File) -> Self {
-            let mut sink = SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut stats = STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            Self { previous: sink.replace(LineWriter::new(file)), stats: std::mem::take(&mut *stats) }
+    fn finish(mut log: LogFile) {
+        report(&mut log, true);
+        if let Err(error) = log.file.flush() {
+            let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic log final flush failed: {error}");
         }
     }
+
     #[cfg(test)]
-    impl Drop for FixtureSink {
-        fn drop(&mut self) {
-            let mut sink = SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(file) = sink.as_mut() { stats(file, true); }
-            let current = std::mem::replace(&mut *sink, self.previous.take());
-            *STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = std::mem::take(&mut self.stats);
-            drop(sink);
-            drop(current);
-        }
+    pub(super) fn capture(run: impl FnOnce(), path: PathBuf) {
+        let prior = PRODUCER.with(|slot| slot.take());
+        // Content fixtures assert all emitted diagnostics, including bursts larger than a production lane.
+        let writer = start(path, begin(4096, Default::default())).expect("start diagnostic fixture");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        PRODUCER.with(|slot| slot.replace(prior));
+        writer.join().expect("drain diagnostic fixture");
+        if let Err(payload) = result { std::panic::resume_unwind(payload); }
     }
-    /// The session clock origin; a zero frequency means no origin yet.
-    pub(super) static ORIGIN_QPC: AtomicI64 = AtomicI64::new(0);
-    pub(super) static FREQUENCY: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(test)]
+    #[test]
+    fn producer_outlives_controller_and_finishes_its_original_log() {
+        use std::sync::mpsc;
+        let path = std::env::temp_dir().join(format!("screen-fix-late-log-{}", std::process::id()));
+        let origin = Arc::new(OnceLock::new());
+        let input = begin(fifo::CAPACITY, origin.clone());
+        assert_eq!(session_us(101), None);
+        origin.set(ClockOrigin { origin_qpc: crate::protocol::QpcTick(100),
+            qpc_frequency: crate::protocol::QpcFrequency(std::num::NonZeroU64::MIN) }).unwrap();
+        line("fixture", format_args!("before directory creation"));
+        let (release, wait) = mpsc::channel();
+        let file_path = path.clone();
+        let producer = thread::spawn(inherit(move || {
+            wait.recv().unwrap();
+            assert_eq!(session_us(101), Some(1_000_000));
+            let writer = start(file_path, input).unwrap();
+            line("fixture", format_args!("after controller exit"));
+            writer
+        }));
+        PRODUCER.with(|slot| slot.take());
+        release.send(()).unwrap();
+        producer.join().unwrap().join().unwrap();
+        let output = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(output.contains("after controller exit"));
+        assert!(output.contains("before directory creation"));
+        assert!(output.find("before directory creation").unwrap() < output.find("after controller exit").unwrap());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn early_lines_use_the_attempt_fifo_and_account_for_eviction() {
+        let path = std::env::temp_dir().join(format!("screen-fix-early-log-{}", std::process::id()));
+        let input = begin(2, Default::default());
+        for message in ["oldest", "middle", "newest"] {
+            line("fixture", format_args!("{message}"));
+        }
+        PRODUCER.with(|slot| slot.take());
+        let writer = start(path.clone(), input).unwrap();
+        writer.join().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!text.contains("fixture: oldest"));
+        assert!(text.find("fixture: middle").unwrap() < text.find("fixture: newest").unwrap());
+        assert!(text.contains("evicted_lines=1"));
+        assert!(text.find("fixture: newest").unwrap() < text.find("evicted_lines=1").unwrap());
+        assert!(text.contains("capacity: 2") && text.contains("observed_peak: 2"));
+        assert!(text.contains("submitted: 3") && text.contains("received: 2"));
+    }
 
     /// The session time of now, `-` before Start.
     struct SessionTime(Option<i128>);
@@ -106,72 +196,96 @@ mod sink {
         }
     }
 
-    /// The session clock origin and frequency, once set.
-    fn origin() -> Option<(i64, u64)> {
-        let frequency = FREQUENCY.load(Ordering::Acquire);
-        (frequency != 0).then(|| (ORIGIN_QPC.load(Ordering::Relaxed), frequency))
+    fn scale(qpc: i64, origin: ClockOrigin) -> i128 {
+        (QpcTick(qpc).ticks_since(origin.origin_qpc) * 1_000_000).div_euclid(i128::from(origin.qpc_frequency.0.get()))
     }
 
-    fn scale(qpc: i64, (origin, frequency): (i64, u64)) -> i128 {
-        (i128::from(qpc) - i128::from(origin)) * 1_000_000 / i128::from(frequency)
+    #[test]
+    fn diagnostic_session_time_matches_the_journal_around_start() {
+        let origin = ClockOrigin { origin_qpc: QpcTick(100),
+            qpc_frequency: crate::protocol::QpcFrequency(std::num::NonZeroU64::new(10_000_000).unwrap()) };
+        for tick in [89, 90, 99, 100, 101, 109, 110] {
+            assert_eq!(scale(tick, origin), i128::from(origin.time(QpcTick(tick)).unwrap().0));
+        }
     }
 
     /// The session time of a QPC value, once the origin is set.
     pub(super) fn session_us(qpc: i64) -> Option<i128> {
-        origin().map(|origin| scale(qpc, origin))
+        PRODUCER.with(|slot| slot.borrow().as_ref()?.clock.get().map(|origin| scale(qpc, *origin)))
     }
 
     /// The session time of now; no QPC read before Start.
-    fn session_time() -> SessionTime {
-        SessionTime(origin().and_then(|origin| {
+    fn session_time(origin: Option<ClockOrigin>) -> SessionTime {
+        SessionTime(origin.and_then(|origin| {
             crate::platform::windows::clock::qpc().ok().map(|now| scale(now.0, origin))
         }))
     }
 
     pub(super) fn line(tag: &str, message: std::fmt::Arguments<'_>) {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let t_us = session_time();
-        let thread = std::thread::current();
-        let waiting = std::time::Instant::now();
-        let mut sink = SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let lock_us = waiting.elapsed().as_micros();
-        if let Some(file) = sink.as_mut() {
-            let writing = std::time::Instant::now();
-            let (secs, micros) = (now.as_secs(), now.subsec_micros());
-            let result = match thread.name() {
-                Some(name) => writeln!(file, "{secs}.{micros:06} t_us={t_us} [{name}] {tag}: {message}"),
-                None => writeln!(file, "{secs}.{micros:06} t_us={t_us} [{:?}] {tag}: {message}", thread.id()),
-            };
-            let write_us = writing.elapsed().as_micros();
-            {
-                let mut stats = STATS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                stats.since.get_or_insert(waiting); stats.count += 1;
-                stats.lock_us += lock_us; stats.lock_max_us = stats.lock_max_us.max(lock_us);
-                stats.write_us += write_us; stats.write_max_us = stats.write_max_us.max(write_us);
-                if result.is_err() {
-                    if stats.failed_lines == 0 { let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("screen-fix: diagnostic log write failed; recording policy is unchanged\n")); }
-                    stats.failed_lines += 1;
-                }
+        let _ = PRODUCER.try_with(|slot| {
+            if let Some(attempt) = slot.borrow().as_ref() {
+                attempt.sender.send(format_line(tag, message, attempt.clock.get().copied()));
             }
-            stats(file, false);
+        });
+    }
+
+    fn format_line(tag: &str, message: fmt::Arguments<'_>, origin: Option<ClockOrigin>) -> String {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let t_us = session_time(origin);
+        let thread = std::thread::current();
+        let micros = now.subsec_micros();
+        let secs = now.as_secs();
+        match thread.name() {
+            Some(name) => format!("{secs}.{micros:06} t_us={t_us} [{name}] {tag}: {message}"),
+            None => format!("{secs}.{micros:06} t_us={t_us} [{:?}] {tag}: {message}", thread.id()),
         }
     }
+
+    fn append(log: &mut LogFile, line: &str) {
+        let start = std::time::Instant::now();
+        let failed = writeln!(log.file, "{line}").is_err();
+        let elapsed = start.elapsed().as_micros();
+        let stats = &mut log.stats;
+        stats.since.get_or_insert(start);
+        stats.count += 1;
+        stats.write_us += elapsed;
+        stats.write_max_us = stats.write_max_us.max(elapsed);
+        if failed {
+            if stats.failed_lines == 0 { let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic log write failed"); }
+            stats.failed_lines += 1;
+        }
+        report(log, false);
+    }
+
 }
 
-/// Start `dev.log` in a newly created attempt directory, replacing any
-/// previous sink, and log the attempt configuration without paths or
+#[cfg(feature = "dev-log")]
+pub(crate) struct LogInput {
+    receiver: screen_fix_native_observation::fifo::Receiver<String>,
+    clock: std::sync::Arc<std::sync::OnceLock<ClockOrigin>>,
+}
+#[cfg(not(feature = "dev-log"))]
+pub(crate) type LogInput = ();
+
+pub(crate) fn begin_attempt(_origin: &std::sync::Arc<std::sync::OnceLock<ClockOrigin>>) -> LogInput {
+    #[cfg(feature = "dev-log")]
+    return sink::begin(screen_fix_native_observation::fifo::CAPACITY, _origin.clone());
+}
+
+/// Bind a new recorder thread to the same attempt, including before its path is known.
+pub(crate) fn inherit<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    #[cfg(feature = "dev-log")]
+    return sink::inherit(work);
+    #[cfg(not(feature = "dev-log"))]
+    work
+}
+
+/// Start the writer once the attempt directory exists. Log configuration without paths or
 /// executable names.
-pub(crate) fn open(_attempt: &Path, _config: &ResolvedCaptureConfig) {
+pub(crate) fn open(_input: LogInput, _attempt: &Path, _config: &ResolvedCaptureConfig) {
     #[cfg(feature = "dev-log")]
     {
-        use std::sync::atomic::Ordering;
-        let file = match std::fs::File::create(_attempt.join(FILE_NAME)) {
-            Ok(file) => Some(std::io::LineWriter::new(file)),
-            Err(error) => { let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("screen-fix: diagnostic log could not be opened: {error}\n")); None }
-        };
-        *sink::SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = file;
-        sink::FREQUENCY.store(0, Ordering::Release);
-        sink::reset_stats();
+        if sink::start(_attempt.join(FILE_NAME), _input).is_none() { return; }
         let profile = _config.profile();
         write("devlog", format_args!(
             "opened build={} features=[dev-log] debug_assertions={} monitors={} profile_revision={} fps={} clipboard={:?} pen_hid={} approved_executables={} calibrations={}",
@@ -179,16 +293,6 @@ pub(crate) fn open(_attempt: &Path, _config: &ResolvedCaptureConfig) {
             profile.capture_pace().frames_per_second(), profile.clipboard(), profile.pen_hid(),
             profile.approved_identities().len(), _config.calibrations().len(),
         ));
-    }
-}
-
-/// Stamp later lines with the session time of the clock created at Start.
-pub(crate) fn set_origin(_origin: QpcTick, _frequency: QpcFrequency) {
-    #[cfg(feature = "dev-log")]
-    {
-        use std::sync::atomic::Ordering;
-        sink::ORIGIN_QPC.store(_origin.0, Ordering::Relaxed);
-        sink::FREQUENCY.store(_frequency.0.get(), Ordering::Release);
     }
 }
 
@@ -213,22 +317,6 @@ impl std::fmt::Display for NativeCode {
         match self.0 {
             Some(code) => write!(f, "{:#010x}", code as u32),
             None => f.write_str("none"),
-        }
-    }
-}
-
-/// Flush and close the current attempt's `dev.log`.
-pub(crate) fn close() {
-    #[cfg(feature = "dev-log")]
-    {
-        write("devlog", format_args!("closed"));
-        sink::FREQUENCY.store(0, std::sync::atomic::Ordering::Release);
-        let file = sink::SINK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if let Some(mut file) = file {
-            sink::stats(&mut file, true);
-            if let Err(error) = std::io::Write::flush(&mut file) {
-                let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("screen-fix: diagnostic log final flush failed: {error}\n"));
-            }
         }
     }
 }
@@ -302,17 +390,12 @@ pub(crate) fn write(_tag: &str, _message: Arguments<'_>) {
 /// Test the real sink/RunLog path without opening a recording or changing its clock.
 #[cfg(all(test, feature = "dev-log"))]
 pub(crate) fn capture_fixture(run: impl FnOnce()) -> String {
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _serial = SERIAL.lock().unwrap();
-    let path = std::env::temp_dir().join(format!("screen-fix-devlog-test-{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    let file = std::fs::File::create(&path).unwrap();
-    let active = sink::FixtureSink::new(file);
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-    drop(active); // Force the final partial window before restoring the old sink.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!("screen-fix-devlog-test-{}-{}",
+        std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink::capture(run, path.clone())));
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
-    drop(_serial); // An asserted failure must not poison later independent fixtures.
     if let Err(payload) = outcome {
         eprintln!("{text}");
         std::panic::resume_unwind(payload);
@@ -328,7 +411,8 @@ fn fixture_sink_isolates_accounting_and_flushes_short_and_failed_runs() {
             .map(|fields| fields.split_whitespace().next().unwrap().parse::<u64>().unwrap()).sum()
     }
     let first = capture_fixture(|| { write("fixture", format_args!("first")); });
-    assert_eq!(calls(&first), 1, "{first}");
+    assert_eq!(calls(&first), 2, "{first}"); // payload and final transport summary
+    assert!(first.contains("evicted_lines=0") && first.contains("first_overflow_us: None"));
     let failed = std::panic::catch_unwind(|| capture_fixture(|| {
         write("fixture", format_args!("before assertion"));
         panic!("fixture assertion");
@@ -336,9 +420,9 @@ fn fixture_sink_isolates_accounting_and_flushes_short_and_failed_runs() {
     assert!(failed.is_err());
     let next = capture_fixture(|| {
         write("fixture", format_args!("next 1"));
-        write("fixture", format_args!("next 2"));
+        std::thread::spawn(inherit(|| write("fixture", format_args!("next 2")))).join().unwrap();
     });
-    assert_eq!(calls(&next), 2, "{next}");
+    assert_eq!(calls(&next), 3, "{next}");
     assert!(!next.contains("before assertion"));
 }
 

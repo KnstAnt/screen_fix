@@ -234,8 +234,7 @@ fn e1_wgc_transfer_return_resize() {
     println!("E1 returned={total} generations=2 max_outstanding={max_outstanding}; immediate copy, no source completion wait, destination stable after return");
 }
 
-// Manual E1 baseline intentionally controls the return thread itself. Production
-// uses the reserved return shell; both paths reuse the same scoped texture access.
+// The manual E1 cross-thread baseline shares the scoped texture access used by capture.
 struct ProbeFrame { frame: Option<Direct3D11CaptureFrame>, received: QpcTick }
 impl ProbeFrame {
     fn source_100ns(&self) -> Result<i64, ProbeError> {
@@ -243,7 +242,11 @@ impl ProbeFrame {
     }
     fn with_texture<T>(&self, size: SizeInt32, format: DXGI_FORMAT,
         copy: impl FnOnce(&ID3D11Texture2D) -> Result<T, ProbeError>) -> Result<Option<T>, ProbeError>
-    { super::with_texture(self.frame.as_ref().unwrap(), size, format, copy) }
+    {
+        let frame = self.frame.as_ref().unwrap();
+        if stage(frame.ContentSize(), "Read the WGC frame bounds")? != size { return Ok(None); }
+        super::with_texture(frame, size, format, copy)
+    }
     fn close(mut self) -> Result<(), ProbeError> {
         stage(self.frame.take().unwrap().Close(), "E1 return")
     }
@@ -356,12 +359,12 @@ fn production_handoff(events: bool) {
                 let Some(frame) = capture.newest().unwrap_or_else(|e| panic!("{e}")) else {
                     thread::park_timeout(deadline.saturating_duration_since(Instant::now())); continue;
                 };
-                let source = frame.source_100ns().unwrap_or_else(|e| panic!("{e}"));
+                let source = frame.source_100ns();
                 // This probe calls raw WGC intake, bypassing CaptureOwner::admit_frame.
                 // Match its NonMonotonic rejection rather than demanding raw delivery order.
                 if last_source.is_some_and(|old| source <= old) {
                     eprintln!("E3/E5 raw timestamp rejected: generation={generation} image={sequence} previous={last_source:?} current={source}");
-                    frame.return_ready();
+                    frame.return_ready().unwrap_or_else(|e| panic!("{e}"));
                     continue;
                 }
                 assert!(last_source.is_none_or(|old| source > old));
@@ -370,7 +373,7 @@ fn production_handoff(events: bool) {
                 let received = frame.received();
                 let destination = frame.with_texture(size, DXGI_FORMAT_B8G8R8A8_UNORM,
                     |source| images.copy(source, None)).unwrap_or_else(|e| panic!("{e}")).unwrap().unwrap();
-                frame.return_ready(); // no source fence; real production return owner
+                frame.return_ready().unwrap_or_else(|e| panic!("{e}"));
                 if center_color(&images, &destination, extent, events.then_some((&completion, &owner, &device))) == test_color(sequence) {
                     println!("E3 generation={generation} image={sequence} source_100ns={source} receipt_qpc={} expected_color={:#x}", received.0, test_color(sequence));
                     total += 1; break;
@@ -385,7 +388,7 @@ fn production_handoff(events: bool) {
                 owner.service();
                 assert!(Instant::now() < deadline, "no changed ContentSize after actual resize");
                 if let Some(frame) = capture.newest().unwrap_or_else(|e| panic!("{e}")) {
-                    let size = frame.content_size(); frame.return_ready();
+                    let size = frame.content_size(); frame.return_ready().unwrap_or_else(|e| panic!("{e}"));
                     if size != initial { break size; }
                 } else { thread::park_timeout(deadline.saturating_duration_since(Instant::now())); }
             };
@@ -414,7 +417,7 @@ fn e5_wgc_source_return_after_destination_failure() {
         let dispatcher = super::super::pipeline::Dispatcher::start([id].into_iter()).unwrap();
         let route = dispatcher.pipeline.register(id).unwrap();
         let completion = Owner::new(dispatcher.pipeline.notifier());
-        let (capture, _, _) = start_monitor(item, &device, size, false, true, false,
+        let (mut capture, _, _) = start_monitor(item, &device, size, false, true, false,
             id, 0, dispatcher.pipeline.notifier(), None).unwrap_or_else(|e| panic!("{e}"));
         let extent = FrameExtent::new(size.Width as u32, size.Height as u32).unwrap();
         let images = NativeImages::new(&device, extent, &Arc::new(Budget::default())).unwrap_or_else(|e| panic!("{e}"));
@@ -431,40 +434,13 @@ fn e5_wgc_source_return_after_destination_failure() {
             |source| images.copy(source, None)).unwrap_or_else(|e| panic!("{e}")).unwrap().unwrap();
         assert!(prepared.inject_failure(failure).submit(images.context()).is_err());
         assert!(!completion.has_pending());
-        // Same unwind path as an executor error: lease Drop enqueues terminal
-        // cleanup on the existing return owner after all source aliases ended.
+        // Pool recreation must reject outstanding frames, including this failure path.
+        assert!(!capture.frames_returned());
+        assert!(capture.reconfigure(size, false, true).is_err());
         drop(frame);
+        assert!(capture.frames_returned());
         capture.close().unwrap_or_else(|e| panic!("{e}"));
         drop(destination);
         assert!(Instant::now() < deadline, "source return was stranded by destination failure");
-    }
-}
-
-#[test]
-#[ignore = "manual E5 real pending source lease cancellation at pause/stop/format/epoch boundaries"]
-fn e5_wgc_pending_source_lifecycle() {
-    let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
-    for change in 0..4 {
-        let window = TestWindow::new();
-        let device = device();
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().unwrap();
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(HWND(window.hwnd as _)).unwrap() };
-        let size = item.Size().unwrap();
-        let id = crate::protocol::MonitorId(1);
-        let dispatcher = super::super::pipeline::Dispatcher::start([id].into_iter()).unwrap();
-        let route = dispatcher.pipeline.register(id).unwrap();
-        let (capture, _, _) = start_monitor(item, &device, size, false, true, false,
-            id, 0, dispatcher.pipeline.notifier(), None).unwrap_or_else(|e| panic!("{e}"));
-        window.change(1, false);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let frame = loop {
-            assert!(Instant::now() < deadline, "pending source fixture timeout");
-            route.service();
-            if let Some(frame) = capture.newest().unwrap_or_else(|e| panic!("{e}")) { break frame; }
-            route.wait(Some(deadline));
-        };
-        super::super::monitor::integration_tests::cancel_source_approval(frame, change);
-        capture.close().unwrap_or_else(|e| panic!("{e}"));
-        assert!(Instant::now() < deadline, "pending source survived its lifecycle boundary");
     }
 }

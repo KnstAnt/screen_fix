@@ -53,7 +53,7 @@ A texture remains mutable only to its capture owner. While retained by an encode
 
 ### 3.2 Ordered publication with bounded work
 
-Each stream has a small owner-controlled staging sequence. Reserve a private slot when its logical record is received, before matching, motion sampling, hotkey recognition or UIA can delay it; mark it Ready, Suppressed, Dropped or Pending. Assign serialized seq only to actual output rows in receipt order, without persisted placeholders for suppressed slots. Only a contiguous resolved prefix is eligible for append. Requests use private IDs until their published input seq is known; resolve event_ref before appending the dependent observation.
+Each stream has a small owner-controlled staging sequence. Reserve a private slot when its logical record is received, before matching, motion sampling, hotkey recognition or UIA can delay it; mark it Ready, Suppressed, Dropped or Pending. Assign serialized seq only to actual output rows in receipt order, without persisted placeholders for suppressed slots. Only a contiguous resolved prefix is eligible for append. Requests use private IDs until their published input seq is known; resolve event_ref before appending the dependent observation. If input overflow loses the causal row for an otherwise recordable still, retain the still with event_ref: null. The input ledger accounts for the lost row once.
 
 Input classification may hold that stream's prefix while UIA is pending. Still encoding may hold the still stream's prefix. Neither stalls capture nor another journal. Queue sizes remain bounded; expiration/drop resolves a slot instead of waiting forever. A suppressed sensitive key produces no per-key persisted placeholder.
 
@@ -187,7 +187,7 @@ M1 checkpoint control is recorded as a request; it is not a confirmed save. Only
 
 ### 6.4 Gaps
 
-On queue overflow, drop newest records as REL-2 requires. Keep counts and first/last missing times outside that queue. Emit the gap marker before the first retained post-gap data once capacity returns. Marker receipt time is its publication/admission time; its range preserves the earlier loss times.
+On overflow of a loss-tolerant FIFO, discard the oldest waiting record and retain the new arrival under the [REL-2 amendment](SCREEN_FIX_M1_SPEC_ADDENDUM.md). Apply the same rule to local staging. Keep counts and first/last missing times outside that queue where the loss contract permits timestamps. Emit the gap marker before the first retained post-gap data once capacity returns. Marker receipt time is its publication/admission time; its range preserves the earlier loss times.
 
 Close or invalidate known held interactions at the gap boundary and clear pending matches. When desktop checks permit, synchronize modifiers/buttons with marked synthetic changes. Do not infer missing ordinary key presses, motion paths or pen pressure.
 
@@ -242,7 +242,7 @@ Pointer requests preserve the original physical hit and root in addition to fore
 
 A trigger has a private request ID, monitor, geometry/continuity interval, event reference when publishable, role and timestamp. Its states are PendingSelection -> Retained -> Readback -> ReadyRAM -> Encoding -> Saved, or Suppressed/Dropped/Failed.
 
-Temporal selection happens before slow classification/encoding. A provisional pre_action/pre_motion candidate MUST request retention immediately, before waiting for matching or UIA, but no PNG/journal row is published until approval/text/control classification permits it. If matching changes the applicable device calibration, reselect from retained history where possible; otherwise mark the result uncertain. Suppression releases retention.
+Select from bounded frame history when input classification identifies a still trigger. Use its original receipt and matched device calibration. Raw input candidates reserve journal order only and hold no frame payload. Suppressed input creates no still job. Retain the selected pixels through PNG completion.
 
 If a delayed request arrives after its eligible frame left bounded history, return unavailable/uncertain; do not select a later frame. Matching/UIA delay is not a reason to fabricate the before image.
 
@@ -261,7 +261,7 @@ For input time t and measured applicable delay d:
 
 Store logical before and seen references even when their image bytes deduplicate to one file. Missing seen must not cause a valid before to be discarded.
 
-For next after end time e, first search retained history for the earliest distinct captured frame whose source time is > e; only if no such frame has arrived yet, arm a future selector. Check the frame sequence/eviction boundary: if intervening eligible frames may already have been evicted, the first-frame result is unavailable/uncertain, not a later frame asserted as first. It need not have different pixels. A duplicate image still supplies a distinct observation time. No new frame is unavailable/pending, not a fabricated refreshed capture. Provisional release/timer evidence should arm this selection before delayed normalization completes, subject to the same suppression rules.
+For next after end time e, first search retained history for the earliest distinct captured frame whose source time is > e; only if no such frame has arrived yet, arm a future selector. Check the frame sequence/eviction boundary: if intervening eligible frames may already have been evicted, the first-frame result is unavailable/uncertain, not a later frame asserted as first. It need not have different pixels. A duplicate image still supplies a distinct observation time. No new frame is unavailable/pending, not a fabricated refreshed capture. A classified release carries the original end time even when normalization completes later.
 
 ### 8.3 Trigger rules and overlapping actions
 
@@ -323,7 +323,7 @@ An Action, Rest or confirmed Save opening during a collector-backed visit carrie
 
 For each monitor and active segment epoch:
 - Maintain integer slot boundaries from the configured encoding FPS; avoid cumulative floating-point drift.
-- Decide a slot under the source-time watermark of section 13.9, which amends the earlier rule "when its interval closes". Select the newest eligible converted frame for that slot, or repeat the previous selected frame if none arrived. One conversion per monitor is in flight; a frame arriving while it is busy marks its slot with `conversion_pressure`. With software encoding only the first approved frame of each slot is converted, at once, and later frames of the slot are counted as `video_software_paced` (SPEC addendum A7.2, A7.3).
+- Decide a slot under the source-time watermark of section 13.9, which amends the earlier rule "when its interval closes". Select the newest eligible converted frame for that slot, or repeat the previous selected frame if none arrived. One conversion per monitor is in flight; a frame arriving while it is busy marks its slot with `conversion_pressure`. The same newest-frame rule applies to hardware and software encoding. Capture supplies the originating period and source time for conversion pressure and queue displacement. The video owner maps them to slots.
 - Use local segment PTS derived from slot start and a recorded common-clock offset.
 - Preserve selected frame ID/source time on repetition.
 - Before the first valid frame, during monitor absence or when queue admission fails, record encoded=false with a reason, no invented segment/frame index.
@@ -459,7 +459,7 @@ Emission:
 Health rows:
 - They are written when the condition occurs, never with a null `recv_t_us`. A condition before the session clock exists goes to diagnostics and the manifest only.
 - While paused they are counted and reported with the resume row, or at Stop in a `paused_summary` row.
-- Capture and video health reported after the input/context loop has ended (for example a still write failure during the Stop drain) is written with the final context rows. If the context journal does not exist, it is counted in the manifest `omitted_health`. If the input/context loop itself failed, so that its hand-off index is unknown, such late records are neither written nor counted; that attempt has already failed (F).
+- The Context journal owns accepted capture diagnostics through the final flush, including when input exits without handing off a prefix. It records each accepted condition once. A condition detected during a pause contributes only to that pause's counts, including on Stop. A PNG write failure detected during the Stop drain is recorded with its original detection time. If the journal cannot accept the report, it counts toward `omitted_health`.
 - More than 256 capture health records are counted in `omitted_health` instead of written.
 
 The manifest `health` block holds pauses, gap rows, blind intervals, dropped stills, `recovered_prefix: false`, per-stream dropped totals by reason and suppressed totals by class, the activity losses (13.2) and `omitted_health`. The reader reconciles it with the stream summaries.
@@ -481,7 +481,7 @@ The controller owns the classification. Owners report typed `FaultReport` values
 | 6 | Collector provider call still running at request deadline + 750 ms | F |
 | 7 | Collector input-lane write outstanding beyond the 500 ms coverage stall, or control-lane write beyond the lease | F |
 | 8 | Collector request deadline expiry where the call returns before deadline + 750 ms | G |
-| 9 | Encoder failure or rejected segment verification on a monitor; a segment close or rotation part failing before the Stop deadline expired; encoder release failure at a format change or at Stop | L-required (that monitor's video) |
+| 9 | Encoder failure or failed segment preparation on a monitor; a segment close or rotation part failing before the Stop deadline expired; encoder release failure at a format change or at Stop | L-required (that monitor's video) |
 | 10 | Helper exit or transport break | L-required (input) |
 | 11 | Input producer progress stall | G (blind interval) from 250 ms; L-required (input) from 5 s |
 | 12 | Required Raw Input registration loss or required hook loss (D-2 B) | L-required (input), blind until Stop |
@@ -491,7 +491,7 @@ The controller owns the classification. Owners report typed `FaultReport` values
 | 16 | PNG encoder exit | L-auxiliary (stills) |
 | 17 | Clipboard worker exit | L-auxiliary (clipboard) |
 | 18 | Queue overflow, malformed packet, unknown device, optional device failure, display enumeration race, identity failure for one spelling, hotkey stall, late suspend finalization, per-request UIA, IME or element timeout | G |
-| 19 | A segment's verification result not received within the verification allowance | L-required (that monitor's video) |
+| 19 | Historical verifier timeout | Retired for ordinary recording (VID-7) |
 | 20 | Frames staging overflow after one slot interval of waiting | F |
 | 21 | A video worker's frames mark does not advance for T while Recording | F |
 
@@ -586,11 +586,11 @@ Read corrections (C1):
 
 ### 13.10 Segment verification and encoder selection (V3, V4)
 
-- The video worker performs rotation (IDR, finalize, flush, next part) and hands the closed part to a per-monitor verifier thread through a queue of two. Encoding continues. A full verifier queue makes the worker wait and is counted.
-- The verifier decodes the segment and checks timing and dimensions. Only after success, and an authorization check immediately before the rename, is the `.part` renamed to `.mp4`. A verifier that cannot initialize COM returns its cause as the first part's verdict and exits; every part stays `.part`. An already published `.mp4` is never deleted on a later elevated revocation; the remaining race window is benign because the segment contains only frames admitted while the visit was approved.
-- A rejected verification is L-required for that monitor (row 9). A result not received within the verification allowance resolves the segment's rows as `segment_unverified`, keeps the `.part` and is L-required (row 19). Only an unfinished required segment at the Stop deadline is F.
+- At rotation, finalize the MP4, release the sink writer and flush the part. Each journal timing pair comes from a successfully written sample. Frames receives the finalized media with its resolved rows and checks authorization and the deadline before renaming the part. An unpublished part contributes no published segment.
+- Full decoding remains applicable to actual media correction, REL-3 recovery of a remaining part, and the closed-package gate before Submit. Gate 2 compares each decoded picture with its journal timing within 1 ms.
+- Finalization and publication errors follow the existing failure paths. An unfinished required segment at the Stop deadline remains a required finalization failure.
 - Display read failures give unavailable fields instead of failing. An output whose color mode or rectangle cannot be read affects only that monitor; another selected monitor still resolves. HDR without an SDR white level uses the system BGRA8 conversion with a health row. Encoder selection failure at reconfigure is L-required for that monitor (capability selection, not recovery). Rejected hardware candidates are recorded with their causes (`encoder_candidate_rejected`), also when the selection fails because no encoder qualifies. The encoder self-check pictures are converted on the capture thread.
-- Pause: while rows of the closed epoch await verification, the paused worker applies arrived verdicts and publishes each verified segment (`.part` → `.mp4`) and its rows at once, instead of at Resume or Stop. The overdue check (row 19) is not applied during the pause, so a pause does not change which parts are abandoned. A video-loss report from a rejected verification during the pause can therefore precede the resume rows.
+- At Pause, publish the resolved prefix and close the lane mark once all staged rows have drained.
 - Hardware format negotiation (A7.11) extends the existing native-first/binary size search. For each size, try `full` (codec controls, full H.264 output, full NV12 input), `types_first` (same media types, then codec controls), `minimal_output` (output without optional color attributes, full NV12 input, then controls), and `encoder_type` (clone each driver-advertised H.264 output, supply required shape/profile/bitrate, then controls). In every strategy the supported B-picture-count control is set to zero before setting the output type (VID-5); the deferred controls above are latency/VBR/peak/GOP. The last strategy sets NV12 input first where accepted; an output-first MFT returning `MF_E_TRANSFORM_TYPE_NOT_SET` may advertise its output without input, which is set after output. Advertised types are tried in driver order on separate transforms, up to 64; an activation/device/input failure before reading a type ends that strategy without advancing its index; enumeration errors and limit exhaustion are explicit diagnostic outcomes. A driver-provided type is never accepted merely because it was advertised.
 - Every successfully configured attempt runs the existing 30-picture check, including SPS/VUI, dimensions, FPS, PTS order, no B-slices and initial/forced IDR. Existing B-frame rejection ends that hardware candidate; an admission interruption ends selection. ShutdownObject releases the activation's cached object before another attempt. A shutdown failure ends selection rather than risking instance reuse. Remember both the size and negotiation strategy/type index for the final re-creation of the best size, and repeat its self-check. Software keeps the original `full` configuration.
 - NV12 conversion remains studio-range BT.709 gamma 2.2. Minimal output negotiation omits optional output color attributes only; the input retains them. The existing SPS parser rejects explicit conflicting VUI. The MP4 output media type is labelled with the converter's color attributes, including when VUI is absent, without renegotiating the encoder after a successful probe.
@@ -640,9 +640,10 @@ Merge (no loss, no blocking between monitors):
 - Each video worker decides every non-paused slot in real time, including while its monitor is absent and after its own video L fault. Rows go to a bounded per-monitor lane of ceil(T × effective FPS) rows; a row that does not fit stays in the worker's staging. After each enqueue the worker publishes an atomic mark (epoch, receipt, next slot); all its rows below the mark are already in the lane.
 - The merge thread releases the smallest lane head by (`recv_t_us`, monitor, slot) while every other monitor's constraint admits it: the monitor's mark for the current epoch, the opening floor R until that monitor publishes a mark of the new epoch, and no constraint after its closing mark until the next opening. A row the writer cannot take stays at the lane head.
 - Opening: at Start and every resume the controller sends Opening(e, R) to the merge thread and waits up to 1 s for its acknowledgement before any video worker sees epoch e. The merge thread does no file IO, so a missing acknowledgement is a journal failure (F).
-- Segment flush: a segment whose outcome is final asks for a flush of the frames journal through its last row, which waits until the merge has released that row. A segment with no rows asks for the prefix written so far, at once. Requests still pending when the merge finishes are flushed then.
+- On actual MP4 rotation the monitor worker notifies the journal owner directly. It drains its bounded intake for Input, Context and Stills in stream order and synchronizes their files under REL-1.
+- Frames receives a transient flush marker on the last row of each closed segment, including a withdrawn row. After appending that row in journal order, Frames synchronizes the written prefix to disk before releasing the next row. Packet eviction drops its markers. An empty segment requests an immediate sync of the written prefix. Periodic and final syncs also cover surviving unmarked rows.
 - Row 20 (F): staging that still exceeds its bound after one slot interval of waiting for lane space.
-- Row 21 (F): the merge thread's watchdog reports a worker whose mark does not advance for T = segment duration + IDR allowance + verification allowance + one slot, measured as suspend-excluded elapsed time; an unknown interval restarts the measurement. It applies only while the controller is Recording. It skips a monitor whose full lane still holds rows, because those rows wait for another monitor's mark. It also watches an older epoch's mark that was never closed: at a pause a worker publishes its closing mark only when no staged row remains, so while rows of that epoch still await verification its last mark keeps constraining. On a report the lane is closed at its last mark, later rows of that worker are discarded and the undelivered slot range is recorded in diagnostics and the manifest.
+- Row 21 (F): the merge thread's watchdog reports a worker whose mark does not advance for T = segment duration + IDR allowance + verification allowance + one slot, measured as suspend-excluded elapsed time; an unknown interval restarts the measurement. It applies only while the controller is Recording. It skips a monitor whose full lane still holds rows, because those rows wait for another monitor's mark. It also watches an older epoch's mark that was never closed: at a pause a worker publishes its closing mark only when no staged row remains, so while rows of that epoch still await publication its last mark keeps constraining. On a report the lane is closed at its last mark, later rows of that worker are discarded and the undelivered slot range is recorded in diagnostics and the manifest.
 - Each row also keeps its publication time as `published_t_us`; `recv_t_us` is never taken from publication time.
 
 ## Event scheduling clarification — 2026-12-03
@@ -653,7 +654,7 @@ publish readiness. The capture owner then rechecks authoritative state. Its next
 wait is bounded by the existing selection, quiet, scroll, Observe, approval,
 readback, conversion and lifecycle deadlines. A batch limited by its service quota
 continues without waiting for a new external event. A missing/reconfiguring monitor
-retains private decision and selected-work bounds but does not schedule an Observe
+retains selected-work bounds but does not schedule an Observe
 operation that cannot run in that state.
 
 The existing PNG rate window schedules its exact next admission. Finalization
@@ -661,6 +662,8 @@ makes deferred jobs eligible for terminal handling immediately. Delayed writes
 preserve source/receipt/event times. Publication still requires current approval;
 a completion notification is never approval. PDF, privacy rules, automatic stills,
 thumbnail change detection, video pacing and buffer limits remain unchanged.
+
+**2026-12-08 implementation update.** For current event delivery, capture-time prohibitions, evidence adoption and closed-media correction, use sections 5–8 of [the architecture](SCREEN_FIX_ARCHITECTURE.md). The following dated sections describe the earlier implementation. Its READY files, ROOT publication, head partitions and per-frame positive proof reuse have been retired.
 
 ## 14. Live correction and accepted-event completion (2026-12-03; incremental follow-up 2026-12-04)
 

@@ -1800,6 +1800,7 @@ name = "screen-fix-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "concurrent-queue",
  "png",
  "screen-fix-elevated",
  "screen-fix-native-observation",
@@ -1836,6 +1837,7 @@ name = "screen-fix-native-observation"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "concurrent-queue",
  "screen-fix-protocol",
  "serde",
  "windows",

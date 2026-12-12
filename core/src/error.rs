@@ -161,6 +161,16 @@ impl CaptureError {
         }
     }
 
+    /// Keep the worker's diagnostic context and retained recording when a prior fault won Stop.
+    pub(crate) fn with_first_attempt(mut self, first: CaptureError) -> Self {
+        let previous = self.failure();
+        self.cause = first.cause;
+        if !previous.same_cause(&self.failure()) && !self.additional_failures().iter().any(|cause| cause.same_cause(&previous)) {
+            self = self.with_additional_failure(previous);
+        }
+        self
+    }
+
     pub(crate) fn cause(&self) -> &CaptureCause {
         &self.cause
     }

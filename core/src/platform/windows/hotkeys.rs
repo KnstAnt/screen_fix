@@ -4,13 +4,13 @@ use std::{
     collections::VecDeque,
     ptr::null_mut,
     sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        Arc, mpsc::{self, Receiver, SyncSender},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     thread,
 };
 
-use screen_fix_native_observation::{owner::{self, StartupError}, wake::WakeEvent};
+use screen_fix_native_observation::{LossCounter, LossSpan, owner::{self, StartupError}, wake::WakeEvent};
 
 use crate::{
     CaptureError,
@@ -41,8 +41,15 @@ const MAX_PENDING: usize = 16;
 /// `ToUnicodeEx` flag bit 2: do not change the keyboard state.
 const TO_UNICODE_KEEP_STATE: u32 = 0x4;
 
-#[derive(Clone)]
-pub struct RecorderHotkeys(Arc<Owner>);
+pub struct RecorderHotkeys {
+    owner: Arc<Owner>,
+    inbox: Option<Inbox>,
+    returned: Receiver<Inbox>,
+    return_to_ui: SyncSender<Inbox>,
+}
+
+// Keep the receipt uptime with the native 32-bit tick for retirement filtering.
+type Inbox = Receiver<(HotkeyActivation, u64)>;
 
 struct Owner {
     shared: Arc<Shared>,
@@ -58,20 +65,29 @@ struct Shared {
     stop: AtomicBool,
     /// A manual-reset event set with `stop`, so the pump leaves its wait at once.
     wake: WakeEvent,
-    inbox: Mutex<HotkeyInbox>,
+    commands: SyncSender<(HotkeyActivation, u64)>,
+    consumed: AtomicU64,
+    lost: LossCounter,
+    before: AtomicI64,
+    failed: AtomicBool,
+    retired_ms: AtomicU64,
     notify: HotkeyNotifier,
 }
 
 impl Shared {
-    fn new(notify: HotkeyNotifier) -> Result<Self, CaptureError> {
+    fn new(notify: HotkeyNotifier) -> Result<(Self, Inbox), CaptureError> {
         let wake = WakeEvent::new(true)
             .map_err(|error| controller_error("Start recorder hotkeys", error.raw_os_error(), error.to_string()))?;
-        Ok(Self { stop: AtomicBool::new(false), wake, inbox: Mutex::default(), notify })
+        let (commands, incoming) = mpsc::sync_channel(MAX_PENDING + 1);
+        Ok((Self { stop: AtomicBool::new(false), wake, commands, consumed: AtomicU64::new(0),
+            lost: LossCounter::default(), before: AtomicI64::new(0), failed: AtomicBool::new(false),
+            retired_ms: AtomicU64::new(0), notify },
+            incoming))
     }
 
     /// The pump stops for good: hotkeys are no longer available.
     fn fail(&self) {
-        self.inbox.lock().unwrap_or_else(PoisonError::into_inner).batch.failed = true;
+        self.failed.store(true, Ordering::Release);
         (self.notify)();
     }
 
@@ -82,51 +98,15 @@ impl Shared {
     }
 }
 
-#[derive(Default)]
-struct HotkeyInbox {
-    active: bool,
-    retired_at_ms: Option<u64>,
-    batch: HotkeyBatch,
-}
-
-impl HotkeyInbox {
-    fn ready_for_start(&self) -> bool {
-        !self.active && self.retired_at_ms.is_none_or(|retired| clock::uptime_ms() > retired)
-    }
-
-    fn retire_attempt(&mut self) {
-        // Retire controls still buffered for the completed attempt.
-        self.retired_at_ms = Some(clock::uptime_ms());
-        self.batch.events.clear();
-        self.batch.stop = None;
-        self.batch.loss = None;
-        self.active = false;
-    }
-
-    /// Whether `take_start` can return the accepted activation.
-    fn accept(&mut self, activation: HotkeyActivation, received_ms: u64) -> bool {
-        // WM_HOTKEY carries the posting tick, which can precede our read
-        // from the OS queue or our acquisition of the inbox lock.
-        let eligible = self.retired_at_ms.is_none_or(|retired| {
-            let age = (received_ms as u32).wrapping_sub(activation.message_tick.0);
-            if age > i32::MAX as u32 {
-                return false;
-            }
-            // Native ticks are coarse. A message in the retirement tick
-            // cannot prove it was posted after the previous attempt.
-            received_ms.checked_sub(u64::from(age)).is_some_and(|posted| posted > retired)
-        });
-        if eligible {
-            self.batch.push(activation);
-        }
-        eligible && !self.active && activation.action == RecorderAction::Start
-    }
+fn eligible(event: HotkeyActivation, now: u64, retired: u64) -> bool {
+    if retired == 0 { return true; }
+    let age = (now as u32).wrapping_sub(event.message_tick.0);
+    age <= i32::MAX as u32 && now.checked_sub(u64::from(age)).is_some_and(|posted| posted > retired)
 }
 
 #[derive(Default)]
 pub(crate) struct HotkeyBatch {
     events: VecDeque<HotkeyActivation>,
-    stop: Option<HotkeyActivation>,
     pub before: Option<QpcTick>,
     pub loss: Option<ControlLoss>,
     pub failed: bool,
@@ -134,20 +114,7 @@ pub(crate) struct HotkeyBatch {
 
 impl HotkeyBatch {
     pub fn into_events(self) -> impl Iterator<Item = HotkeyActivation> {
-        let mut events = self.events.into_iter().collect::<Vec<_>>();
-        events.extend(self.stop);
-        events.sort_unstable_by_key(|activation| activation.sequence);
-        events.into_iter()
-    }
-
-    fn push(&mut self, activation: HotkeyActivation) {
-        if self.events.len() < MAX_PENDING {
-            self.events.push_back(activation);
-        } else if activation.action == RecorderAction::Stop && self.stop.is_none() {
-            self.stop = Some(activation);
-        } else {
-            ControlLoss::record(&mut self.loss, activation.at);
-        }
+        self.events.into_iter()
     }
 }
 
@@ -156,7 +123,9 @@ impl RecorderHotkeys {
     /// P12 supplies the settings UX over these same typed bindings.
     /// The pump calls `notify` from its own thread; see [`HotkeyNotifier`].
     pub fn open(bindings: HotkeyBindings, notify: HotkeyNotifier) -> Result<Self, CaptureError> {
-        let shared = Arc::new(Shared::new(notify)?);
+        let (shared, inbox) = Shared::new(notify)?;
+        let shared = Arc::new(shared);
+        let (return_to_ui, returned) = mpsc::sync_channel(1);
         let owner_data = Arc::clone(&shared);
         let started = owner::spawn("recorder-hotkeys", false, || {}, move |ready| {
             match Registration::open(bindings) {
@@ -169,7 +138,7 @@ impl RecorderHotkeys {
             }
         });
         match started {
-            Ok((owner, ())) => Ok(Self(Arc::new(Owner { shared, thread: Some(owner.handle), keys: bindings.virtual_keys() }))),
+            Ok((owner, ())) => Ok(Self { owner: Arc::new(Owner { shared, thread: Some(owner.handle), keys: bindings.virtual_keys() }), inbox: Some(inbox), returned, return_to_ui }),
             Err(StartupError::Spawn(error)) => Err(controller_error("Start recorder hotkeys", error.raw_os_error(), error.to_string())),
             Err(StartupError::Failed(error)) => Err(error),
             Err(StartupError::Timeout) => {
@@ -181,64 +150,72 @@ impl RecorderHotkeys {
 
     /// Idle UI takes the request to start, then hands consumption to the
     /// controller. Any later system activations remain in their native order.
-    pub fn take_start(&self) -> Option<HotkeyActivation> {
-        let mut inbox = self.0.shared.inbox.lock().unwrap_or_else(PoisonError::into_inner);
-        if !inbox.ready_for_start() {
-            return None;
-        }
-        let batch = &mut inbox.batch;
-        while let Some(event) = batch.events.pop_front() {
-            if event.action == RecorderAction::Start {
-                if batch.stop.is_some_and(|stop| stop.sequence < event.sequence) {
-                    batch.stop = None;
-                }
+    pub fn take_start(&mut self) -> Option<HotkeyActivation> {
+        if self.inbox.is_none() { self.inbox = self.returned.try_recv().ok(); }
+        if !self.ready_for_start() { return None; }
+        let inbox = self.inbox.as_mut()?;
+        let retired = self.owner.shared.retired_ms.load(Ordering::Acquire);
+        for (event, received_ms) in inbox.try_iter().take(MAX_PENDING + 1) {
+            self.owner.shared.consumed.fetch_add(1, Ordering::Release);
+            if event.action == RecorderAction::Start && eligible(event, received_ms, retired) {
                 return Some(event);
             }
         }
-        batch.stop = None;
-        batch.loss = None;
+        let _ = self.owner.shared.lost.take();
         None
     }
 
-    pub fn available(&self) -> bool {
-        !self.0.shared.inbox.lock().unwrap_or_else(PoisonError::into_inner).batch.failed
-    }
+    pub fn available(&self) -> bool { !self.owner.shared.failed.load(Ordering::Acquire) }
 
     pub fn ready_for_start(&self) -> bool {
-        self.0.shared.inbox.lock().unwrap_or_else(PoisonError::into_inner).ready_for_start()
+        self.inbox.is_some() && clock::uptime_ms() > self.owner.shared.retired_ms.load(Ordering::Acquire)
     }
 
-    pub(crate) fn claim(&self) -> Result<ActiveHotkeys, CaptureError> {
-        let mut inbox = self.0.shared.inbox.lock().unwrap_or_else(PoisonError::into_inner);
-        if inbox.active {
-            return Err(controller_error("Use recorder hotkeys", None, "An attempt already owns the hotkey input."));
+    pub(crate) fn claim(&mut self) -> Result<ActiveHotkeys, CaptureError> {
+        if !self.ready_for_start() {
+            return Err(controller_error("Use recorder hotkeys", None, "The hotkey receiver is unavailable."));
         }
-        if !inbox.ready_for_start() {
-            return Err(controller_error("Use recorder hotkeys", None, "The previous hotkey commands are still clearing. Try Start again."));
-        }
-        inbox.active = true;
-        Ok(ActiveHotkeys(self.clone()))
+        Ok(ActiveHotkeys { owner: self.owner.clone(), inbox: self.inbox.take(), return_to_ui: self.return_to_ui.clone() })
     }
 }
 
-pub(crate) struct ActiveHotkeys(RecorderHotkeys);
+pub(crate) struct ActiveHotkeys {
+    owner: Arc<Owner>,
+    inbox: Option<Inbox>,
+    return_to_ui: SyncSender<Inbox>,
+}
 
 impl ActiveHotkeys {
-    pub(crate) fn virtual_keys(&self) -> [u16; 4] { (self.0).0.keys }
+    pub(crate) fn virtual_keys(&self) -> [u16; 4] { self.owner.keys }
 
     pub(crate) fn drain(&self) -> HotkeyBatch {
-        let mut inbox = (self.0).0.shared.inbox.lock().unwrap_or_else(PoisonError::into_inner);
-        let pending = &mut inbox.batch;
-        HotkeyBatch {
-            events: std::mem::take(&mut pending.events), stop: pending.stop.take(),
-            before: pending.before, loss: pending.loss.take(), failed: pending.failed,
-        }
+        let shared = &self.owner.shared;
+        let inbox = self.inbox.as_ref().expect("active hotkey receiver");
+        let before = shared.before.load(Ordering::Acquire);
+        let retired = shared.retired_ms.load(Ordering::Acquire);
+        let events = inbox.try_iter().take(MAX_PENDING + 1).filter_map(|(event, received_ms)| {
+            shared.consumed.fetch_add(1, Ordering::Release);
+            eligible(event, received_ms, retired).then_some(event)
+        }).collect();
+        let loss = shared.lost.take().map(|span| ControlLoss {
+            first: span.first, last: span.last, count: Some(span.count),
+        });
+        HotkeyBatch { events, before: (before != 0).then_some(QpcTick(before)),
+            loss, failed: shared.failed.load(Ordering::Acquire) }
     }
 }
 
 impl Drop for ActiveHotkeys {
     fn drop(&mut self) {
-        (self.0).0.shared.inbox.lock().unwrap_or_else(PoisonError::into_inner).retire_attempt();
+        let shared = &self.owner.shared;
+        if let Some(inbox) = self.inbox.take() {
+            let discarded = inbox.try_iter().take(MAX_PENDING + 1).count();
+            shared.consumed.fetch_add(discarded as u64, Ordering::Release);
+            let _ = shared.lost.take();
+            shared.retired_ms.store(clock::uptime_ms(), Ordering::Release);
+            let _ = self.return_to_ui.try_send(inbox);
+            (shared.notify)();
+        }
     }
 }
 
@@ -336,6 +313,8 @@ struct PumpFailed;
 /// Deliver the hotkey activations until stop.
 fn pump(shared: &Shared, registration: &Registration) -> Result<(), PumpFailed> {
     let mut sequence = 0_u64;
+    let mut sent = 0_u64;
+    let mut reserved_stop = 0_u64;
     while !shared.stop.load(Ordering::Acquire) {
         let observed = clock::qpc();
         let mut received = Vec::new();
@@ -366,16 +345,26 @@ fn pump(shared: &Shared, registration: &Registration) -> Result<(), PumpFailed> 
             };
             received.push((activation, clock::uptime_ms()));
         }
-        let startable = {
-            let mut inbox = shared.inbox.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut startable = false;
-            for (event, received_ms) in received {
-                startable |= inbox.accept(event, received_ms);
+        let mut startable = false;
+        for (event, received_ms) in received {
+            if !eligible(event, received_ms, shared.retired_ms.load(Ordering::Acquire)) { continue; }
+            let consumed = shared.consumed.load(Ordering::Acquire);
+            // Delivery positions count successful sends only. The reserved Stop
+            // occupies its own slot until that exact position is consumed.
+            let stop_pending = reserved_stop > consumed;
+            let ordinary = sent - consumed - u64::from(stop_pending);
+            if ordinary == MAX_PENDING as u64 {
+                if event.action != RecorderAction::Stop || stop_pending {
+                    shared.lost.note(LossSpan::at(event.at));
+                    continue;
+                }
+                reserved_stop = sent + 1;
             }
-            // An early return releases the inbox before the caller fails the pump.
-            inbox.batch.before = Some(observed.map_err(|_| PumpFailed)?);
-            startable
-        };
+            shared.commands.try_send((event, received_ms)).map_err(|_| PumpFailed)?;
+            sent += 1;
+            startable |= event.action == RecorderAction::Start;
+        }
+        shared.before.store(observed.map_err(|_| PumpFailed)?.0, Ordering::Release);
         if startable {
             (shared.notify)();
         }

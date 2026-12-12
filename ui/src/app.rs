@@ -123,7 +123,7 @@ struct SetupInventory {
 enum RecordingState {
     #[default]
     Idle,
-    Running { session: SessionHandle, status: SessionStatus, stop_requested: bool },
+    Running { session: std::rc::Rc<SessionHandle>, status: SessionStatus, stop_requested: bool },
     Reporting { message: String, result: Receiver<String>, remedy: Option<Remedy> },
     Complete(Result<SessionResult, Failed>),
 }
@@ -215,7 +215,7 @@ impl eframe::App for ScreenFix {
         self.close_after_recording &= self.incomplete_pending || matches!(self.state, RecordingState::Running { .. });
 
         if matches!(self.state, RecordingState::Idle | RecordingState::Complete(_)) {
-            if let Some(hotkeys) = self.hotkeys.registered.as_ref() {
+            if let Some(hotkeys) = self.hotkeys.registered.as_mut() {
                 // The hotkey pump requests a repaint for a Start activation; it
                 // does not report the previous attempt's hotkeys clearing.
                 if let Some(activation) = hotkeys.take_start() {
@@ -786,7 +786,7 @@ impl ScreenFix {
         {
             return;
         }
-        let Some(hotkeys) = &self.hotkeys.registered else { return };
+        let Some(hotkeys) = &mut self.hotkeys.registered else { return };
         self.last_status = None;
         self.command_error = None;
         let setup = &self.setup;
@@ -812,6 +812,7 @@ impl ScreenFix {
         };
         match platform::start_recording_with_hotkeys(config, hotkeys, activation) {
             Ok(session) => {
+                let session = std::rc::Rc::new(session);
                 let observed = self.indicator.window.as_mut().map_or(Ok(()), |window| window.observe(&session));
                 self.setup.record_clipboard = false;
                 self.state = RecordingState::Running { session, status: SessionStatus::default(), stop_requested: false };

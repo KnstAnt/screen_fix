@@ -1,49 +1,32 @@
 //! One monitor's open MP4 segment, and the bookkeeping of a finalized part
-//! until its verification result.
+//! until Frames publication.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use windows::Win32::Media::MediaFoundation::*;
 
 use crate::{
     capture::frame::FrameCoverage,
     package::metadata::{Geometry, SegmentEncoding, SegmentSummary},
-    protocol::{ClockOrigin, MonitorId, SegmentId, SessionTimeUs},
-    platform::windows::{ProbeError, clock, controller::{AwakeMark, WorkerSession}, mp4, slots, stage, unavailable},
+    protocol::{MonitorId, SegmentId, SessionTimeUs},
+    platform::windows::{ProbeError, mp4, slots, stage, unavailable},
 };
 
-use super::{RecordedSlot, VERIFICATION_ALLOWANCE_US};
+use super::RecordedSlot;
 
-/// A segment handed to the verifier. Its rows stay staged until the verdict.
+/// Finalized segment and matching rows staged for Frames publication.
 pub(super) struct Verifying {
     pub(super) summary: SegmentSummary,
     pub(super) index: Vec<slots::Row>,
     pub(super) coverage: Option<Arc<FrameCoverage>>,
-    claim: mp4::Claim,
-    /// The QPC at which the part was closed, with the suspend sequence read after it.
-    pub(super) handoff: AwakeMark,
-    /// The verification allowance left at that QPC, sleep excluded.
-    pub(super) allowance: Duration,
-}
-
-impl Verifying {
-    /// Overdue: its rows are resolved and a late verdict is discarded.
-    pub(super) fn abandoned(&self) -> bool {
-        self.claim.is_abandoned()
-    }
-
-    /// Abandon the part and take its rows, unless already abandoned or its
-    /// publication began (its verdict then follows).
-    pub(super) fn abandon(&mut self) -> Option<Vec<slots::Row>> {
-        self.claim.try_abandon().then(|| std::mem::take(&mut self.index))
-    }
+    pub(super) verified: Option<mp4::Verified>,
 }
 
 pub(super) enum Closed {
     /// No part remains: an empty or revoked segment with its resolved rows.
     Resolved(Vec<slots::Row>),
-    /// A finalized part for the verifier, and a final row withdrawn now.
-    Part { pending: Verifying, part: mp4::SegmentToVerify, suppressed: Option<slots::Row> },
+    /// An open writer handed to PNG and its pending Frames index.
+    Part { pending: Verifying, job: mp4::FinishJob, suppressed: Option<slots::Row> },
 }
 
 pub(super) struct Segment {
@@ -64,6 +47,23 @@ impl Segment {
         coverage: Option<Arc<FrameCoverage>>,
     ) -> Self {
         Self { id, start, offset, encoding, mux, index: Vec::new(), pending: None, coverage }
+    }
+
+    pub(super) fn mark_withdrawal(&mut self, id: crate::protocol::FrameId) -> bool {
+        let mut matched = false;
+        for row in &mut self.index {
+            if row.frame_id == Some(id) {
+                row.withdrawn_for_repair = true;
+                matched = true;
+            }
+        }
+        if let Some((slot, _, _)) = &mut self.pending
+            && slot.row.frame_id == Some(id) {
+            slot.withdrawn = true;
+            slot.row.withdrawn_for_repair = true;
+            matched = true;
+        }
+        matched
     }
 
     /// Drop the segment and remove its `.part`.
@@ -104,10 +104,9 @@ impl Segment {
         Ok(())
     }
 
-    /// Write the held picture and finalize, release and flush the part on
-    /// the video worker. Verification and publication follow on the verifier.
+    /// Write the last picture and transfer the compressed writer without finalizing it.
     pub(super) fn close(
-        mut self, monitor: MonitorId, geometry: Geometry, worker: &WorkerSession, origin: ClockOrigin,
+        mut self, monitor: MonitorId, geometry: Geometry,
     ) -> Result<Closed, ProbeError> {
         let coverage = self.coverage.take();
         let cutoff = || coverage.as_ref().and_then(|coverage| coverage.before());
@@ -143,26 +142,15 @@ impl Segment {
         };
         let expected = self.index.iter().map(|row| row.pts_100ns.zip(row.duration_100ns)
             .ok_or_else(|| unavailable("The segment frame has no planned timing"))).collect::<Result<Vec<_>, _>>()?;
-        let Some(part) = self.mux.close(self.id, expected, geometry.video_size, || worker.segment_deadline(), Box::new(authorized))? else {
-            let before = cutoff().ok_or_else(|| unavailable("Revoked video media has no coverage cutoff"))?;
-            withdraw_revoked(&mut self.index, before);
-            self.index.extend(suppressed);
-            return Ok(Closed::Resolved(self.index));
-        };
-        // The allowance runs from the end of the segment's media and includes
-        // any wait for a verifier slot.
-        let closed_qpc = clock::qpc()?;
-        let suspends = worker.suspend_marks().sequence;
-        let lag = origin.time(closed_qpc)?.0.saturating_sub(media_before.0);
-        let allowance = Duration::from_micros(VERIFICATION_ALLOWANCE_US.saturating_sub(u64::try_from(lag).unwrap_or(0)));
+        let job = self.mux.into_finish_job(self.id, expected, geometry.video_size, Box::new(authorized))?;
         let pending = Verifying {
             summary: SegmentSummary {
                 monitor, segment: self.id, common_start_us: self.start, frame_count: self.index.len() as u64,
                 local_end_100ns: 0, published_bytes: None, geometry, encoding: Some(self.encoding),
             },
-            index: self.index, coverage, claim: part.claim.clone(), handoff: AwakeMark { qpc: closed_qpc, suspends }, allowance,
+            index: self.index, coverage, verified: None,
         };
-        Ok(Closed::Part { pending, part, suppressed })
+        Ok(Closed::Part { pending, job, suppressed })
     }
 }
 

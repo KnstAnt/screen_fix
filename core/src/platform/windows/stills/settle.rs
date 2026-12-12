@@ -4,12 +4,11 @@
 use std::rc::Rc;
 
 use crate::{
-    capture::observation::ProvisionalInputKind,
     protocol::{FrameId, SessionTimeUs},
     util::raise,
 };
 
-use super::super::{context::FrameApproval, native::{HeldFrame, NativeImages}, still_png, still_time::Interval};
+use super::super::{native::{FrameHistory, HeldFrame}, still_png, still_time::Interval};
 use super::{
     SETTLED_US, Step, Stills,
     slot::{DropReason, Public, Selected, State},
@@ -18,6 +17,20 @@ use super::{
 pub(super) const QUIET_US: i64 = 500_000;
 const CHANGE_LIMIT: f64 = 0.002;
 
+/// Decision for one in-scope frame, independent of pixel ownership.
+pub(in crate::platform::windows) enum QuietStep { AlreadyExamined, AwaitScore, Extend, Restart }
+
+pub(in crate::platform::windows) fn quiet_step(last: Option<FrameId>, id: FrameId, sampled: bool, change: Option<f64>) -> QuietStep {
+    let Some(last) = last else { return QuietStep::Restart };
+    if id.sequence.0 <= last.sequence.0 { return QuietStep::AlreadyExamined; }
+    if !sampled { return QuietStep::AwaitScore; }
+    if last.sequence.0.checked_add(1) == Some(id.sequence.0) && change.is_some_and(|value| value < CHANGE_LIMIT) {
+        QuietStep::Extend
+    } else {
+        QuietStep::Restart
+    }
+}
+
 /// The quiet tracker of the settling slots.
 #[derive(Default)]
 pub(super) struct Quiet {
@@ -25,6 +38,9 @@ pub(super) struct Quiet {
     /// quiet; none before one, or after a reset.
     after: Option<SessionTimeUs>,
     candidate: Option<Candidate>,
+    snapshot: Option<(Interval, Option<FrameId>, u64)>,
+    pending: Option<super::super::readback_selection::Reply>,
+    complete: bool,
 }
 
 /// The first frame of the current quiet run, held for the settling slots.
@@ -39,17 +55,20 @@ impl Quiet {
     /// An action or a scroll end at `at` restarts the quiet run after it.
     pub(super) fn invalidate(&mut self, at: SessionTimeUs) {
         raise(&mut self.after, at);
-        self.candidate = None;
+        self.release();
     }
 
     /// Forget the quiet run and its start.
     pub(super) fn reset(&mut self) {
-        self.candidate = None;
+        self.release();
         self.after = None;
     }
 
     /// Release the candidate's hold; the quiet run starts again.
     pub(super) fn release(&mut self) {
+        self.snapshot = None;
+        self.pending = None;
+        self.complete = false;
         self.candidate = None;
     }
 
@@ -59,10 +78,9 @@ impl Quiet {
 }
 
 impl Stills {
-    pub(super) fn settle_step(&mut self, step: Step<'_>, approval: Option<FrameApproval>,
+    pub(super) fn settle_step(&mut self, step: Step<'_>, current: Option<Interval>,
         input_before: Option<SessionTimeUs>,
     ) {
-        let current = approval.map(|approval| step.interval(&approval));
         self.expire_settling(current, step.now);
         let Some(interval) = current else {
             self.quiet.release();
@@ -73,9 +91,82 @@ impl Stills {
             return;
         }
         let Some(after) = self.quiet.after else { return };
-        if self.track_quiet(step.images, interval, after) {
+        let complete = if self.selection.is_some() {
+            self.buffer_quiet(step.history, interval, after)
+        } else {
+            self.track_quiet(step.history, interval, after)
+        };
+        if complete {
             self.confirm_quiet(interval, step.now, input_before);
         }
+    }
+
+    fn buffer_quiet(&mut self, history: &FrameHistory, interval: Interval, after: SessionTimeUs) -> bool {
+        use super::super::readback_selection::{self, Choice, Query};
+        use std::sync::mpsc::TryRecvError;
+        let snapshot = (interval, history.records.back().map(|f| f.metadata.id), history.change_revision);
+        if self.quiet.snapshot.is_some_and(|(old, _, _)| old != interval) { self.quiet.release(); }
+        if let Some(reply) = &self.quiet.pending {
+            let result = reply.try_recv();
+            if matches!(result, Err(TryRecvError::Empty)) { return false; }
+            self.quiet.pending = None;
+            match result {
+                Ok(Ok(Choice::Quiet { run, awaiting_score })) => {
+                    if let Some(id) = awaiting_score {
+                        // A score already published before this request would have preceded it in the FIFO.
+                        let record = history.records.iter().find(|frame| frame.metadata.id == id);
+                        if record.is_none() || record.and_then(|frame| frame.sampled_revision)
+                            .zip(self.quiet.snapshot).is_some_and(|(sampled, (_, _, requested))| sampled <= requested) {
+                            self.settling_history_lost(interval, super::super::still_time::Missing::HistoryLost);
+                            return false;
+                        }
+                    }
+                    self.quiet.complete = awaiting_score.is_none();
+                    if let Some((candidate, last)) = run {
+                        if self.quiet.candidate.as_ref().is_some_and(|old| old.frame.metadata.id != candidate.id) {
+                            self.quiet.candidate = None;
+                        }
+                        let frame = match self.holds.accept_buffer_candidate(candidate, history, still_png::Priority::Settled) {
+                            Ok(frame) => frame,
+                            Err(super::super::native::RetentionError::HistoryLost) => {
+                                self.settling_history_lost(interval, super::super::still_time::Missing::HistoryLost);
+                                return false;
+                            }
+                            Err(super::super::native::RetentionError::Capacity) => {
+                                self.drop_settling(DropReason::SettledRetentionPressure, |slot| slot.interval == Some(interval));
+                                self.quiet.reset();
+                                return false;
+                            }
+                        };
+                        self.quiet.candidate = Some(Candidate { interval, last, since: frame.metadata.source_t_us, frame });
+                    }
+                }
+                Ok(Err(missing)) => {
+                    self.settling_history_lost(interval, missing);
+                    return false;
+                }
+                _ => {
+                    self.drop_settling(DropReason::StillJobCapacity, |slot| slot.interval == Some(interval));
+                    self.quiet.reset();
+                    return false;
+                }
+            }
+        }
+        if self.quiet.snapshot == Some(snapshot) { return self.quiet.complete; }
+        let (input, notify) = self.selection.as_ref().expect("CPU selection owner");
+        let run = self.quiet.candidate.as_ref().map(|quiet| (quiet.frame.metadata.id, quiet.last));
+        self.quiet.pending = Some(readback_selection::single(input, notify.clone(), history, interval, Query::Quiet(after, run)));
+        self.quiet.snapshot = Some(snapshot);
+        false
+    }
+
+    fn settling_history_lost(&mut self, interval: Interval, missing: super::super::still_time::Missing) {
+        for slot in &mut self.public {
+            if matches!(slot.state, State::Settling) && slot.interval == Some(interval) {
+                slot.state = State::Selected(Selected::Missing(missing));
+            }
+        }
+        self.quiet.reset();
     }
 
     /// End the settling slots that cannot be confirmed in `current`.
@@ -95,22 +186,18 @@ impl Stills {
     /// Follow the quiet candidate of `interval` through the frames after
     /// `after`: a run of consecutive frames each changing less than
     /// `CHANGE_LIMIT`. False while a frame still awaits its change score.
-    fn track_quiet(&mut self, images: &NativeImages, interval: Interval, after: SessionTimeUs) -> bool {
-        for frame in images.history().iter().filter(|frame| interval.contains(&frame.metadata) && frame.metadata.source_t_us > after) {
+    fn track_quiet(&mut self, history: &FrameHistory, interval: Interval, after: SessionTimeUs) -> bool {
+        for frame in history.records.iter().filter(|frame| interval.contains(&frame.metadata) && frame.metadata.source_t_us > after) {
             let meta = &frame.metadata;
-            if let Some(quiet) = &mut self.quiet.candidate {
-                if quiet.interval == interval && meta.id.sequence.0 <= quiet.last.sequence.0 {
+            let previous = self.quiet.candidate.as_mut().filter(|quiet| quiet.interval == interval);
+            match quiet_step(previous.as_ref().map(|quiet| quiet.last), meta.id, frame.sampled_revision.is_some(), frame.change) {
+                QuietStep::AlreadyExamined => continue,
+                QuietStep::AwaitScore => return false,
+                QuietStep::Extend => {
+                    if let Some(quiet) = previous { quiet.last = meta.id; }
                     continue;
                 }
-                if !frame.change_sampled {
-                    return false;
-                }
-                if quiet.interval == interval && quiet.last.sequence.0.checked_add(1) == Some(meta.id.sequence.0)
-                    && frame.change.is_some_and(|change| change < CHANGE_LIMIT)
-                {
-                    quiet.last = meta.id;
-                    continue;
-                }
+                QuietStep::Restart => {}
             }
             // Release the previous candidate before claiming another distinct hold.
             self.quiet.release();
@@ -131,11 +218,7 @@ impl Stills {
         let eligible_at = SessionTimeUs(quiet.since.0.saturating_add(QUIET_US));
         // Wait for the existing input certification prefix and any
         // in-owner handoff which can still invalidate this candidate.
-        let unresolved_action = self.pending.iter().any(|entry| {
-            entry.interval == current && entry.received() <= now
-                && entry.opening.request.kind != ProvisionalInputKind::PreMotion
-        });
-        if now < eligible_at || input_before.is_none_or(|before| before <= eligible_at) || unresolved_action {
+        if now < eligible_at || input_before.is_none_or(|before| before <= eligible_at) {
             return;
         }
         for slot in &mut self.public {

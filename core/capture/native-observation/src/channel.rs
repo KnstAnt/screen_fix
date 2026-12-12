@@ -26,8 +26,10 @@ use windows_sys::Win32::{
 use screen_fix_protocol::ipc::{CoreToHelper, HelperToCore, MAX_PACKET_BYTES, PacketError};
 
 const COMMAND_SLOTS: usize = 8;
-const EVIDENCE_SLOTS: usize = 256;
-const LAYOUT_VERSION: u32 = 2;
+// Cover one Raw Input batch and both hook batches. A power of two keeps
+// slot indexing continuous when the shared u32 read/write cursors wrap.
+pub const EVIDENCE_SLOTS: usize = crate::input::MAX_POLL_RECORDS.next_power_of_two();
+const LAYOUT_VERSION: u32 = 4;
 const STATUS_SLOTS: usize = 4;
 
 #[repr(C)]
@@ -86,6 +88,11 @@ pub struct RecorderEndpoint {
     view: View,
     mapping: OwnedHandle,
 }
+
+// SAFETY: this endpoint uniquely owns its mapped view. Moving it transfers the
+// sole recorder-side consumer. The Windows view and handle are process-local,
+// and the peer communicates only through the ring's existing atomic protocol.
+unsafe impl Send for RecorderEndpoint {}
 
 pub struct HelperEndpoint(View);
 

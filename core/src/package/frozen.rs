@@ -6,7 +6,24 @@ use super::{ArtifactKind, RAW_VIDEO,
 
 pub(super) fn reconcile(layout: &AttemptLayout, video: &[MonitorVideo],
     images: Option<&[ImageFile]>, cursors: Option<&[ImageFile]>, check: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    video_inventory(layout, video, false, &check)?;
+    reconcile_images(layout, images, cursors, &check)
+}
+
+pub(super) fn reconcile_images(layout: &AttemptLayout, images: Option<&[ImageFile]>,
+    cursors: Option<&[ImageFile]>, check: &impl Fn() -> io::Result<()>) -> io::Result<()> {
+    image_inventory(layout.root(), images, true, check)?;
+    image_inventory(layout.root(), cursors, false, check)?;
+    check()
+}
+
+/// The same physical inventory is read-only before final correction and removes
+/// proven unreferenced video only after all handlers and final journal readers end.
+fn video_inventory(layout: &AttemptLayout, video: &[MonitorVideo], remove_unreferenced: bool,
+    check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     check()?;
+    // Validate every referenced file before the first removal. An incomplete
+    // descriptor or missing/corrupt referenced extent is never an orphan.
     for (index, monitor) in video.iter().enumerate() {
         if video[..index].iter().any(|other| other.monitor == monitor.monitor)
             || monitor.segments.windows(2).any(|pair| pair[0].segment.0 >= pair[1].segment.0) {
@@ -19,32 +36,71 @@ pub(super) fn reconcile(layout: &AttemptLayout, video: &[MonitorVideo],
             file(&layout.path(ArtifactKind::VideoSegment { monitor: monitor.monitor, segment: segment.segment }), bytes)?;
         }
     }
-    // Enumerate physical files as well as inventory entries. A successful
-    // rename followed by a failed row/summary handoff must not hide an orphan.
-    for directory in fs::read_dir(layout.root().join(RAW_VIDEO))? {
-        check()?;
-        let directory = directory?;
-        if !directory.file_type()?.is_dir() { return Err(inconsistent()); }
-        let name = directory.file_name().into_string().map_err(|_| inconsistent())?;
-        let monitor = name.strip_prefix('m').and_then(|id| id.parse::<u32>().ok())
-            .map(crate::protocol::MonitorId).ok_or_else(inconsistent)?;
-        if name != format!("m{}", monitor.0) { return Err(inconsistent()); }
-        for entry in fs::read_dir(directory.path())? {
+    let mut removed = 0_u64;
+    let result = (|| {
+        let directories = match fs::read_dir(layout.root().join(RAW_VIDEO)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && video.iter().all(|monitor| monitor.segments.is_empty()) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for directory in directories {
             check()?;
-            let entry = entry?;
-            let name = entry.file_name().into_string().map_err(|_| inconsistent())?;
-            let uri = format!("{}/{}", ArtifactKind::video_dir(monitor), name);
-            let Some(ArtifactKind::VideoSegment { segment, .. }) = ArtifactKind::from_relative_uri(&uri) else {
-                return Err(inconsistent());
-            };
-            let owner = video.iter().find(|owner| owner.monitor == monitor).ok_or_else(inconsistent)?;
-            let index = owner.segments.binary_search_by_key(&segment.0, |row| row.segment.0).map_err(|_| inconsistent())?;
-            file(&entry.path(), owner.segments[index].published_bytes.ok_or_else(inconsistent)?)?;
+            let directory = directory?;
+            if !directory.file_type()?.is_dir() { return Err(inconsistent()); }
+            let name = directory.file_name().into_string().map_err(|_| inconsistent())?;
+            let monitor = name.strip_prefix('m').and_then(|id| id.parse::<u32>().ok())
+                .map(crate::protocol::MonitorId).ok_or_else(inconsistent)?;
+            if name != format!("m{}", monitor.0) { return Err(inconsistent()); }
+            for entry in fs::read_dir(directory.path())? {
+                check()?;
+                let entry = entry?;
+                if !entry.file_type()?.is_file() { return Err(inconsistent()); }
+                let name = entry.file_name().into_string().map_err(|_| inconsistent())?;
+                let uri = format!("{}/{}", ArtifactKind::video_dir(monitor), name);
+                let canonical = uri.strip_suffix(".part").unwrap_or(&uri);
+                let Some(ArtifactKind::VideoSegment { monitor: owner, segment }) = ArtifactKind::from_relative_uri(canonical)
+                    else { return Err(inconsistent()); };
+                if owner != monitor { return Err(inconsistent()); }
+                let referenced = canonical == uri && video.iter().find(|owner| owner.monitor == monitor)
+                    .is_some_and(|owner| owner.segments.binary_search_by_key(&segment.0, |row| row.segment.0).is_ok());
+                if remove_unreferenced && !referenced {
+                    match fs::remove_file(entry.path()) {
+                        Ok(()) => removed += 1,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
         }
+        check()
+    })();
+    if remove_unreferenced {
+        crate::devlog::devlog!("package", "video_cleanup removed={} failed={}", removed, u8::from(result.is_err()));
     }
-    image_inventory(layout.root(), images, true, &check)?;
-    image_inventory(layout.root(), cursors, false, &check)?;
-    check()
+    result
+}
+
+/// Startup cancellation/failure can legitimately have no Frames or video files.
+/// This check never infers absent references for an existing physical file.
+pub(super) fn has_video_files(layout: &AttemptLayout) -> io::Result<bool> {
+    let directories = match fs::read_dir(layout.root().join(RAW_VIDEO)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for directory in directories {
+        let directory = directory?;
+        if !directory.file_type()?.is_dir() { return Ok(true); }
+        if fs::read_dir(directory.path())?.next().transpose()?.is_some() { return Ok(true); }
+    }
+    Ok(false)
+}
+
+/// Called once after all using handlers have joined and the final journal
+/// scan has retained only referenced entries. No live cleanup or Drop IO.
+pub(super) fn remove_unreferenced_video(layout: &AttemptLayout, video: &[MonitorVideo],
+    check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+    video_inventory(layout, video, true, check)
 }
 
 fn image_inventory(root: &Path, images: Option<&[ImageFile]>, still: bool,
@@ -95,14 +151,15 @@ mod tests {
     impl Drop for Directory { fn drop(&mut self) { let _ = fs::remove_dir_all(self.0.root()); } }
 
     #[test]
-    fn renamed_segment_missing_from_owner_inventory_blocks_completion() {
+    fn readonly_inventory_preserves_extra_files_until_final_reference_cleanup() {
         let directory = Directory::new();
         let layout = &directory.0;
         fs::create_dir(layout.root().join(ArtifactKind::video_dir(MonitorId(1)))).unwrap();
         let path = layout.path(ArtifactKind::VideoSegment { monitor: MonitorId(1), segment: SegmentId(1) });
         // Extent reconciliation does not substitute for the existing decoder.
         fs::write(&path, b"extent").unwrap();
-        assert!(reconcile(layout, &[], Some(&[]), Some(&[]), || Ok(())).is_err());
+        reconcile(layout, &[], Some(&[]), Some(&[]), || Ok(())).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"extent", "early reconciliation must not remove an orphan");
         let mut video = MonitorVideo { monitor: MonitorId(1), fps: 15, degraded: false, slots: 1, encoded: 1, repaired_samples: None,
             approval_suppressed: 0, unavailable: false, counters: Default::default(), intervals_without_video: 0,
             short_intervals_without_video: 0, open_interval: None,
@@ -114,6 +171,26 @@ mod tests {
         video.segments[0].published_bytes = Some(7);
         assert!(reconcile(layout, &[video], Some(&[]), Some(&[]), || Ok(())).is_err());
         assert_eq!(fs::read(path).unwrap(), b"extent", "reconciliation never deletes media");
+    }
+
+    #[test]
+    fn retained_unpublished_part_is_not_a_published_inventory_entry() {
+        let directory = Directory::new();
+        let layout = &directory.0;
+        fs::create_dir(layout.root().join(ArtifactKind::video_dir(MonitorId(1)))).unwrap();
+        let canonical = layout.path(ArtifactKind::VideoSegment { monitor: MonitorId(1), segment: SegmentId(1) });
+        let part = canonical.with_extension("mp4.part");
+        fs::write(&part, b"unpublished bytes").unwrap();
+        reconcile(layout, &[], Some(&[]), Some(&[]), || Ok(())).unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"unpublished bytes", "retained parts are not deleted");
+        assert!(!canonical.exists());
+        let malformed = part.with_file_name("seg_1.mp4.part");
+        fs::write(&malformed, b"not a canonical part name").unwrap();
+        assert!(reconcile(layout, &[], Some(&[]), Some(&[]), || Ok(())).is_err());
+        fs::remove_file(malformed).unwrap();
+        fs::remove_file(&part).unwrap();
+        fs::create_dir(&part).unwrap();
+        assert!(reconcile(layout, &[], Some(&[]), Some(&[]), || Ok(())).is_err(), "a directory is not a retained media part");
     }
 
     #[test]

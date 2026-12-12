@@ -99,6 +99,11 @@ not itself authorize PNG/file publication. Preserve foreground, admission and
 privacy checks. Avoid waiting for slow UI interpretation, final classification or
 journal publication just to protect a potentially relevant frame.
 
+Before dequeuing the next capture, when three of the four native textures are in use,
+start transferring the oldest still-needed source if staging and RAM are available.
+Capture can use the fourth texture while this transfer is pending. If all four
+textures are in use, apply the existing pressure policy before taking another frame.
+
 Before replacing the oldest GPU history frame:
 
 1. If selected for saving, transfer it into its reserved RAM place promptly.

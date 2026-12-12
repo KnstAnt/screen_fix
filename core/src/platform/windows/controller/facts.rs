@@ -1,4 +1,4 @@
-//! The lifecycle facts behind the controller's mutex, grouped by the event
+//! The controller's thread-local session facts, grouped by the event
 //! that resets each group.
 
 use std::{
@@ -7,28 +7,25 @@ use std::{
 };
 
 use crate::{
-    CaptureError,
     package::{
         diagnostics::Failure, journal::HealthRecord, metadata::{ClockAnchor, SourceEvidence}, outcome::HealthKind,
     },
-    platform::windows::{ProbeError, clock, preflight::{ForegroundApproval, ForegroundCheck}, unavailable},
+    platform::windows::{clock, preflight::ForegroundApproval},
     protocol::{AdmissionEpoch, ClockOrigin, MessageTickAnchor, MonitorId, QpcTick, SessionTimeUs},
     session::{
         AdmissionBoundary, PauseReason, SessionPhase, SessionStatus,
-        fault::{FaultLog, FaultReport},
+        fault::{FaultClass, FaultLog, FaultReport},
         hotkey::{ControlLoss, ControlNotice, RecorderAction},
     },
-    util::push_bounded,
 };
 
 use super::{
-    AwakeMark, disk,
-    source::{SelectedInterval, SelectedSource, SourcePreparation},
-    worker::{FixtureNotice, InputFailure, PauseProducer, PausedVideo, VideoFailure},
+    AwakeMark,
+    source::{SelectedInterval, SelectedSource},
+    worker::PauseProducer,
 };
 
 const MAX_CONTROL_NOTICES: usize = 32;
-const MAX_HEALTH_REPORTS: usize = 256;
 
 /// The controller's lifecycle state machine. `status.phase` is the state; the
 /// groups below are its associated data. Only the controller thread changes
@@ -57,7 +54,7 @@ const MAX_HEALTH_REPORTS: usize = 256;
 /// - `clock.failed`: the clock or a boundary sample failed; one-way. It ends
 ///   source activity and refuses Complete publication.
 /// - `source.change`: the admitted source must change at the next boundary;
-///   set by `require_source_change`, cleared by `select_source` on reopening.
+///   latched by the controller, cleared by `select_source` on reopening.
 /// - `complete_publication`: `Awaiting` → `Authorized` or `Expired`; one-way.
 /// - `bounds.closed` / `bounds.opened`: the current closing and opening boundaries.
 /// - `pause.suspend`, `segment_deadline`: suspend and Stop bounds on video
@@ -66,6 +63,7 @@ const MAX_HEALTH_REPORTS: usize = 256;
 ///   outcome (§6.2).
 #[derive(Default)]
 pub(super) struct Facts {
+    pub(super) first_attempt: std::sync::Arc<std::sync::OnceLock<FaultReport>>,
     /// The UI status. `Facts::status_view` adds the fields derived from the
     /// other facts.
     pub(super) status: SessionStatus,
@@ -74,18 +72,9 @@ pub(super) struct Facts {
     pub(super) pause: PauseFacts,
     pub(super) source: SourceFacts,
     pub(super) reports: Reports,
-    pub(super) admission_check: AdmissionCheck,
-    /// Advanced when a lock or pause discards the admission check; a result
-    /// of an earlier generation is dropped.
-    pub(super) admission_generation: u64,
-    /// The suspend sequence read at the previous hotkey drain.
-    pub(super) hotkey_suspends: u64,
-    pub(super) hotkeys: ControlPrefix,
-    pub(super) fixture_saves: VecDeque<FixtureNotice>,
-    pub(super) next_save: u64,
-    pub(super) disk: Option<disk::Sample>,
     pub(super) stop_deadline: Option<Instant>,
     /// Useful-progress bounds for selected still work; separate from video/input.
+    pub(super) still_periods: BTreeMap<MonitorId, (AdmissionEpoch, QpcTick, bool, bool)>,
     pub(super) still_drains: BTreeMap<MonitorId, Instant>,
     pub(super) still_finalization_until: Option<Instant>,
     pub(super) session_end_deadline: Option<Instant>,
@@ -93,7 +82,6 @@ pub(super) struct Facts {
     pub(super) completed_prefix: Option<AdmissionBoundary>,
     /// Only the joined recording worker enters repair; never reopens admission.
     pub(super) repair: Option<Repair>,
-    pub(super) live_repair: Option<LiveRepair>,
     /// The Stop and session-end bound on segment finalization and
     /// verification. Suspend never sets it (D-5 A).
     pub(super) segment_deadline: Option<Instant>,
@@ -102,12 +90,14 @@ pub(super) struct Facts {
 /// The session clock and the admission boundaries.
 #[derive(Default)]
 pub(super) struct Boundaries {
-    pub(super) origin: Option<ClockOrigin>,
+    pub(super) origin: std::sync::Arc<std::sync::OnceLock<ClockOrigin>>,
     /// The current opening boundary.
     pub(super) opened: Option<AdmissionBoundary>,
     /// The current closing boundary: the pause cutoff, or the Stop boundary
     /// when Stop arrived while recording.
     pub(super) closed: Option<AdmissionBoundary>,
+    /// Message tick mapping at the current cutoff, retained through a paused Stop.
+    pub(super) closing_tick_anchor: Option<MessageTickAnchor>,
     pub(super) stop: Option<AdmissionBoundary>,
 }
 
@@ -128,8 +118,6 @@ pub(super) struct PauseFacts {
     pub(super) prefix: PausePrefix,
     /// Cleared when the pause reopens or every video producer finished.
     pub(super) suspend: SuspendBound,
-    /// The previous pause's cutoff and interval reasons.
-    pub(super) last: Option<(AdmissionBoundary, Vec<PauseReason>)>,
 }
 
 /// The producers' progress on one pause cutoff. It stays readable after the
@@ -138,7 +126,9 @@ pub(super) struct PauseFacts {
 pub(super) struct PausePrefix {
     /// The producers that finished their prefix at the cutoff.
     pub(super) finished: BTreeSet<PauseProducer>,
-    pub(super) video: BTreeMap<MonitorId, PausedVideo>,
+    /// Media close precedes row delivery and the video producer's pause certificate.
+    pub(super) video: BTreeMap<MonitorId, Instant>,
+    pub(super) video_ranges: BTreeSet<MonitorId>,
     /// The cutoff whose input prefix the input pump closed.
     pub(super) input: Option<AdmissionBoundary>,
     /// Every reason that held during the pause interval.
@@ -151,9 +141,9 @@ pub(super) struct PausePrefix {
 /// The suspend bounds of a pause that began with sleep (D-5 A).
 #[derive(Default)]
 pub(super) struct SuspendBound {
-    /// The suspend sequence whose pause still waits for its video producers.
-    pub(super) wait: Option<u64>,
-    /// The suspend budget offered to the elevated collector's cleanup only.
+    /// Check the segment deadline once for this sleep pause.
+    pub(super) watch_segments: bool,
+    /// Deadline measured from the suspend callback, also used for elevated cleanup.
     pub(super) cleanup: Option<Instant>,
 }
 
@@ -164,8 +154,9 @@ pub(super) struct SourceFacts {
     pub(super) epoch: u64,
     /// The admitted epoch whose source is the elevated collector.
     pub(super) elevated_epoch: Option<AdmissionEpoch>,
-    pub(super) change: bool,
-    pub(super) preparation: Option<SourcePreparation>,
+    change: bool,
+    change_input: Option<super::super::pipeline::channel::Receiver<()>>,
+    pub(super) preparation: Option<std::sync::Arc<super::source::SourceChange>>,
     pub(super) ready: Option<SelectedSource>,
     pub(super) startup_target: Option<ForegroundApproval>,
     pub(super) evidence: SourceEvidence,
@@ -173,34 +164,66 @@ pub(super) struct SourceFacts {
 }
 
 impl SourceFacts {
-    /// Drop the pending source preparation and the source it selected.
-    pub(super) fn cancel_preparation(&mut self) {
-        self.preparation = None;
+    pub(super) fn open_change_input(&mut self, epoch: AdmissionEpoch) -> super::source::SourceChange {
+        let (send, receive) = super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+        self.change_input = Some(receive);
+        super::source::SourceChange { epoch, send }
+    }
+
+    // Before the controller consumes the request, admission must already be
+    // closed. Receipt and latching happen under the same controller guard.
+    pub(super) fn changing(&self) -> bool {
+        self.change || self.change_pending()
+    }
+
+    pub(super) fn change_pending(&self) -> bool {
+        self.change_input.as_ref().is_some_and(|input| !input.is_empty())
+    }
+
+    pub(super) fn activate(&mut self, epoch: AdmissionEpoch) -> super::source::SourceChange {
         self.ready = None;
+        let prepared = self.preparation.take();
+        self.change = false;
+        prepared.as_deref().filter(|change| change.epoch == epoch).cloned().unwrap_or_else(|| self.open_change_input(epoch))
+    }
+
+    /// Every elevated pause requires a new preparation. Retire this endpoint
+    /// immediately so outstanding reads cannot survive until the next opening.
+    pub(super) fn close_elevated(&mut self, epoch: AdmissionEpoch) {
+        if self.elevated_epoch == Some(epoch) && self.preparation.is_none() {
+            self.receive_change();
+            self.change_input = None;
+        }
+    }
+
+    pub(super) fn receive_change(&mut self) -> bool {
+        if self.preparation.is_none() && self.change_input.as_mut().is_some_and(|input| input.try_recv().is_ok()) {
+            self.change = true;
+        }
+        self.change
+    }
+
+    /// Drop the pending source preparation and the source it selected.
+    pub(super) fn cancel_preparation(&mut self, lifecycle: &super::lifecycle::Lifecycle) {
+        self.ready = None;
+        if let Some(pending) = self.preparation.take() {
+            self.change_input = None;
+            lifecycle.pipeline_notify().publish_input_boundary(super::super::pipeline::Boundaries {
+                cancelled_preparation: Some(pending.epoch), ..Default::default()
+            });
+        }
     }
 }
 
 /// Failures and health conditions for the attempt's report.
 #[derive(Default)]
 pub(super) struct Reports {
-    pub(super) encoder_negotiation: crate::package::metadata::EncoderNegotiation,
-    pub(super) video_failures: Vec<VideoFailure>,
     /// Capture and video health conditions for the context stream, in report order.
-    pub(super) health: Vec<HealthRecord>,
-    /// Conditions beyond `MAX_HEALTH_REPORTS`, counted in the manifest health block.
+    pub(super) context_health: Option<crate::package::journal::CaptureHealthSender>,
+    /// Conditions beyond `MAX_CAPTURE_HEALTH`, counted in the manifest health block.
     pub(super) omitted_health: u64,
-    pub(super) input_failures: Vec<InputFailure>,
     /// Attempt failures and activity losses in report order (§6.2).
     pub(super) faults: FaultLog,
-}
-
-#[derive(Default)]
-pub(super) enum AdmissionCheck {
-    #[default]
-    Idle,
-    Requested,
-    Running,
-    Finished(Result<ForegroundCheck, CaptureError>),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -220,6 +243,14 @@ pub(in crate::platform::windows) struct ControlPrefix {
     pub failed: bool,
 }
 
+impl From<ControlNotice> for ControlPrefix {
+    fn from(notice: ControlNotice) -> Self {
+        let mut batch = Self::default();
+        batch.push(notice);
+        batch
+    }
+}
+
 impl ControlPrefix {
     pub(super) fn push(&mut self, notice: ControlNotice) {
         if self.notices.len() < MAX_CONTROL_NOTICES {
@@ -231,41 +262,145 @@ impl ControlPrefix {
         }
     }
 
-    /// Take the pending notices and loss; the progress mark and the failure stay.
-    pub(super) fn take(&mut self) -> Self {
-        let kept = Self { before: self.before, failed: self.failed, ..Self::default() };
-        std::mem::replace(self, kept)
+    pub(super) fn publish(self, sender: &super::super::pipeline::channel::Sender<Self>) {
+        sender.send_merged(self, |new, mut old| {
+            let recent = std::mem::take(new);
+            old.before = recent.before.or(old.before);
+            old.failed |= recent.failed;
+            if let Some(loss) = recent.loss { ControlLoss::merge(&mut old.loss, loss); }
+            for notice in recent.notices.into_iter().chain(recent.stop) { old.push(notice); }
+            *new = old;
+        });
     }
 
     pub fn notices(&self) -> impl Iterator<Item = ControlNotice> + '_ {
         self.notices.iter().copied().chain(self.stop)
     }
 
-    pub fn into_notices(self) -> impl Iterator<Item = ControlNotice> {
-        let mut notices = self.notices.into_iter().collect::<Vec<_>>();
-        notices.extend(self.stop);
-        notices.sort_unstable_by_key(|notice| notice.activation.sequence);
-        notices.into_iter()
+}
+
+pub(in crate::platform::windows) struct ControlInbox {
+    receive: super::super::pipeline::channel::Receiver<ControlPrefix>,
+    before: Option<QpcTick>,
+    failed: bool,
+}
+
+impl ControlInbox {
+    pub(super) fn new(receive: super::super::pipeline::channel::Receiver<ControlPrefix>) -> Self {
+        Self { receive, before: None, failed: false }
+    }
+
+    pub fn take(&mut self) -> ControlPrefix {
+        let mut batch = self.receive.try_recv().unwrap_or_default();
+        self.before = batch.before.or(self.before);
+        self.failed |= batch.failed;
+        batch.before = self.before;
+        batch.failed = self.failed;
+        batch
     }
 }
 
-pub(super) struct LiveRepair {
-    pub(super) clients: u32,
-    pub(super) suspend_sequence: u64,
-    pub(super) hard_deadline: Option<Instant>,
+#[cfg(test)]
+mod control_delivery_tests {
+    use super::*;
+    use crate::{protocol::MessageTickMs, session::hotkey::{ControlOutcome, HotkeyActivation}};
+
+    #[test]
+    fn closing_input_takes_pending_hotkey_outcomes_once_in_receipt_order() {
+        let (send, receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+        let mut inbox = ControlInbox::new(receive);
+        let outcomes = [
+            (RecorderAction::Checkpoint, ControlOutcome::CheckpointRequested),
+            (RecorderAction::Stop, ControlOutcome::StopRequested),
+            (RecorderAction::Checkpoint, ControlOutcome::AlreadyStopping),
+        ];
+        for (i, (action, outcome)) in outcomes.into_iter().enumerate() {
+            ControlPrefix::from(ControlNotice { activation: HotkeyActivation { action, sequence: i as u64,
+                at: QpcTick(10 + i as i64), message_tick: MessageTickMs(i as u32), virtual_key: 0 }, outcome }).publish(&send);
+        }
+        let batch = inbox.take();
+        assert_eq!(batch.notices().map(|n| (n.activation.action, n.outcome)).collect::<Vec<_>>(), outcomes);
+        assert_eq!(batch.notices().map(|n| n.activation.at.0).collect::<Vec<_>>(), [10, 11, 12]);
+        assert!(inbox.take().notices().next().is_none());
+    }
+
+    #[test]
+    fn repeated_start_and_reserved_stop_reach_context_in_order() {
+        let (send, receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+        let mut inbox = ControlInbox::new(receive);
+        for sequence in 0..MAX_CONTROL_NOTICES as u64 + 2 {
+            let stop = sequence == MAX_CONTROL_NOTICES as u64 + 1;
+            let action = if stop { RecorderAction::Stop } else { RecorderAction::Start };
+            let outcome = if stop { ControlOutcome::StopRequested } else { ControlOutcome::AlreadyStartingOrRecording };
+            let mut prefix = ControlPrefix::default();
+            prefix.push(ControlNotice { activation: HotkeyActivation { action, sequence, at: QpcTick(sequence as i64),
+                message_tick: MessageTickMs(sequence as u32), virtual_key: 0 }, outcome });
+            prefix.publish(&send);
+        }
+        let mut status = ControlPrefix::default();
+        status.before = Some(QpcTick(100));
+        status.failed = true;
+        status.publish(&send);
+        let batch = inbox.take();
+        let loss = batch.loss.unwrap();
+        assert_eq!((loss.first, loss.last, loss.count), (QpcTick(32), QpcTick(32), Some(1)));
+        let notices: Vec<_> = batch.notices().collect();
+        assert_eq!(notices.len(), MAX_CONTROL_NOTICES + 1);
+        for (i, notice) in notices[..MAX_CONTROL_NOTICES].iter().enumerate() {
+            assert_eq!(notice.outcome, ControlOutcome::AlreadyStartingOrRecording);
+            assert_eq!(notice.activation.sequence, i as u64);
+            assert_eq!(notice.activation.at, QpcTick(i as i64));
+        }
+        assert_eq!(notices[MAX_CONTROL_NOTICES].outcome, ControlOutcome::StopRequested);
+        let next = inbox.take();
+        assert_eq!(next.before, Some(QpcTick(100)));
+        assert!(next.failed && next.loss.is_none() && next.notices().next().is_none());
+    }
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Repair {
-    pub(super) suspend_sequence: u64,
+    pub(super) first_suspend: std::sync::Arc<std::sync::OnceLock<Instant>>,
     pub(super) hard_deadline: Option<Instant>,
     pub(super) verified_revision: Option<u64>,
 }
 
 impl Facts {
+    pub(super) fn attempt_clock(&self) -> Option<crate::package::metadata::AttemptClock> {
+        Some(crate::package::metadata::AttemptClock {
+            origin: self.bounds.origin.get().copied()?,
+            utc_anchors: self.clock.utc_anchors.clone(),
+            stop: self.bounds.stop,
+            last_admitted_boundary: self.bounds.closed,
+        })
+    }
+
+    pub(super) fn apply_still_drain(&mut self, update: super::StillDrainUpdate) {
+        let period = (update.cutoff.epoch, update.cutoff.qpc, update.stopping, update.finished);
+        if self.still_periods.get(&update.monitor).is_some_and(|last| *last > period) { return; }
+        let previous = self.still_periods.insert(update.monitor, period);
+        let same = previous.is_some_and(|(epoch, qpc, stopping, _)| (epoch, qpc, stopping) == (period.0, period.1, period.2));
+        if !same { self.still_drains.remove(&update.monitor); }
+        let until = if update.finished {
+            if self.still_drains.remove(&update.monitor).is_none() { return; }
+            update.at + std::time::Duration::from_secs(10)
+        } else {
+            *self.still_drains.entry(update.monitor).and_modify(|at| *at = (*at).max(update.at)).or_insert(update.at)
+        };
+        self.still_finalization_until = Some(self.still_finalization_until.map_or(until, |at| at.max(until)));
+    }
+
+    pub(super) fn drain_limits(&self) -> super::super::pipeline::DrainLimits {
+        super::super::pipeline::DrainLimits {
+            stop: self.stop_deadline,
+            segment: self.segment_deadline,
+            forced: self.session_end_deadline.into_iter().chain(self.pause.suspend.cleanup).min(),
+            finalization: self.finalization_deadline(),
+        }
+    }
+
     pub(super) fn finalization_deadline(&self) -> Option<Instant> {
-        if let Some(repair) = self.repair {
-            return repair.hard_deadline.into_iter().chain(self.session_end_deadline)
+        if let Some(repair) = &self.repair {
+            return repair.hard_deadline.into_iter().chain(repair.first_suspend.get().copied()).chain(self.session_end_deadline)
                 .chain(self.pause.suspend.cleanup).min();
         }
         self.stop_deadline.map(|stop| {
@@ -276,35 +411,47 @@ impl Facts {
 
     /// The session time now; none before the clock exists or when a sample fails.
     pub(super) fn now(&self) -> Option<SessionTimeUs> {
-        self.bounds.origin.and_then(|origin| origin.time(clock::qpc().ok()?).ok())
+        self.bounds.origin.get().copied().and_then(|origin| origin.time(clock::qpc().ok()?).ok())
     }
 
     /// The UI status with the fields derived from the other facts.
     pub(super) fn status_view(&self) -> SessionStatus {
         let mut status = self.status.clone();
-        status.repairing = self.repair.is_some() && status.phase == SessionPhase::Stopping;
+        let stopping = status.phase == SessionPhase::Stopping;
+        let publishing = self.complete_publication == CompletePublication::Authorized;
+        status.repairing = stopping && self.repair.is_some() && !publishing;
         status.pause_reasons = self.pause.reasons.iter().copied().collect();
-        status.final_publication_pending = status.phase == SessionPhase::Stopping
-            && self.complete_publication == CompletePublication::Authorized
-            && self.stop_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        // Repair has no ordinary Stop limit. Authorization ends its UI phase.
+        status.final_publication_pending = stopping && publishing
+            && (self.repair.is_some() || self.finalization_deadline().is_some_and(|deadline| Instant::now() >= deadline));
         status
     }
 
-    pub(super) fn check_clock(&self) -> Result<(), ProbeError> {
-        if self.clock.failed {
-            return Err(unavailable("The session clock or lifecycle controller failed"));
+    pub(super) fn receive_first_attempt(&mut self) {
+        if self.reports.faults.attempt_failure().is_none()
+            && let Some(report) = self.first_attempt.get().cloned() {
+            let at = self.now();
+            self.reports.faults.record(report, at);
         }
-        Ok(())
     }
 
     /// Record a fault in the controller's log. A lost activity becomes visible in the status at once.
     pub(super) fn record_fault(&mut self, report: FaultReport) {
+        let first = report.class() == FaultClass::Attempt && self.first_attempt.get().is_none()
+            && self.first_attempt.set(report.clone()).is_ok();
+        self.receive_first_attempt();
+        if first { return; }
         let now = self.now();
         if let Some(degraded) = self.reports.faults.record(report, now)
             && !self.status.degraded.contains(&degraded)
         {
             self.status.degraded.push(degraded);
         }
+    }
+
+    pub(super) fn send_health(&self, record: HealthRecord) -> bool {
+        let pause = self.bounds.closed.filter(|_| self.status.phase == SessionPhase::Paused).map(|cut| cut.time);
+        self.reports.context_health.as_ref().is_some_and(|sender| sender.try_send((record, pause)).is_ok())
     }
 
     /// A capture or video health condition for the context stream; dropped
@@ -316,8 +463,8 @@ impl Facts {
             return;
         };
         let health = HealthRecord { kind, failure, detected: at, first_affected: Some(at), ongoing, monitor, count: None };
-        if !push_bounded(&mut self.reports.health, health, MAX_HEALTH_REPORTS) {
-            crate::devlog::devlog!("health", "omitted beyond the controller bound {kind:?} monitor={:?} detected_us={}",
+        if !self.send_health(health) {
+            crate::devlog::devlog!("health", "omitted from Context {kind:?} monitor={:?} detected_us={}",
                 monitor.map(|monitor| monitor.0), at.0);
             self.reports.omitted_health = self.reports.omitted_health.saturating_add(1);
         }
@@ -350,11 +497,40 @@ mod repair_tests {
     use super::*;
     use std::time::Duration;
     #[test]
+    fn publication_status_tracks_the_effective_deadline_and_replaces_repair() {
+        let now = Instant::now();
+        let mut facts = Facts::default();
+        facts.status.phase = SessionPhase::Stopping;
+        facts.stop_deadline = Some(now);
+        facts.still_finalization_until = Some(now + Duration::from_secs(30));
+        facts.complete_publication = CompletePublication::Authorized;
+        assert!(!facts.status_view().final_publication_pending);
+        facts.session_end_deadline = Some(now);
+        assert!(facts.status_view().final_publication_pending);
+
+        facts.session_end_deadline = None;
+        facts.stop_deadline = facts.still_finalization_until;
+        facts.repair = Some(Repair { first_suspend: Default::default(), hard_deadline: None, verified_revision: None });
+        facts.complete_publication = CompletePublication::Awaiting;
+        assert!(facts.status_view().repairing);
+        assert!(!facts.status_view().final_publication_pending);
+        facts.repair.as_mut().unwrap().verified_revision = Some(1);
+        facts.complete_publication = CompletePublication::Authorized;
+        let pending = facts.status_view();
+        assert!(!pending.repairing && pending.final_publication_pending);
+        for phase in [SessionPhase::Finished, SessionPhase::Failed] {
+            facts.status.phase = phase;
+            let terminal = facts.status_view();
+            assert!(!terminal.repairing && !terminal.final_publication_pending);
+        }
+    }
+
+    #[test]
     fn repair_ignores_only_the_ordinary_stop_deadline() {
         let now = Instant::now();
         let mut facts = Facts::default();
         facts.stop_deadline = Some(now);
-        facts.repair = Some(Repair { suspend_sequence: 0, hard_deadline: None, verified_revision: None });
+        facts.repair = Some(Repair { first_suspend: Default::default(), hard_deadline: None, verified_revision: None });
         assert_eq!(facts.finalization_deadline(), None);
         facts.session_end_deadline = Some(now + Duration::from_secs(2));
         assert_eq!(facts.finalization_deadline(), facts.session_end_deadline);

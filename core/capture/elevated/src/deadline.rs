@@ -54,16 +54,8 @@ pub(crate) struct Deadline<'a> {
     /// The failure reported when `at` passes; each bound names its own stage.
     expired: Failure,
     cancellation: &'a Cancellation,
-    scope: Option<Scope<'a>>,
+    scope: Option<(&'a Cancellation, &'a Cancellation)>,
     peer: Option<&'a Process>,
-}
-
-/// The grant scope of an operation: its cancellation and a polled liveness
-/// predicate.
-#[derive(Clone, Copy)]
-struct Scope<'a> {
-    cancel: &'a Cancellation,
-    current: &'a dyn Fn() -> bool,
 }
 
 impl<'a> Deadline<'a> {
@@ -76,17 +68,15 @@ impl<'a> Deadline<'a> {
         Self { peer: Some(peer), ..self }
     }
 
-    /// Also fails with `ScopeClosed` once `cancel` is cancelled or `current`
-    /// returns false.
-    pub(crate) fn scoped(self, cancel: &'a Cancellation, current: &'a dyn Fn() -> bool) -> Self {
-        Self { scope: Some(Scope { cancel, current }), ..self }
+    pub(crate) fn scoped(self, grant: &'a Cancellation, visit: &'a Cancellation) -> Self {
+        Self { scope: Some((grant, visit)), ..self }
     }
 
     pub(crate) fn has_scope(self) -> bool { self.scope.is_some() }
 
     pub(crate) fn check(self) -> Result<()> {
         self.cancellation.check()?;
-        if self.scope.is_some_and(|scope| scope.cancel.check().is_err() || !(scope.current)()) {
+        if self.scope.is_some_and(|(grant, visit)| grant.check().is_err() || visit.check().is_err()) {
             return Err(Failure::ScopeClosed);
         }
         if let Some(peer) = self.peer {
@@ -103,32 +93,30 @@ impl<'a> Deadline<'a> {
     }
 
     pub(crate) fn wait_any(self, completed: &[&Handle]) -> Result<usize> {
-        let mut handles = Vec::with_capacity(3 + completed.len());
+        let mut handles = Vec::with_capacity(4 + completed.len());
         handles.push(self.cancellation.event.raw());
         let peer_wait = self.peer.map(|peer| {
             let index = handles.len() as u32;
             handles.push(peer.raw());
             WAIT_OBJECT_0 + index
         });
-        let grant_wait = self.scope.map(|scope| {
+        let scope_wait = self.scope.map(|(grant, visit)| {
             let index = handles.len() as u32;
-            handles.push(scope.cancel.event.raw());
-            WAIT_OBJECT_0 + index
+            handles.push(grant.event.raw());
+            handles.push(visit.event.raw());
+            WAIT_OBJECT_0 + index..WAIT_OBJECT_0 + index + 2
         });
         let first = handles.len() as u32;
         handles.extend(completed.iter().map(|event| event.raw()));
         let limit = handles.len() as u32;
         loop {
             self.check()?;
-            // Every other condition is a waited handle; only the scope
-            // predicate has to be polled.
             let remaining = self.at.saturating_duration_since(Instant::now());
-            let remaining = if self.scope.is_some() { remaining.min(POLL) } else { remaining };
             let outcome = unsafe { WaitForMultipleObjects(limit, handles.as_ptr(), 0, milliseconds(remaining)) };
             match outcome {
                 WAIT_OBJECT_0 => return Err(Failure::Cancelled),
                 index if Some(index) == peer_wait => return Err(Failure::PeerExited),
-                index if Some(index) == grant_wait => return Err(Failure::ScopeClosed),
+                index if scope_wait.as_ref().is_some_and(|range| range.contains(&index)) => return Err(Failure::ScopeClosed),
                 WAIT_TIMEOUT => {}
                 index if (WAIT_OBJECT_0 + first..WAIT_OBJECT_0 + limit).contains(&index) => {
                     self.check()?;

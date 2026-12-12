@@ -152,6 +152,19 @@ pub(super) fn poll_rows(
     mut row: impl FnMut(&[u8]),
     #[cfg(feature = "dev-log")] diagnostic_stages: [&'static str; 3],
 ) -> Result<bool, ProbeError> {
+    let Some((_guard, rows)) = map_rows(context, staging, row_bytes, height,
+        #[cfg(feature = "dev-log")] diagnostic_stages)? else { return Ok(false); };
+    #[cfg(feature = "dev-log")]
+    let _cpu = super::gpu_diagnostics::Cpu::new(diagnostic_stages[1]);
+    // The local guard keeps the staging resource mapped throughout the call.
+    unsafe { rows.for_each(&mut row); }
+    Ok(true)
+}
+
+pub(super) fn map_rows(context: &ID3D11DeviceContext, staging: &ID3D11Texture2D,
+    row_bytes: usize, height: usize,
+    #[cfg(feature = "dev-log")] diagnostic_stages: [&'static str; 3],
+) -> Result<Option<(Mapped, Rows)>, ProbeError> {
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     let map = {
         #[cfg(feature = "dev-log")]
@@ -159,10 +172,10 @@ pub(super) fn poll_rows(
         unsafe { context.Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped)) }
     };
     if map.as_ref().err().is_some_and(|error| error.code() == DXGI_ERROR_WAS_STILL_DRAWING) {
-        return Ok(false);
+        return Ok(None);
     }
     stage(map, "Map the capture staging texture")?;
-    let _mapped = Mapped { context, staging,
+    let guard = Mapped { context: context.clone(), staging: staging.clone(),
         #[cfg(feature = "dev-log")] diagnostic_stage: diagnostic_stages[2],
     };
     let pitch = mapped.RowPitch as usize;
@@ -173,26 +186,40 @@ pub(super) fn poll_rows(
     if mapped.pData.is_null() || pitch < row_bytes || (mapped.DepthPitch != 0 && extent > mapped.DepthPitch as usize) {
         return Err(unavailable("The capture staging layout is invalid"));
     }
-    #[cfg(feature = "dev-log")]
-    let _cpu = super::gpu_diagnostics::Cpu::new(diagnostic_stages[1]);
-    for index in 0..height {
-        // Pitch and mapped dimensions were checked. Padding never leaves the owner.
-        row(unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(index * pitch), row_bytes) });
-    }
-    Ok(true)
+    Ok(Some((guard, Rows { data: mapped.pData.cast(), pitch, row_bytes, height })))
 }
 
-struct Mapped<'a> {
-    context: &'a ID3D11DeviceContext,
-    staging: &'a ID3D11Texture2D,
+pub(super) struct Rows {
+    data: *const u8,
+    pitch: usize,
+    row_bytes: usize,
+    height: usize,
+}
+
+// Moving the descriptor does not access the immediate context. Reading it
+// requires the caller to keep the corresponding mapping alive.
+unsafe impl Send for Rows {}
+impl Rows {
+    /// Safety: keep the staging texture mapped and unavailable for GPU writes
+    /// until this call returns. Row slices cannot escape the callback.
+    pub(super) unsafe fn for_each(self, mut consume: impl FnMut(&[u8])) {
+        for index in 0..self.height {
+            consume(unsafe { std::slice::from_raw_parts(self.data.add(index * self.pitch), self.row_bytes) });
+        }
+    }
+}
+
+pub(super) struct Mapped {
+    context: ID3D11DeviceContext,
+    staging: ID3D11Texture2D,
     #[cfg(feature = "dev-log")] diagnostic_stage: &'static str,
 }
 
-impl Drop for Mapped<'_> {
+impl Drop for Mapped {
     fn drop(&mut self) {
         #[cfg(feature = "dev-log")]
         let _cpu = super::gpu_diagnostics::Cpu::new(self.diagnostic_stage);
-        unsafe { self.context.Unmap(self.staging, 0) };
+        unsafe { self.context.Unmap(&self.staging, 0) };
     }
 }
 

@@ -11,7 +11,7 @@ use crate::{
     package::outcome::LossReason,
     platform::windows::controller::Receipt,
     protocol::{
-        AdmissionEpoch, DeviceId, EventRef, Evidence, FocusGeneration, GeometryId, MonitorId, ObservationId, PhysicalPoint,
+        AdmissionEpoch, DeviceId, Evidence, FocusGeneration, GeometryId, MonitorId, ObservationId, PhysicalPoint,
         QpcTick, SessionTimeUs, UnavailableReason, ipc::{ForegroundAtReceipt, elevated::VisitBinding},
     },
     util::raise,
@@ -25,8 +25,7 @@ const POINTER_REST_US: i64 = 500_000;
 /// Motion idle time before a motion opens a pre-motion observation (IMG-2).
 const MOTION_IDLE_US: i64 = 300_000;
 
-/// This map owns the private envelopes for the bounded input prefix. P10
-/// can consume the same opening/resolution edges to drive actual retention.
+/// Input matching owns metadata and journal reservations until classification.
 pub(super) struct ProvisionalRequests {
     pending: BTreeMap<ObservationId, PrivateRequest>,
     endpoints: BTreeMap<MonitorId, stills::Requests>,
@@ -47,8 +46,8 @@ struct MotionRest {
 
 struct PrivateRequest {
     envelope: ProvisionalInputObservation,
-    decision: Option<stills::DecisionSender>,
-    deferred_source: Option<VisitBinding>,
+    source: Option<VisitBinding>,
+    source_ready: bool,
     rows: Option<stills::EarlyRows>,
 }
 
@@ -64,23 +63,6 @@ impl ProvisionalRequests {
         if input_live {
             for endpoint in self.endpoints.values() {
                 endpoint.input_progress(certified);
-            }
-        }
-    }
-
-    pub(super) fn approved_observation_gap(&self, at: SessionTimeUs, geometry: Evidence<GeometryId>, kind: Option<ProvisionalInputKind>,
-        observation: Option<ObservationId>,
-    ) {
-        if let Some(kind) = kind {
-            self.mark_action(at, geometry, kind);
-        }
-        // A motion that opened no pre-motion envelope reserved no still rows.
-        let reserved = kind != Some(ProvisionalInputKind::PreMotion)
-            || observation.and_then(|id| self.pending.get(&id)).is_some_and(|entry| entry.rows.is_some());
-        if reserved && let Some(kind) = kind {
-            // The gate had no confirmation capacity for the approved action.
-            for _ in 0..stills::trigger_rows(kind) {
-                self.rows.note_loss(at, LossReason::StagingPressure);
             }
         }
     }
@@ -159,25 +141,26 @@ impl ProvisionalRequests {
             .filter_map(|id| self.pending.get(&id).map(|entry| (id, entry)))
             .filter(|(_, entry)| entry.envelope.kind == kind)
             .max_by_key(|(_, entry)| (entry.envelope.geometry == geometry && entry.envelope.foreground_at_receipt == Some(proof)
-                    && entry.decision.is_some(), entry.envelope.device.is_some(),
+                    && entry.source_ready && entry.rows.is_some(), entry.envelope.device.is_some(),
                 std::cmp::Reverse(entry.envelope.time.recv_t_us)))
             .map(|(id, _)| id)
     }
 
-    pub(super) fn published(
+    pub(super) fn complete_action(
         &mut self, id: Option<ObservationId>, geometry: Evidence<GeometryId>, proof: ForegroundAtReceipt,
-        device: Option<DeviceId>, at: SessionTimeUs, kind: ProvisionalInputKind, event: EventRef, admission: AdmissionEpoch,
-    ) {
+        device: Option<DeviceId>, at: SessionTimeUs, kind: ProvisionalInputKind, admission: AdmissionEpoch,
+    ) -> Option<crate::package::journal::EventLinks> {
         self.mark_action(at, geometry, kind);
         let Some(mut entry) = id.and_then(|id| self.pending.remove(&id)) else {
             for _ in 0..stills::trigger_rows(kind) {
                 self.rows.note_loss(at, LossReason::RetentionUnavailable);
             }
-            return;
+            return None;
         };
-        let Some(mut rows) = entry.rows.take() else { return; };
+        let Some(mut rows) = entry.rows.take() else { return None; };
         let routable = match geometry {
-            Evidence::Observed(id) if entry.envelope.geometry == geometry && entry.envelope.foreground_at_receipt == Some(proof) => {
+            Evidence::Observed(id) if entry.envelope.geometry == geometry && entry.envelope.admission == admission
+                && entry.envelope.foreground_at_receipt == Some(proof) => {
                 Some(id)
             }
             _ => None,
@@ -187,12 +170,23 @@ impl ProvisionalRequests {
             Evidence::Unavailable(UnavailableReason::UnselectedMonitor) => stills::DropReason::UnselectedMonitor,
             _ => stills::DropReason::MonitorRoutingUnknown,
         };
-        rows.approve(kind, event, geometry, admission, at, reason);
-        if let Some((decision, geometry)) = entry.decision.zip(routable) {
+        let mut links = rows.attach_fallbacks(kind, geometry, admission, at, reason);
+        if entry.source_ready && let Some(endpoint) = routable.and_then(|id| self.endpoints.get(&id.monitor)) {
             // A send failure drops the transferred reservations. Approved
             // fallback rows remain attached to those original receipt slots.
-            let _ = decision.try_send(stills::Permission { event, geometry, proof, device, at, rows });
+            let scroll_links = std::array::from_fn(|_| {
+                matches!(kind, ProvisionalInputKind::Scroll { .. }).then(|| {
+                    let (send, receive) = std::sync::mpsc::sync_channel(1);
+                    links.push(send);
+                    receive
+                })
+            });
+            let mut request = entry.envelope;
+            request.time.recv_t_us = at;
+            request.device = device;
+            endpoint.recognized(request, entry.source, rows, scroll_links);
         }
+        self.rows.event_links(links)
     }
 
     pub(super) fn stage(&mut self, change: ProvisionalInputChange, source: Option<VisitBinding>) {
@@ -209,32 +203,22 @@ impl ProvisionalRequests {
                 };
                 let source = source.filter(|_| opens);
                 let rows = opens.then(|| stills::EarlyRows::reserve(&self.rows, at, request.kind));
-                let decision = if opens && source.is_none() { Self::open(&self.endpoints, request, None) } else { None };
-                self.pending.insert(request.id, PrivateRequest { envelope: request, decision, deferred_source: source, rows });
+                self.pending.insert(request.id, PrivateRequest { envelope: request, source, source_ready: source.is_none(), rows });
             }
             ProvisionalInputChange::Dropped(id) => self.resolve(id),
         }
     }
 
     pub(super) fn open_deferred(&mut self, source: VisitBinding, before: SessionTimeUs) {
-        let mut ready: Vec<_> = self.pending.values_mut().filter(|entry| entry.deferred_source == Some(source)
-            && entry.envelope.time.recv_t_us < before).collect();
-        ready.sort_by_key(|entry| (entry.envelope.time.recv_t_us, entry.envelope.id));
-        for entry in ready {
-            entry.deferred_source = None;
-            entry.decision = Self::open(&self.endpoints, entry.envelope, Some(source));
+        for entry in self.pending.values_mut() {
+            if entry.source == Some(source) && entry.envelope.time.recv_t_us < before {
+                entry.source_ready = true;
+            }
         }
     }
 
-    fn open(endpoints: &BTreeMap<MonitorId, stills::Requests>, request: ProvisionalInputObservation, visit: Option<VisitBinding>)
-        -> Option<stills::DecisionSender>
-    {
-        let Evidence::Observed(geometry) = request.geometry else { return None; };
-        endpoints.get(&geometry.monitor)?.open(request, visit)
-    }
-
     /// End a provisional request. Its journal outcome is accounted by the
-    /// publication owner; the still side only releases the retained request.
+    /// publication owner. This entry owns no frames.
     pub(super) fn resolve(&mut self, id: ObservationId) {
         self.pending.remove(&id);
     }

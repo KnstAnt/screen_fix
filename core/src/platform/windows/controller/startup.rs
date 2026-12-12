@@ -1,6 +1,8 @@
 //! The startup countdown and the admission check that precedes Start.
 
-use std::{sync::PoisonError, time::Duration};
+use std::{sync::mpsc::{self, Receiver, SyncSender, TryRecvError}, time::Duration};
+
+use super::super::pipeline::channel;
 
 use crate::{
     CaptureError,
@@ -8,14 +10,14 @@ use crate::{
     package::diagnostics::FailureComponent,
     platform::windows::preflight::{ForegroundApproval, ForegroundCheck, NotApproved},
     protocol::SourceFailureReason,
-    session::{PauseReason, SessionPhase, SourceFailure, SourceStage, StartupStep},
+    session::{fault::FaultReport, PauseReason, SourceFailure, SourceStage, StartupStep},
 };
 
 use super::{
     CONTROL_WAIT, Controller, controller_qpc, disk, failure,
-    facts::{AdmissionCheck, Facts},
+    facts::Facts,
     lifecycle::Lifecycle,
-    source::{SelectedSource, prepare_source, set_source_failure},
+    source::{SelectedSource, prepare_source, receive_source_failure},
     worker::WorkerSession,
 };
 
@@ -34,6 +36,26 @@ pub(super) enum CountdownWait {
     Foreground(NotApproved),
 }
 
+impl CountdownWait {
+    pub(super) fn holds_countdown(reason: PauseReason) -> bool {
+        matches!(reason, PauseReason::LockScreen | PauseReason::SecureDesktop | PauseReason::Sleep)
+    }
+
+    fn take_released(wait: &mut Option<Self>, paused: bool) -> bool {
+        if paused || !matches!(*wait, Some(Self::Held | Self::Paused)) { return false; }
+        *wait = None;
+        true
+    }
+
+    fn cancel_blocked_check(self, lifecycle: &Lifecycle, pending: &mut Option<Receiver<Result<ForegroundCheck, CaptureError>>>) {
+        if matches!(self, Self::Held | Self::Paused) && pending.take().is_some()
+            && let Some(requests) = lifecycle.startup_checks.get()
+        {
+            requests.send(None);
+        }
+    }
+}
+
 /// The result of one attempt to start after the countdown.
 enum StartStep {
     /// Revisit the controller loop at once.
@@ -44,39 +66,25 @@ enum StartStep {
     Started,
 }
 
+pub(in crate::platform::windows) type CheckReply = SyncSender<Result<ForegroundCheck, CaptureError>>;
+
 impl WorkerSession {
-    /// Run the startup admission check on each request of the controller. An
-    /// unapproved foreground leaves the check open for a retry.
-    pub(in crate::platform::windows) fn verify_startup(
-        &self, mut check: impl FnMut() -> Result<ForegroundCheck, CaptureError>,
+    pub(in crate::platform::windows) fn connect_startup_checks(&self)
+        -> Result<channel::Receiver<Option<CheckReply>>, super::super::ProbeError> {
+        let (send, receive) = channel::channel_with_capacity(Default::default(), 1);
+        self.lifecycle.startup_checks.set(send).map_err(|_| super::super::unavailable("Duplicate startup check receiver"))?;
+        if self.closing() || self.started() {
+            self.lifecycle.close_startup_checks();
+        }
+        Ok(receive)
+    }
+
+    pub(in crate::platform::windows) fn verify_startup(&self, requests: &mut channel::Receiver<Option<CheckReply>>,
+        check: impl FnOnce() -> Result<ForegroundCheck, CaptureError>,
     ) {
-        loop {
-            let mut facts = self.lifecycle.lock();
-            while !matches!(facts.admission_check, AdmissionCheck::Requested)
-                && facts.status.phase == SessionPhase::Starting
-                && !self.lifecycle.stop_requested()
-            {
-                facts = self.lifecycle.changed.wait(facts).unwrap_or_else(PoisonError::into_inner);
-            }
-            if facts.status.phase != SessionPhase::Starting || self.lifecycle.stop_requested() {
-                return;
-            }
-            facts.admission_check = AdmissionCheck::Running;
-            let generation = facts.admission_generation;
-            drop(facts);
-            let result = check();
-            let mut facts = self.lifecycle.lock();
-            if facts.admission_generation != generation {
-                // A lock or pause discarded this request: the result never admits.
-                continue;
-            }
-            let retry = matches!(result, Ok(ForegroundCheck::NotApproved(..)));
-            facts.admission_check = AdmissionCheck::Finished(result);
-            drop(facts);
+        if let Ok(Some(reply)) = requests.try_recv() && !requests.is_closed() && !self.closing() {
+            let _ = reply.try_send(check());
             self.wake();
-            if !retry {
-                return;
-            }
         }
     }
 }
@@ -89,10 +97,9 @@ impl Controller<'_> {
             return Ok(Some(CONTROL_WAIT));
         };
         let (held, low_disk, paused, reasons) = {
-            let facts = self.lifecycle.lock();
+            let facts = &*self.facts;
             let reasons = &facts.pause.reasons;
-            (reasons.iter().any(|reason| matches!(reason,
-                PauseReason::LockScreen | PauseReason::SecureDesktop | PauseReason::Sleep)),
+            (reasons.iter().copied().any(CountdownWait::holds_countdown),
                 reasons.contains(&PauseReason::LowDisk), !reasons.is_empty(),
                 crate::devlog::ENABLED.then(|| format!("{reasons:?}")))
         };
@@ -102,16 +109,21 @@ impl Controller<'_> {
             if self.begin_wait(CountdownWait::Held) {
                 devlog!("session", "countdown held reasons={}", reasons.unwrap_or_default());
             }
-            self.countdown = Some(controller_qpc()?);
-            self.lifecycle.lock().status.countdown_seconds = None;
+            self.facts.status.countdown_seconds = None;
             return Ok(Some(CONTROL_WAIT));
         }
-        let elapsed = u64::try_from(controller_qpc()?.ticks_since(begin))
+        let now = controller_qpc()?;
+        let begin = if CountdownWait::take_released(&mut self.countdown_wait, paused) {
+            self.countdown = Some(now);
+            devlog!("session", "countdown restarted");
+            now
+        } else { begin };
+        let elapsed = u64::try_from(now.ticks_since(begin))
             .map_err(|_| failure("Count down to recording", "QPC moved backward during the countdown."))?;
         let remaining = Duration::from_secs(u64::from(COUNTDOWN_SECONDS)).saturating_sub(self.frequency.duration(elapsed));
         if !remaining.is_zero() {
             let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
-            self.lifecycle.lock().status.countdown_seconds = Some(u8::try_from(seconds).unwrap_or(COUNTDOWN_SECONDS));
+            self.facts.status.countdown_seconds = Some(u8::try_from(seconds).unwrap_or(COUNTDOWN_SECONDS));
             // Use a bounded wait and let the next QPC read decide when Start occurs.
             return Ok(Some(CONTROL_WAIT.min(remaining)));
         }
@@ -122,12 +134,8 @@ impl Controller<'_> {
             if self.begin_wait(CountdownWait::Paused) {
                 devlog!("session", "start blocked by a pause reasons={}", reasons.unwrap_or_default());
             }
-            self.lifecycle.lock().status.countdown_seconds = None;
+            self.facts.status.countdown_seconds = None;
             return Ok(Some(CONTROL_WAIT));
-        }
-        if matches!(self.countdown_wait, Some(CountdownWait::Held | CountdownWait::Paused)) {
-            self.countdown_wait = None;
-            devlog!("session", "countdown continues");
         }
         Ok(match self.start_when_admitted()? {
             StartStep::Revisit => None,
@@ -144,12 +152,12 @@ impl Controller<'_> {
     fn start_when_admitted(&mut self) -> Result<StartStep, CaptureError> {
         let lifecycle = self.lifecycle;
         let (checked, selected) = {
-            let mut facts = lifecycle.lock();
+            let facts = &mut *self.facts;
             if facts.source.startup_target.is_some() {
-                prepare_source(&mut facts)?;
+                prepare_source(self.lifecycle, facts)?;
                 (None, facts.source.ready.take())
             } else {
-                (poll_admission_check(lifecycle, &mut facts), None)
+                (poll_admission_check(lifecycle, facts, &mut self.admission_reply), None)
             }
         };
         match (checked, selected) {
@@ -173,7 +181,7 @@ impl Controller<'_> {
                 let previous = self.countdown_wait;
                 if self.begin_wait(CountdownWait::Foreground(reason)) {
                     devlog!("session", "start waiting for the approved application in front reason={reason}");
-                    lifecycle.lock().status.startup = StartupStep::AwaitingApprovedApplication;
+                    self.facts.status.startup = StartupStep::AwaitingApprovedApplication;
                 } else if previous != Some(CountdownWait::Foreground(reason)) {
                     // Logged on a change of reason or hints, not on every retry.
                     devlog!("session", "approved application still not in front reason={reason}");
@@ -185,7 +193,7 @@ impl Controller<'_> {
                 // Recorder itself), which must not withdraw it. A newer child
                 // replaces it; the wait's end clears it.
                 if let Some(child) = launcher_child {
-                    let mut facts = lifecycle.lock();
+                    let facts = &mut *self.facts;
                     if facts.status.launcher_child.as_ref() != Some(&child) {
                         facts.status.launcher_child = Some(child);
                     }
@@ -195,7 +203,7 @@ impl Controller<'_> {
             Ok(ForegroundCheck::Approved(approved)) => {
                 if matches!(self.countdown_wait.take(), Some(CountdownWait::Foreground(_))) {
                     devlog!("session", "approved application wait ended outcome=approved");
-                    lifecycle.lock().status.launcher_child = None;
+                    self.facts.status.launcher_child = None;
                 }
                 Ok(approved)
             }
@@ -210,51 +218,47 @@ impl Controller<'_> {
         let approved = match checked {
             Ok(approved) => approved,
             Err(error) => {
-                let mut facts = lifecycle.lock();
+                let facts = &mut *self.facts;
                 if lifecycle.stop_requested() {
                     return Ok(StartStep::Revisit);
                 }
                 if let Some(failure) = error.source_failure()
-                    && !commit_startup_source_failure(lifecycle, &mut facts, failure)
+                    && !commit_startup_source_failure(lifecycle, facts, failure)
                 {
                     return Ok(StartStep::Revisit);
                 }
                 return Err(error);
             }
         };
-        if !start_disk_available(&lifecycle.lock()) {
+        if !start_disk_available(self.facts) {
             return Err(startup_disk_error());
         }
         if !approved.still_current() {
             if approved.elevated().is_some() {
-                let mut facts = lifecycle.lock();
-                return startup_target_changed(lifecycle, &mut facts, SourceStage::Foreground);
+                let facts = &mut *self.facts;
+                return startup_target_changed(lifecycle, facts, SourceStage::Foreground);
             }
             return Err(failure("Verify approved foreground",
                 "The approved foreground window changed before recording started. Retry and keep the application in front."));
         }
         if approved.elevated().is_some() {
-            let mut facts = lifecycle.lock();
+            let facts = &mut *self.facts;
             facts.source.startup_target = Some(approved);
-            prepare_source(&mut facts)?;
+            prepare_source(self.lifecycle, facts)?;
             return Ok(StartStep::Pending);
         }
-        self.start(None)?;
-        Ok(StartStep::Started)
+        Ok(if self.start(None)? { StartStep::Started } else { StartStep::Revisit })
     }
 
     /// Record `wait` as the countdown's current wait; true when it begins. A
     /// lock or pause that interrupts the foreground wait ends it.
-    fn begin_wait(&mut self, wait: CountdownWait) -> bool {
+    pub(super) fn begin_wait(&mut self, wait: CountdownWait) -> bool {
         let previous = self.countdown_wait.replace(wait);
+        wait.cancel_blocked_check(self.lifecycle, &mut self.admission_reply);
         let waiting = |wait: Option<CountdownWait>| matches!(wait, Some(CountdownWait::Foreground(_)));
         if waiting(previous) && !waiting(Some(wait)) {
             devlog!("session", "approved application wait ended outcome=interrupted");
-            // Discard a pending or finished retry: the countdown restarts and
-            // the next check runs afresh after it.
-            let mut facts = self.lifecycle.lock();
-            facts.admission_generation = facts.admission_generation.wrapping_add(1);
-            facts.admission_check = AdmissionCheck::Idle;
+            let facts = &mut *self.facts;
             facts.status.startup = StartupStep::VerifyingAdmission;
             facts.status.launcher_child = None;
         }
@@ -270,47 +274,50 @@ impl Controller<'_> {
     }
 
     /// Start with the elevated source selected for the approved startup target.
-    fn start_selected(&self, selected: SelectedSource) -> Result<StartStep, CaptureError> {
+    fn start_selected(&mut self, selected: SelectedSource) -> Result<StartStep, CaptureError> {
         let lifecycle = self.lifecycle;
         let live = {
-            let facts = lifecycle.lock();
+            let facts = &*self.facts;
             facts.source.startup_target.as_ref().and_then(ForegroundApproval::elevated) == selected.approval.elevated()
-                && start_disk_available(&facts)
+                && start_disk_available(facts)
         };
         if !live || !selected.current() {
-            let mut facts = lifecycle.lock();
+            let facts = &mut *self.facts;
             if lifecycle.stop_requested() {
                 return Ok(StartStep::Revisit);
             }
-            if !start_disk_available(&facts) {
+            if !start_disk_available(facts) {
                 return Err(startup_disk_error());
             }
-            return startup_target_changed(lifecycle, &mut facts, SourceStage::Readiness);
+            return startup_target_changed(lifecycle, facts, SourceStage::Readiness);
         }
-        self.start(Some(selected))?;
-        Ok(StartStep::Started)
+        Ok(if self.start(Some(selected))? { StartStep::Started } else { StartStep::Revisit })
     }
 }
 
 /// Request the startup admission check, and take its result when it has finished.
-fn poll_admission_check(lifecycle: &Lifecycle, facts: &mut Facts) -> Option<Result<ForegroundCheck, CaptureError>> {
-    match std::mem::take(&mut facts.admission_check) {
-        AdmissionCheck::Idle => {
-            facts.admission_check = AdmissionCheck::Requested;
-            if !matches!(facts.status.startup, StartupStep::AwaitingApprovedApplication) {
-                facts.status.startup = StartupStep::VerifyingAdmission;
-            }
-            facts.status.countdown_seconds = None;
-            lifecycle.changed.notify_all();
-            None
-        }
-        AdmissionCheck::Finished(result) => Some(result),
-        pending => {
-            facts.admission_check = pending;
-            facts.status.countdown_seconds = None;
-            None
-        }
+fn poll_admission_check(lifecycle: &Lifecycle, facts: &mut Facts,
+    pending: &mut Option<Receiver<Result<ForegroundCheck, CaptureError>>>,
+) -> Option<Result<ForegroundCheck, CaptureError>> {
+    if let Some(reply) = pending {
+        let result = match reply.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(failure("Check startup admission", "The foreground verifier stopped.")),
+        };
+        *pending = None;
+        return Some(result);
     }
+    let requests = lifecycle.startup_checks.get()?;
+    let (reply, result) = mpsc::sync_channel(1);
+    requests.send(Some(reply));
+    lifecycle.pipeline_notify().wake_buffer();
+    *pending = Some(result);
+    if !matches!(facts.status.startup, StartupStep::AwaitingApprovedApplication) {
+        facts.status.startup = StartupStep::VerifyingAdmission;
+    }
+    facts.status.countdown_seconds = None;
+    None
 }
 
 /// The elevated startup target changed before Start. The failure is reported
@@ -329,7 +336,10 @@ fn commit_startup_source_failure(lifecycle: &Lifecycle, facts: &mut Facts, failu
     if lifecycle.session_ending() || !lifecycle.latch_stop("startup source failure") {
         return false;
     }
-    set_source_failure(facts, failure);
+    if lifecycle.first_source_failure.set(failure).is_ok() {
+        receive_source_failure(lifecycle, facts);
+        facts.record_fault(FaultReport::attempt(&CaptureError::elevated(failure)));
+    }
     true
 }
 
@@ -343,4 +353,91 @@ fn startup_disk_error() -> CaptureError {
 /// The startup volume still has the free space that Start requires.
 fn start_disk_available(facts: &Facts) -> bool {
     facts.status.disk_available_bytes.is_some_and(|bytes| bytes >= disk::START_MINIMUM)
+}
+
+#[cfg(test)]
+mod admission_channel_tests {
+    use super::*;
+
+    #[test]
+    fn discarded_reply_cannot_admit_the_next_request() {
+        let session = WorkerSession::still_fixture(std::env::temp_dir());
+        let mut requests = session.connect_startup_checks().ok().unwrap();
+        let lifecycle = &session.lifecycle;
+        let mut facts = lifecycle.lock();
+        let mut pending = None;
+        assert!(poll_admission_check(lifecycle, &mut facts, &mut pending).is_none());
+        let old = requests.try_recv().ok().flatten().unwrap();
+        CountdownWait::Held.cancel_blocked_check(lifecycle, &mut pending);
+        assert!(matches!(requests.try_recv(), Ok(None)));
+        assert!(poll_admission_check(lifecycle, &mut facts, &mut pending).is_none());
+        assert!(old.try_send(Ok(ForegroundCheck::NotApproved(NotApproved::OwnWindow, None))).is_err());
+        let current = requests.try_recv().ok().flatten().unwrap();
+        assert!(current.try_send(Ok(ForegroundCheck::NotApproved(NotApproved::ExpectedMismatch, None))).is_ok());
+        assert!(matches!(poll_admission_check(lifecycle, &mut facts, &mut pending),
+            Some(Ok(ForegroundCheck::NotApproved(NotApproved::ExpectedMismatch, None)))));
+    }
+
+    #[test]
+    fn pause_discards_first_check_while_it_is_still_queued() {
+        let session = WorkerSession::still_fixture(std::env::temp_dir());
+        let mut requests = session.connect_startup_checks().ok().unwrap();
+        let lifecycle = &session.lifecycle;
+        let mut pending = None;
+        assert!(poll_admission_check(lifecycle, &mut lifecycle.lock(), &mut pending).is_none());
+        CountdownWait::Paused.cancel_blocked_check(lifecycle, &mut pending);
+        assert!(pending.is_none());
+        assert!(matches!(requests.try_recv(), Ok(None)));
+        assert!(poll_admission_check(lifecycle, &mut lifecycle.lock(), &mut pending).is_none());
+        assert!(matches!(requests.try_recv(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn countdown_restarts_once_after_all_holds_clear() {
+        for reason in [PauseReason::LockScreen, PauseReason::SecureDesktop, PauseReason::Sleep] {
+            assert!(CountdownWait::holds_countdown(reason));
+        }
+        for blocked in [CountdownWait::Held, CountdownWait::Paused] {
+            let mut wait = Some(blocked);
+            assert!(!CountdownWait::take_released(&mut wait, true));
+            assert!(CountdownWait::take_released(&mut wait, false));
+            assert!(!CountdownWait::take_released(&mut wait, false));
+        }
+        let mut waiting = Some(CountdownWait::Foreground(NotApproved::OwnWindow));
+        assert!(!CountdownWait::take_released(&mut waiting, false));
+    }
+
+    #[test]
+    fn session_end_cancels_both_late_attachment_and_queued_verification() {
+        for late in [true, false] {
+            let session = WorkerSession::still_fixture(std::env::temp_dir());
+            let end = || {
+                session.lifecycle.environment.session_end.get_or_init(|| super::super::environment::SessionEnd {
+                    started: std::time::Instant::now(), cutoff: Ok(crate::protocol::QpcTick(1)),
+                });
+            };
+            if late { end(); }
+            let mut requests = session.connect_startup_checks().ok().unwrap();
+            if late {
+                assert!(requests.is_closed());
+                continue;
+            }
+            let mut pending = None;
+            assert!(poll_admission_check(&session.lifecycle, &mut session.lifecycle.lock(), &mut pending).is_none());
+            end();
+            session.verify_startup(&mut requests, || panic!("foreground check ran during session end"));
+            assert!(matches!(pending.unwrap().try_recv(), Err(TryRecvError::Disconnected)));
+        }
+    }
+
+    #[test]
+    fn stop_discards_a_startup_check_before_execution() {
+        let session = WorkerSession::still_fixture(std::env::temp_dir());
+        let mut requests = session.connect_startup_checks().ok().unwrap();
+        let mut pending = None;
+        assert!(poll_admission_check(&session.lifecycle, &mut session.lifecycle.lock(), &mut pending).is_none());
+        session.request_stop();
+        session.verify_startup(&mut requests, || panic!("foreground check ran after Stop"));
+        assert!(matches!(pending.unwrap().try_recv(), Err(TryRecvError::Disconnected)));
+    }
 }

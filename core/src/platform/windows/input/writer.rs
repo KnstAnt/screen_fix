@@ -2,7 +2,7 @@
 //! the receipt prefix it has published, so a row is never submitted without
 //! advancing that prefix, and neither is reachable apart from the other.
 
-use std::{collections::BTreeMap, sync::mpsc, thread, time::{Duration, Instant}};
+use std::{collections::BTreeMap, sync::mpsc, time::{Duration, Instant}};
 
 use serde_json::Value;
 
@@ -12,8 +12,8 @@ use crate::{
         outcome::{HealthKind, LossEvidence, LossScope, SuppressionClass},
         row::RowEnvelope,
     },
-    platform::windows::controller::{Budget, Receipt, WorkerSession},
-    protocol::{AdmissionEpoch, CoarseTime, EventRef, MessageTickMs, QpcTick, RecordTime, SessionTimeUs},
+    platform::windows::controller::Receipt,
+    protocol::{AdmissionEpoch, CoarseTime, MessageTickMs, QpcTick, RecordTime, SessionTimeUs},
 };
 
 use super::{ProbeError, clock, unavailable};
@@ -171,11 +171,8 @@ impl ContextWriter {
         self.flush.poll(&mut self.journal, at, requested)
     }
 
-    /// Flush the lifecycle prefix through `at`, running `drain` while waiting.
-    pub(super) fn flush_boundary(
-        &mut self, at: SessionTimeUs, session: &WorkerSession, drain: impl FnMut() -> Result<(), ProbeError>,
-    ) -> Result<(), ProbeError> {
-        flush_boundary(&mut self.journal, at, session, drain)
+    pub(super) fn poll_boundary(&mut self, flush: &mut BoundaryFlush, at: SessionTimeUs, stop: Option<Instant>) -> Result<bool, ProbeError> {
+        flush.poll(&mut self.journal, at, stop)
     }
 
     pub(super) fn pause(&mut self) {
@@ -203,17 +200,14 @@ impl ContextWriter {
 }
 
 /// The input stream, published by the gate in receipt order.
-///
-/// Fields drop in this order: the pending flush outcome before the ingress.
 pub(super) struct InputWriter {
-    flush: DeferredFlush,
     prefix: ReceiptPrefix,
     journal: JournalIngress,
 }
 
 impl InputWriter {
     pub(super) fn new(journal: JournalIngress) -> Self {
-        Self { flush: DeferredFlush::default(), prefix: ReceiptPrefix::default(), journal }
+        Self { prefix: ReceiptPrefix::default(), journal }
     }
 
     /// The latest receipt the stream published.
@@ -238,13 +232,10 @@ impl InputWriter {
         Ok(disposition)
     }
 
-    /// [`Self::submit`], with the row's event reference once it is appended.
-    pub(super) fn submit_confirmed(&mut self, at: SessionTimeUs, row: Value)
-        -> Result<(Submit, mpsc::Receiver<EventRef>), ProbeError>
-    {
-        let (disposition, event) = self.journal.try_submit_confirmed(at, row)?;
+    pub(super) fn submit_linked(&mut self, at: SessionTimeUs, row: Value, links: Option<crate::package::journal::EventLinks>) -> Result<Submit, ProbeError> {
+        let disposition = self.journal.submit(at, row, links)?;
         self.prefix.advance_time(at, disposition)?;
-        Ok((disposition, event))
+        Ok(disposition)
     }
 
     /// Queue lifecycle rows at `at`; each is queued and advances the prefix.
@@ -277,19 +268,8 @@ impl InputWriter {
         self.journal.record_suppressed(class, count);
     }
 
-    /// Queue an OS flush when one is due or `requested`. Pending input losses
-    /// are admitted at the published prefix, never ahead of records that the
-    /// matcher or gate still holds.
-    pub(super) fn flush(&mut self, boundary: SessionTimeUs, requested: bool) -> Result<(), ProbeError> {
-        let at = self.published_or(boundary);
-        self.flush.poll(&mut self.journal, at, requested)
-    }
-
-    /// Flush the lifecycle prefix through `at`, running `drain` while waiting.
-    pub(super) fn flush_boundary(
-        &mut self, at: SessionTimeUs, session: &WorkerSession, drain: impl FnMut() -> Result<(), ProbeError>,
-    ) -> Result<(), ProbeError> {
-        flush_boundary(&mut self.journal, at, session, drain)
+    pub(super) fn poll_boundary(&mut self, flush: &mut BoundaryFlush, at: SessionTimeUs, stop: Option<Instant>) -> Result<bool, ProbeError> {
+        flush.poll(&mut self.journal, at, stop)
     }
 
     pub(super) fn pause(&mut self) {
@@ -350,25 +330,26 @@ fn poll_flush(waiting: &FlushOutcome, lost: &'static str) -> Result<bool, ProbeE
     }
 }
 
-fn flush_boundary(
-    journal: &mut JournalIngress, at: SessionTimeUs, session: &WorkerSession,
-    mut drain: impl FnMut() -> Result<(), ProbeError>,
-) -> Result<(), ProbeError> {
-    let deadline = Instant::now() + BOUNDARY_FLUSH_TIMEOUT;
-    let mut waiting: Option<FlushOutcome> = None;
-    loop {
-        if let Some(result) = &waiting {
-            if poll_flush(result, "The journal pause flush did not complete")? {
-                return Ok(());
-            }
-        } else if let FlushRequest::Queued(result) = journal.try_flush(Flush::Os, at)? {
-            waiting = Some(result);
+pub(super) struct BoundaryFlush {
+    until: Instant,
+    reply: Option<FlushOutcome>,
+}
+
+impl BoundaryFlush {
+    pub(super) fn new() -> Self {
+        Self { until: Instant::now() + BOUNDARY_FLUSH_TIMEOUT, reply: None }
+    }
+
+    fn poll(&mut self, journal: &mut JournalIngress, at: SessionTimeUs, stop: Option<Instant>) -> Result<bool, ProbeError> {
+        if let Some(reply) = &self.reply {
+            if poll_flush(reply, "The journal boundary flush did not complete")? { return Ok(true); }
+        } else if let FlushRequest::Queued(reply) = journal.try_flush(Flush::Os, at)? {
+            self.reply = Some(reply);
         }
-        if Instant::now() >= session.bounded(deadline, Budget::Stop) {
+        if Instant::now() >= stop.map_or(self.until, |at| at.min(self.until)) {
             return Err(unavailable("The lifecycle journal flush exceeded its deadline"));
         }
-        drain()?;
-        thread::park_timeout(Duration::from_millis(2));
+        Ok(false)
     }
 }
 

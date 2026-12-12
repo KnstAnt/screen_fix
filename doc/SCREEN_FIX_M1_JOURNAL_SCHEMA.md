@@ -279,7 +279,7 @@ Kinds are ext unless marked; fields are ext unless marked.
 | `monitor_missing`, `monitor_returned`, `display_reconfiguring` | `monitor`, `geometry`. |
 | `clipboard_change` | `approved`, `reason` (`too_large` or `null`), `text`, `sequence`, `owner_verified`, `notification_receipt_t_us`, `completed_t_us`. |
 | `pause` (PDF) | `reason` (PDF; the first of `reasons`, `null` when empty), `reasons` (`user`, `lock_screen`, `sleep`, `secure_desktop`, `low_disk`, `elevation_transition`), `cutoff_t_us`, `uncertified_input_tail`, `paused_slots`, `paused_slots_all_monitors`, optional `required_hook_first_uncovered_qpc`. |
-| `resume` (PDF) | `reason` (PDF), `reasons`, `paused_start_t_us`, `paused_slots`, `suppressed_context_notifications`, `suppressed_health` (`{HealthKind: count}` for context and input). |
+| `resume` (PDF) | `reason` (PDF), `reasons`, `paused_start_t_us`, `paused_slots`, `suppressed_context_notifications`, `suppressed_health` (`{HealthKind: count}` for context and input). A native notification overflow contributes its entire count only if its first and last receipts both fall in [Pause, Resume). Its gap keeps the original QPC bounds. |
 | `discontinuity` | `start_t_us`, `end_t_us`, `gap_us`, `previous_admission_epoch`, `reasons`. |
 | `recorder_control` | `index`, `admitted_100ns`, `command`, `outcome`, `request_id`, `save_context`, `control_receipt_t_us`. The Stop row is `command: "stop_boundary"` with `cutoff_t_us`, `stop_t_us`, `paused_slots` and optional `required_hook_first_uncovered_qpc`. |
 | `recorder_control_gap` | `index`, `admitted_100ns`, `dropped`, `first_control_receipt_t_us`, `last_control_receipt_t_us`. |
@@ -300,7 +300,7 @@ One row per trigger. `recv_t_us` is the trigger receipt. A pre-motion or pre-act
 | `source_t_us` | PDF | Present time (WGC `SystemRelativeTime`) of the chosen frame, or `null`. |
 | `monitor`, `trigger` | PDF | `trigger`: `start`, `pre_motion`, `pointer_rest`, `pre_action`, `next`, `settled`, `observe`, `checkpoint`, `final`. |
 | `frame_obs_id` | PDF | Sequence of the chosen frame, or `null`. |
-| `event_ref` | PDF | Causal input row `{stream: "input", seq}`, or `null`. |
+| `event_ref` | PDF | Causal input row `{stream: "input", seq}`, or `null`. A recordable still keeps a null reference when overflow loses its causal input row; the input stream accounts for that loss. |
 | `file` | PDF | `images/<digest>.png` relative to `raw/`, or `null`. |
 | `width`, `height` | PDF | Image size, or `null`. |
 | `seen_obs_id` | PDF | `pre_motion` and `pre_action` rows; may be `null`. |
@@ -333,7 +333,7 @@ One row per decided, non-paused slot per selected monitor, without `kind`. The s
 | `geometry_version` | PDF | Geometry epoch of the frame; absent without a frame. |
 | `slot`, `slot_decided_t_us`, `published_t_us`, `admission_epoch` | ext | Always present. |
 | `reason` | ext | Missing-slot reason, on rows without an encoded sample. |
-| `pts_100ns`, `duration_100ns` | ext | Scalar decoded-local sample time; absent with `media_fragments`. |
+| `pts_100ns`, `duration_100ns` | ext | Segment-local sample time and duration written to the MP4 (decoded timing after media correction); absent with `media_fragments`. |
 | `media_fragments` | ext | V7 only: nonempty ordered physical mappings `{segment, frame_in_segment, pts_100ns, duration_100ns}` for one logical encoded row. Mutually exclusive with scalar mapping. |
 | `capture_source` | ext | Original `ordinary` or `elevated` source, including repeated frames and both still-frame occurrences. Legacy v6 may omit it. |
 | `decision_grace_us` | ext | Original slot decision grace, retained for exact monitor-interval reconstruction after repair. |
@@ -365,7 +365,7 @@ A repeated row keeps the `obs_id`, `source_t_us`, `frame_id`, `capture_recv_t_us
 | frames | Rows without `kind` deserialize; optional `approval_generation` is nonzero, and supplying it or `source_uncertainty_us` requires `frame_id`, `source_t_us` and `capture_recv_t_us`; legacy omissions remain valid. `monitor` is selected and matches `frame_id` and `geometry`, whose epoch equals `geometry_version`. Strict: per-monitor `slot` is contiguous from 0, except that it jumps from `first_paused_slot` to `end_slot_exclusive` across a paused range that a context `resume` row names in `paused_slots`, and a row with `kind` fails. Encoded rows: a listed segment, `pts_100ns` and a positive `duration_100ns`, a `frame_id`, no `reason`, `frame_in_segment` consecutive from 0, a first PTS within 1 ms of 0, increasing PTS, the segment's admission epoch, first frame and first geometry, and at most `frame_count` rows. Rows without a sample: a `reason` and no segment, index, PTS or duration. Strict end: each segment's frame count and end PTS, and each monitor's `slots` (its count of frames rows), match. Gate 4: no row whose `pts_us` lies inside a pause interval. |
 | stills | A non-null `event_ref` names an input action row within the input stream (gate 2). A `still` row has a `geometry` and `frame.id` on the same selected monitor, and its `raw/` + `file` is an inventoried PNG whose header, size and dimensions match `images` and the row's `width` and `height`. A `seen_file` differs from `file` and is a valid inventoried PNG. Gate 4: no `still` or `still_dropped` row whose `trigger_t_us` lies inside a pause interval. |
 
-The decode comparison of gate 2 is not part of `validate_gates`: the per-monitor segment verifier decodes each finalized segment before publishing it, and `package::verify_attempt` (the `verify_attempt` example) decodes it again on a closed package.
+Ordinary recording publishes the segment with the timing supplied to the sink writer. Before Submit, the closed-package gate compares each decoded picture with the Frames journal within 1 ms. The existing `verify_attempt` check performs this comparison after the row-level gates.
 
 
 ### Still burst diagnostics (2026-12-02)
@@ -472,3 +472,8 @@ The `repair/` workspace is temporary and must be removed before successful publi
 Replacement journals/media are checked under an in-memory strict candidate; disk manifest
 stays Incomplete until all installation, final checks and forbidden-copy cleanup succeed.
 A failed/interrupted repair must not become Complete or exportable.
+
+
+### Temporary evidence lifetime (2026-12-08)
+
+The native foreground evidence and image provenance journals belong to one recording attempt. After final readers and handlers finish and manifest finalization returns, the worker removes each journal if present. Closed-package readers use the manifest, published streams and referenced media. Fallback validation consumes the sealed native evidence directly. Abrupt process termination can leave temporary files in the attempt directory.

@@ -256,7 +256,7 @@ fn utc_ns() -> Option<u64> {
         .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportOutcome {
     Saved(PathBuf),
     Unavailable { native_code: Option<i32> },

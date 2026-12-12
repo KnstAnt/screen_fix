@@ -73,6 +73,8 @@ pub(super) struct Encoding {
 }
 
 pub(super) struct Converter {
+    pub downloads: Option<(super::readback::Downloads, super::pipeline::Notify)>,
+    copy: Option<super::readback::PendingCopy<Arc<[u8]>>>,
     pub completion: Option<std::rc::Rc<super::gpu_completion::Owner>>,
     #[cfg(feature = "dev-log")]
     pub diagnostics: std::rc::Rc<super::video_diagnostics::Timings>,
@@ -150,7 +152,7 @@ impl Converter {
             None
         };
         Ok(Self {
-            completion: None,
+            downloads: None, copy: None, completion: None,
             #[cfg(feature = "dev-log")]
             diagnostics: super::video_diagnostics::Timings::new("video_gpu_timing"),
             device: device.clone(), video, context, video_context, fence_context, fence, next_fence: 0, textures: Vec::new(),
@@ -169,6 +171,7 @@ impl Converter {
         if [width as u32, height as u32] != self.format.source {
             return Err(unavailable("The WGC frame size changed during recording"));
         }
+        if !self.release_discarded_copy()? { return Ok(None); }
         self.memory.retain(|entry| entry.strong_count() != 0);
         if self.memory.len() >= VIDEO_INPUTS {
             #[cfg(feature = "dev-log")]
@@ -262,15 +265,22 @@ impl Converter {
         let completion = prepared.map(|prepared| prepared.submit(&self.context)).transpose()?;
         #[cfg(feature = "dev-log")]
         self.diagnostics.record(super::video_diagnostics::Stage::SignalFlush, signal_start.elapsed());
-        Ok(Some(PendingSample { texture, fence_value, completion: std::cell::RefCell::new(completion),
+        Ok(Some(PendingSample { copy_evicted: Default::default(), texture, fence_value, completion: std::cell::RefCell::new(completion),
             #[cfg(feature = "dev-log")]
             timing,
         }))
     }
 
-    /// The software encoder path reads converted frames back to memory.
-    pub(super) fn software(&self) -> bool {
-        self.staging.is_some()
+    /// Called only after the previous observation has been discarded or delivered.
+    pub fn release_discarded_copy(&mut self) -> Result<bool, ProbeError> {
+        if let Some(copy) = &mut self.copy {
+            let Some(result) = copy.poll()? else { return Ok(false) };
+            self.copy = None;
+            if matches!(result, Err(super::readback::Rejected::CaptureFailed)) {
+                return Err(unavailable("The NV12 download failed"));
+            }
+        }
+        Ok(true)
     }
 
     pub fn ready(&self, sample: &PendingSample) -> Result<bool, ProbeError> {
@@ -294,16 +304,34 @@ impl Converter {
         };
         let [width, height] = self.format.encoded.map(|side| side as usize);
         let rows = height + height / 2;
-        let mut packed = Vec::with_capacity(width * rows);
-        if !pixels::poll_rows(&self.context, staging, width, rows, |row| packed.extend_from_slice(row),
-            #[cfg(feature = "dev-log")] ["video_map", "video_rows", "video_unmap"])? {
+        if let Some(copy) = &mut self.copy {
+            let Some(result) = copy.poll()? else { return Ok(None) };
+            self.copy = None;
+            match result {
+                Ok(packed) => {
+                    self.memory.push(Arc::downgrade(&packed));
+                    return Ok(Some(encode::Input::Memory(packed)));
+                }
+                Err(super::readback::Rejected::Pressure) => { sample.copy_evicted.set(true); return Ok(None); }
+                Err(_) => return Err(unavailable("The NV12 download failed")),
+            }
+        }
+        let Some((guard, mapped)) = pixels::map_rows(&self.context, staging, width, rows,
+            #[cfg(feature = "dev-log")] ["video_map", "video_rows", "video_unmap"])? else {
             if let Some(owner) = &self.completion {
                 let prepared = owner.prepare(&self.device, super::gpu_completion::Kind::Conversion)?
                     .ok_or_else(|| unavailable("The conversion completion slot is occupied"))?;
                 *sample.completion.borrow_mut() = Some(prepared.submit(&self.context)?);
             }
             return Ok(None);
+        };
+        if let Some((downloads, notify)) = &self.downloads {
+            self.copy = Some(super::readback::download_video(downloads, notify, guard, mapped, width * rows)?);
+            return Ok(None);
         }
+        let mut packed = Vec::with_capacity(width * rows);
+        unsafe { mapped.for_each(|row| packed.extend_from_slice(row)); }
+        drop(guard);
         let packed: Arc<[u8]> = packed.into();
         self.memory.push(Arc::downgrade(&packed));
         Ok(Some(encode::Input::Memory(packed)))
@@ -323,6 +351,7 @@ impl Converter {
 }
 
 pub(super) struct PendingSample {
+    pub copy_evicted: std::cell::Cell<bool>,
     completion: std::cell::RefCell<Option<super::gpu_completion::Ticket>>,
     #[cfg(feature = "dev-log")]
     pub timing: super::video_diagnostics::SampleTiming,

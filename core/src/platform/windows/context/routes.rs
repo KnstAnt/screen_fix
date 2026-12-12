@@ -10,7 +10,7 @@ use crate::{
 };
 
 use super::Visit;
-use super::super::{clock, display::topology::{Route, Topology}};
+use super::super::{clock, display::topology::{Route, BufferTopology}};
 
 const DISPLAY_REFRESH: Duration = Duration::from_secs(1);
 
@@ -19,9 +19,10 @@ const DISPLAY_REFRESH: Duration = Duration::from_secs(1);
 /// invalidates the visit's geometry.
 pub(super) struct DisplayRoutes<'a> {
     config: &'a ResolvedCaptureConfig,
-    topology: &'a Topology,
+    topology: &'a BufferTopology,
     next_refresh: Instant,
-    topology_seen: Option<(QpcTick, u64)>,
+    topology_seen: Option<QpcTick>,
+    states: BTreeMap<MonitorId, Route>,
     unavailable: BTreeMap<MonitorId, GeometryId>,
     reconfiguring: BTreeMap<MonitorId, GeometryId>,
     rows: Option<Vec<Value>>,
@@ -42,9 +43,9 @@ pub(super) struct DisplayRoutes<'a> {
 }
 
 impl<'a> DisplayRoutes<'a> {
-    pub fn new(config: &'a ResolvedCaptureConfig, topology: &'a Topology, now: Instant) -> Self {
+    pub fn new(config: &'a ResolvedCaptureConfig, topology: &'a BufferTopology, now: Instant) -> Self {
         Self {
-            config, topology, next_refresh: now, topology_seen: None, unavailable: BTreeMap::new(),
+            config, topology, next_refresh: now, topology_seen: None, states: BTreeMap::new(), unavailable: BTreeMap::new(),
             reconfiguring: BTreeMap::new(), rows: None, displays_unavailable: false, routable: Vec::new(), displays: Vec::new(), displays_since: None,
             visit_unselected: None, unselected_change: None, since: None,
             visit_bounds: None, visit_geometry: None,
@@ -165,11 +166,11 @@ impl<'a> DisplayRoutes<'a> {
             self.visit_bounds = bounds.map(|bounds| (visit.generation, bounds, measured));
         }
         let geometry = bounds.and_then(|bounds| self.only_geometry(bounds));
-        // Unknown or unrouted-but-not-unselected bounds leave the state as it is.
+        // A window can return across two selected displays without a unique frame route.
         let unselected = match bounds {
             Some(_) if geometry.is_some() => Some(false),
-            Some(window) => (unrouted_reason(&self.displays, self.displays_since, measured,
-                |display| display.intersects(window)) == UnavailableReason::UnselectedMonitor).then_some(true),
+            Some(window) => only_unselected(&self.displays, self.displays_since, measured,
+                |display| display.intersects(window)),
             None => None,
         };
         if let Some(unselected) = unselected
@@ -189,13 +190,10 @@ impl<'a> DisplayRoutes<'a> {
     /// Route and display rows for a topology change, or for every route when `forced`.
     pub fn refresh(&mut self, at: QpcTick, rows: &mut Vec<Value>, forced: bool) {
         let Some(snapshot) = self.topology.snapshot() else { return };
-        let revision = self.topology.revision();
-        let observed = (snapshot.received, revision);
-        if !forced && self.topology_seen == Some(observed) { return; }
-        let Some(states) = self.topology.routes() else { return };
-        self.topology_seen = Some(observed);
-        for (&monitor, route) in &states {
-            match route {
+        let mut changed = false;
+        self.topology.drain_routes(|monitor, route| {
+            changed = true;
+            match &route {
                 Route::Missing(geometry) => {
                     self.reconfiguring.remove(&monitor);
                     if self.unavailable.insert(monitor, *geometry) != Some(*geometry) {
@@ -216,14 +214,17 @@ impl<'a> DisplayRoutes<'a> {
                     }
                 }
             }
-        }
+            self.states.insert(monitor, route);
+        });
+        if !forced && !changed && self.topology_seen == Some(snapshot.received) { return; }
+        self.topology_seen = Some(snapshot.received);
         if let Some(monitors) = &snapshot.outputs {
             let mut routes = Vec::new();
             let mut bounds = Vec::with_capacity(monitors.len());
             let displays: Vec<_> = monitors.iter().map(|monitor| {
                 let selected = self.config.monitors().iter().find(|entry| entry.key == monitor.key);
                 bounds.push((monitor.bounds, selected.is_some()));
-                let geometry = selected.and_then(|entry| states.get(&entry.id).and_then(Route::capture))
+                let geometry = selected.and_then(|entry| self.states.get(&entry.id).and_then(Route::capture))
                     .filter(|capture| {
                         capture.geometry.bounds == monitor.bounds && capture.geometry.dpi_x == monitor.dpi_x
                             && capture.geometry.dpi_y == monitor.dpi_y && capture.rotation == monitor.rotation
@@ -273,12 +274,21 @@ impl<'a> DisplayRoutes<'a> {
 fn unrouted_reason(
     displays: &[(PhysicalRect, bool)], since: Option<QpcTick>, at: QpcTick, hits: impl Fn(PhysicalRect) -> bool,
 ) -> UnavailableReason {
-    let mut hit = displays.iter().filter(|(bounds, _)| hits(*bounds)).peekable();
-    if since.is_some_and(|since| since <= at) && hit.peek().is_some() && hit.all(|(_, selected)| !selected) {
+    if only_unselected(displays, since, at, hits) == Some(true) {
         UnavailableReason::UnselectedMonitor
     } else {
         UnavailableReason::NotObserved
     }
+}
+
+/// No intersection or no applicable survey leaves the placement unknown.
+fn only_unselected(
+    displays: &[(PhysicalRect, bool)], since: Option<QpcTick>, at: QpcTick, hits: impl Fn(PhysicalRect) -> bool,
+) -> Option<bool> {
+    if since? > at { return None; }
+    let mut hit = displays.iter().filter(|(bounds, _)| hits(*bounds)).peekable();
+    hit.peek()?;
+    Some(hit.all(|(_, selected)| !selected))
 }
 
 #[cfg(test)]
@@ -287,6 +297,18 @@ mod tests {
 
     fn rect(left: i32, right: i32) -> PhysicalRect {
         PhysicalRect::new(left, 0, right, 1080).expect("rect")
+    }
+
+    #[test]
+    fn return_across_two_selected_displays_needs_no_unique_geometry() {
+        let displays = [(rect(0, 100), false), (rect(100, 200), true), (rect(200, 300), true)];
+        let placement = |window, at| only_unselected(&displays, Some(QpcTick(10)), QpcTick(at),
+            |display| display.intersects(window));
+        assert_eq!(placement(rect(0, 100), 10), Some(true));
+        assert_eq!(placement(rect(150, 250), 11), Some(false));
+        assert_eq!(placement(rect(50, 150), 12), Some(false));
+        assert_eq!(placement(rect(300, 400), 13), None);
+        assert_eq!(placement(rect(150, 250), 9), None);
     }
 
     /// A point or window only on known unselected displays is `unselected_monitor`.

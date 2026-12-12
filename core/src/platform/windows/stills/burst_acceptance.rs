@@ -75,14 +75,15 @@ impl Fixture {
         if let Some(route) = &self.route { route.service(); }
         self.readbacks.poll(&self.images, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
         self.stills.attach_shared_work();
-        self.stills.refresh_confirmation();
+        self.stills.refresh_confirmation(&self.images.cpu);
         for frame in self.stills.holds.frames() {
             let native = frame.work.borrow().native_pending();
             if native { self.images.keep(frame.clone()); }
-            frame.work.borrow_mut().advance(Some(&self.png));
+            frame.work.borrow_mut().advance(None);
             self.audit.entry(frame.metadata.id.sequence.0).or_insert(frame);
         }
-        self.stills.start_readback(&self.device, &self.images, &mut self.readbacks, &self.png, Instant::now())
+        self.stills.submit_png(&self.png, self.readbacks.downloads.as_ref().map(|(downloads, _)| downloads));
+        self.stills.start_readback(&self.device, &self.images, &mut self.readbacks, Instant::now())
             .unwrap_or_else(|e| panic!("{e}"));
         if write { self.worker.fixture_step(&self.layout, &self.session, &mut self.counters); }
         self.stills.sample_occupancy(&self.images);
@@ -122,13 +123,13 @@ impl Fixture {
         metadata.source_t_us = SessionTimeUs(source_time);
         metadata.recv_t_us = SessionTimeUs(source_time + 13);
         let interval = Interval { geometry: metadata.geometry.id, capture: metadata.id.epoch,
-            admission: metadata.admission, approval: metadata.approval_generation, elevated_visit: None };
+            admission: metadata.admission, elevated_visit: None };
         let event_time = source_time - 7;
         self.expected.insert(id, Expected { source: source_time, receipt: source_time + 13, event_time, event, rgba });
         self.images.remember(texture, metadata.clone());
         if event {
             // Synthetic approved event: use the real next selector, not direct job insertion.
-            let selected = self.stills.select_next(&self.images, interval, SessionTimeUs(event_time));
+            let selected = self.stills.select_next(&self.images.history, interval, SessionTimeUs(event_time));
             let Selected::Retained(frame) = &selected else { panic!("eligible event frame not selected"); };
             assert_eq!(frame.metadata.id, metadata.id);
             let mut slot = Public::new(Trigger::Next, Role::Image, SessionTimeUs(event_time),
@@ -214,6 +215,31 @@ impl Fixture {
             wanted.len(), self.expected.len(), self.stills.counters.ram_peak,
             self.stills.counters.unconfirmed_evicted, self.stills.counters.unconfirmed_rejected, self.root.display());
     }
+}
+
+#[test]
+#[ignore = "Windows D3D hardware; native still history"]
+fn delayed_next_poll_uses_the_first_arrival_before_expiring_an_empty_wait() {
+    let _apartment = com_apartment().unwrap_or_else(|e| panic!("{e}"));
+    let mut f = Fixture::new("next-delayed-poll");
+    f.generate(1, false);
+    f.generate(2, false);
+    let first = f.images.history.records.front().unwrap().metadata.clone();
+    let last = &f.images.history.records.back().unwrap().metadata;
+    let interval = Interval { geometry: first.geometry.id, capture: first.id.epoch,
+        admission: first.admission, elevated_visit: first.elevated_visit() };
+    let end = last.source_t_us;
+    for (at, tail) in [(SessionTimeUs(first.source_t_us.0 - 1), None), (end, Some(last.id))] {
+        let mut slot = Public::new(Trigger::Next, Role::Image, at, interval.geometry,
+            interval.admission, State::Selected(Selected::AwaitNext(tail)));
+        slot.interval = Some(interval);
+        f.stills.public.push_back(slot);
+    }
+    f.stills.select_waiting(&f.images, SessionTimeUs(end.0 + NEXT_US));
+    assert!(matches!(&f.stills.public[0].state,
+        State::Selected(Selected::Retained(frame)) if frame.metadata.id == first.id));
+    assert!(matches!(&f.stills.public[1].state, State::Selected(Selected::Missing(Missing::NoEligibleFrame))));
+    fs::remove_dir_all(&f.root).unwrap();
 }
 
 #[test]

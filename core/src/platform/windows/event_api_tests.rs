@@ -159,7 +159,6 @@ fn e1_transfer_types_are_send() {
     fn send<T: Send>() {}
     send::<windows::Graphics::Capture::Direct3D11CaptureFrame>();
     send::<ID3D11Texture2D>();
-    send::<super::wgc::BorrowedFrame>();
 }
 
 #[path = "event_api_tests/e4.rs"]

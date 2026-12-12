@@ -2,11 +2,11 @@
 //! owner alone. The context gate must approve one concrete change before a read.
 
 use std::{
+    collections::VecDeque,
     mem::align_of,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::{Acquire, Release}},
-        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -36,10 +36,11 @@ use crate::{protocol::{MessageTickMs, QpcTick}, platform::windows::controller::A
 
 use super::{
     ProbeError, clock, context::{FocusGuard, Visit, identity::WindowProcess},
-    io_error, stage, unavailable,
+    io_error, pipeline::channel, stage, unavailable,
 };
 
-const QUEUE: usize = 8;
+// One read for this pass plus the existing eight waiting grants.
+pub(super) const GRANT_BATCH: usize = 1 + 8;
 const MAX_BYTES: usize = 64 * 1024;
 pub(super) const MAX_AGE: Duration = Duration::from_millis(500);
 
@@ -91,18 +92,18 @@ pub(super) struct Worker {
     /// An auto-reset event that wakes the owner for a grant or for stop.
     wake: Arc<WakeEvent>,
     thread: thread::JoinHandle<()>,
-    notices: Receiver<Notice>,
-    grants: SyncSender<Grant>,
-    results: Receiver<Read>,
+    notices: channel::Receiver<Notice>,
+    grants: channel::Sender<Grant>,
+    results: channel::Receiver<Read>,
     /// Notices and results the full queues could not hold (counts only).
     lost: Arc<LossCounter>,
 }
 
 impl Worker {
     pub fn start() -> Result<Self, ProbeError> {
-        let (notice, notices) = sync_channel(QUEUE);
-        let (grants, approved) = sync_channel(QUEUE);
-        let (result, results) = sync_channel(QUEUE);
+        let (notice, notices) = channel::channel(Default::default());
+        let (grants, mut approved) = channel::channel::<Grant>(Default::default());
+        let (result, results) = channel::channel(Default::default());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let lost = Arc::new(LossCounter::default());
@@ -122,6 +123,7 @@ impl Worker {
                 return;
             }
             let mut last_sequence = unsafe { GetClipboardSequenceNumber() };
+            let mut pending = VecDeque::with_capacity(GRANT_BATCH);
             while !stopped.load(Acquire) {
                 let mut message = MSG::default();
                 for _ in 0..64 {
@@ -136,24 +138,30 @@ impl Worker {
                         if sequence != 0 && sequence != last_sequence {
                             last_sequence = sequence;
                             if let Some(observation) = observe(sequence, MessageTickMs(message.time))
-                                && let Err(TrySendError::Full(observation)) = notice.try_send(observation)
+                                && let channel::Delivery::Evicted(at) = notice.send_counted(observation, |old| old.received)
                             {
-                                worker_lost.note(LossSpan::at(observation.received));
+                                worker_lost.note(LossSpan::at(at));
                             }
                         }
                     } else {
                         unsafe { DispatchMessageW(&message) };
                     }
                 }
-                for grant in approved.try_iter().take(QUEUE) {
-                    if stopped.load(Acquire) {
-                        break;
+                // Admit the available batch before starting a delayed render.
+                for _ in 0..channel::CAPACITY {
+                    let Ok(grant) = approved.try_recv() else { break; };
+                    if let Some(span) = super::context::stage_latest(&mut pending, GRANT_BATCH, grant, |old| old.notice.received) {
+                        worker_lost.note(span);
                     }
+                }
+                if let Some(grant) = pending.pop_front() {
+                    if stopped.load(Acquire) { break; }
                     if let Some(read) = owner.read(grant)
-                        && let Err(TrySendError::Full(read)) = result.try_send(read)
+                        && let channel::Delivery::Evicted(at) = result.send_counted(read, |old| old.notice.received)
                     {
-                        worker_lost.note(LossSpan::at(read.notice.received));
+                        worker_lost.note(LossSpan::at(at));
                     }
+                    continue;
                 }
                 // Wake on a clipboard or other message, a grant, or stop.
                 if owner_wake.wait_messages(INFINITE).is_err() {
@@ -177,11 +185,11 @@ impl Worker {
         self.lost.take()
     }
 
-    pub fn notices(&self) -> impl Iterator<Item = Notice> + '_ {
-        self.notices.try_iter().take(QUEUE)
+    pub fn notices(&mut self) -> impl Iterator<Item = Notice> + '_ {
+        std::iter::from_fn(|| self.notices.try_recv().ok()).take(channel::CAPACITY)
     }
 
-    /// False when the grant queue is full.
+    /// Returns false when the grant owner is gone.
     pub fn grant(&self, notice: Notice, visit: Visit, focus: FocusGuard) -> bool {
         self.submit(Grant { notice, visit, focus: Authorization::Ordinary(focus) })
     }
@@ -193,7 +201,11 @@ impl Worker {
     }
 
     fn submit(&self, grant: Grant) -> bool {
-        if self.grants.try_send(grant).is_err() { return false; }
+        match self.grants.send_counted(grant, |old| old.notice.received) {
+            channel::Delivery::Queued => {}
+            channel::Delivery::Evicted(at) => self.lost.note(LossSpan::at(at)),
+            channel::Delivery::Closed => return false,
+        }
         self.wake_owner();
         true
     }
@@ -203,8 +215,8 @@ impl Worker {
         let _ = self.wake.set();
     }
 
-    pub fn results(&self) -> impl Iterator<Item = Read> + '_ {
-        self.results.try_iter().take(QUEUE)
+    pub fn results(&mut self) -> impl Iterator<Item = Read> + '_ {
+        std::iter::from_fn(|| self.results.try_recv().ok()).take(channel::CAPACITY)
     }
 }
 

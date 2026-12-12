@@ -16,15 +16,15 @@ After the loop, explicitly flush the last delta writer, normalized history and c
 
 All buffers are local to advance_inner and are dropped before its error reaches the existing completion/rollback handling. Interrupted work keeps the prior ROOT authoritative; the next advance truncates the normalized tail to that ROOT's committed offset before replaying. No writer survives to append after rollback. Non-interruption IO failures still poison the store as before.
 
-## Reuse acknowledged durable prefixes
+## Reuse synchronized prefixes
 
-Ingress retains an optional durable revision under its existing mutex, initially None, even for revision zero. A snapshot only reuses it when the ingress is still open and its current revision is already covered. The original cancellation/failure checks remain, including a final check before returning. Snapshot remains provisional; final sealing and validation are unchanged.
+Section 55 places the optional durable revision and the readable prefix on the evidence journal thread. Producers enqueue typed observations. The owner assigns the revision in FIFO order and preserves the original event receipt in the evidence payload. A prefix request occupies a position in the same FIFO. Its reply identifies the exact number of rows and bytes the owner flushed or reused.
 
-When a new prefix needs durability, enqueue the same OS flush under the same ingress ordering lock, then wait outside it as before. Advance the watermark only after receiving successful completion, and only to the revision captured when that request was enqueued. Concurrent completions combine by maximum: an old completion neither claims a newer append nor regresses a newer acknowledgement. A cancelled wait or flush error cannot advance the watermark. Concurrent in-flight requests are deliberately not coalesced; the change avoids repeated completed work without introducing another coordination mechanism.
+The writer caches the readable length after a successful flush and records the synchronized revision after a successful OS flush. The reader receives the row and byte boundary. Cancellation ends the reader’s wait. Closing input drains the surviving commands before the final sync. Lost source evidence invalidates the history.
 
 ## Tests and diagnostics
 
-- Journal regression tests cover initial empty flush, repeated prefix reuse, new-append flush, closed/invalidated ingress, cancellation before observing acknowledgement, and older completion after a newer acknowledged prefix. The race uses channels and bounded waits, not timing sleeps.
+- Journal regression tests cover initial empty flush, repeated prefix reuse, new-append flush, closed/invalidated ingress, reader cancellation, and a delayed reader receiving its original prefix after a later flush. The race uses channels and bounded waits, not timing sleeps.
 - Incremental regression alternates admission and attempt partitions, interrupts after buffered output reaches disk, checks that ROOT has not advanced, retries and compares both epoch indexes against the complete reference.
 - The existing Windows history stress asserts one delta-file open for a same-partition batch, zero additional OS-flush requests during unchanged warm queries, and one new request after appending evidence.
 - Test-only operation snapshots add `delta_file_opens` and `normalization_us`. The latter accumulates successful normalization sections from change-output creation through the buffered loop, final delta flush, normalized flush/sync/length and changes flush. It excludes later partition sort/replay/authority publication. Interrupted attempts can increment open counts without contributing a completed duration; this is not a transactional accounting record.

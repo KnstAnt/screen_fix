@@ -24,6 +24,7 @@ pub(crate) struct Lifetime {
     frequency: QpcFrequency,
     pub(super) witness: OnceLock<Arc<AtomicI64>>,
     cleanup: AtomicI64,
+    shutdown: AtomicI64,
     owner: AtomicI64,
     providers: [AtomicI64; ProviderKind::COUNT],
 }
@@ -33,7 +34,7 @@ impl Lifetime {
         let remaining = startup.saturating_duration_since(Instant::now());
         let expiry = qpc()?.checked_after(frequency, remaining).ok_or(Failure::Supervisor)?;
         Ok(Self {
-            expiry: AtomicI64::new(expiry.0), frequency, witness: OnceLock::new(), cleanup: AtomicI64::new(0), owner: AtomicI64::new(0),
+            expiry: AtomicI64::new(expiry.0), frequency, witness: OnceLock::new(), cleanup: AtomicI64::new(0), shutdown: AtomicI64::new(0), owner: AtomicI64::new(0),
             providers: [const { AtomicI64::new(0) }; ProviderKind::COUNT],
         })
     }
@@ -118,9 +119,17 @@ impl Lifetime {
     }
 
     pub(super) fn begin_cleanup(&self, now: QpcTick, limit: Option<QpcTick>) -> Result<()> {
+        self.limit_cleanup(&self.cleanup, now, limit)
+    }
+
+    pub(super) fn begin_shutdown(&self, now: QpcTick, limit: Option<QpcTick>) -> Result<()> {
+        self.limit_cleanup(&self.shutdown, now, limit)
+    }
+
+    fn limit_cleanup(&self, slot: &AtomicI64, now: QpcTick, limit: Option<QpcTick>) -> Result<()> {
         let deadline = self.after(now, crate::deadline::CLEANUP)?;
         let deadline = limit.map_or(deadline, |limit| limit.min(deadline)).0;
-        self.cleanup.try_update(AcqRel, Acquire, |active| Some(if active == 0 { deadline } else { active.min(deadline) }))
+        slot.try_update(AcqRel, Acquire, |active| Some(if active == 0 { deadline } else { active.min(deadline) }))
             .map_err(|_| Failure::Supervisor)?;
         Ok(())
     }
@@ -149,13 +158,13 @@ impl Lifetime {
 
     pub(crate) fn owner_healthy(&self, now: QpcTick) -> bool {
         let last = self.owner.load(Acquire);
-        last == 0 || self.cleanup.load(Acquire) != 0
+        last == 0 || self.cleanup.load(Acquire) != 0 || self.shutdown.load(Acquire) != 0
             || now.0.saturating_sub(last) <= self.ticks(crate::deadline::CLEANUP).unwrap_or(0)
     }
 
     pub(crate) fn cleanup_expired(&self, now: QpcTick) -> bool {
-        let deadline = self.cleanup.load(Acquire);
-        deadline != 0 && now.0 >= deadline
+        [self.cleanup.load(Acquire), self.shutdown.load(Acquire)].into_iter()
+            .any(|deadline| deadline != 0 && now.0 >= deadline)
     }
 
     pub(crate) fn stop(&self) {

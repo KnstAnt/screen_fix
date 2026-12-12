@@ -199,15 +199,11 @@ impl Drop for NativeCapture {
 }
 
 fn with_texture<T>(
-    frame: &Direct3D11CaptureFrame, expected: SizeInt32, format: DXGI_FORMAT,
+    frame: &Direct3D11CaptureFrame, size: SizeInt32, format: DXGI_FORMAT,
     copy: impl FnOnce(&ID3D11Texture2D) -> Result<T, ProbeError>,
 ) -> Result<Option<T>, ProbeError> {
         #[cfg(feature = "dev-log")]
         let access_timer = super::gpu_diagnostics::Cpu::new("wgc_texture_access");
-        let size = stage(frame.ContentSize(), "Read the WGC frame bounds")?;
-        if size != expected {
-            return Ok(None);
-        }
         let surface = stage(frame.Surface(), "Get the WGC frame surface")?;
         let access: IDirect3DDxgiInterfaceAccess = stage(surface.cast(), "Get DXGI access to the WGC surface")?;
         let texture: ID3D11Texture2D = stage(unsafe { access.GetInterface() }, "Get the WGC texture")?;
