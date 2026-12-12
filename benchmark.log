@@ -1,0 +1,89 @@
+   Compiling screen-fix-protocol v0.1.0 (D:\myProgr\proj\screen_fix\protocol)
+   Compiling screen-fix-native-observation v0.1.0 (D:\myProgr\proj\screen_fix\core\capture\native-observation)
+   Compiling screen-fix-elevated v0.1.0 (D:\myProgr\proj\screen_fix\core\capture\elevated)
+   Compiling screen-fix-core v0.1.0 (D:\myProgr\proj\screen_fix\core)
+error[E0061]: this method takes 4 arguments but 5 arguments were supplied
+   --> core\src\platform\windows\monitor\integration_tests\joint.rs:167:23
+    |
+167 |                 owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), SIZE, now, current(open)).unwrap_or_els...
+    |                       ^^^^^^^^^^^^^                                                         ---- unexpected argument #3 of type `windows::Graphics::SizeInt32`
+    |
+note: method defined here
+   --> core\src\platform\windows\monitor.rs:739:8
+    |
+611 | impl CaptureOwner<'_> {
+...
+739 |     fn service_ready(&mut self, open: Receipt, elevated: bool, now: Instant,
+    |        ^^^^^^^^^^^^^
+help: remove the extra argument
+    |
+167 -                 owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), SIZE, now, current(open)).unwrap_or_else(|e| panic!("{e}"));
+167 +                 owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), now, current(open)).unwrap_or_else(|e| panic!("{e}"));
+    |
+
+error[E0061]: this method takes 4 arguments but 5 arguments were supplied
+   --> core\src\platform\windows\monitor\integration_tests\joint.rs:227:23
+    |
+227 |                 owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), SIZE, Instant::now(), current(open)).un...
+    |                       ^^^^^^^^^^^^^                                                         ---- unexpected argument #3 of type `windows::Graphics::SizeInt32`
+    |
+note: method defined here
+   --> core\src\platform\windows\monitor.rs:739:8
+    |
+611 | impl CaptureOwner<'_> {
+...
+739 |     fn service_ready(&mut self, open: Receipt, elevated: bool, now: Instant,
+    |        ^^^^^^^^^^^^^
+help: remove the extra argument
+    |
+227 -                 owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), SIZE, Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
+227 +                 owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
+    |
+
+error[E0277]: `platform::windows::ProbeError` doesn't implement `Debug`
+    --> core\src\platform\windows\monitor\integration_tests\joint.rs:246:67
+     |
+ 246 |         let timeline = slots::Timeline::new(SessionTimeUs(0), 30).unwrap();
+     |                                                                   ^^^^^^ the trait `Debug` is not implemented for `platform::windows::ProbeError`
+     |
+note: required by a bound in `Result::<T, E>::unwrap`
+    --> C:\Users\knsta\.rustup\toolchains\nightly-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/core\src\result.rs:1228:12
+     |
+ 574 | impl<T, E> Result<T, E> {
+...
+1226 |     pub fn unwrap(self) -> T
+1227 |     where
+1228 |         E: fmt::Debug,
+     |            ^^^^^^^^^^ required by this bound in `Result::<T, E>::unwrap`
+help: consider annotating `platform::windows::ProbeError` with `#[derive(Debug)]`
+    -->  core\src\platform\windows.rs:124:1
+     |
+ 124 + #[derive(Debug)]
+ 125 | pub(crate) struct ProbeError {
+     |
+
+error[E0277]: `platform::windows::ProbeError` doesn't implement `Debug`
+    --> core\src\platform\windows\monitor\integration_tests\joint.rs:248:63
+     |
+ 248 |         marks.apply(open.boundary.epoch, timeline, &evidence).unwrap();
+     |                                                               ^^^^^^ the trait `Debug` is not implemented for `platform::windows::ProbeError`
+     |
+note: required by a bound in `Result::<T, E>::unwrap`
+    --> C:\Users\knsta\.rustup\toolchains\nightly-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library/core\src\result.rs:1228:12
+     |
+ 574 | impl<T, E> Result<T, E> {
+...
+1226 |     pub fn unwrap(self) -> T
+1227 |     where
+1228 |         E: fmt::Debug,
+     |            ^^^^^^^^^^ required by this bound in `Result::<T, E>::unwrap`
+help: consider annotating `platform::windows::ProbeError` with `#[derive(Debug)]`
+    -->  core\src\platform\windows.rs:124:1
+     |
+ 124 + #[derive(Debug)]
+ 125 | pub(crate) struct ProbeError {
+     |
+
+Some errors have detailed explanations: E0061, E0277.
+For more information about an error, try `rustc --explain E0061`.
+error: could not compile `screen-fix-core` (lib test) due to 4 previous errors

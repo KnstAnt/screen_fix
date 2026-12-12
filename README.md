@@ -56,6 +56,9 @@ A click-through, non-activating native indicator shows recording status on the f
 For developer verification of save-linked stills (M1-08), build the desktop with `cargo build -p screen-fix --features fixture-save`. While recording, the main window then shows **Confirm fixture save** and **Confirm final fixture save**. Each calls the trusted in-process `SessionHandle::confirm_fixture_save` seam for the approved executable, routed by the approved window geometry, and shows the returned save ID or error. The feature is off by default, and builds without it contain no save producer.
 
 Core tests use `cargo test -p screen-fix-core`. The package flag is required because the workspace default member is the desktop crate. The tests are a minimal set: golden byte tests of journal rows, `validate_gates` on a synthetic attempt and `FramePolicy` unit tests. There are no fixture packages.
+cargo test --workspace -- --nocapture --test-threads=1
+cargo test -p screen-fix-core --release --lib --features dev-log stress_matrix -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object benchmark.log
+
 
 To exit during startup or recording, close the main window to request Stop. Complete or cancelled attempts can close automatically. Review an incomplete result, then choose **Acknowledge and exit** if closing or **Acknowledge incomplete recording** to allow a new attempt. An indicator failure stops recording and reports the UI failure without discarding the backend result. Diagnostic reports use the selected output directory.
 
