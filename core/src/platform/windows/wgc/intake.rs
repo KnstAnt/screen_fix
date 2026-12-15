@@ -30,7 +30,6 @@ pub(in crate::platform::windows) struct BorrowedFrame {
     #[cfg(feature = "dev-log")] generation: u64,
 }
 impl BorrowedFrame {
-    #[cfg(test)]
     pub fn content_size(&self) -> SizeInt32 { self.size }
     pub fn received(&self) -> QpcTick { self.received }
     pub fn source_100ns(&self) -> i64 { self.source }

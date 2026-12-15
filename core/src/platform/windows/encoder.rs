@@ -510,7 +510,29 @@ impl encode::EncodeOwner for Check {
     }
 }
 
+// Reuse the production H.264 output checks without startup pacing.
+#[cfg(all(test, feature = "dev-log"))]
+pub(super) fn fixture_output_check(format: gpu::VideoFormat, input: encode::Input) -> (u32, impl encode::EncodeOwner) {
+    (SELF_CHECK_PICTURES, Check {
+        format, input,
+        pace_origin: Instant::now(), sent: 0, received: 0, headers: h264::Headers::default(),
+    })
+}
+
+pub(super) fn check_nv12_contract(info: &MFT_INPUT_STREAM_INFO, length: u32) -> Result<(), ProbeError> {
+    if info.dwFlags & MFT_INPUT_STREAM_PROCESSES_IN_PLACE.0 as u32 != 0
+        || info.cbAlignment > 1 || info.cbSize > length {
+        return Err(unavailable("The software encoder cannot use immutable packed NV12 input"));
+    }
+    Ok(())
+}
+
 fn self_check(encoder: &Encoder, input: encode::Input) -> Result<(), ProbeError> {
+    if let encode::Input::Nv12(frame) = &input {
+        let mut info = MFT_INPUT_STREAM_INFO::default();
+        stage(unsafe { encoder.transform.GetInputStreamInfo(0, &mut info) }, "Read software NV12 input contract")?;
+        check_nv12_contract(&info, frame.length)?;
+    }
     let mut probe = Check {
         format: encoder.format, input, pace_origin: Instant::now(), sent: 0, received: 0, headers: h264::Headers::default(),
     };
@@ -579,7 +601,7 @@ mod tests {
         let format = gpu::VideoFormat::fit([1920, 1080], 1920, SOFTWARE_FPS).unwrap_or_else(|e| panic!("{e}"));
         let software = configure(None, format, EncoderStrategy::Full, None).unwrap_or_else(|e| panic!("{e}"));
         let input = probe_input(&device, software.encoding()).unwrap_or_else(|e| panic!("{e}"));
-        assert!(matches!(&input, encode::Input::Memory(_)));
+        assert!(matches!(&input, encode::Input::Nv12(_)));
         let started = Instant::now();
         self_check(&software, input).unwrap_or_else(|e| panic!("{e}"));
         println!("E5 encoder forced software size={:?} fps={} pictures={} encode_ms={}",

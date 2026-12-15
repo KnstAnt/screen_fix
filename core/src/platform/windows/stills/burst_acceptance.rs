@@ -12,7 +12,7 @@ use crate::{capture::frame::FrameExtent, package::metadata::{AttemptLayout, PngC
     protocol::{EventRef, StreamId, StreamSequence}};
 use super::super::super::{com_apartment, pixels, controller::WorkerSession, still_time::Interval,
     pipeline::channel, readback_selection::Message, native::{FrameHistory, NativeFrame, RECORDS}};
-use super::super::slot::{DropLog, Trigger};
+use super::super::slot::{DropLog, Public, Trigger};
 
 struct Expected { source: i64, receipt: i64, event_time: i64, event: bool, rgba: Vec<u8> }
 

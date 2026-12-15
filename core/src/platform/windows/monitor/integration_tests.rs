@@ -106,7 +106,13 @@ struct OwnerResult {
 }
 fn with_owner_options(software: bool, gate_png: bool, joint: bool,
     test: impl FnOnce(CaptureOwner<'_>, Cpu, Receipt, pipeline::channel::Receiver<video::Observation>, std::sync::Arc<screen_fix_native_observation::wake::WakeEvent>, Option<PngGate>, Option<LiveFixture>, slots::CaptureMarks)) -> (OwnerResult, CaptureCounters) {
+    with_owner_format(software, gate_png, joint, None, test)
+}
+fn with_owner_format(software: bool, gate_png: bool, joint: bool, format: Option<(SizeInt32, u32)>,
+    test: impl FnOnce(CaptureOwner<'_>, Cpu, Receipt, pipeline::channel::Receiver<video::Observation>, std::sync::Arc<screen_fix_native_observation::wake::WakeEvent>, Option<PngGate>, Option<LiveFixture>, slots::CaptureMarks)) -> (OwnerResult, CaptureCounters) {
+    let (size, fps) = format.unwrap_or((SIZE, 30));
     let _apartment = com_apartment().unwrap_or_else(|e| panic!("{e}"));
+    let _runtime = software.then(|| crate::platform::windows::mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}")));
     let parent = if joint { std::env::var_os("SCREEN_FIX_PERF_ROOT").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir) } else { std::env::temp_dir() };
     std::fs::create_dir_all(&parent).unwrap();
     let root = parent.join(format!("screen-fix-owner-{}-{}", std::process::id(),
@@ -119,7 +125,7 @@ fn with_owner_options(software: bool, gate_png: bool, joint: bool,
     // A controlled slow session clock keeps policy freshness independent of
     // driver/shader setup time. Wall-clock test deadlines remain real Instants.
     let frequency = clock::frequency().unwrap_or_else(|e| panic!("{e}"));
-    let ticks = frequency.0.get().checked_mul(if joint { 1 } else { 1000 }).unwrap();
+    let ticks = frequency.0.get().checked_mul(if joint || format.is_some() { 1 } else { 1000 }).unwrap();
     let clock = ClockOrigin { origin_qpc: QpcTick(clock::qpc().unwrap_or_else(|e| panic!("{e}")).0 - i64::try_from(ticks).unwrap()),
         qpc_frequency: crate::protocol::QpcFrequency(std::num::NonZeroU64::new(ticks).unwrap()) };
     let open = Receipt { clock, qpc: clock::qpc().unwrap_or_else(|e| panic!("{e}")), boundary: AdmissionBoundary {
@@ -143,11 +149,11 @@ fn with_owner_options(software: bool, gate_png: bool, joint: bool,
     else { policy.publish(Some(window()), SessionTimeUs(0), open.boundary, false); }
     // Keep the initial generation while refreshing its observed time.
     let device = super::super::event_api_tests::device();
-    let encoding = gpu::Encoding { format: gpu::VideoFormat::fit([128, 64], 128, 30).unwrap_or_else(|e| panic!("{e}")), software };
+    let encoding = gpu::Encoding { format: gpu::VideoFormat::fit([size.Width as u32, size.Height as u32], size.Width as u32, fps).unwrap_or_else(|e| panic!("{e}")), software };
     let (send, receive) = pipeline::channel::channel(Arc::new(pipeline::Wake::default()));
     let (format_send, _format_receive) = super::super::pipeline::channel::channel(Default::default());
     let (_probe_send, probes) = super::super::pipeline::channel::channel(Default::default());
-    let bounds = PhysicalRect::new(0, 0, 128, 64).unwrap();
+    let bounds = PhysicalRect::new(0, 0, size.Width, size.Height).unwrap();
     let (mark_send, mark_receive) = pipeline::channel::channel_with_capacity(Default::default(), 256);
     let (geometry_updates, _geometry) = pipeline::channel::channel_with_capacity(Default::default(), 1);
     let mut target = VideoTarget { geometry_updates, send, device: device.clone(), adapter: windows::Win32::Foundation::LUID::default().into(),
@@ -161,7 +167,7 @@ fn with_owner_options(software: bool, gate_png: bool, joint: bool,
     let _retirement = CompletionGuard { owner: completion.clone(), worker: &worker };
     let painter = pixels::Painter::new(&device).unwrap_or_else(|e| panic!("{e}"));
     let budget = std::rc::Rc::new(readback::Budget::default());
-    let mut images = Resources::new(&device, &painter, SIZE, CaptureColor::Sdr, None, &budget).unwrap_or_else(|e| panic!("{e}"));
+    let mut images = Resources::new(&device, &painter, size, CaptureColor::Sdr, None, &budget).unwrap_or_else(|e| panic!("{e}"));
     images.thumbnails.completion = Some(completion.clone());
     let mode = MonitorCapture { device_path: "owner-fixture".into(), geometry: MonitorGeometry { id: GeometryId { monitor: MonitorId(1), epoch: GeometryEpoch(1) }, bounds, dpi_x: None, dpi_y: None },
         capture_epoch: CaptureEpoch(1), refresh_numerator: None, refresh_denominator: None, rotation: 0, primary: true,
@@ -216,7 +222,7 @@ fn with_owner_options(software: bool, gate_png: bool, joint: bool,
         pipeline: Some(dispatcher.pipeline.register(MonitorId(1)).unwrap()), completion, format: FormatState::default(),
         native_capture: None, retiring_capture: None, readbacks,
         video: VideoFeed { power, target: &mut target, suspends: SuspendWatch::new(initial),
-            converter: Some(converter), pending: None, #[cfg(feature = "dev-log")] pressure: PressureLog::default(),
+            converter: Some(converter), pending: Default::default(), #[cfg(feature = "dev-log")] pressure: PressureLog::default(),
             #[cfg(feature = "dev-log")] diagnostics: super::super::video_diagnostics::Timings::new("owner_test") },
         output, mode, images: ResourceSlot(Some(images)), painter, device,
         interop: core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().unwrap(),
@@ -265,17 +271,20 @@ fn try_image(owner: &CaptureOwner<'_>, open: Receipt, sequence: u64, age: i64) -
     Some((owner.images.native.copy(&source, None).unwrap_or_else(|e| panic!("{e}"))?, metadata))
 }
 fn wait_gpu(owner: &CaptureOwner<'_>) {
+    wait_completions(owner, &owner.completion);
+}
+fn wait_completions(owner: &CaptureOwner<'_>, events: &super::super::gpu_completion::Owner) {
     let until = Instant::now() + Duration::from_secs(5);
-    while owner.completion.has_pending() {
+    while events.has_pending() {
         assert!(Instant::now() < until, "completion missed deadline");
         owner.pipeline.as_ref().unwrap().service();
-        owner.completion.service().unwrap_or_else(|e| panic!("{e}"));
-        if owner.completion.has_pending() { owner.pipeline.as_ref().unwrap().wait(Some(until)); }
+        events.service().unwrap_or_else(|e| panic!("{e}"));
+        if events.has_pending() { owner.pipeline.as_ref().unwrap().wait(Some(until)); }
     }
 }
 fn deliver(owner: &mut CaptureOwner<'_>, open: Receipt) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while owner.video.pending.is_some() {
+    while owner.video.pending[0].is_some() {
         assert!(Instant::now() < deadline);
         wait_gpu(owner); refresh(owner, open);
         owner.video.deliver(&open,
@@ -283,16 +292,88 @@ fn deliver(owner: &mut CaptureOwner<'_>, open: Receipt) {
     }
 }
 
-fn prime_input(owner: &mut CaptureOwner<'_>) {
+fn controlled_downloads(owner: &mut CaptureOwner<'_>) -> pipeline::channel::Receiver<readback::VideoJob> {
+    let (send, jobs) = readback::download_queue(1).unwrap_or_else(|e| panic!("{e}"));
+    owner.video.converter.as_mut().unwrap().downloads = Some((send, owner.worker.pipeline_notify()));
+    jobs
+}
+
+fn queued_input(owner: &mut CaptureOwner<'_>, open: Receipt,
+    jobs: &mut pipeline::channel::Receiver<readback::VideoJob>) -> readback::VideoJob {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline);
         wait_gpu(owner);
-        let pending = owner.video.pending.as_ref().unwrap();
-        // Readability only: do not call VideoFeed::deliver or send an observation.
-        if matches!(owner.video.converter.as_mut().unwrap().input(&pending.sample).unwrap_or_else(|e| panic!("{e}")), std::task::Poll::Ready(Some(_))) { break; }
+        owner.video.deliver(&open, Instant::now(), owner.counters, &owner.media.latest().bans)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(owner.video.pending[0].is_some());
+        if let Ok(job) = jobs.try_recv() { return job; }
     }
 }
+
+fn prime_input(owner: &mut CaptureOwner<'_>, open: Receipt) {
+    if !owner.video.target.encoding.software { return wait_gpu(owner); }
+    // Leave the completed reply for the route under test. Only this first
+    // picture uses a controlled worker, subsequent inputs use local readback.
+    let mut jobs = controlled_downloads(owner);
+    let job = queued_input(owner, open, &mut jobs);
+    thread::spawn(move || job.copy()).join().unwrap();
+    owner.video.converter.as_mut().unwrap().downloads = None;
+}
+
+#[test]
+#[ignore = "manual E5 software download loss, admission change and recovery"]
+fn e5_capture_nv12_queued_delivery() {
+    with_owner_options(true, false, false, |mut owner, _, open, mut receive, _, _, _, mut marks| {
+        authorize(&owner, open);
+        let mut jobs = controlled_downloads(&mut owner);
+        for sequence in 1..=3 {
+            let (texture, metadata) = image(&owner, open, sequence, (3 - sequence as i64) * 50_000);
+            owner.video.submit(&texture, &metadata, SIZE, Instant::now(), owner.counters)
+                .unwrap_or_else(|e| panic!("{e}"));
+            drop(texture);
+            let job = queued_input(&mut owner, open, &mut jobs);
+            if sequence == 1 {
+                // Simulate eviction: the reply sender disappears while the queue stays open.
+                drop(job);
+                deliver(&mut owner, open);
+                assert_eq!(marks.receive.depth(), 1);
+                let timeline = slots::Timeline::new(open.boundary.time, 30).unwrap_or_else(|e| panic!("{e}"));
+                let evidence = slots::Evidence::new(64);
+                marks.apply(open.boundary.epoch, timeline, &evidence).unwrap_or_else(|e| panic!("{e}"));
+                let slot = timeline.containing(metadata.source_t_us).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(evidence.pressure(slot), Some(slots::Missing::ConversionPressure));
+            } else if sequence == 2 {
+                let mut changed = open;
+                changed.boundary.epoch = AdmissionEpoch(2);
+                owner.video.deliver(&changed, Instant::now(), owner.counters, &owner.media.latest().bans)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                assert!(owner.video.pending[0].is_none());
+                assert!(!owner.video.discarded_copy_released().unwrap_or_else(|e| panic!("{e}")));
+                thread::spawn(move || job.copy()).join().unwrap();
+                owner.video.deliver(&changed, Instant::now(), owner.counters, &owner.media.latest().bans)
+                    .unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(owner.counters.video_discarded, 1);
+            } else {
+                thread::spawn(move || job.copy()).join().unwrap();
+                deliver(&mut owner, open);
+                let sent = receive.try_recv().unwrap();
+                assert_eq!(sent.metadata.id, metadata.id);
+                let super::super::encode::Input::Nv12(frame) = sent.input else { panic!("expected native NV12") };
+                assert_eq!(frame.length, 128 * 64 * 3 / 2);
+            }
+            assert!(!owner.video.converter.as_ref().unwrap().fixture_copy_pending());
+            assert_eq!(owner.counters.video_pressure, 1);
+            assert_eq!(marks.receive.depth(), 0);
+            assert!(receive.try_recv().is_err());
+            #[cfg(feature = "dev-log")]
+            assert_eq!(owner.video.diagnostics.fixture_count(super::super::video_diagnostics::Stage::ReadyToDeliver),
+                u64::from(sequence == 3));
+        }
+        owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
+    });
+}
+
 struct UnblockPause { worker: WorkerSession, receipt: Receipt, armed: bool }
 impl Drop for UnblockPause {
     fn drop(&mut self) { if self.armed { self.worker.fixture_stop(self.receipt); } }
@@ -302,6 +383,59 @@ impl Drop for UnblockPause {
 #[ignore = "manual E5 ordinary/elevated/early video routes in hardware and software input modes"]
 fn e5_capture_three_video_routes() {
     for software in [false, true] {
+        with_owner(software, false, |mut owner, _, open, mut receive, _, _| {
+            authorize(&owner, open);
+            let limit = if software { 1 } else { 2 };
+            let mut ids = Vec::new();
+            for index in 0..=limit {
+                let (texture, frame) = image(&owner, open, index as u64 + 1, 100_000 - index as i64 * 40_000);
+                owner.video.submit(&texture, &frame, SIZE, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
+                if index < limit { ids.push((frame.id, frame.source_t_us)); }
+            }
+            assert_eq!(owner.video.pending.iter().flatten().count(), limit);
+            assert_eq!(owner.counters.video_pressure, 1);
+            deliver(&mut owner, open);
+            let outputs: Vec<_> = std::iter::from_fn(|| receive.try_recv().ok()).collect();
+            assert_eq!(outputs.iter().map(|o| (o.metadata.id, o.metadata.source_t_us)).collect::<Vec<_>>(), ids);
+            if !software {
+                use super::super::encode::Input;
+                let (Input::Texture(a), Input::Texture(b)) = (&outputs[0].input, &outputs[1].input)
+                    else { panic!("expected hardware outputs") };
+                assert!(!std::sync::Arc::ptr_eq(a, b));
+            }
+            drop(outputs);
+            if !software {
+                for n in 4..=5 {
+                    let (texture, frame) = image(&owner, open, n, 0);
+                    owner.video.submit(&texture, &frame, SIZE, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
+                }
+                owner.video.discard(owner.counters);
+                assert_eq!(owner.counters.video_discarded, 2);
+                assert!(owner.video.pending.iter().all(Option::is_none));
+                wait_gpu(&owner);
+                assert!(receive.try_recv().is_err());
+
+                // Both outputs have completed. A late ban covers only the older
+                // source. The same delivery pass must still forward the second.
+                let (first, a) = image(&owner, open, 6, 80_000);
+                let (second, b) = image(&owner, open, 7, 40_000);
+                owner.video.submit(&first, &a, SIZE, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
+                owner.video.submit(&second, &b, SIZE, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
+                wait_gpu(&owner);
+                let policy = FramePolicy::default();
+                policy.foreground_unavailable_at(Some(a.source_t_us));
+                policy.publish(Some(window()), b.source_t_us, open.boundary, false);
+                let bans = policy.fixture_bans();
+                assert!(bans.rejects(&a) && !bans.rejects(&b));
+                owner.video.deliver(&open, Instant::now(), owner.counters, &bans).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(owner.counters.video_discarded, 3);
+                let sent = receive.try_recv().unwrap();
+                assert_eq!((sent.metadata.id, sent.metadata.source_t_us), (b.id, b.source_t_us));
+                assert!(receive.try_recv().is_err());
+                assert!(owner.video.pending.iter().all(Option::is_none));
+            }
+            owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
+        });
         for route in 0..3 {
             with_owner(software, false, |mut owner, _, open, mut receive, _, _| {
                 // Establish a fresh, older approval interval before generated content.
@@ -309,19 +443,19 @@ fn e5_capture_three_video_routes() {
                 if route == 1 { elevated(&owner, open, 0); }
                 let (first, a) = image(&owner, open, 1, 100_000);
                 owner.video.submit(&first, &a, SIZE, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
-                assert!(owner.video.pending.is_some());
+                assert!(owner.video.pending[0].is_some());
                 #[cfg(feature = "dev-log")]
                 {
                     use super::super::gpu_completion::Kind;
                     let converter = owner.video.converter.as_ref().unwrap();
-                    let sample = &owner.video.pending.as_ref().unwrap().sample;
-                    assert!(!owner.completion.available(Kind::Conversion));
+                    let sample = &owner.video.pending[0].as_ref().unwrap().sample;
+                    assert!(owner.completion.available(Kind::Conversion));
                     let _ = converter.fence_ready(sample).unwrap_or_else(|e| panic!("{e}"));
-                    assert!(!owner.completion.available(Kind::Conversion));
+                    assert!(owner.completion.available(Kind::Conversion));
                 }
-                prime_input(&mut owner);
+                prime_input(&mut owner, open);
                 assert!(receive.try_recv().is_err());
-                assert!(owner.video.pending.is_some());
+                assert!(owner.video.pending[0].is_some());
                 // The old result is readable but not delivered. The route must
                 // send it before admitting the second conversion.
                 let (second, b) = image(&owner, open, 2, 10_000);
@@ -343,7 +477,8 @@ fn e5_capture_three_video_routes() {
                 assert_eq!(outputs[0].metadata.id, a.id); assert_eq!(outputs[1].metadata.id, b.id);
                 for output in &outputs {
                     match &output.input {
-                        super::super::encode::Input::Memory(bytes) => { assert!(software); assert_eq!(bytes.len(), 128 * 64 * 3 / 2); }
+                        super::super::encode::Input::Nv12(frame) => { assert!(software); assert_eq!(frame.length, 128 * 64 * 3 / 2); }
+                        super::super::encode::Input::Memory(_) => panic!("unexpected software copy"),
                         super::super::encode::Input::Texture(_) => assert!(!software),
                     }
                 }
@@ -369,7 +504,7 @@ fn e5_capture_service_and_stale_video() {
                 SIZE, Instant::now(), owner.counters, &open, &owner.media.latest().bans).unwrap_or_else(|e| panic!("{e}"));
             owner.still_event(frame.expect("admitted fixture frame"));
             assert!(cpu.select(&mut owner, &metadata));
-            assert!(owner.video.pending.is_some());
+            assert!(owner.video.pending[0].is_some());
             // Close current intake before servicing this already admitted payload.
             let mut active = open;
             if change == 1 {
@@ -378,21 +513,21 @@ fn e5_capture_service_and_stale_video() {
                 owner.frame_policy.publish(Some(window()), current(active), active.boundary, true);
             } else if change == 0 { owner.frame_policy.clear(); }
             else {
-                prime_input(&mut owner);
+                prime_input(&mut owner, open);
                 assert!(receive.try_recv().is_err());
-                assert!(owner.video.pending.is_some());
+                assert!(owner.video.pending[0].is_some());
                 owner.video.target.probes = pipeline::channel::channel(Default::default()).1;
             }
-            let original = owner.video.pending.as_ref().unwrap().deadline;
+            let original = owner.video.pending[0].as_ref().unwrap().deadline;
             let deadline = Instant::now() + Duration::from_secs(5);
-            while owner.video.pending.is_some() || owner.readbacks.has_pending() || !cpu.drained() || owner.images.thumbnails.has_pending() {
+            while owner.video.pending[0].is_some() || owner.readbacks.has_pending() || !cpu.drained() || owner.images.thumbnails.has_pending() {
                 assert!(Instant::now() < deadline, "capture service did not drain");
                 owner.pipeline.as_ref().unwrap().service();
                 owner.completion.service().unwrap_or_else(|e| panic!("{e}"));
                 owner.service_ready(active, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
                 cpu.service(&mut owner, active);
-                if let Some(pending) = &owner.video.pending { assert_eq!(pending.deadline, original); }
-                if owner.video.pending.is_some() || owner.readbacks.has_pending() || !cpu.drained() || owner.images.thumbnails.has_pending() {
+                if let Some(pending) = &owner.video.pending[0] { assert_eq!(pending.deadline, original); }
+                if owner.video.pending[0].is_some() || owner.readbacks.has_pending() || !cpu.drained() || owner.images.thumbnails.has_pending() {
                     owner.pipeline.as_ref().unwrap().wait(Some(deadline));
                 }
             }
@@ -507,7 +642,7 @@ fn e5_capture_pause_resume_and_stop_drain() {
             drop(held);
             cpu.finish_selected(&mut owner, cutoff);
             assert!(!owner.completion.has_pending());
-            assert!(owner.video.pending.is_none());
+            assert!(owner.video.pending[0].is_none());
             assert!(!owner.readbacks.has_pending());
             assert!(cpu.drained());
             assert!(receive.try_recv().is_err(), "paused video was published");
@@ -577,7 +712,7 @@ fn e5_capture_pending_approval_services_other_work() {
             SIZE, Instant::now(), owner.counters, &open, &owner.media.latest().bans).unwrap_or_else(|e| panic!("{e}"));
         owner.still_event(frame.expect("admitted fixture frame"));
         assert!(cpu.select(&mut owner, &metadata));
-        let original = owner.video.pending.as_ref().unwrap().deadline;
+        let original = owner.video.pending[0].as_ref().unwrap().deadline;
         let policy = owner.frame_policy;
         let gate = gate.unwrap();
         policy.fixture_with_write(|| {
@@ -588,22 +723,22 @@ fn e5_capture_pending_approval_services_other_work() {
                 owner.pipeline.as_ref().unwrap().service();
                 owner.service_ready(open, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
                 cpu.service(&mut owner, open);
-                if let Some(pending) = &owner.video.pending { assert_eq!(pending.deadline, original); }
+                if let Some(pending) = &owner.video.pending[0] { assert_eq!(pending.deadline, original); }
                 encoding |= gate.observed.try_recv().is_ok();
-                if encoding && owner.video.pending.is_none() && !owner.readbacks.has_pending() && !owner.images.thumbnails.has_pending() { break; }
+                if encoding && owner.video.pending[0].is_none() && !owner.readbacks.has_pending() && !owner.images.thumbnails.has_pending() { break; }
                 owner.pipeline.as_ref().unwrap().wait(Some(deadline));
             }
             assert!(owner.images.native.cpu.used() > 0);
         });
         drop(gate);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while owner.video.pending.is_some() || !cpu.drained() {
+        while owner.video.pending[0].is_some() || !cpu.drained() {
             assert!(Instant::now() < deadline);
             refresh(&owner, open);
             owner.pipeline.as_ref().unwrap().service();
             owner.service_ready(open, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
             cpu.service(&mut owner, open);
-            if owner.video.pending.is_some() || !cpu.drained() { owner.pipeline.as_ref().unwrap().wait(Some(deadline)); }
+            if owner.video.pending[0].is_some() || !cpu.drained() { owner.pipeline.as_ref().unwrap().wait(Some(deadline)); }
         }
         assert_eq!(std::iter::from_fn(|| receive.try_recv().ok()).count(), 1);
         wait_gpu(&owner);
@@ -645,12 +780,12 @@ fn e5_capture_revoked_png_cannot_publish() {
         eprintln!("PERF_LAST phase=revoke_check");
         assert!(owner.media.latest().bans.rejects(&metadata));
         drop(gate);
-        while !cpu.drained() || owner.video.pending.is_some() {
+        while !cpu.drained() || owner.video.pending[0].is_some() {
             assert!(Instant::now() < deadline);
             owner.pipeline.as_ref().unwrap().service();
             owner.service_ready(open, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
             cpu.service(&mut owner, open);
-            if !cpu.drained() || owner.video.pending.is_some() { owner.pipeline.as_ref().unwrap().wait(Some(deadline)); }
+            if !cpu.drained() || owner.video.pending[0].is_some() { owner.pipeline.as_ref().unwrap().wait(Some(deadline)); }
         }
         assert!(receive.try_recv().is_err());
         assert_eq!(std::fs::read_dir(owner.worker.config().output_root().join("raw/images")).unwrap().count(), 0);
@@ -704,3 +839,7 @@ fn e5_history_selection_diagnostics() {
 #[cfg(feature = "dev-log")]
 #[path = "integration_tests/joint.rs"]
 pub(super) mod joint;
+
+#[cfg(feature = "dev-log")]
+#[path = "integration_tests/gpu_matrix.rs"]
+mod gpu_matrix;

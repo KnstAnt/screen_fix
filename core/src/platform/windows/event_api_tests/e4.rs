@@ -253,3 +253,7 @@ fn e4_gpu_notification_lifetime() {
     }
     println!("E4 entry probe complete; production polling unchanged; device-removal/driver-hang not injected");
 }
+
+#[cfg(feature = "dev-log")]
+#[path = "map_compare.rs"]
+mod map_compare;

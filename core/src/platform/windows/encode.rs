@@ -10,7 +10,12 @@ use windows::{
     core::{self as win_core, GUID, Interface, Ref, implement},
 };
 
+pub(super) mod nv12;
+
 use super::{ProbeError, mf, stage, unavailable};
+
+#[cfg(all(test, feature = "dev-log"))]
+pub(super) mod mf_input;
 
 /// Inputs submitted to the encoder and not yet returned, and inputs whose
 /// sample the encoder still holds: each is bounded by this count.
@@ -29,6 +34,7 @@ const POLL: Duration = Duration::from_millis(1);
 pub(super) enum Input {
     Texture(Arc<ID3D11Texture2D>),
     Memory(Arc<[u8]>),
+    Nv12(Arc<nv12::Frame>),
 }
 
 /// One picture for the encoder: its input, timing in 100 ns and whether it
@@ -50,6 +56,16 @@ pub(super) enum Next {
 /// The owner of one encoder stream: it supplies pictures and takes the
 /// encoded output, on the encoder's thread.
 pub(super) trait EncodeOwner {
+    #[cfg(all(test, feature = "dev-log"))]
+    fn mf_probe(&mut self) -> Option<&mut mf_input::Probe> { None }
+    #[cfg(all(test, feature = "dev-log"))]
+    fn fixture_attached(&mut self, _sample: &IMFSample, _active: usize) {}
+    #[cfg(all(test, feature = "dev-log"))]
+    fn fixture_busy(&mut self, _pts: i64) {}
+    #[cfg(all(test, feature = "dev-log"))]
+    fn fixture_input(&mut self, _at: Instant) {}
+    #[cfg(feature = "dev-log")]
+    fn input_id(&self, pts: i64) -> [u64; 3] { [0, 0, pts as u64] }
     /// Returns true after a system suspend: time asleep is not encoder time.
     fn observe_admission(&mut self) -> Result<bool, ProbeError>;
     fn wait_for_work(&self, timeout: Duration) { thread::sleep(timeout); }
@@ -207,6 +223,10 @@ pub(super) fn record(
         };
         let mut imports = Vec::new();
         let active = Arc::new(());
+        #[cfg(feature = "dev-log")]
+        let mut last_input = Weak::<nv12::Frame>::new();
+        #[cfg(feature = "dev-log")]
+        let mut blocked_since = None;
         loop {
             #[cfg(feature = "dev-log")]
             crate::platform::windows::video_diagnostics::owner_poll();
@@ -246,7 +266,14 @@ pub(super) fn record(
                     }
                 }
             } else {
-                match read_output(encoder, &mut output_buffer, &mut peaks)? {
+                #[cfg(all(test, feature = "dev-log"))]
+                let busy = owner.mf_probe().is_some_and(|p| p.busy());
+                let output = read_output(encoder, &mut output_buffer, &mut peaks)?;
+                #[cfg(all(test, feature = "dev-log"))]
+                if busy && let Some(p) = owner.mf_probe() {
+                    p.output_poll(matches!(&output, Output::NeedInput));
+                }
+                match output {
                     Output::Sample(sample) => {
                         stream.retire(owner, encoder, &sample)?;
                         continue;
@@ -287,20 +314,67 @@ pub(super) fn record(
                     }
                 }
             }
+            // A repeat keeps the original pending slot and progress deadline.
+            // Only the video owner can acquire a lease. MF can only retire it.
+            if let Some((Picture { input: Input::Nv12(frame), pts: _pts, .. }, _)) = &stream.pending
+                && frame.busy()
+            {
+                #[cfg(all(test, feature = "dev-log"))]
+                owner.fixture_busy(*_pts);
+                #[cfg(feature = "dev-log")]
+                blocked_since.get_or_insert_with(Instant::now);
+                wait_for_codec(owner);
+                continue;
+            }
+            #[cfg(feature = "dev-log")]
+            if let Some(start) = blocked_since.take() {
+                let (picture, _) = stream.pending.as_ref().expect("busy input stays pending");
+                super::video_diagnostics::owner_record(super::video_diagnostics::Stage::Nv12Pending,
+                    start.elapsed(), owner.input_id(picture.pts));
+            }
             if !stream.draining && (events.is_none() || stream.requested > 0) && stream.outstanding < MAX_INPUTS
                 && let Some((Picture { input, pts, duration, force_idr }, _)) =
                     stream.pending.take_if(|_| Arc::strong_count(&active) <= MAX_INPUTS)
             {
-                let sample = input_sample(input, pts, duration, device, &mut imports, &active, &mut peaks)?;
+                #[cfg(all(test, feature = "dev-log"))]
+                let (input, prepared) = if let Some(probe) = owner.mf_probe() {
+                    let (lease, frame) = probe.prepare(&input)?;
+                    (lease, Some(frame))
+                } else { (input, None) };
+                #[cfg(feature = "dev-log")]
+                let timing = if let Input::Nv12(frame) = &input {
+                    Some((Arc::downgrade(frame), frame.ready))
+                } else { None };
+                let sample = input_sample(input, pts, duration, device, &mut imports, &active, &mut peaks,
+                    #[cfg(all(test, feature = "dev-log"))] prepared)?;
+                #[cfg(all(test, feature = "dev-log"))]
+                if let Some(probe) = owner.mf_probe() { probe.attached(&sample, Arc::strong_count(&active) - 1); }
+                #[cfg(all(test, feature = "dev-log"))]
+                owner.fixture_attached(&sample, Arc::strong_count(&active) - 1);
                 if force_idr {
                     codec_value(&codec, &CODECAPI_AVEncVideoForceKeyFrame, 1, "Request a boundary IDR")?;
                 }
                 // Import and key-frame configuration can both block. Recheck
                 // the held source after both, immediately before native submission.
                 if owner.withdraw_pending(pts)? { continue; }
+                #[cfg(all(test, feature = "dev-log"))]
+                let began = owner.mf_probe().map(|_| Instant::now());
+                #[cfg(feature = "dev-log")]
+                let before_input = (timing.is_some() || cfg!(test)).then(Instant::now);
                 crate::platform::windows::trace_result!(MftInput, [0; 3], {
                     stage(unsafe { encoder.ProcessInput(0, &sample, 0) }, "Submit an NV12 frame to the encoder")
                 })?;
+                #[cfg(all(test, feature = "dev-log"))]
+                owner.fixture_input(before_input.unwrap());
+                #[cfg(all(test, feature = "dev-log"))]
+                if let Some(start) = began { owner.mf_probe().unwrap().submitted(start); }
+                #[cfg(feature = "dev-log")]
+                if let (Some((frame, ready)), Some(at)) = (timing, before_input) {
+                    use super::video_diagnostics::{Stage, owner_record_at};
+                    let stage = if Weak::ptr_eq(&last_input, &frame) { Stage::RepeatToInput } else { Stage::ReadyToInput };
+                    owner_record_at(stage, at.saturating_duration_since(ready), owner.input_id(pts), at);
+                    last_input = frame;
+                }
                 stream.submitted += 1;
                 stream.outstanding += 1;
                 #[cfg(feature = "dev-log")]
@@ -323,8 +397,14 @@ pub(super) fn record(
 fn input_sample(
     input: Input, pts: i64, duration: i64, device: Option<&ID3D11Device>,
     imports: &mut Vec<(Weak<ID3D11Texture2D>, ID3D11Texture2D)>, active: &Arc<()>, _peaks: &mut ResourcePeaks,
+    #[cfg(all(test, feature = "dev-log"))] prepared: Option<mf_input::Prepared>,
 ) -> Result<IMFSample, ProbeError> {
+    #[cfg(all(test, feature = "dev-log"))]
+    let stamp = prepared.as_ref().map(|frame| frame.stamp.clone());
+    let mut submission = None;
     let buffer = match &input {
+        #[cfg(all(test, feature = "dev-log"))]
+        Input::Memory(_) if prepared.is_some() => prepared.unwrap().buffer.expect("M1-M5 comparison buffer"),
         Input::Texture(texture) => {
             let device = device.ok_or_else(|| unavailable("The hardware H.264 device is unavailable"))?;
             let imported = open_surface(device, texture, imports)?;
@@ -335,6 +415,13 @@ fn input_sample(
             #[cfg(feature = "dev-log")]
             { _peaks.input_bytes = _peaks.input_bytes.max(length); }
             buffer
+        }
+        Input::Nv12(frame) => {
+            let (view, lease) = frame.submission()?;
+            submission = Some(lease);
+            #[cfg(feature = "dev-log")]
+            { _peaks.input_bytes = _peaks.input_bytes.max(frame.length); }
+            view
         }
         Input::Memory(bytes) => {
             let length = u32::try_from(bytes.len()).map_err(|_| unavailable("The NV12 input is too large"))?;
@@ -354,7 +441,9 @@ fn input_sample(
     #[cfg(feature = "dev-log")]
     { _peaks.leases = _peaks.leases.max(Arc::strong_count(active)); }
     let release: IMFAsyncCallback = ReleaseInput {
-        _lease: SampleLease { _input: input, _active: Arc::clone(active) },
+        _lease: SampleLease { _input: input, _active: Arc::clone(active),
+            _submission: submission },
+        #[cfg(all(test, feature = "dev-log"))] stamp,
     }.into();
     stage(unsafe { tracked.SetAllocator(&release, None) }, "Register the NV12 sample release callback")?;
     Ok(sample)
@@ -367,7 +456,7 @@ pub(super) fn check_delayed_sample_release() {
     let retained = Arc::downgrade(&bytes);
     let active = Arc::new(());
     let sample = input_sample(Input::Memory(bytes), 0, 333_333, None, &mut Vec::new(),
-        &active, &mut ResourcePeaks::default()).unwrap_or_else(|e| panic!("{e}"));
+        &active, &mut ResourcePeaks::default(), #[cfg(feature = "dev-log")] None).unwrap_or_else(|e| panic!("{e}"));
     let delayed = sample.clone();
     drop(sample);
     assert_eq!(Arc::strong_count(&active), 2);
@@ -406,6 +495,7 @@ fn open_surface(
 struct SampleLease {
     _input: Input,
     _active: Arc<()>,
+    _submission: Option<Arc<()>>,
 }
 
 pub(super) fn write_buffer(
@@ -429,6 +519,7 @@ pub(super) fn write_buffer(
 #[implement(IMFAsyncCallback)]
 struct ReleaseInput {
     _lease: SampleLease,
+    #[cfg(all(test, feature = "dev-log"))] stamp: Option<mf_input::Stamp>,
 }
 
 impl IMFAsyncCallback_Impl for ReleaseInput_Impl {
@@ -437,6 +528,8 @@ impl IMFAsyncCallback_Impl for ReleaseInput_Impl {
     }
 
     fn Invoke(&self, _: Ref<'_, IMFAsyncResult>) -> win_core::Result<()> {
+        #[cfg(all(test, feature = "dev-log"))]
+        if let Some(stamp) = &self.stamp { let _ = stamp.set(Instant::now()); }
         // The last COM reference releases the input and its occupancy count.
         Ok(())
     }

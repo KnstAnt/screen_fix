@@ -194,6 +194,18 @@ impl BanSnapshot {
         self.prohibited(epoch, bounds)
     }
 
+    pub fn closed_prohibition(&self, epoch: AdmissionEpoch, bounds: Bounds) -> bool {
+        // Only the final run can be open. Its end may still move before this source.
+        let intersects = |runs: &[Prohibition]| {
+            let closed = match runs.split_last() {
+                Some((last, rest)) if last.end.is_none() => rest,
+                _ => runs,
+            };
+            Prohibition::intersects(closed, bounds)
+        };
+        intersects(&self.foreground) || self.admissions.get(&epoch.0).is_some_and(|runs| intersects(runs))
+    }
+
     pub fn prohibited(&self, epoch: AdmissionEpoch, bounds: Bounds) -> bool {
         Prohibition::intersects(&self.foreground, bounds)
             || self.admissions.get(&epoch.0).is_some_and(|runs| Prohibition::intersects(runs, bounds))
@@ -1003,6 +1015,7 @@ mod tests {
         let mut video = policy.connect_media(Default::default());
         let mut capture = policy.connect_bans(Default::default());
         assert!(png.latest().prohibited(BOUNDARY.epoch, point(10)));
+        assert!(!png.latest().closed_prohibition(BOUNDARY.epoch, point(10)));
         policy.publish(Some(window(1, 7)), SessionTimeUs(20), BOUNDARY, false);
         policy.foreground_unavailable_at(Some(SessionTimeUs(30)));
         policy.publish(Some(window(1, 7)), SessionTimeUs(40), BOUNDARY, false);
@@ -1010,6 +1023,7 @@ mod tests {
             for (at, expected) in [(9, false), (10, true), (19, true), (20, false),
                 (29, false), (30, true), (39, true), (40, false)] {
                 assert_eq!(video.latest().bans.prohibited(BOUNDARY.epoch, point(at)), expected);
+                assert_eq!(video.latest().bans.closed_prohibition(BOUNDARY.epoch, point(at)), expected);
                 for receiver in [&mut png, &mut capture] {
                     assert_eq!(receiver.latest().prohibited(BOUNDARY.epoch, point(at)), expected, "source {at}");
                 }
@@ -1054,6 +1068,27 @@ mod tests {
         policy.clear();
         assert!(!receipt(input.latest(), approved));
         assert!(!receipt(input.latest(), window(2, 8)));
+    }
+
+    #[test]
+    fn open_ban_can_end_before_a_queued_wgc_source() {
+        let epoch = BOUNDARY.epoch;
+        let point = |t| Bounds { earliest: SessionTimeUs(t), latest: SessionTimeUs(t) };
+        let mut bans = BanSnapshot::default();
+        Prohibition::insert(&mut bans.foreground, SessionTimeUs(10), Some(SessionTimeUs(20)));
+        Prohibition::insert(&mut bans.foreground, SessionTimeUs(30), None);
+        assert!(bans.closed_prohibition(epoch, point(19)));
+        assert!(!bans.closed_prohibition(epoch, point(20)));
+        assert!(!bans.closed_prohibition(epoch, point(40)));
+        assert!(bans.prohibited(epoch, point(40)));
+        assert!(Prohibition::release(&mut bans.foreground, SessionTimeUs(40)));
+        assert!(bans.closed_prohibition(epoch, point(39)));
+        assert!(!bans.prohibited(epoch, point(40)));
+        // A separate restriction received during the copy applies only to its epoch.
+        Prohibition::insert(bans.admissions.entry(epoch.0).or_default(), SessionTimeUs(40), None);
+        assert!(bans.prohibited(epoch, point(40)));
+        assert!(!bans.closed_prohibition(epoch, point(40)));
+        assert!(!bans.prohibited(AdmissionEpoch(2), point(40)));
     }
 
     #[test]

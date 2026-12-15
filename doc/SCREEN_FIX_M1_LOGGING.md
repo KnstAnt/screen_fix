@@ -238,3 +238,11 @@ P1 promises bounded working state and consecutive-run reuse, not global grouping
 `head_finish` starts after the last working spill; combine the two named stages
 without interpreting nested totals as exclusive CPU time. All new P1 timings and
 assertions remain unexecuted until the user's Windows run.
+
+## Diagnostics for the 15 December 2026 recording
+
+These fields are limited to dev-log builds. They do not change the journal or select frames.
+
+- Input emits one `pre_motion` summary per owner at teardown. `hooks` counts staged hook movements, `openings` counts first or sufficiently separated movements before display selection, and `excluded` counts those openings on unselected displays. `retired` counts reserved candidates resolved without completion, including suppressed actions. Its subset `suppressed` counts those retired by the Input suppression path. `short_admitted` counts admitted movements without a reservation because the hook interval was too short. Its subset `gap_without_opening` has at least 300 ms between admitted routed requests. Intervening hook activity explains this difference. `confirmed` passes the receipt checks and `dispatched` counts calls to the still owner, without asserting delivery. No motion payload or individual time appears in the summary.
+- Capture emits `wgc_approval` at intake teardown. `before_copy` counts early refusals in take_frame, including `closed_before` for closed prohibitions. On a completed copy, `open_rejected` and `open_cleared` separate a previously open prohibition by whether the source still intersects a ban at the first publication check. `new_ban` means clear before copy and prohibited at that check. `source_or_stop`, `elevated_changed` and `final_ban` count subsequent refusal paths. A cleared ban alone does not establish publication. The elevated precheck before take_frame remains separate.
+- On the existing rate-limited conversion pressure line, `head_ticket` and `second_ticket` indicate serviced completion tickets. `second_age_us` is elapsed CPU time for the second submission. None means unavailable. A false ticket alone does not establish pending GPU work. Compare the head fence result with GPU intervals, observation delays and callback times. No extra fence poll is performed.

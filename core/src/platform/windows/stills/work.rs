@@ -10,7 +10,7 @@ use super::super::{readback, still_png, still_time::Missing};
 use super::super::native::NativeImages;
 use super::{
     NEXT_US, Stills,
-    slot::{DropReason, Public, Role, Selected, SlotOutcome, State, Trigger},
+    slot::{DropReason, Role, Selected, SlotOutcome, State, Trigger},
 };
 
 #[cfg(feature = "dev-log")]
@@ -377,8 +377,11 @@ impl Stills {
     /// live use, a pending capture, or the result of a published job here.
     pub(super) fn release_history(&mut self, step: super::Step<'_>, input_before: Option<SessionTimeUs>) {
         let history = step.history;
+        let run = self.quiet.candidate();
         let before = input_before.filter(|_| self.start.is_none() && self.scrolls.is_empty()
-            && self.deferred_save.is_none() && self.saves.is_empty() && !self.public.iter().any(Public::unselected))
+            && self.deferred_save.is_none() && self.saves.is_empty()
+            && !self.public.iter().any(|slot| slot.unselected()
+                && !(matches!(slot.state, State::Settling) && run.is_some())))
             .and_then(|at| {
                 let (n, d) = step.mode.refresh_numerator.zip(step.mode.refresh_denominator)?;
                 if n == 0 { return None; }
@@ -387,7 +390,7 @@ impl Stills {
                 at.0.checked_sub(i64::try_from(lookback).ok()?).map(SessionTimeUs)
             });
         self.copies.retain(|id, work| {
-            if work.selected || self.quiet.candidate().is_some_and(|run| run.frame == *id)
+            if work.selected || run.is_some_and(|candidate| candidate.holds(*id))
                 || matches!(work.stage, WorkStage::Encoding(..)) { return true; }
             if history.records.front().is_none_or(|first| first.metadata.id.epoch != id.epoch || first.metadata.id.sequence.0 > id.sequence.0) { return false; }
             if !matches!(work.stage, WorkStage::Ready(_)) { return true; }
@@ -427,7 +430,7 @@ impl Stills {
 mod tests {
     use super::*;
     use super::super::super::readback::fixture_pixels;
-    use super::super::slot::Trigger;
+    use super::super::slot::{Public, Trigger};
 
     fn add(stills: &mut Stills, pixels: readback::Pixels, selected: bool, priority: still_png::Priority) -> FrameId {
         let id = pixels.metadata.id;

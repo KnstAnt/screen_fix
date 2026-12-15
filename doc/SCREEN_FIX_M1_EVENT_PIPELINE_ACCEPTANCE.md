@@ -120,3 +120,21 @@ Use Windows release builds with and without dev-log. Run the exact ignored test 
 - `same_segment_numbers_on_two_monitors` queues both segments from each producer before PNG service. Check monitor-specific decoded patterns and per-route order. Cross-monitor ordering is unspecified.
 - Check controller delivery of system events during delayed PNG startup, thread creation failure, retry after owner exit, Stop between Video launches and no false recording admission. Check failure of Frames submission, Finalize, flush and rename separately. Verify no false publication or damage to adjacent files.
 - On actual capture verify Frames rows, rotation beyond 60 seconds, Pause before Resume, suspend, delayed PNG, final partial Stop, and late withdrawal. Check IDR and headers on new parts, bounded shutdown, and disposal of temporary files under existing rules. Run the complete stress matrix with no blocked groups, skipped cases or incomplete telemetry.
+
+## GPU copy submission
+
+For thumbnail and full-size staging copies, verify one completion Flush after Signal and event registration, including registration failure. Without a prepared registration expect the standalone thumbnail_flush or still_raw_flush instead. Preserve native_flush before WGC return. Exercise Signal failure with a live neighbour, last frame before idle, Pause and Stop. Verify exact pixels, nonblocking Map retries and retirement. Compare CPU call time separately from elapsed time to readiness.
+
+## WGC rejection before copy
+
+Compare SDR and HDR with identical input. For matching sizes skip native copy and tone mapping on an invalid fixed boundary, an already closed foreground or admission prohibition covering the source, or Stop. Preserve cadence, last source and sequence as for a copied rejection. Test both endpoints of [start, end), an open ban later shortened, a change during copy, late revocation and elevated expiry. Check size mismatch and the next accepted frame. Count early rejection log entries separately from publication failures and compare native copies. The 255 historical rejections alone do not identify their state at dequeue.
+
+## Two hardware outputs per monitor
+
+Delay the first completion beyond one capture period. Admit the second and reject the third as pressure without replacing either. Observe both simultaneous readiness and reversed notifications. Verify submission order, distinct NV12 surfaces, thumbnail association, source timestamps, PTS and reuse after the last lease. Repeat with sleep, a ban affecting one source, geometry and device replacement, Pause, Stop, receiver closure and device failure. Verify retirement of both tickets and no output in the next epoch. Exercise one software conversion and one probe separately. Compare the same 4K workload using VIDEO_TIMING.
+
+## Recording follow-up, 15 December 2026
+
+- `suppressed_hook_resets_idle_without_publishing_a_still` exercises provisional retirement, 299,999 and 300,000 µs, a selected display and an admitted hook without a packet stamp. In a real recording keep the approved application in focus and wait at least one second before each movement. Check the pair and its Input reference after the first image is available.
+- `open_ban_can_end_before_a_queued_wgc_source` checks a closed interval followed by an open one, the exclusive end and a new epoch-specific restriction. Compare the WGC summary against actual copies and refusals on a run with foreground changes.
+- `e5_capture_three_video_routes` also exercises two completed hardware outputs with a late prohibition covering only the first. The same delivery pass must release both slots and send only the second source.

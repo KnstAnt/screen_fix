@@ -53,7 +53,7 @@ function ConvertTo-SafeCargoLine([string]$Line) {
     if ($Line -cmatch '^\d+\.\d+ t_us=[-0-9]+ \[[a-zA-Z0-9_:.() -]+\] owner_timing: window_us=\d+ origin_unix_us=\d+ format=n/total_us/max_us@monitor,epoch,item:plain,ok,error,unwind~begin_us,end_us(?: [a-z0-9_]+=\d+/\d+/\d+@\d+,\d+,\d+:\d+,\d+,\d+,\d+~-?\d+,\d+)+$') { return $prefix + $Line }
     if ($Line -match '^screen-fix: diagnostic (log .*failed|log could not be opened|writer could not start)') { return $prefix + 'screen-fix: diagnostic log write failed' }
     if ($Line -cmatch '^PERF_(?:CSV(?:_HEADER)?|PHASE_CSV(?:_HEADER)?|WORKLOAD|COUNTS|LOOP|NA|METRICS_END),' -or
-            $Line -cmatch '^PERF_(?:FIFO|PAUSE|STOP|LAST|ORDER|EVIDENCE_LAYOUT|HISTORY_SEAL|EVIDENCE|ENV|JOINT(?:_FEED|_PNG_EXIT|_RESULT)?|PNG|REFERENCES|CORRECTION) ' -or
+            $Line -cmatch '^PERF_(?:GPU_(?:(?:MATRIX|MAP|NV12(?:_COPY)?)(?:_BEGIN)?|ROWS)|MF_(?:BEGIN|CONTRACT|INPUT|OWNERSHIP|HANDOFF|REUSE|PENDING|M6(?:_CONFIG|_ERROR)?|M7(?:_TIME)?)|FIFO|PAUSE|STOP|LAST|ORDER|EVIDENCE_LAYOUT|HISTORY_SEAL|EVIDENCE|ENV|JOINT(?:_FEED|_PNG_EXIT|_RESULT)?|PNG|REFERENCES|CORRECTION) ' -or
             $Line -cmatch '^(PERF (?:history=|history_diagnostics |phase=)|Starting (peak|sustained) |Stress complete;|mode,base_fps,|(?:peak|sustained),)' -or
             $Line -match '^\d+\.\d+ t_us=[-0-9]+ \[[a-zA-Z0-9_:.() -]+\] (?:evidence_io|evidence_seal|devlog|log_io|devlog_end|approval_repair|fifo|stop|stop_summary|manifest): ') {
         # In PERF_JOINT_FEED, "image" is exactly three timing counters.
@@ -361,6 +361,66 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
     }
     if ($Lines -match 'PRIVATE_RECORD_OMITTED|TRUNCATED_LINE|COLLECTION_ERROR') { $gaps.Add('missing_native_record') }
     $records = @($Lines -replace '^test [a-zA-Z0-9_:]+ \.\.\. ', '')
+    if ($ExactTest -and ($Name.EndsWith('::gpu_nv12_map_comparison') -or $Name.EndsWith('::gpu_nv12_copy_comparison'))) {
+        $copying = $Name.EndsWith('::gpu_nv12_copy_comparison')
+        $prefix = if ($copying) { '^PERF_GPU_NV12_COPY ' } else { '^PERF_GPU_NV12 ' }
+        $variants = if ($copying) { @('C1','C2','C3','C4') } else { @('T1','T2') }
+        $inputs = @($records -cmatch $prefix | ForEach-Object { ($_ -creplace $prefix, '') | ConvertFrom-Json })
+        if ($inputs.Count -ne (4 * $variants.Count)) { $gaps.Add('nv12_count') }
+        foreach ($width in @(1920,3840)) {
+            foreach ($queued in @($false,$true)) {
+                foreach ($variant in $variants) {
+                    $rows = @($inputs | Where-Object { $_.width -eq $width -and $_.queued -eq $queued -and $_.case -ceq $variant })
+                    if ($rows.Count -ne 1 -or $rows[0].verified -ne 128 -or $rows[0].native -ne (-not $copying) -or
+                        $rows[0].total_us.n -ne 128 -or $rows[0].ready_to_input_us.n -ne 128 -or
+                        ($queued -and $rows[0].ready_to_queue_us.n -ne 128) -or
+                        $rows[0].busy -ne ($rows[0].immediate + $rows[0].rearmed)) {
+                        $gaps.Add("nv12/$width/$queued/$variant")
+                    } elseif ($copying) {
+                        $r = $rows[0]
+                        $usesVec = $variant -in @('C1','C2')
+                        if ($r.pitch -lt $width -or $r.chunks -lt 1 -or $r.alloc_ns.n -ne 128 -or
+                            $r.rows_ns.n -ne 128 -or $r.pack_ns.n -ne 128 -or
+                            ($usesVec -and $r.vec_to_arc_ns.n -ne 128) -or
+                            (-not $usesVec -and $null -ne $r.vec_to_arc_ns)) {
+                            $gaps.Add("nv12_copy/$width/$queued/$variant")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ($ExactTest -and $Name.EndsWith('::gpu_map_comparison')) {
+        $mapRows = @($records -cmatch '^PERF_GPU_MAP ' | ForEach-Object { ($_ -creplace '^PERF_GPU_MAP ', '') | ConvertFrom-Json })
+        if ($mapRows.Count -ne 16) { $gaps.Add('gpu_map_count') }
+        foreach ($layout in @('thumb','bgra4k')) {
+            foreach ($variant in 1..8) {
+                $rows = @($mapRows | Where-Object { $_.layout -ceq $layout -and $_.case -ceq "T$variant" })
+                if ($rows.Count -ne 1 -or $rows[0].verified -ne 128 -or
+                    $rows[0].map1_ns.n -ne 128 -or $rows[0].total_ns.n -ne 128 -or
+                    $rows[0].ready_to_map_ns.n -ne 128 -or $rows[0].prepare_ns.n -ne (128 + $rows[0].rearmed)) {
+                    $gaps.Add("gpu_map/$layout/T$variant")
+                }
+            }
+        }
+    }
+    if ($ExactTest -and $Name.EndsWith('::gpu_stage_stress_matrix')) {
+        $matrix = @($records -cmatch '^PERF_GPU_MATRIX ' | ForEach-Object { $_.Substring(16) | ConvertFrom-Json })
+        $copies = @($records -cmatch '^PERF_GPU_ROWS ' | ForEach-Object { $_.Substring(14) | ConvertFrom-Json })
+        if ($matrix.Count -ne 12 -or $copies.Count -ne 2) { $gaps.Add('gpu_matrix_count') }
+        foreach ($rate in @(30,60)) {
+            foreach ($variant in @('Native','Video','Thumbnail','Full','FullNoQueries','Contended')) {
+                $rows = @($matrix | Where-Object { $_.fps -eq $rate -and $_.case -ceq $variant })
+                if ($rows.Count -ne 1 -or $rows[0].first.service_us.n -lt 1 -or
+                    $null -eq $rows[0].maps.still.busy -or $null -eq $rows[0].maps.thumbnail.busy -or
+                    $rows[0].maps.skip_queries -ne ($variant -ceq 'FullNoQueries') -or
+                    ($variant -ceq 'FullNoQueries' -and $rows[0].maps.query_pairs -ne 0)) { $gaps.Add("gpu_matrix/$rate/$variant") }
+            }
+            $rows = @($copies | Where-Object { $_.fps -eq $rate })
+            if ($rows.Count -ne 1 -or $rows[0].rows_us.n -ne 32 -or
+                ($rows[0].pitch -eq $rows[0].row_bytes -and $rows[0].packed_us.n -ne 32)) { $gaps.Add("gpu_rows/$rate") }
+        }
+    }
     if ($Name -like 'workspace *') {
         # The Windows workspace runs these unit tests in both configurations.
         $pauseTests = @{
@@ -972,6 +1032,90 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
             }
         }
     }
+    if ($ExactTest -and $Name.EndsWith('::mf_nv12_recording_comparison')) {
+        $runs = @($records -cmatch '^PERF_MF_M7 ' | ForEach-Object { ($_ -creplace '^PERF_MF_M7 ', '') | ConvertFrom-Json })
+        $times = @($records -cmatch '^PERF_MF_M7_TIME ' | ForEach-Object { ($_ -creplace '^PERF_MF_M7_TIME ', '') | ConvertFrom-Json })
+        if ($runs.Count -ne 6 -or $times.Count -ne 6) { $gaps.Add('mf_recording/count') }
+        foreach ($width in @(1920,3840)) {
+            foreach ($case in @('C4','direct','M7')) {
+                $m = @($runs | Where-Object { $_.width -eq $width -and $_.case -eq $case })
+                $t = @($times | Where-Object { $_.width -eq $width -and $_.case -eq $case })
+                $mixed = $case -eq 'M7'
+                $total = if ($mixed) { 20 } else { 30 }
+                $fresh = if ($mixed) { 11 } else { 30 }
+                $native = if ($case -eq 'C4') { 0 } else { $fresh }
+                if ($m.Count -ne 1 -or $t.Count -ne 1 -or $m[0].submitted -ne $total -or $m[0].output -ne $total -or
+                    $m[0].fresh -ne $fresh -or $m[0].released_native -ne $native -or $m[0].repeated -ne ($total - $fresh) -or
+                    $m[0].native_fresh -ne $native -or $m[0].native_repeats -ne ($total - $fresh) -or
+                    $m[0].withdrawn -ne $mixed -or $m[0].stop -ne $mixed -or $t[0].ready_to_process_input_us.n -ne $fresh -or
+                    ($mixed -and ($m[0].pending -lt 3 -or $m[0].pending_us_max -le 0 -or ($m[0].segments -join ',') -ne '15,5'))) {
+                    $gaps.Add("mf_recording/$width/$case")
+                }
+            }
+        }
+    }
+    if ($ExactTest -and $Name.EndsWith('::mf_nv12_pending_comparison')) {
+        $configs = @($records -cmatch '^PERF_MF_M6_CONFIG ' | ForEach-Object { ($_ -creplace '^PERF_MF_M6_CONFIG ', '') | ConvertFrom-Json })
+        $runs = @($records -cmatch '^PERF_MF_M6 ' | ForEach-Object { ($_ -creplace '^PERF_MF_M6 ', '') | ConvertFrom-Json })
+        if ($configs.Count -ne 10 -or $runs.Count -ne 10 -or @($records -cmatch '^PERF_MF_M6_ERROR ').Count) { $gaps.Add('mf_pending/count') }
+        foreach ($width in @(1920,3840)) {
+            foreach ($case in @('M6.2','M6.3','M6.4','M6.5','M6.6')) {
+                $c = @($configs | Where-Object { $_.width -eq $width -and $_.run -eq $case -and $_.case -eq 'M6.1' })
+                $m = @($runs | Where-Object { $_.width -eq $width -and $_.case -eq $case })
+                $n = if ($case -eq 'M6.6') { 20 } elseif ($case -eq 'M6.5') { 29 } else { 30 }
+                $withdrawn = [int]($case -eq 'M6.5')
+                if ($c.Count -ne 1 -or $m.Count -ne 1 -or $m[0].submitted -ne $n -or $m[0].output -ne $n -or
+                    $m[0].released -ne ($n + $withdrawn) -or $m[0].withdrawn -ne $withdrawn -or
+                    $m[0].fallback -ne 0 -or $m[0].peak_leases -ne 1 -or $m[0].reuse_after_release -ne ($n - 1) -or
+                    $m[0].stop -ne ($case -eq 'M6.6') -or $m[0].prepare_ns.n -ne $n -or
+                    ($case -in @('M6.4','M6.5') -and $m[0].pending -lt 1) -or
+                    ($case -eq 'M6.6' -and ($m[0].pending -lt 2 -or ($m[0].segments -join ',') -ne '15,5'))) {
+                    $gaps.Add("mf_pending/$width/$case")
+                }
+            }
+        }
+    }
+    if ($ExactTest -and $Name.EndsWith('::mf_nv12_handoff_and_reuse')) {
+        $handoffs = @($records -cmatch '^PERF_MF_HANDOFF ' | ForEach-Object { ($_ -creplace '^PERF_MF_HANDOFF ', '') | ConvertFrom-Json })
+        $reuse = @($records -cmatch '^PERF_MF_REUSE ' | ForEach-Object { ($_ -creplace '^PERF_MF_REUSE ', '') | ConvertFrom-Json })
+        if ($handoffs.Count -ne 8 -or $reuse.Count -ne 8) { $gaps.Add('mf_handoff/count') }
+        foreach ($width in @(1920,3840)) {
+            $height = if ($width -eq 1920) { 1080 } else { 2160 }
+            foreach ($wrapped in @($false,$true)) {
+                foreach ($forced in @($true,$false)) {
+                    $h = @($handoffs | Where-Object { $_.width -eq $width -and $_.wrapped -eq $wrapped -and $_.forced -eq $forced })
+                    if ($h.Count -ne 1 -or $h[0].verified -ne ($width * $height * 3 / 2) -or
+                        $h[0].cancelled -ne 1 -or $h[0].evicted -ne 1 -or $h[0].closed -ne 1 -or
+                        $h[0].drained -ne 1) { $gaps.Add("mf_handoff/$width/$wrapped/$forced") }
+                    $m = @($reuse | Where-Object { $_.width -eq $width -and $_.wrapped -eq $wrapped -and $_.forced -eq $forced })
+                    if ($m.Count -ne 1 -or $m[0].paced -eq $forced -or $m[0].submitted -ne 30 -or
+                        $m[0].output -ne 30 -or $m[0].withdrawn -ne [int]$forced -or
+                        $m[0].released -ne (30 + [int]$forced) -or
+                        ($m[0].direct + $m[0].fallback) -ne 30 -or $m[0].direct -lt 1 -or
+                        $m[0].reuse_after_release -ne ($m[0].direct - 1) -or
+                        ($forced -and $m[0].fallback -lt 1)) { $gaps.Add("mf_reuse/$width/$wrapped/$forced") }
+                }
+            }
+        }
+    }
+    if ($ExactTest -and $Name.EndsWith('::mf_nv12_input_comparison')) {
+        $contracts = @($records -cmatch '^PERF_MF_CONTRACT ' | ForEach-Object { ($_ -creplace '^PERF_MF_CONTRACT ', '') | ConvertFrom-Json })
+        $cases = @($records -cmatch '^PERF_MF_INPUT ' | ForEach-Object { ($_ -creplace '^PERF_MF_INPUT ', '') | ConvertFrom-Json })
+        $leases = @($records -cmatch '^PERF_MF_OWNERSHIP ' | ForEach-Object { ($_ -creplace '^PERF_MF_OWNERSHIP ', '') | ConvertFrom-Json })
+        if ($contracts.Count -ne 2 -or $cases.Count -ne 6 -or $leases.Count -ne 2) { $gaps.Add('mf_input/count') }
+        foreach ($width in @(1920,3840)) {
+            if (@($contracts | Where-Object { $_.width -eq $width }).Count -ne 1) { $gaps.Add("mf_contract/$width") }
+            $lease = @($leases | Where-Object { $_.width -eq $width })
+            if ($lease.Count -ne 1 -or $lease[0].submitted -ne 30 -or $lease[0].output -ne 30 -or
+                $lease[0].withdrawn -ne 1 -or $lease[0].released -ne 31 -or
+                -not $lease[0].overlap -or -not $lease[0].held_through_finish) { $gaps.Add("mf_lease/$width") }
+            foreach ($variant in 'M2.1','M2.2','M2.3') {
+                $m = @($cases | Where-Object { $_.width -eq $width -and $_.case -ceq $variant })
+                if ($m.Count -ne 1 -or $m[0].verified -ne 108 -or $m[0].prepare_ns.n -ne 108 -or
+                    $m[0].prepare_process_ns.n -ne 108 -or $m[0].process_ns.n -ne 108 -or $m[0].release_ns.n -ne 108) { $gaps.Add("mf_input/$width/$variant") }
+            }
+        }
+    }
     if ($ExactTest -and $Name.EndsWith('::e5_encoder_selected_and_forced_software')) {
         if (@($records -cmatch '^PERF_LAST phase=mf_sample_release retained=true active=0 release_us=\d+$').Count -ne 1) {
             $gaps.Add('encoder/sample-release')
@@ -1038,7 +1182,7 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
             if (@($records -cmatch '^PERF_LAST phase=cpu_cancelled_copy reader_done_us=\d+ unmapped_us=\d+$').Count -ne 1) {
                 $gaps.Add('e4/cancelled-copy')
             }
-            $key = 'e4_slots,5,0'
+            $key = 'e4_slots,6,0'
             if (@($records -cmatch '^E4 readback: map_retries=\d+ map_elapsed_us=\d+$').Count -ne 1) { $gaps.Add('e4/readback') }
             $phases += 'gpu_map','gpu_rows','gpu_unmap'
         }
@@ -1518,7 +1662,7 @@ try {
             $id = "$crate/$name"
             if (-not $ignoredPlanned.Add($id)) { $blocked.Add("duplicate_ignored/$id") }
             Write-RunLog "DISCOVERED_TEST group=$target test=$name"
-            if (-not $Stress -and ($name.EndsWith('::large_frame_stress_matrix') -or $name.EndsWith('::history_performance_stress_matrix') -or $name.EndsWith('::registration_dependency_stress_matrix') -or $name.EndsWith('::png_live_correction_stress_matrix') -or $name.EndsWith('::joint_capture_registration_stress'))) {
+            if (-not $Stress -and ($name.EndsWith('::large_frame_stress_matrix') -or $name.EndsWith('::gpu_stage_stress_matrix') -or $name.EndsWith('::gpu_map_comparison') -or $name.EndsWith('::gpu_nv12_map_comparison') -or $name.EndsWith('::gpu_nv12_copy_comparison') -or $name.EndsWith('::mf_nv12_input_comparison') -or $name.EndsWith('::mf_nv12_handoff_and_reuse') -or $name.EndsWith('::mf_nv12_pending_comparison') -or $name.EndsWith('::mf_nv12_recording_comparison') -or $name.EndsWith('::history_performance_stress_matrix') -or $name.EndsWith('::registration_dependency_stress_matrix') -or $name.EndsWith('::png_live_correction_stress_matrix') -or $name.EndsWith('::joint_capture_registration_stress'))) {
                 $skipped.Add($name)
                 Write-RunLog "SKIP $name (enable -Stress; minutes, about 1 GiB RAM and substantial disk writes)"
                 continue

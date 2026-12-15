@@ -66,14 +66,11 @@ fn e4_sleep_adjustment_precedes_conversion_timeout_once() {
     let initial = SuspendMarks { sequence: 0, suspend: None, resume: None };
     let resumed = SuspendMarks { sequence: 1, suspend: Some(QpcTick(1)), resume: Some(QpcTick(2)) };
     let mut watch = SuspendWatch::new(initial);
-    let mut deadline = start + CONVERSION_DEADLINE;
+    let mut deadlines = [start + CONVERSION_DEADLINE, start + CONVERSION_DEADLINE + Duration::from_millis(33)];
     let now = start + Duration::from_secs(30);
-    assert!(!conversion_expired(Some(&mut deadline), &mut watch, resumed, now));
-    assert_eq!(deadline, now + CONVERSION_DEADLINE);
-    // Every submission route uses this same delivery gate. Same marks do not
-    // renew the deadline on a subsequent delivery/approval wake.
-    assert!(!conversion_expired(Some(&mut deadline), &mut watch, resumed, now + Duration::from_secs(1)));
-    let expires = deadline;
-    assert!(conversion_expired(Some(&mut deadline), &mut watch, resumed, expires));
-    assert_eq!(deadline, expires);
+    adjust_conversion_deadlines(deadlines.iter_mut(), &mut watch, resumed, now);
+    let expires = now + CONVERSION_DEADLINE;
+    assert_eq!(deadlines, [expires; 2]);
+    adjust_conversion_deadlines(deadlines.iter_mut(), &mut watch, resumed, expires);
+    assert_eq!(deadlines, [expires; 2]);
 }

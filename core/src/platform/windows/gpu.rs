@@ -16,13 +16,9 @@ use windows::{
 
 use super::{ProbeError, encode, pixels, stage, unavailable, video};
 
-/// The picture in conversion, which the converter itself holds.
-const IN_CONVERSION: usize = 1;
-/// Converted pictures that can be in use at once: those the video worker's
-/// slot selection holds, those queued to it, the encoder's inputs in flight
-/// and the one in conversion. Each converter allocates up to this many NV12
-/// surfaces, or keeps this many software pictures, on demand.
-const VIDEO_INPUTS: usize = video::SELECTION_FRAMES + video::OBSERVATION_QUEUE + encode::MAX_INPUTS + IN_CONVERSION;
+pub(super) const HARDWARE_CONVERSIONS: usize = 2;
+/// Downstream leases exclude the converter's own output surfaces.
+const VIDEO_INPUTS: usize = video::SELECTION_FRAMES + video::OBSERVATION_QUEUE + encode::MAX_INPUTS;
 
 #[derive(Clone, Copy)]
 pub(super) struct VideoFormat {
@@ -73,8 +69,12 @@ pub(super) struct Encoding {
 }
 
 pub(super) struct Converter {
+    #[cfg(all(test, feature = "dev-log"))]
+    pub fixture_nv12_t1: bool,
+    #[cfg(all(test, feature = "dev-log"))] pub fixture_packing: Option<pixels::Packing>,
+    #[cfg(all(test, feature = "dev-log"))] pub fixture_pack_time: Option<pixels::PackTiming>,
     pub downloads: Option<(super::readback::Downloads, super::pipeline::Notify)>,
-    copy: Option<super::readback::PendingCopy<Arc<[u8]>>>,
+    copy: Option<super::readback::PendingCopy>,
     pub completion: Option<std::rc::Rc<super::gpu_completion::Owner>>,
     #[cfg(feature = "dev-log")]
     pub diagnostics: std::rc::Rc<super::video_diagnostics::Timings>,
@@ -90,7 +90,7 @@ pub(super) struct Converter {
     processor: ID3D11VideoProcessor,
     format: VideoFormat,
     staging: Option<ID3D11Texture2D>,
-    memory: Vec<Weak<[u8]>>,
+    memory: Vec<Weak<encode::nv12::Frame>>,
 }
 
 impl Converter {
@@ -152,12 +152,20 @@ impl Converter {
             None
         };
         Ok(Self {
+            #[cfg(all(test, feature = "dev-log"))]
+            fixture_nv12_t1: false,
+            #[cfg(all(test, feature = "dev-log"))] fixture_packing: Default::default(),
+            #[cfg(all(test, feature = "dev-log"))] fixture_pack_time: None,
             downloads: None, copy: None, completion: None,
             #[cfg(feature = "dev-log")]
             diagnostics: super::video_diagnostics::Timings::new("video_gpu_timing"),
             device: device.clone(), video, context, video_context, fence_context, fence, next_fence: 0, textures: Vec::new(),
             enumerator, processor, format, staging, memory: Vec::new(),
         })
+    }
+
+    pub(super) fn conversion_limit(&self) -> usize {
+        if self.staging.is_some() { 1 } else { HARDWARE_CONVERSIONS }
     }
 
     pub(super) fn submit(
@@ -173,7 +181,7 @@ impl Converter {
         }
         if !self.release_discarded_copy()? { return Ok(None); }
         self.memory.retain(|entry| entry.strong_count() != 0);
-        if self.memory.len() >= VIDEO_INPUTS {
+        if self.memory.len() >= VIDEO_INPUTS + 1 {
             #[cfg(feature = "dev-log")]
             self.diagnostics.record(super::video_diagnostics::Stage::SoftwareInputLimit, std::time::Duration::ZERO);
             return Ok(None);
@@ -181,12 +189,6 @@ impl Converter {
         let fence_value = self.next_fence.checked_add(1)
             .filter(|value| *value < u64::MAX)
             .ok_or_else(|| unavailable("The GPU fence counter overflowed"))?;
-        self.next_fence = fence_value;
-        let prepared = if let Some(owner) = &self.completion {
-            let Some(prepared) = owner.prepare_existing(&self.fence, fence_value, super::gpu_completion::Kind::Conversion)? else { return Ok(None) };
-            Some(prepared)
-        } else { None };
-
         let texture = {
             #[cfg(feature = "dev-log")]
             let _span = self.diagnostics.span(super::video_diagnostics::Stage::AcquireOutput);
@@ -197,6 +199,11 @@ impl Converter {
             self.diagnostics.record(super::video_diagnostics::Stage::Nv12TextureLimit, std::time::Duration::ZERO);
             return Ok(None);
         };
+        let prepared = if let Some(owner) = &self.completion {
+            let Some(prepared) = owner.prepare_conversion(&self.fence, fence_value, &texture)? else { return Ok(None) };
+            Some(prepared)
+        } else { None };
+        self.next_fence = fence_value;
         #[cfg(feature = "dev-log")]
         let views_start = std::time::Instant::now();
 
@@ -271,6 +278,9 @@ impl Converter {
         }))
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture_copy_pending(&self) -> bool { self.copy.is_some() }
+
     /// Called only after the previous observation has been discarded or delivered.
     pub fn release_discarded_copy(&mut self) -> Result<bool, ProbeError> {
         if let Some(copy) = &mut self.copy {
@@ -313,18 +323,29 @@ impl Converter {
         let rows = height + height / 2;
         if let Some(copy) = &mut self.copy {
             let Some(result) = copy.poll()? else { return Ok(Pending) };
-            self.copy = None;
+            let mut completed = self.copy.take().unwrap();
             match result {
-                Ok(packed) => {
-                    self.memory.push(Arc::downgrade(&packed));
-                    return Ok(Ready(Some(encode::Input::Memory(packed))));
+                Ok(super::readback::Copied::Native(written)) => {
+                    // This reply retires the only writer to completed's lock.
+                    let frame = unsafe { completed.finish(written, #[cfg(feature = "dev-log")] sample.timing.ready_at())? };
+                    return Ok(Ready(Some(self.memory_input(frame))));
+                }
+                #[cfg(all(test, feature = "dev-log"))]
+                Ok(super::readback::Copied::Comparison(packed)) => {
+                    self.fixture_pack_time = Some(packed.timing);
+                    return Ok(Ready(Some(encode::Input::Memory(packed.bytes))));
                 }
                 Err(super::readback::Rejected::Pressure) => return Ok(Ready(None)),
                 Err(_) => return Err(unavailable("The NV12 download failed")),
             }
         }
-        let Some((guard, mapped)) = pixels::map_rows(&self.context, staging, width, rows,
-            #[cfg(feature = "dev-log")] ["video_map", "video_rows", "video_unmap"])? else {
+        let map = || pixels::map_rows(&self.context, staging, width, rows,
+            #[cfg(feature = "dev-log")] ["video_map", "video_rows", "video_unmap"]);
+        let notified = sample.ticket_ready() == Some(true);
+        #[cfg(all(test, feature = "dev-log"))]
+        let notified = notified && !self.fixture_nv12_t1;
+        let result = pixels::map_after_completion(notified, map);
+        let Some((guard, mapped)) = result? else {
             if let Some(owner) = &self.completion {
                 let prepared = owner.prepare(&self.device, super::gpu_completion::Kind::Conversion)?
                     .ok_or_else(|| unavailable("The conversion completion slot is occupied"))?;
@@ -333,26 +354,34 @@ impl Converter {
             return Ok(Pending);
         };
         if let Some((downloads, notify)) = &self.downloads {
-            self.copy = Some(super::readback::download_video(downloads, notify, guard, mapped, width * rows)?);
+            self.copy = Some(super::readback::download_video(downloads, notify, guard, mapped,
+                #[cfg(all(test, feature = "dev-log"))] self.fixture_packing)?);
             return Ok(Pending);
         }
-        let mut packed = Vec::with_capacity(width * rows);
-        {
-            #[cfg(feature = "dev-log")]
-            let _cpu = super::gpu_diagnostics::Cpu::new("video_rows");
-            unsafe { mapped.for_each(|row| packed.extend_from_slice(row)); }
+        #[cfg(all(test, feature = "dev-log"))]
+        if let Some(mode) = self.fixture_packing {
+            let packed = unsafe { mapped.pack_video(Some(guard), mode) };
+            self.fixture_pack_time = Some(packed.timing);
+            return Ok(Ready(Some(encode::Input::Memory(packed.bytes))));
         }
+        let (lock, target) = encode::nv12::Locked::allocate(&mapped)?;
+        // Both guards stay on this thread throughout the local copy.
+        let written = unsafe { target.copy(mapped) };
         drop(guard);
-        let packed: Arc<[u8]> = packed.into();
-        self.memory.push(Arc::downgrade(&packed));
-        Ok(Ready(Some(encode::Input::Memory(packed))))
+        let frame = unsafe { lock.finish(written, #[cfg(feature = "dev-log")] sample.timing.ready_at())? };
+        Ok(Ready(Some(self.memory_input(frame))))
+    }
+
+    fn memory_input(&mut self, frame: Arc<encode::nv12::Frame>) -> encode::Input {
+        self.memory.push(Arc::downgrade(&frame));
+        encode::Input::Nv12(frame)
     }
 
     fn acquire_texture(&mut self) -> Result<Option<Arc<ID3D11Texture2D>>, ProbeError> {
         if let Some(texture) = self.textures.iter().find(|texture| Arc::strong_count(texture) == 1) {
             return Ok(Some(Arc::clone(texture)));
         }
-        if self.textures.len() >= VIDEO_INPUTS {
+        if self.textures.len() >= VIDEO_INPUTS + self.conversion_limit() {
             return Ok(None);
         }
         let texture = Arc::new(create_nv12_texture(&self.device, self.format.encoded, self.staging.is_none())?);
@@ -367,6 +396,13 @@ pub(super) struct PendingSample {
     pub timing: super::video_diagnostics::SampleTiming,
     texture: Arc<ID3D11Texture2D>,
     fence_value: u64,
+}
+
+impl PendingSample {
+    // Read only what the completion owner has already serviced.
+    pub(super) fn ticket_ready(&self) -> Option<bool> {
+        self.completion.borrow().as_ref().map(super::gpu_completion::Ticket::ready)
+    }
 }
 
 fn create_nv12_texture(device: &ID3D11Device, [width, height]: [u32; 2], shared: bool) -> Result<ID3D11Texture2D, ProbeError> {

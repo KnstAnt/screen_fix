@@ -28,16 +28,79 @@ impl Queries {
 struct Pending { queries: Queries, stage: &'static str, submitted: Instant, session_us: Option<i128>, polls: u64, last_poll: Instant, poll_gap_max_us: u128 }
 #[derive(Clone, Copy)]
 struct Sample { gpu_us: u128, observed_us: u128, session_us: Option<i128>, polls: u64, poll_gap_max_us: u128 }
+// The matrix consumes one still and the head thumbnail in FIFO order.
+// A busy Map keeps the same head until a successful Map completes its run.
+#[cfg(test)]
+#[derive(Default, serde::Serialize)]
+pub(super) struct MapRetries {
+    pub busy: u64,
+    pub frames: u64,
+    pub retried: u64,
+    pub max_retries: u64,
+    pub busy_pairs: u64,
+    pending: u64,
+}
+
+#[cfg(test)]
+#[derive(Default, serde::Serialize)]
+pub(super) struct Fixture {
+    pub skip_queries: bool,
+    pub query_pairs: u64,
+    pub still: MapRetries,
+    pub thumbnail: MapRetries,
+    pub nv12: MapRetries,
+}
+
+#[cfg(test)]
+pub(super) fn fixture_begin(skip_queries: bool) {
+    PROFILER.with(|cell| {
+        let mut p = cell.borrow_mut();
+        p.reset();
+        p.fixture = Some(Fixture { skip_queries, ..Default::default() });
+    });
+}
+
+#[cfg(test)]
+pub(super) fn fixture_end() -> Fixture {
+    PROFILER.with(|cell| cell.borrow_mut().fixture.take().expect("active GPU matrix"))
+}
+
+#[cfg(test)]
+pub(super) fn fixture_map(stage: &str, busy: bool) {
+    PROFILER.with(|cell| {
+        let mut p = cell.borrow_mut();
+        let Some(fixture) = p.fixture.as_mut() else { return; };
+        let row = match stage {
+            "thumbnail_map" => &mut fixture.thumbnail,
+            "still_map" => &mut fixture.still,
+            "video_map" => &mut fixture.nv12,
+            _ => return,
+        };
+        if busy {
+            row.busy += 1;
+            row.pending += 1;
+        } else {
+            row.frames += 1;
+            row.retried += u64::from(row.pending != 0);
+            row.max_retries = row.max_retries.max(row.pending);
+            row.busy_pairs += row.pending / 2;
+            row.pending = 0;
+        }
+    });
+}
+
 struct Profiler {
     context: Option<ID3D11DeviceContext>, free: Vec<Queries>, pending: VecDeque<Pending>,
     metrics: BTreeMap<(&'static str, &'static str), Metric>, since: Instant,
     worst: BTreeMap<(&'static str, &'static str), Sample>,
     active: bool, disabled: bool,
+    #[cfg(test)] fixture: Option<Fixture>,
 }
 impl Profiler {
     fn new() -> Self {
         Self { context: None, free: Vec::new(), pending: VecDeque::new(), metrics: BTreeMap::new(),
-            since: Instant::now(), worst: BTreeMap::new(), active: false, disabled: false }
+            since: Instant::now(), worst: BTreeMap::new(), active: false, disabled: false,
+            #[cfg(test)] fixture: None }
     }
     fn record(&mut self, stage: &'static str, kind: &'static str, us: u128) {
         self.metrics.entry((stage, kind)).or_default().add(us);
@@ -139,6 +202,8 @@ impl Scope {
         let preparation = Instant::now();
         let queries = PROFILER.with(|cell| {
             let mut p = cell.borrow_mut();
+            #[cfg(test)]
+            if p.fixture.as_ref().is_some_and(|f| f.skip_queries) { return None; }
             if p.active { p.record(stage, "nested_scope_skipped", 0); return None; }
             if p.context.as_ref().is_some_and(|old| old != context) { p.reset(); }
             p.context = Some(context.clone());
@@ -151,7 +216,11 @@ impl Scope {
                     Err(_) => { p.disabled = true; p.record(stage, "query_creation_failed", 0); None }
                 }
             } else { p.record(stage, "query_capacity_skipped", 0); None };
-            if queries.is_some() { p.active = true; }
+            if queries.is_some() {
+                p.active = true;
+                #[cfg(test)]
+                if let Some(f) = &mut p.fixture { f.query_pairs += 1; }
+            }
             queries
         });
         PROFILER.with(|cell| cell.borrow_mut().record("profiler_prepare", "cpu_call", preparation.elapsed().as_micros()));

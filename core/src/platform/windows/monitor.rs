@@ -279,6 +279,14 @@ struct AdmissionLog {
     /// per-second count.
     approval_run: bool,
     approval: u64,
+    before_copy: u64,
+    closed_before: u64,
+    open_rejected: u64,
+    open_cleared: u64,
+    new_ban: u64,
+    source_or_stop: u64,
+    elevated_changed: u64,
+    final_ban: u64,
     window_start: Option<Instant>,
     /// The capture epoch whose first accepted frame was logged.
     accepted: Option<AdmissionEpoch>,
@@ -354,6 +362,9 @@ impl AdmissionLog {
 impl Drop for AdmissionLog {
     fn drop(&mut self) {
         if crate::devlog::ENABLED {
+            devlog!("wgc_approval", "before_copy={} closed_before={} open_rejected={} open_cleared={} new_ban={} source_or_stop={} elevated_changed={} final_ban={}",
+                self.before_copy, self.closed_before, self.open_rejected, self.open_cleared, self.new_ban,
+                self.source_or_stop, self.elevated_changed, self.final_ban);
             self.summarize();
         }
     }
@@ -457,7 +468,7 @@ fn open_monitor<'a>(
             #[cfg(feature = "dev-log")]
             diagnostics: super::video_diagnostics::Timings::new("video_capture_timing"),
             target: video, power, suspends: SuspendWatch::new(initial),
-            converter: Some(converter), pending: None,
+            converter: Some(converter), pending: Default::default(),
             #[cfg(feature = "dev-log")]
             pressure: PressureLog::default() },
         output, mode, images: ResourceSlot(Some(images)), painter, device, interop,
@@ -748,7 +759,7 @@ impl CaptureOwner<'_> {
         if pacing { offer(intake.scheduled); }
         if let Some(at) = self.retirement { offer(at); }
         if self.native_capture.is_some() { offer(intake.next_device_check); }
-        if let Some(pending) = &self.video.pending { offer(pending.deadline); }
+        for pending in self.video.pending.iter().flatten() { offer(pending.deadline); }
         if let Some(at) = self.readbacks.deadline() { offer(at); }
         if let Some(pending) = &self.format.pending {
             if let Some((_, probe)) = &pending.probe { offer(probe.deadline); }
@@ -1115,8 +1126,8 @@ impl CaptureOwner<'_> {
         self.topology.capture(self.mode.clone());
         self.output = current.clone();
         intake.geometry_after = Some(changed);
-        // Discard the pending conversion of the old geometry.
-        self.video.discard_conversion(self.counters);
+        // Discard the pending conversions of the old geometry.
+        self.video.discard(self.counters);
         self.still_command(StillCommand::Mode(self.mode.clone(), changed));
         Ok(())
     }
@@ -1134,7 +1145,7 @@ impl CaptureOwner<'_> {
     fn poll_thumbnails(&mut self, epoch: AdmissionEpoch) -> Result<(), ProbeError> {
         let images: &mut Resources = &mut self.images;
         while let Some((frame, change)) = images.thumbnails.poll(images.native.context())? {
-            if let Some(pending) = &mut self.video.pending && pending.metadata.id == frame.id {
+            if let Some(pending) = self.video.pending.iter_mut().flatten().find(|p| p.metadata.id == frame.id) {
                 pending.change = change;
             }
             if let Some(output) = &self.readbacks.output { output.frames.send(StillMessage::Change(frame.as_ref().into(), change)); }
@@ -1209,6 +1220,45 @@ impl CaptureOwner<'_> {
         &mut self, borrowed: wgc::BorrowedFrame, frame: Admitted, capture_source: crate::package::metadata::SelectedSourceKind, approval: Option<FrameApproval>,
         size: SizeInt32, now: Instant, intake: &mut Intake,
     ) -> Result<(), ProbeError> {
+        let sequence = intake.sequence.checked_add(1).ok_or_else(|| unavailable("The monitor frame sequence overflowed"))?;
+        let receipt = frame.receipt;
+        let metadata = FrameMetadata {
+            capture_source,
+            id: FrameId { monitor: self.selected.id, epoch: self.mode.capture_epoch, sequence: FrameSequence(sequence) },
+            geometry: self.mode.geometry, admission: receipt.boundary.epoch,
+            approval_generation: approval.as_ref().map(|grant| grant.generation), source_t_us: frame.source_time,
+            recv_t_us: frame.recv_time,
+            source_uncertainty_us: None, color: self.mode.conversion, extent: self.images.extent,
+        };
+        let (epoch, bounds) = metadata.retained_source();
+        #[cfg(feature = "dev-log")]
+        let mut open_before = false;
+        let reject_before_copy = if borrowed.content_size() != size {
+            false // Preserve the existing size-mismatch outcome.
+        } else if !permit_m1_publication(&metadata, self.selected, receipt.boundary) {
+            true
+        } else {
+            let bans = &self.media.latest().bans;
+            let closed = bans.closed_prohibition(epoch, bounds);
+            #[cfg(feature = "dev-log")]
+            {
+                intake.log.closed_before += u64::from(closed);
+                open_before = !closed && bans.prohibited(epoch, bounds);
+            }
+            closed || self.worker.closing()
+        };
+        if reject_before_copy {
+            #[cfg(feature = "dev-log")]
+            { intake.log.before_copy += 1; }
+            borrowed.return_ready()?;
+            intake.scheduled = now + intake.interval;
+            intake.last_source = Some(frame.wgc_time_100ns);
+            intake.sequence = sequence;
+            self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
+            #[cfg(feature = "dev-log")]
+            intake.log.reject_approval(|| "before copy: boundary, closed prohibition or stop".to_owned());
+            return Ok(());
+        }
         let images = &mut self.images;
         let copied = timed_video!(self.video.diagnostics, CaptureCopy,
             borrowed.with_texture(size, images.format,
@@ -1229,18 +1279,18 @@ impl CaptureOwner<'_> {
         };
         self.images.native.finish_copy(&owned, &self.painter, self.images.tone_map.as_ref())?;
         intake.last_source = Some(frame.wgc_time_100ns);
-        intake.sequence = intake.sequence.checked_add(1).ok_or_else(|| unavailable("The monitor frame sequence overflowed"))?;
-        let receipt = frame.receipt;
-        let metadata = FrameMetadata {
-            capture_source,
-            id: FrameId { monitor: self.selected.id, epoch: self.mode.capture_epoch, sequence: FrameSequence(intake.sequence) },
-            geometry: self.mode.geometry, admission: receipt.boundary.epoch,
-            approval_generation: approval.as_ref().map(|grant| grant.generation), source_t_us: frame.source_time,
-            recv_t_us: frame.recv_time,
-            source_uncertainty_us: None, color: self.mode.conversion, extent: self.images.extent,
-        };
-        if !permit_m1_publication(&metadata, self.selected, receipt.boundary) || self.media.latest().bans.rejects(&metadata)
-            || self.input_prefix.capture_source(metadata.admission) != Some(metadata.capture_source) || self.worker.closing() {
+        intake.sequence = sequence;
+        let banned = self.media.latest().bans.rejects(&metadata);
+        #[cfg(feature = "dev-log")]
+        match (open_before, banned) {
+            (true, true) => intake.log.open_rejected += 1,
+            (true, false) => intake.log.open_cleared += 1,
+            (false, true) => intake.log.new_ban += 1,
+            (false, false) => {}
+        }
+        if banned || self.input_prefix.capture_source(metadata.admission) != Some(metadata.capture_source) || self.worker.closing() {
+            #[cfg(feature = "dev-log")]
+            if !banned { intake.log.source_or_stop += 1; }
             self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
             #[cfg(feature = "dev-log")]
             intake.log.reject_approval(|| "publication boundary or coverage".to_owned());
@@ -1255,7 +1305,10 @@ impl CaptureOwner<'_> {
                 && visit.capture_visit_at(metadata.admission, metadata.source_t_us, publish_at)) {
                 self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
                 #[cfg(feature = "dev-log")]
-                intake.log.reject_approval(|| "elevated visit changed".to_owned());
+                {
+                    intake.log.elevated_changed += 1;
+                    intake.log.reject_approval(|| "elevated visit changed".to_owned());
+                }
                 return Ok(());
             }
         }
@@ -1263,6 +1316,8 @@ impl CaptureOwner<'_> {
         intake.log.approved();
         let frame = timed_video!(self.video.diagnostics, CapturePublish,
             self.images.publish(owned, metadata, &self.painter, &mut self.video, size, now, self.counters, &receipt, &self.media.latest().bans))?;
+        #[cfg(feature = "dev-log")]
+        if frame.is_none() { intake.log.final_ban += 1; }
         if let Some(frame) = frame { self.still_event(frame); }
         self.readbacks.queue_oldest(&self.device, &mut self.images.native)?;
         Ok(())
@@ -1347,7 +1402,7 @@ impl Resources {
 }
 
 /// The capture owner's side of the video pipeline: the video owner's
-/// target, converter and frame in conversion.
+/// target, converter and frames in submission order.
 struct VideoFeed<'a> {
     power: super::controller::MonitorPower,
     #[cfg(feature = "dev-log")]
@@ -1355,7 +1410,7 @@ struct VideoFeed<'a> {
     target: &'a mut VideoTarget,
     suspends: SuspendWatch,
     converter: Option<gpu::Converter>,
-    pending: Option<PendingConversion>,
+    pending: [Option<PendingConversion>; gpu::HARDWARE_CONVERSIONS],
     #[cfg(feature = "dev-log")]
     pressure: PressureLog,
 }
@@ -1378,60 +1433,63 @@ impl VideoFeed<'_> {
         now: Instant, counters: &mut CaptureCounters, bans: &super::context::BanSnapshot,
     ) -> Result<(), ProbeError> {
         // Every delivery route adjusts sleep BEFORE any timeout decision.
-        let expired = conversion_expired(self.pending.as_mut().map(|pending| &mut pending.deadline),
+        adjust_conversion_deadlines(self.pending.iter_mut().flatten().map(|p| &mut p.deadline),
             &mut self.suspends, self.power.receive(), now);
         let Some(converter) = &mut self.converter else { return Ok(()) };
-        let Some(PendingConversion { sample, metadata, change, .. }) = &self.pending else { return Ok(()) };
-        if !converter.ready(sample)? {
-            if expired {
-                return Err(unavailable(CONVERSION_TIMED_OUT));
+        while let Some(PendingConversion { sample, metadata, change, deadline }) = &self.pending[0] {
+            let expired = now >= *deadline;
+            if !converter.ready(sample)? {
+                if expired {
+                    return Err(unavailable(CONVERSION_TIMED_OUT));
+                }
+                return Ok(());
             }
-            return Ok(());
+            let available = open.clock.time(clock::qpc()?)?;
+            let eligible = metadata.admission == open.boundary.epoch && !bans.rejects(metadata);
+            let input = if eligible {
+                match timed_video!(self.diagnostics, EncoderInput, converter.input(sample))? {
+                    std::task::Poll::Ready(input) => input,
+                    std::task::Poll::Pending => {
+                        if expired { return Err(unavailable(CONVERSION_TIMED_OUT)); }
+                        return Ok(());
+                    }
+                }
+            } else { None };
+            if let Some(input) = input {
+                let frame = video::Observation { withdrawn: false, input, metadata: metadata.clone(), available, change: *change };
+                let delivery = timed_video!(self.diagnostics, SendInput, self.target.send.send_counted(frame, |_| ()));
+                #[cfg(feature = "dev-log")]
+                if !matches!(&delivery, super::pipeline::channel::Delivery::Closed) {
+                    self.diagnostics.record(super::video_diagnostics::Stage::ReadyToDeliver, sample.timing.ready_age());
+                }
+                match delivery {
+                    super::pipeline::channel::Delivery::Queued => {
+                        #[cfg(all(test, feature = "dev-log"))]
+                        integration_tests::joint::send_outcome(0);
+                    }
+                    super::pipeline::channel::Delivery::Evicted(()) => {
+                        #[cfg(all(test, feature = "dev-log"))]
+                        integration_tests::joint::send_outcome(1);
+                    }
+                    super::pipeline::channel::Delivery::Closed => {
+                        #[cfg(all(test, feature = "dev-log"))]
+                        integration_tests::joint::send_outcome(2);
+                        counters.video_discarded = counters.video_discarded.saturating_add(1);
+                    }
+                }
+            } else if eligible {
+                #[cfg(feature = "dev-log")]
+                self.pressure.no_input.note(|| format!("source_t_us={}", metadata.source_t_us.0));
+                counters.video_pressure = counters.video_pressure.saturating_add(1);
+                slots::CaptureMark::Conversion.send(&self.target.evidence, metadata.admission, metadata.source_t_us);
+            } else {
+                counters.video_discarded = counters.video_discarded.saturating_add(1);
+            }
+            self.pending[0] = self.pending[1].take();
         }
-        let available = open.clock.time(clock::qpc()?)?;
-        let eligible = metadata.admission == open.boundary.epoch && !bans.rejects(metadata);
-        #[cfg(feature = "dev-log")]
-        self.diagnostics.record(super::video_diagnostics::Stage::ReadyToDeliver, sample.timing.ready_age());
-        let input = if eligible {
-            match timed_video!(self.diagnostics, EncoderInput, converter.input(sample))? {
-                std::task::Poll::Ready(Some(input)) => Some(input),
-                std::task::Poll::Ready(None) => {
-                    self.pending = None;
-                    return Ok(());
-                }
-                std::task::Poll::Pending if converter.completion.is_none() => None,
-                std::task::Poll::Pending => {
-                    if expired { return Err(unavailable(CONVERSION_TIMED_OUT)); }
-                    return Ok(());
-                }
-            }
-        } else { None };
-        if let Some(input) = input {
-            let frame = video::Observation { withdrawn: false, input, metadata: metadata.clone(), available, change: *change };
-            match timed_video!(self.diagnostics, SendInput, self.target.send.send_counted(frame, |_| ())) {
-                super::pipeline::channel::Delivery::Queued => {
-                    #[cfg(all(test, feature = "dev-log"))]
-                    integration_tests::joint::send_outcome(0);
-                }
-                super::pipeline::channel::Delivery::Evicted(()) => {
-                    #[cfg(all(test, feature = "dev-log"))]
-                    integration_tests::joint::send_outcome(1);
-                }
-                super::pipeline::channel::Delivery::Closed => {
-                    #[cfg(all(test, feature = "dev-log"))]
-                    integration_tests::joint::send_outcome(2);
-                    counters.video_discarded = counters.video_discarded.saturating_add(1);
-                }
-            }
-        } else if eligible {
-            #[cfg(feature = "dev-log")]
-            self.pressure.no_input.note(|| format!("source_t_us={}", metadata.source_t_us.0));
-            counters.video_pressure = counters.video_pressure.saturating_add(1);
-            slots::CaptureMark::Conversion.send(&self.target.evidence, metadata.admission, metadata.source_t_us);
-        } else {
-            counters.video_discarded = counters.video_discarded.saturating_add(1);
-        }
-        self.pending = None;
+        // Admission can change while the CPU owns the mapped rows. Retire
+        // its reply on the next service pass even if no new frame arrives.
+        converter.release_discarded_copy()?;
         Ok(())
     }
 
@@ -1442,52 +1500,49 @@ impl VideoFeed<'_> {
         }
     }
 
-    /// Drop the conversion in progress, counted.
-    fn discard_conversion(&mut self, counters: &mut CaptureCounters) {
-        if self.pending.take().is_some() {
-            counters.video_discarded = counters.video_discarded.saturating_add(1);
-        }
-    }
-
     /// Drop the video work in progress at a pause or a topology change; each
     /// dropped frame is counted.
     fn discard(&mut self, counters: &mut CaptureCounters) {
-        self.discard_conversion(counters);
+        for slot in &mut self.pending {
+            if slot.take().is_some() {
+                counters.video_discarded = counters.video_discarded.saturating_add(1);
+            }
+        }
     }
 
-    /// Release the pending conversion before draining stills at the boundary.
+    /// Release pending conversions before draining stills at the boundary.
     fn end_loop(&mut self) {
-        self.pending = None;
+        self.pending = Default::default();
     }
 }
 
-/// Delivery must account for suspend before checking an old
-/// deadline before accounting for suspend. Repeated wakes never renew it.
-fn conversion_expired(deadline: Option<&mut Instant>, watch: &mut SuspendWatch,
+/// Consume the suspend marks once for all occupied slots.
+fn adjust_conversion_deadlines<'a>(deadlines: impl Iterator<Item = &'a mut Instant>, watch: &mut SuspendWatch,
     marks: SuspendMarks, now: Instant,
-) -> bool {
-    let slept = watch.slept(marks);
-    let Some(deadline) = deadline else { return false };
-    if slept { *deadline = now + CONVERSION_DEADLINE; }
-    now >= *deadline
+) {
+    if watch.slept(marks) {
+        for deadline in deadlines { *deadline = now + CONVERSION_DEADLINE; }
+    }
 }
 
 /// Submit one approved frame for video conversion. A busy or failed
 /// conversion is counted as pressure on the frame's slot.
 fn convert(
-    target: &VideoTarget, converter: &mut gpu::Converter, pending: &mut Option<PendingConversion>,
+    target: &VideoTarget, converter: &mut gpu::Converter, pending: &mut [Option<PendingConversion>],
     owned: &Texture, metadata: &FrameMetadata,
     size: SizeInt32, now: Instant, counters: &mut CaptureCounters, #[cfg(feature = "dev-log")] busy: &mut RunLog,
 ) -> Result<(), ProbeError> {
-    if pending.is_none()
+    let limit = converter.conversion_limit();
+    let free = pending[..limit].iter().position(Option::is_none);
+    if let Some(index) = free
         && let Some(sample) = converter.submit(owned, size.Width, size.Height)?
     {
-        *pending = Some(PendingConversion { sample, change: None, metadata: metadata.clone(), deadline: now + CONVERSION_DEADLINE });
+        pending[index] = Some(PendingConversion { sample, change: None, metadata: metadata.clone(), deadline: now + CONVERSION_DEADLINE });
     } else {
         #[cfg(feature = "dev-log")]
         {
             use super::video_diagnostics::Stage;
-            let (reason, detail) = if let Some(pending) = pending.as_ref() {
+            let (reason, detail) = if let (None, Some(pending)) = (free, &pending[0]) {
                 // Keep the pre-probe timing: this measures how long the owner
                 // went without checking, rather than reporting zero after it.
                 let detail = pending.sample.timing.detail();
@@ -1502,7 +1557,14 @@ fn convert(
                 converter.diagnostics.record(Stage::NoOutputResource, Duration::ZERO);
                 ("no_output_resource", String::new())
             };
-            busy.note(|| format!("reason={reason} {detail} iteration_age_us={}", now.elapsed().as_micros()));
+            busy.note(|| {
+                let head_ticket = pending[0].as_ref().and_then(|p| p.sample.ticket_ready());
+                let second = pending.get(1).and_then(Option::as_ref);
+                let second_age = second.map(|p| p.sample.timing.submitted.elapsed().as_micros());
+                let second_ticket = second.and_then(|p| p.sample.ticket_ready());
+                format!("reason={reason} {detail} occupied={} limit={limit} iteration_age_us={} head_ticket={head_ticket:?} second_age_us={second_age:?} second_ticket={second_ticket:?}",
+                    pending.iter().flatten().count(), now.elapsed().as_micros())
+            });
             converter.diagnostics.maybe_flush();
         }
         counters.video_pressure = counters.video_pressure.saturating_add(1);

@@ -808,6 +808,12 @@ impl FormatOwner<'_> {
 }
 
 impl encode::EncodeOwner for Video<'_> {
+    #[cfg(feature = "dev-log")]
+    fn input_id(&self, pts: i64) -> [u64; 3] {
+        let slot = self.outstanding.back().filter(|s| s.pts == pts).map_or(self.progress.next, |s| s.slot);
+        [self.id.0 as u64, self.opening.epoch.0, slot]
+    }
+
     fn wait_for_work(&self, timeout: Duration) { self.selection.receive.wait(Some(Instant::now() + timeout)); }
 
     fn observe_admission(&mut self) -> Result<bool, ProbeError> {

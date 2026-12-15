@@ -10,7 +10,7 @@ pub(super) enum Stage {
      CapturePrepare, CaptureDequeue,  CaptureTake,
     CaptureIteration, AcquireOutput, CreateViews, BlitCall, SignalFlush,
     SubmitCall, FencePollGap, FenceNotReadyUntil, FenceReadyObserved,
-    ReadyToDeliver, EncoderInput, SendInput,
+    ReadyToDeliver, ReadyToInput, RepeatToInput, Nv12Pending, EncoderInput, SendInput,
     BusyGpuPending, BusyReadyUncollected, BusyProbeError, SoftwareInputLimit, Nv12TextureLimit,
     CapturePark, CaptureCopy, CapturePublicationApproval, CapturePublish, NoOutputResource, 
     VideoNext, VideoPermission, VideoClose,
@@ -41,7 +41,7 @@ const NAMES: [&str; N] = [
      "capture_prepare", "capture_dequeue",  "capture_take",
     "capture_iteration", "acquire_output", "create_views", "blit_call", "signal_flush",
     "submit_call", "fence_poll_gap", "fence_not_ready_until", "fence_ready_observed",
-    "ready_to_deliver", "encoder_input", "send_input",
+    "ready_to_deliver", "ready_to_process_input", "repeat_source_age", "nv12_pending", "encoder_input", "send_input",
     "busy_gpu_pending", "busy_ready_uncollected", "busy_probe_error", "software_input_limit", "nv12_texture_limit",
     "capture_park", "capture_copy", "capture_publication_approval", "capture_publish", "no_output_resource", 
     "video_next", "video_permission", "video_close",
@@ -95,6 +95,10 @@ impl Timings {
             metric.max_begin_us = metric.max_end_us as i128 - elapsed.as_micros() as i128;
         }
         metric.add(elapsed.as_micros()); metric.outcomes[0] += 1;
+    }
+    #[cfg(test)]
+    pub fn fixture_count(&self, stage: Stage) -> u64 {
+        self.metrics.borrow()[stage as usize].count
     }
     pub fn maybe_flush(&self) {
         if self.since.get().elapsed() >= Duration::from_secs(1) { self.flush(); }
@@ -176,6 +180,7 @@ impl SampleTiming {
             }
         } else { self.last_not_ready.set(Some(at)); }
     }
+    pub fn ready_at(&self) -> Instant { self.first_ready.get().expect("conversion ready before readback") }
     pub fn ready_age(&self) -> Duration {
         self.first_ready.get().map_or(Duration::ZERO, |at| at.elapsed())
     }
@@ -257,12 +262,16 @@ pub(crate) fn order_span(sort: bool, rows: u64) -> impl FnOnce() {
     move || span.outcome(1)
 }
 pub(super) fn owner_record(stage: Stage, elapsed: Duration, id: [u64; 3]) {
-    #[cfg(test)] fixture_sample(stage, elapsed.as_micros());
+    owner_record_at(stage, elapsed, id, Instant::now());
+}
+
+pub(super) fn owner_record_at(stage: Stage, elapsed: Duration, id: [u64; 3], end: Instant) {
+    #[cfg(test)] fixture_sample_at(stage, elapsed.as_micros(), end);
     OWNER.with(|timings| {
         let mut metrics = timings.metrics.borrow_mut(); let metric = &mut metrics[stage as usize];
         if metric.count == 0 || elapsed.as_micros() > metric.max_us {
             metric.max_id = id;
-            metric.max_end_us = timings.origin.elapsed().as_micros();
+            metric.max_end_us = end.saturating_duration_since(timings.origin).as_micros();
             metric.max_begin_us = metric.max_end_us as i128 - elapsed.as_micros() as i128;
         }
         metric.add(elapsed.as_micros()); metric.outcomes[0] += 1;
@@ -290,6 +299,10 @@ struct FixtureSamples { large_frames: bool, full_passes: Vec<serde_json::Value>,
 thread_local! { static FIXTURE_SAMPLES: RefCell<Option<FixtureSamples>> = const { RefCell::new(None) }; }
 #[cfg(test)]
 pub(super) fn fixture_sample(stage: Stage, us: u128) {
+    fixture_sample_at(stage, us, Instant::now());
+}
+#[cfg(test)]
+fn fixture_sample_at(stage: Stage, us: u128, end: Instant) {
     FIXTURE_SAMPLES.with(|slot| {
         if let Some(samples) = slot.borrow_mut().as_mut() {
             // Sampling each blocked poll would count the same queue age repeatedly
@@ -300,7 +313,7 @@ pub(super) fn fixture_sample(stage: Stage, us: u128) {
                 Stage::PngAttempt | Stage::PngPendingRate | Stage::PngRateWait | Stage::PngRateLate
             ) { return; }
             assert!(samples.values.len() < 262_144, "performance fixture sample bound exceeded; do not silently truncate");
-            samples.values.push((samples.phase, stage as usize, us, Instant::now()));
+            samples.values.push((samples.phase, stage as usize, us, end));
         }
     });
 }

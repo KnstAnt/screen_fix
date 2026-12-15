@@ -110,7 +110,7 @@ fn read_completed_pixels(device: &ID3D11Device, context: &ID3D11DeviceContext,
     let mut guard = ProbeGuard(false);
     loop {
         assert!(Instant::now() < deadline, "pixel readback exceeded its original deadline");
-        if super::pixels::poll_rows(context, target, width as usize * 4, height as usize,
+        if super::pixels::poll_rows(context, target, width as usize * 4, height as usize, false,
             |row| actual.extend_from_slice(row),
             #[cfg(feature = "dev-log")] ["probe_map", "probe_rows", "probe_unmap"])
             .unwrap_or_else(|e| panic!("{e}")) { break; }

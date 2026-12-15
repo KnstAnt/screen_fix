@@ -147,14 +147,44 @@ pub(super) fn texture(
     result.ok_or_else(|| unavailable("D3D11 did not return a capture GPU texture"))
 }
 
+/// Only a busy nonblocking Map yields Ok(None). One extra attempt after a
+/// completion signal leaves the caller's existing rearm path and deadline intact.
+pub(super) fn map_after_completion<T, E>(notified: bool, mut attempt: impl FnMut() -> Result<Option<T>, E>)
+    -> Result<Option<T>, E>
+{
+    match attempt() {
+        Ok(None) if notified => attempt(),
+        result => result,
+    }
+}
+
+#[test]
+fn map_retry_is_bounded_and_preserves_errors() {
+    let ok = Ok(Some(7u8));
+    let busy = Ok(None);
+    let error = Err("map failed");
+    for (notified, first, second, expected, count) in [
+        (true, ok, busy, ok, 1), (true, busy, ok, ok, 2),
+        (true, busy, busy, busy, 2), (false, busy, ok, busy, 1),
+        (true, error, ok, error, 1), (true, busy, error, error, 2),
+    ] {
+        let mut calls = 0;
+        let result = map_after_completion(notified, || {
+            calls += 1;
+            [first, second][calls - 1]
+        });
+        assert_eq!((result, calls), (expected, count));
+    }
+}
+
 pub(super) fn poll_rows(
     context: &ID3D11DeviceContext, staging: &ID3D11Texture2D,
     row_bytes: usize, height: usize,
-    mut row: impl FnMut(&[u8]),
+    notified: bool, mut row: impl FnMut(&[u8]),
     #[cfg(feature = "dev-log")] diagnostic_stages: [&'static str; 3],
 ) -> Result<bool, ProbeError> {
-    let Some((_guard, rows)) = map_rows(context, staging, row_bytes, height,
-        #[cfg(feature = "dev-log")] diagnostic_stages)? else { return Ok(false); };
+    let Some((_guard, rows)) = map_after_completion(notified, || map_rows(context, staging, row_bytes, height,
+        #[cfg(feature = "dev-log")] diagnostic_stages))? else { return Ok(false); };
     #[cfg(feature = "dev-log")]
     let _cpu = super::gpu_diagnostics::Cpu::new(diagnostic_stages[1]);
     // The local guard keeps the staging resource mapped throughout the call.
@@ -173,6 +203,8 @@ pub(super) fn map_rows(context: &ID3D11DeviceContext, staging: &ID3D11Texture2D,
         unsafe { context.Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped)) }
     };
     if map.as_ref().err().is_some_and(|error| error.code() == DXGI_ERROR_WAS_STILL_DRAWING) {
+        #[cfg(all(test, feature = "dev-log"))]
+        super::gpu_diagnostics::fixture_map(diagnostic_stages[0], true);
         return Ok(None);
     }
     stage(map, "Map the capture staging texture")?;
@@ -187,7 +219,32 @@ pub(super) fn map_rows(context: &ID3D11DeviceContext, staging: &ID3D11Texture2D,
     if mapped.pData.is_null() || pitch < row_bytes || (mapped.DepthPitch != 0 && extent > mapped.DepthPitch as usize) {
         return Err(unavailable("The capture staging layout is invalid"));
     }
+    #[cfg(all(test, feature = "dev-log"))]
+    super::gpu_diagnostics::fixture_map(diagnostic_stages[0], false);
     Ok(Some((guard, Rows { data: mapped.pData.cast(), pitch, row_bytes, height })))
+}
+
+/// Measure the bare driver call for the two fixed probe layouts. Keep blocking
+/// Map confined to T7 and use the same local Unmap guard as production.
+#[cfg(all(test, feature = "dev-log"))]
+pub(super) fn fixture_read_map(context: &ID3D11DeviceContext, staging: &ID3D11Texture2D,
+    row_bytes: usize, height: usize, blocking: bool,
+) -> (u128, Option<(Mapped, Rows)>) {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    let flags = if blocking { 0 } else { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 };
+    let start = std::time::Instant::now();
+    let result = unsafe { context.Map(staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) };
+    let ns = start.elapsed().as_nanos();
+    if !blocking && result.as_ref().err().is_some_and(|e| e.code() == DXGI_ERROR_WAS_STILL_DRAWING) {
+        return (ns, None);
+    }
+    result.expect("staging probe Map");
+    let guard = Mapped { context: context.clone(), staging: staging.clone(), diagnostic_stage: "probe_unmap" };
+    let pitch = mapped.RowPitch as usize;
+    let extent = (height - 1).checked_mul(pitch).and_then(|n| n.checked_add(row_bytes)).unwrap();
+    assert!(!mapped.pData.is_null() && pitch >= row_bytes && extent <= isize::MAX as usize);
+    assert!(mapped.DepthPitch == 0 || extent <= mapped.DepthPitch as usize);
+    (ns, Some((guard, Rows { data: mapped.pData.cast(), pitch, row_bytes, height })))
 }
 
 pub(super) struct Rows {
@@ -201,12 +258,179 @@ pub(super) struct Rows {
 // requires the caller to keep the corresponding mapping alive.
 unsafe impl Send for Rows {}
 impl Rows {
+    pub(super) fn byte_len(&self) -> usize { self.row_bytes * self.height }
+
+    /// Safety: keep the map alive. The target must be disjoint, writable
+    /// and large enough for all active bytes of this mapping.
+    pub(super) unsafe fn copy_to(self, mut target: *mut u8) {
+        unsafe {
+            self.for_each(|chunk| {
+                std::ptr::copy_nonoverlapping(chunk.as_ptr(), target, chunk.len());
+                target = target.add(chunk.len());
+            });
+        }
+    }
+
+    /// Only for a packed destination that does not need row boundaries.
+    /// For a tight mapping map_rows checked height * row_bytes against isize::MAX.
+    pub(super) fn into_copy_chunks(self) -> Self {
+        if self.pitch != self.row_bytes { return self; }
+        let bytes = self.row_bytes * self.height;
+        Self { pitch: bytes, row_bytes: bytes, height: 1, ..self }
+    }
+
+    #[cfg(all(test, feature = "dev-log"))]
+    pub(super) fn fixture_pitch(&self) -> usize { self.pitch }
+    #[cfg(all(test, feature = "dev-log"))]
+    pub(super) fn fixture_height(&self) -> usize { self.height }
+
     /// Safety: keep the staging texture mapped and unavailable for GPU writes
     /// until this call returns. Row slices cannot escape the callback.
     pub(super) unsafe fn for_each(self, mut consume: impl FnMut(&[u8])) {
         for index in 0..self.height {
             consume(unsafe { std::slice::from_raw_parts(self.data.add(index * self.pitch), self.row_bytes) });
         }
+    }
+}
+
+#[test]
+fn still_copy_coalesces_only_tight_rows() {
+    for (pitch, height, chunks) in [(4usize, 3usize, 1usize), (7, 3, 3), (4, 1, 1), (8, 1, 1)] {
+        // No padding is allocated after the last row, matching the checked map extent.
+        let mut source = vec![0xff; (height - 1) * pitch + 4];
+        let expected: Vec<u8> = (0..(height * 4) as u8).collect();
+        for (src, row) in source.chunks_mut(pitch).zip(expected.chunks_exact(4)) {
+            src[..4].copy_from_slice(row);
+        }
+        let rows = Rows { data: source.as_ptr(), pitch, row_bytes: 4, height }.into_copy_chunks();
+        assert_eq!(rows.height, chunks);
+        let mut result = Vec::new();
+        // source owns the complete immutable extent throughout iteration.
+        unsafe { rows.for_each(|chunk| result.extend_from_slice(chunk)); }
+        assert_eq!(result, expected);
+    }
+}
+
+#[cfg(all(test, feature = "dev-log"))]
+pub(super) fn fixture_pack_nv12(src: &[u8], width: usize) -> Arc<[u8]> {
+    assert_eq!(src.len() % width, 0);
+    let rows = Rows { data: src.as_ptr(), pitch: width, row_bytes: width, height: src.len() / width };
+    // src is the immutable synthetic mapping for this synchronous copy.
+    unsafe { rows.pack_video(None, Packing::C4).bytes }
+}
+
+#[cfg(test)]
+pub(super) struct PackedVideo {
+    pub bytes: Arc<[u8]>,
+    #[cfg(all(test, feature = "dev-log"))]
+    pub timing: PackTiming,
+}
+
+#[cfg(all(test, feature = "dev-log"))]
+#[derive(Clone, Copy, Default)]
+pub(super) enum Packing { C1, C2, C3, #[default] C4 }
+
+#[cfg(all(test, feature = "dev-log"))]
+pub(super) struct PackTiming {
+    pub pitch: usize,
+    pub chunks: usize,
+    pub alloc_ns: u128,
+    pub rows_ns: u128,
+    pub convert_ns: Option<u128>,
+}
+
+#[cfg(test)]
+impl Rows {
+    /// Safety: the local guard or the capture owner's PendingCopy must keep
+    /// the mapping readable until all active bytes have been copied.
+    pub(super) unsafe fn pack_video(self, local: Option<Mapped>,
+        #[cfg(all(test, feature = "dev-log"))] mode: Packing,
+    ) -> PackedVideo {
+        #[cfg(all(test, feature = "dev-log"))]
+        let pitch = self.pitch;
+        #[cfg(all(test, feature = "dev-log"))]
+        let rows = match mode {
+            Packing::C1 | Packing::C3 => self,
+            Packing::C2 | Packing::C4 => self.into_copy_chunks(),
+        };
+        #[cfg(not(all(test, feature = "dev-log")))]
+        let rows = self.into_copy_chunks();
+        let size = rows.row_bytes * rows.height;
+        #[cfg(all(test, feature = "dev-log"))]
+        let chunks = rows.height;
+
+        // Preserve the original Vec path exclusively for the comparison.
+        #[cfg(all(test, feature = "dev-log"))]
+        if matches!(mode, Packing::C1 | Packing::C2) {
+            let allocation = super::gpu_diagnostics::Cpu::new("video_alloc");
+            let start = std::time::Instant::now();
+            let mut packed = Vec::with_capacity(size);
+            let alloc_ns = start.elapsed().as_nanos();
+            drop(allocation);
+            let copying = super::gpu_diagnostics::Cpu::new("video_rows");
+            let start = std::time::Instant::now();
+            unsafe { rows.for_each(|row| packed.extend_from_slice(row)); }
+            let rows_ns = start.elapsed().as_nanos();
+            drop(copying);
+            drop(local);
+            let start = std::time::Instant::now();
+            let bytes = packed.into();
+            let convert_ns = Some(start.elapsed().as_nanos());
+            return PackedVideo { bytes, timing: PackTiming { pitch, chunks, alloc_ns, rows_ns, convert_ns } };
+        }
+
+        #[cfg(feature = "dev-log")]
+        let allocation = super::gpu_diagnostics::Cpu::new("video_alloc");
+        #[cfg(all(test, feature = "dev-log"))]
+        let start = std::time::Instant::now();
+        let mut bytes = Arc::<[u8]>::new_uninit_slice(size);
+        let dst = Arc::get_mut(&mut bytes).expect("new video allocation is unique");
+        #[cfg(all(test, feature = "dev-log"))]
+        let alloc_ns = start.elapsed().as_nanos();
+        #[cfg(feature = "dev-log")]
+        drop(allocation);
+        #[cfg(feature = "dev-log")]
+        let copying = super::gpu_diagnostics::Cpu::new("video_rows");
+        #[cfg(all(test, feature = "dev-log"))]
+        let start = std::time::Instant::now();
+        // map_rows validated the extent. Each of exactly height chunks fills
+        // row_bytes fresh bytes, disjoint from the source and previous writes.
+        unsafe { rows.copy_to(dst.as_mut_ptr().cast::<u8>()); }
+        #[cfg(all(test, feature = "dev-log"))]
+        let rows_ns = start.elapsed().as_nanos();
+        #[cfg(feature = "dev-log")]
+        drop(copying);
+        drop(local);
+        // Every byte of the packed Y and UV planes was initialized above.
+        PackedVideo {
+            bytes: unsafe { bytes.assume_init() },
+            #[cfg(all(test, feature = "dev-log"))]
+            timing: PackTiming { pitch, chunks, alloc_ns, rows_ns, convert_ns: None },
+        }
+    }
+}
+
+#[test]
+fn nv12_pack_skips_padding_in_both_planes() {
+    // 4x4 NV12, four Y rows and two UV rows. No trailing allocation padding.
+    let expected: Vec<u8> = (0..24).collect();
+    for pitch in [4usize, 7] {
+        let mut src = vec![0xff; pitch * 5 + 4];
+        for (row, active) in src.chunks_mut(pitch).zip(expected.chunks_exact(4)) {
+            row[..4].copy_from_slice(active);
+        }
+        let rows = || Rows { data: src.as_ptr(), pitch, row_bytes: 4, height: 6 };
+        // Exercise the same destination write as the native path, including
+        // a padded UV plane and no trailing padding after the last row.
+        let mut target = [0xffu8; 26];
+        unsafe { rows().into_copy_chunks().copy_to(target.as_mut_ptr().add(1)); }
+        assert_eq!(&target[1..25], expected.as_slice());
+        assert_eq!((target[0],target[25]), (0xff,0xff));
+        // src stays live and immutable during packing.
+        let packed = unsafe { rows().pack_video(None, #[cfg(feature = "dev-log")] Packing::C4) };
+        assert_eq!(&*packed.bytes, expected.as_slice());
+        #[cfg(feature = "dev-log")]
+        assert_eq!(packed.timing.chunks, if pitch == 4 { 1 } else { 6 });
     }
 }
 
@@ -268,7 +492,7 @@ impl Thumbnails {
             let _gpu = super::gpu_diagnostics::Scope::new(context, "thumbnail_copy");
             unsafe { context.CopyResource(&staging, &self.target); }
         }
-        {
+        if prepared.is_none() {
             #[cfg(feature = "dev-log")]
             let _cpu = super::gpu_diagnostics::Cpu::new("thumbnail_flush");
             unsafe { context.Flush(); }
@@ -289,7 +513,7 @@ impl Thumbnails {
         let Some((_, staging, completion)) = self.pending.front() else { return Ok(None) };
         if completion.as_ref().is_some_and(|ticket| !ticket.ready()) { return Ok(None); }
         let mut luma = Vec::new();
-        if !poll_rows(context, staging, THUMB_WIDTH as usize, THUMB_HEIGHT as usize, |row| {
+        if !poll_rows(context, staging, THUMB_WIDTH as usize, THUMB_HEIGHT as usize, completion.is_some(), |row| {
             luma.extend_from_slice(row);
         }, #[cfg(feature = "dev-log")] ["thumbnail_map", "thumbnail_rows", "thumbnail_unmap"])? {
             if let Some(owner) = &self.completion {

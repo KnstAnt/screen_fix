@@ -68,6 +68,8 @@ Capture follows [R12 §6](SCREEN_FIX_ARCHITECTURE_R12.md) independently of logic
 
 CPU applies the temporal selectors to received frames using their original timestamps. Preserve the predecessor at a time boundary and the existing handling of delayed events. Never substitute a newer frame for a lost one. Apply §7.3 to CPU-owned images. Capture never classifies candidates or requests permission to send. Destination storage is subject to R12 §39.
 
+During Settled tracking, retain the first frame of the quiet run and the entire suffix after the last examined frame, including a pending comparison. Release obsolete pixels independently of this wait, preserving all other uses and the predecessor before the processed input boundary minus calibration delay and one display period. Keep frame metadata.
+
 ### 7.3 Overflow: unconfirmed images are discarded first
 
 When CPU receives an image with 20 retained, apply the table immediately, including the arrival in the comparison. Release the losing allocation through the existing return path. Process successive arrivals in order even when both spare places are occupied. Two free places are the target after processing pending arrivals. Capture may consume them before CPU runs. An empty checkout follows existing pressure handling without waiting or allocating. No extra queue, timer or credit message.

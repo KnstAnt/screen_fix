@@ -572,8 +572,13 @@ impl Receiver {
                 let layout = packet.foreground_at_receipt.and_then(|foreground| foreground.focus)
                     .map(|focus| focus.keyboard_layout);
                 let qpc = packet.receipt.qpc;
-                let (window_geometry, window_monitor, additional) = packet.foreground_at_receipt
-                    .filter(|_| matches!(packet.sample, InputSample::RawKey(_) | InputSample::HookKey(_)))
+                // Freeze placement at this packet. Input still approves the key separately.
+                let routing_proof = match &packet.sample {
+                    InputSample::HookKey(_) => context.visit().map(|visit| visit.receipt_proof()),
+                    InputSample::RawKey(_) => packet.foreground_at_receipt,
+                    _ => None,
+                };
+                let (window_geometry, window_monitor, additional) = routing_proof
                     .map_or((Evidence::Unavailable(UnavailableReason::NotObserved), None, Vec::new()),
                         |proof| context.window_routes_at(proof, qpc));
                 let requests = &mut self.provisional;

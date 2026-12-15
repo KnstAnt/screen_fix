@@ -213,12 +213,12 @@ fn joint_capture_registration_stress() {
             diag.phase = "drain";
             let watchdog = Instant::now() + Duration::from_secs(300);
             let mut next_read = Instant::now();
-            while owner.video.pending.is_some() || owner.readbacks.has_pending() || !cpu.drained() {
+            while owner.video.pending[0].is_some() || owner.readbacks.has_pending() || !cpu.drained() {
                 diag.phase = "drain";
                 let now = Instant::now();
                 if now >= watchdog {
                     eprintln!("PERF_LAST phase=joint_drain expected=drained actual=pending reason=watchdog video={} readback={} observations={} generated={} missed={}",
-                        owner.video.pending.is_some(), owner.readbacks.has_pending(), !cpu.drained(), diag.generated, diag.missed);
+                        owner.video.pending[0].is_some(), owner.readbacks.has_pending(), !cpu.drained(), diag.generated, diag.missed);
                 }
                 assert!(now < watchdog, "joint drain watchdog, not a throughput threshold");
                 owner.pipeline.as_ref().unwrap().service();

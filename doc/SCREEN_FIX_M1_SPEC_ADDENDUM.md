@@ -176,10 +176,10 @@ These amendments record the decisions taken during the round-2 refactor and the 
 - The frame's capture receipt is max(dequeue, present), so source ≤ receipt holds. A present time more than 42 ms (`MAX_PRESENT_LEAD_US`) after the dequeue is rejected. This overrides PDF CLK-2 ("when the recorder received it") for frame receipts: a capture receipt can lie up to 42 ms after the actual dequeue.
 - Frame correction uses the original present time under the current amendment above. The former min(dequeue, present) approval description and ordinary catch-up wait are historical. The collector still requires authorized intake and certification. A later receipt cannot move the frame across a prohibition boundary.
 
-**A7.3 One video conversion in flight.**
+**A7.3 Pending video conversions per monitor.**
 - VID-4 applies to both hardware and software encoding. Capture submits each frame for conversion when the converter is available and sends each prepared frame with its source time and period. The video owner selects the newest source time in each slot and assigns its PTS.
-- Each monitor has at most one pending GPU video conversion. A frame that arrives while it is busy is counted as video pressure and marks its slot, which gets the reason `conversion_pressure` if it ends without an encoded sample.
-- A second conversion in flight is deferred: manual recordings measured about 0.4–0.9 % `conversion_pressure`. Revisit the decision if that rate grows.
+- Allow two pending GPU conversions per monitor for hardware encoding and one for software encoding or a format probe. A frame arriving at capacity is counted as video pressure and marks its slot, which gets the reason `conversion_pressure` if it ends without an encoded sample.
+- Each hardware conversion has its own NV12 output. Increase only the hardware output pool and conversion registration capacity by one. Keep encoder input limits, channel capacities, four native textures and 22 CPU buffers.
 
 **A7.4 Windows-only workspace.**
 - The workspace builds only for Windows. The Recorder, the core, the standard helper, `screen-fix-native-observation` and `screen-fix-elevated` each fail on another target with `compile_error!`. There are no `cfg(not(windows))` stubs and no non-Windows dependencies. `screen-fix-protocol` holds only platform-independent values and has no such guard.

@@ -139,16 +139,18 @@ impl NativeImages {
         self.history.pop_front();
     }
 
-    pub fn stage_oldest(&mut self) -> Arc<FrameMetadata> {
+    pub fn stage_oldest(&mut self, standalone: bool) -> Arc<FrameMetadata> {
         let (metadata, texture) = self.history.pop_front().expect("oldest native source");
         {
             #[cfg(feature = "dev-log")]
             let _gpu = super::gpu_diagnostics::Scope::new(&self.context, "still_raw_copy");
             unsafe { self.context.CopyResource(&self.still_staging, texture.as_ref()); }
         }
-        #[cfg(feature = "dev-log")]
-        let _cpu = super::gpu_diagnostics::Cpu::new("still_raw_flush");
-        unsafe { self.context.Flush(); }
+        if standalone {
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("still_raw_flush");
+            unsafe { self.context.Flush(); }
+        }
         metadata
     }
 

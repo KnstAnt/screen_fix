@@ -33,9 +33,37 @@ pub(super) struct ProvisionalRequests {
     motion: Option<MotionRest>,
     /// The latest hook motion receipt, for the IMG-2 pre-motion idle condition.
     last_motion: Option<SessionTimeUs>,
+    #[cfg(feature = "dev-log")]
+    motion_log: MotionLog,
     // Only failed routes lack a CPU burst owner. Keep the last tick of
     // each such stream to distinguish a first tick from a continuation.
     unrouted_ticks: Vec<(Option<MonitorId>, Option<DeviceId>, WheelAxis, SessionTimeUs)>,
+}
+
+// One aggregate per Input owner. No private timestamps or pointer data.
+#[cfg(feature = "dev-log")]
+#[derive(Default)]
+struct MotionLog {
+    hooks: u64,
+    openings: u64,
+    excluded: u64,
+    retired: u64,
+    suppressed: u64,
+    short_admitted: u64,
+    gap_without_opening: u64,
+    last_admitted: Option<SessionTimeUs>,
+    confirmed: u64,
+    dispatched: u64,
+}
+
+#[cfg(feature = "dev-log")]
+impl Drop for MotionLog {
+    fn drop(&mut self) {
+        crate::devlog::devlog!("pre_motion",
+            "hooks={} openings={} excluded={} retired={} suppressed={} short_admitted={} gap_without_opening={} confirmed={} dispatched={}",
+            self.hooks, self.openings, self.excluded, self.retired, self.suppressed, self.short_admitted, self.gap_without_opening,
+            self.confirmed, self.dispatched);
+    }
 }
 
 struct MotionRest {
@@ -56,7 +84,10 @@ struct PrivateRequest {
 
 impl ProvisionalRequests {
     pub(super) fn new(endpoints: BTreeMap<MonitorId, stills::Requests>, rows: still_rows::Rows) -> Self {
-        Self { pending: BTreeMap::new(), endpoints, rows, motion: None, last_motion: None, unrouted_ticks: Vec::new() }
+        Self { pending: BTreeMap::new(), endpoints, rows, motion: None, last_motion: None,
+            #[cfg(feature = "dev-log")]
+            motion_log: MotionLog::default(),
+            unrouted_ticks: Vec::new() }
     }
 
     pub(super) fn advance(&self, before: SessionTimeUs, input_live: bool) {
@@ -179,18 +210,34 @@ impl ProvisionalRequests {
             }
             return None;
         };
+        #[cfg(feature = "dev-log")]
+        if kind == ProvisionalInputKind::PreMotion {
+            let log = &mut self.motion_log;
+            let tick = entry.envelope.time.recv_t_us;
+            let previous = log.last_admitted.replace(tick);
+            if entry.rows.is_none() {
+                log.short_admitted += 1;
+                if previous.is_some_and(|last| tick.0.saturating_sub(last.0) >= MOTION_IDLE_US) {
+                    log.gap_without_opening += 1;
+                }
+            }
+        }
         let Some(rows) = entry.rows.take() else { return None; };
         // Raw-only cursor evidence is downgraded during normalization.
         // It cannot supply an observed monitor or a capture.
         let same_geometry = entry.envelope.geometry == geometry || matches!(geometry,
             Evidence::Uncertain { value, .. } if entry.envelope.geometry == Evidence::Observed(value));
         let matches_receipt = same_geometry && entry.envelope.admission == admission
-            && entry.envelope.foreground_at_receipt == Some(proof);
+            && entry.envelope.foreground_at_receipt.is_none_or(|received| received == proof);
         if !matches_receipt { return None; }
+        #[cfg(feature = "dev-log")]
+        if kind == ProvisionalInputKind::PreMotion { self.motion_log.confirmed += 1; }
         let mut links = Vec::new();
         let mut request = entry.envelope;
         // Use the published action's time, including a fitted HID Scan Time.
         request.time = time;
+        // Only the admitted action reaches completion. Hooks have no raw receipt proof.
+        request.foreground_at_receipt = Some(proof);
         request.device = device;
         let primary = monitor;
         let targets = std::iter::once((monitor, geometry, rows))
@@ -222,6 +269,8 @@ impl ProvisionalRequests {
                     link
                 })
             });
+            #[cfg(feature = "dev-log")]
+            if kind == ProvisionalInputKind::PreMotion { self.motion_log.dispatched += 1; }
             endpoint.recognized(request, entry.source, rows, scroll_links);
         }
         (!links.is_empty()).then_some(links)
@@ -240,7 +289,14 @@ impl ProvisionalRequests {
                     raise(&mut self.last_motion, at);
                     previous.is_none_or(|last| at.0.saturating_sub(last.0) >= MOTION_IDLE_US)
                 };
-                if request.geometry == Evidence::Unavailable(UnavailableReason::UnselectedMonitor) { return; }
+                let excluded = request.geometry == Evidence::Unavailable(UnavailableReason::UnselectedMonitor);
+                #[cfg(feature = "dev-log")]
+                if request.kind == ProvisionalInputKind::PreMotion {
+                    self.motion_log.hooks += 1;
+                    self.motion_log.openings += u64::from(opens);
+                    self.motion_log.excluded += u64::from(opens && excluded);
+                }
+                if excluded { return; }
                 let source = source.filter(|_| opens);
                 let rows = opens.then(|| stills::EarlyRows::reserve(&self.rows, at, request.kind));
                 let additional = additional.iter().map(|&(monitor, target)| (monitor, target, stills::EarlyRows::reserve(&self.rows, at, request.kind))).collect();
@@ -261,7 +317,11 @@ impl ProvisionalRequests {
     /// End a provisional request. Its journal outcome is accounted by the
     /// publication owner. This entry owns no frames.
     pub(super) fn resolve(&mut self, id: ObservationId) {
-        self.pending.remove(&id);
+        let _entry = self.pending.remove(&id);
+        #[cfg(feature = "dev-log")]
+        if _entry.is_some_and(|e| e.envelope.kind == ProvisionalInputKind::PreMotion && e.rows.is_some()) {
+            self.motion_log.retired += 1;
+        }
     }
 
     pub(super) fn note_gap(&mut self, gap: InputGap) {
@@ -284,6 +344,14 @@ impl ProvisionalRequests {
                 self.resolve(id);
             }
         }
+    }
+
+    pub(super) fn retire_suppressed(&mut self, input: HeldInput) {
+        #[cfg(feature = "dev-log")]
+        let before = self.motion_log.retired;
+        self.retire_input(input);
+        #[cfg(feature = "dev-log")]
+        { self.motion_log.suppressed += self.motion_log.retired - before; }
     }
 
     pub(super) fn retire_input(&mut self, input: HeldInput) {
@@ -342,13 +410,14 @@ fn one_key_dispatches_independent_rows_per_monitor() {
         let request = ProvisionalInputObservation {
             id: ObservationId(n), admission: AdmissionEpoch(1), time, kind, geometry: Evidence::Observed(left),
             device: None,
-            foreground_at_receipt: Some(proof),
+            foreground_at_receipt: None,
         };
         requests.stage(ProvisionalInputChange::Opened(request), None, &[(right.monitor, Evidence::Observed(right))]);
         // The raw partner has a device and would normally win. Its later
         // window placement must not replace the original second monitor.
         let mut partner = request;
         partner.id = ObservationId(10 + n);
+        partner.foreground_at_receipt = Some(proof);
         partner.device = Some(DeviceId(2));
         partner.time.recv_t_us = SessionTimeUs(n as i64 + 1);
         requests.stage(ProvisionalInputChange::Opened(partner), None, &[]);
@@ -373,6 +442,7 @@ fn one_key_dispatches_independent_rows_per_monitor() {
         }
         for (owner, geometry) in [(&mut a, left), (&mut b, right)] {
             let item = owner.take_test_opening().unwrap();
+            assert_eq!(item.foreground_at_receipt, Some(proof));
             assert_eq!(item.geometry, Evidence::Observed(geometry));
             assert_eq!((item.time, item.kind, item.admission), (time, kind, request.admission));
             assert!(owner.take_test_opening().is_none());
@@ -441,12 +511,19 @@ fn routing_failure_is_a_complete_result_only_for_a_confirmed_trigger() {
         assert!(row["geometry"].is_null() && row["file"].is_null());
     }
     request.kind = ProvisionalInputKind::PreMotion;
+    request.foreground_at_receipt = None;
     for (tick, opens) in [(1, true), (300_000, false), (600_000, true)] {
         request.time.recv_t_us = SessionTimeUs(tick);
         requests.stage(ProvisionalInputChange::Opened(request), None, &[]);
         assert_eq!(requests.pending[&request.id].rows.is_some(), opens);
-        requests.resolve(request.id);
+        let links = requests.complete_action(Some(request.id), absent, None, proof, None,
+            request.time, request.kind, request.admission);
+        assert_eq!(links.is_some(), opens);
+        let rows = journal.take_test_rows();
+        assert_eq!(rows.len(), usize::from(opens));
+        if opens { assert_eq!(rows[0]["trigger"], "pre_motion"); }
     }
+    request.foreground_at_receipt = Some(proof);
     request.kind = ProvisionalInputKind::Scroll { axis: WheelAxis::Vertical };
     for (tick, first) in [(1, true), (300_000, false), (600_000, true)] {
         request.time.recv_t_us = SessionTimeUs(tick);
@@ -455,5 +532,60 @@ fn routing_failure_is_a_complete_result_only_for_a_confirmed_trigger() {
             request.kind, request.admission);
         assert_eq!(links.is_some(), first);
         assert_eq!(journal.take_test_rows().len(), usize::from(first));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn suppressed_hook_resets_idle_without_publishing_a_still() {
+    use crate::protocol::{GeometryEpoch, WindowId, ipc::ProcessInstance};
+    let (mut lanes, _journal) = still_rows::StillJournal::new(2, Default::default());
+    let (tx, mut owner) = stills::Stills::new(lanes.pop().unwrap(), Default::default());
+    let target = GeometryId { monitor: MonitorId(0), epoch: GeometryEpoch(1) };
+    let mut requests = ProvisionalRequests::new(BTreeMap::from([(target.monitor, tx)]), lanes.pop().unwrap());
+    let proof = ForegroundAtReceipt {
+        window: WindowId(1), process: ProcessInstance { pid: std::num::NonZeroU32::MIN, creation_filetime: 1 }, focus: None,
+    };
+    // Two published movements are far apart, but a suppressed hook intervenes.
+    for (n, tick, admitted, opens) in [(1, 1, true, true), (2, 4_000_000, false, false),
+        (3, 4_299_999, true, false), (4, 4_599_999, true, true)] {
+        let request = ProvisionalInputObservation {
+            id: ObservationId(n), admission: AdmissionEpoch(1),
+            time: RecordTime { recv_t_us: SessionTimeUs(tick), source_t_us: None, source_uncertainty_us: None, coarse: None },
+            kind: ProvisionalInputKind::PreMotion, geometry: Evidence::Observed(target),
+            device: None, foreground_at_receipt: None,
+        };
+        requests.stage(ProvisionalInputChange::Opened(request), None, &[]);
+        use crate::capture::input::{PhysicalHeld, test_support::{collected, observe_packet}};
+        use crate::protocol::ipc::{HookPointer, InputSample};
+        let hook = InputSample::HookPointer(HookPointer {
+            point: PhysicalPoint { x: 0, y: 0 }, mouse_data: 0, flags: 0, message: 0x0200, extra_information: 0,
+        });
+        let mut input = observe_packet(&mut PhysicalHeld::default(), collected(hook, tick, None));
+        input.normalized.correlated.first.observation = Some(request.id);
+        if admitted {
+            let chosen = requests.choose(&input, request.geometry, proof, request.kind);
+            assert_eq!(chosen, Some(request.id));
+            requests.retire_except(&input, chosen);
+            let links = requests.complete_action(chosen, request.geometry, Some(target.monitor), proof,
+                None, request.time, request.kind, request.admission);
+            assert_eq!(links.is_some(), opens);
+        } else {
+            requests.retire_suppressed(input);
+        }
+        let opening = owner.take_test_opening();
+        assert_eq!(opening.is_some(), opens);
+        if let Some(item) = opening {
+            assert_eq!((item.id, item.time, item.geometry, item.foreground_at_receipt),
+                (request.id, request.time, request.geometry, Some(proof)));
+        }
+        assert!(owner.take_test_opening().is_none());
+    }
+    #[cfg(feature = "dev-log")]
+    {
+        let log = &requests.motion_log;
+        assert_eq!((log.suppressed, log.gap_without_opening), (1, 1));
+        assert_eq!((log.hooks, log.openings, log.retired, log.short_admitted, log.confirmed, log.dispatched),
+            (4, 3, 1, 1, 2, 2));
     }
 }

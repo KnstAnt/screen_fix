@@ -47,6 +47,13 @@ pub(super) struct Candidate {
     pub(super) frame: FrameId,
 }
 
+impl Candidate {
+    // A missing score stops the scan at last. Any later frame can start a new run.
+    pub(super) fn holds(&self, id: FrameId) -> bool {
+        id == self.frame || (id.epoch == self.last.epoch && id.sequence.0 > self.last.sequence.0)
+    }
+}
+
 impl Quiet {
     /// An action or a scroll end at `at` restarts the quiet run after it.
     pub(super) fn invalidate(&mut self, at: SessionTimeUs) {
@@ -213,12 +220,15 @@ mod tests {
         owner.quiet.invalidate(start);
         assert!(!owner.track_quiet(&history, scope, start));
         assert_eq!(owner.quiet.candidate().unwrap().frame, first.id);
+        let run = owner.quiet.candidate().unwrap();
+        assert!(run.holds(first.id) && run.holds(second.id));
         history.records[1].sampled_revision = Some(1);
         history.records[1].change = Some(0.0019);
         history.records.pop_front();
         history.last_evicted = Some((*first).clone());
         assert!(owner.track_quiet(&history, scope, start));
         assert_eq!(owner.quiet.candidate().unwrap().frame, first.id);
+        assert!(!owner.quiet.candidate().unwrap().holds(second.id));
         owner.quiet.invalidate(start);
         assert!(!owner.track_quiet(&history, scope, start));
         assert!(owner.quiet.candidate().is_none());
@@ -232,6 +242,7 @@ mod tests {
         history.records.push_back(third);
         assert!(owner.track_quiet(&history, scope, first.source_t_us));
         assert_eq!(owner.quiet.candidate().unwrap().frame, changed);
+        assert!(!owner.quiet.candidate().unwrap().holds(second.id));
         assert!(matches!(quiet_step(Some(second.id), changed, true, None), QuietStep::Restart));
         assert!(matches!(quiet_step(Some(first.id), changed, true, Some(0.0)), QuietStep::Restart));
     }

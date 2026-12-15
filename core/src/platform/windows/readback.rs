@@ -140,28 +140,78 @@ unsafe fn copy_rows(rows: pixels::Rows, buffer: &mut CpuBuffer) {
     }); }
 }
 
+/// Outside the timed feed, repeat the same copy on the last completed staging image.
+/// Alternate order and swap pool buffers to reduce cache and destination bias.
+#[cfg(all(test, feature = "dev-log"))]
+pub(super) fn fixture_copy_comparison(images: &NativeImages, extent: FrameExtent)
+    -> Result<(usize, [Vec<u128>; 2]), ProbeError>
+{
+    let width = extent.width.get() as usize * 4;
+    let height = extent.height.get() as usize;
+    let mut buffers = [images.cpu.checkout().unwrap(), images.cpu.checkout().unwrap()];
+    let mut samples = [Vec::new(), Vec::new()];
+    let mut pitch = 0;
+    for round in 0..32 {
+        for step in 0..2 {
+            let mode = (round + step) % 2;
+            if mode == 1 && pitch != width { continue; }
+            let (guard, rows) = pixels::map_rows(images.context(), &images.still_staging, width, height,
+                ["still_map", "still_rows", "still_unmap"])?
+                .ok_or_else(|| super::unavailable("Fixture staging texture still busy after drain"))?;
+            let stride = rows.fixture_pitch();
+            if pitch != 0 { assert_eq!(pitch, stride); }
+            pitch = stride;
+            let began = Instant::now();
+            let rows = if mode == 1 { rows.into_copy_chunks() } else { rows };
+            // The mapping stays live through the synchronous production copy.
+            unsafe { copy_rows(rows, &mut buffers[mode]); }
+            let elapsed = began.elapsed().as_micros();
+            std::hint::black_box(&buffers[mode].bytes);
+            drop(guard);
+            samples[mode].push(elapsed);
+        }
+        if pitch == width {
+            assert!(buffers[0].bytes == buffers[1].bytes, "packed and row copies differ");
+        }
+        if round % 2 == 1 { buffers.swap(0, 1); }
+    }
+    Ok((pitch, samples))
+}
+
+use super::encode::nv12::{Locked, Target, Written};
+
+pub(super) enum Copied {
+    Native(Written),
+    #[cfg(all(test, feature = "dev-log"))]
+    Comparison(pixels::PackedVideo),
+}
+
+enum Destination {
+    Native(Target),
+    #[cfg(all(test, feature = "dev-log"))]
+    Comparison(pixels::Packing),
+}
+
 pub(super) struct VideoJob {
     #[cfg(feature = "dev-log")] queued: Instant,
     rows: pixels::Rows,
-    capacity: usize,
-    result: SyncSender<Result<Arc<[u8]>, Rejected>>,
-    // Fields drop in declaration order. The reply must close before a
-    // cancelled job wakes capture for the last time.
+    destination: Destination,
+    result: SyncSender<Result<Copied, Rejected>>,
+    // Close the reply before signalling cancellation to capture.
     _wake: VideoWake,
 }
 impl VideoJob {
-    fn copy(self) {
+    pub(super) fn copy(self) {
         #[cfg(feature = "dev-log")]
         super::gpu_diagnostics::record_wait("video_download_queue", self.queued.elapsed());
-        let rows = self.rows;
-        let mut packed = Vec::with_capacity(self.capacity);
-        // PendingCopy holds the staging map until this reply.
-        {
-            #[cfg(feature = "dev-log")]
-            let _cpu = super::gpu_diagnostics::Cpu::new("video_rows");
-            unsafe { rows.for_each(|row| packed.extend_from_slice(row)); }
-        }
-        let _ = self.result.try_send(Ok(packed.into()));
+        // PendingCopy owns both the map and the lock until this reply or
+        // sender destruction. No pointer remains in use when try_send runs.
+        let copied = match self.destination {
+            Destination::Native(target) => Copied::Native(unsafe { target.copy(self.rows) }),
+            #[cfg(all(test, feature = "dev-log"))]
+            Destination::Comparison(mode) => Copied::Comparison(unsafe { self.rows.pack_video(None, mode) }),
+        };
+        let _ = self.result.try_send(Ok(copied));
     }
 }
 
@@ -173,14 +223,26 @@ impl Drop for VideoWake {
 }
 
 pub(super) fn download_video(downloads: &Downloads, notify: &super::pipeline::Notify,
-    mapped: pixels::Mapped, rows: pixels::Rows, capacity: usize,
-) -> Result<PendingCopy<Arc<[u8]>>, ProbeError> {
+    mapped: pixels::Mapped, rows: pixels::Rows,
+    #[cfg(all(test, feature = "dev-log"))] mode: Option<pixels::Packing>,
+) -> Result<PendingCopy, ProbeError> {
+    let native = || -> Result<_, ProbeError> {
+        let (lock, target) = Locked::allocate(&rows)?;
+        Ok((Some(lock), Destination::Native(target)))
+    };
+    #[cfg(all(test, feature = "dev-log"))]
+    let (lock, destination) = match mode {
+        Some(mode) => (None, Destination::Comparison(mode)),
+        None => native()?,
+    };
+    #[cfg(not(all(test, feature = "dev-log")))]
+    let (lock, destination) = native()?;
     let (reply, result) = sync_channel(1);
-    let pending = PendingCopy { downloads: downloads.clone(), result: Some(result), _mapped: mapped,
+    let pending = PendingCopy { lock, downloads: downloads.clone(), result: Some(result), _mapped: mapped,
         #[cfg(feature = "dev-log")] started: Instant::now() };
     let job = VideoJob {
         #[cfg(feature = "dev-log")] queued: Instant::now(),
-        rows, capacity, result: reply, _wake: VideoWake(notify.clone()) };
+        rows, destination, result: reply, _wake: VideoWake(notify.clone()) };
     if matches!(downloads.send_counted(job, |_| ()), super::pipeline::channel::Delivery::Closed) {
         return Err(super::unavailable("The CPU download queue is closed"));
     }
@@ -188,11 +250,11 @@ pub(super) fn download_video(downloads: &Downloads, notify: &super::pipeline::No
 }
 
 #[cfg(test)]
-pub(super) fn check_closed_download(mapped: pixels::Mapped, rows: pixels::Rows, capacity: usize) {
+pub(super) fn check_closed_download(mapped: pixels::Mapped, rows: pixels::Rows) {
     let notify = Arc::new(super::pipeline::Pipeline::new([crate::protocol::MonitorId(1)].into_iter())).notifier();
     let capture = notify.capture_wake().unwrap();
     let (send, receive) = download_queue(1).unwrap_or_else(|e| panic!("{e}"));
-    let mut pending = download_video(&send, &notify, mapped, rows, capacity)
+    let mut pending = download_video(&send, &notify, mapped, rows, #[cfg(feature = "dev-log")] None)
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(matches!(pending.poll(), Ok(None)));
     assert!(!capture.take());
@@ -207,7 +269,7 @@ pub(super) fn check_closed_download(mapped: pixels::Mapped, rows: pixels::Rows, 
 #[cfg(test)]
 pub(super) fn check_cancelled_copy(mapped: pixels::Mapped, rows: pixels::Rows, capacity: usize) {
     let (send, mut receive) = download_queue(1).unwrap_or_else(|e| panic!("{e}"));
-    let mut pending = download_video(&send, &Default::default(), mapped, rows, capacity)
+    let mut pending = download_video(&send, &Default::default(), mapped, rows, #[cfg(feature = "dev-log")] None)
         .unwrap_or_else(|e| panic!("{e}"));
     let Ok(mut job) = receive.try_recv() else { panic!("missing CPU job"); };
     assert!(pending.poll().unwrap_or_else(|e| panic!("{e}")).is_none());
@@ -220,7 +282,7 @@ pub(super) fn check_cancelled_copy(mapped: pixels::Mapped, rows: pixels::Rows, c
         let reader = scope.spawn(move || {
             job.copy();
             let copied = reply.recv().unwrap();
-            assert_eq!(copied.as_ref().unwrap().len(), capacity);
+            assert!(matches!(&copied, Ok(Copied::Native(n)) if n.bytes == capacity));
             let finished = Instant::now();
             assert!(result.try_send(copied).is_ok());
             finished
@@ -325,14 +387,24 @@ pub(super) fn buffer_service(worker: super::controller::WorkerSession, monitors:
     Ok((BufferInputs { downloads, selection, wake, png_writes }, input, service))
 }
 
-pub(super) struct PendingCopy<T> {
+pub(super) struct PendingCopy {
+    lock: Option<Locked>,
     downloads: Downloads,
-    result: Option<Receiver<Result<T, Rejected>>>,
+    result: Option<Receiver<Result<Copied, Rejected>>>,
     _mapped: pixels::Mapped,
     #[cfg(feature = "dev-log")] started: Instant,
 }
-impl<T> PendingCopy<T> {
-    pub fn poll(&mut self) -> Result<Option<Result<T, Rejected>>, ProbeError> {
+impl PendingCopy {
+    /// Safety: only call after poll returned this native job's successful byte count.
+    pub unsafe fn finish(&mut self, written: Written, #[cfg(feature = "dev-log")] ready: Instant)
+        -> Result<Arc<super::encode::nv12::Frame>, ProbeError> {
+        // Only a completed native reply reaches here. A missing reply,
+        // queue eviction or teardown always drops the lock unpublished.
+        let lock = self.lock.take().expect("native download destination");
+        unsafe { lock.finish(written, #[cfg(feature = "dev-log")] ready) }
+    }
+
+    pub fn poll(&mut self) -> Result<Option<Result<Copied, Rejected>>, ProbeError> {
         let reply = self.result.as_ref().expect("active copy reply");
         let value = poll_copy_reply(reply, &self.downloads);
         if !matches!(value, Ok(None)) { self.result = None; }
@@ -366,7 +438,7 @@ fn dropped_copy_is_terminal_but_does_not_close_the_worker() {
     assert!(poll_copy_reply(&rx, &downloads).is_err());
 }
 
-impl<T> Drop for PendingCopy<T> {
+impl Drop for PendingCopy {
     fn drop(&mut self) {
         // Terminal cancellation may race the CPU reader. Unmap on the capture
         // thread only after its last read, even when the owner unwinds.
@@ -450,7 +522,7 @@ impl Readbacks {
             let submitted = Instant::now();
             let row_bytes = image_bytes(frame.extent)
                 .ok_or_else(|| super::unavailable("Invalid still extent"))? / frame.extent.height.get() as usize;
-            let metadata = images.stage_oldest();
+            let metadata = images.stage_oldest(prepared.is_none());
             let completion = prepared.map(|slot| slot.submit(images.context())).transpose()?;
             self.pending = Some(Pending {
                 deadline: submitted + std::time::Duration::from_secs(3),
@@ -474,9 +546,11 @@ impl Readbacks {
         if pending.completion.as_ref().is_some_and(|ticket| !ticket.ready()) { return Ok(()); }
         #[cfg(any(test, feature = "dev-log"))]
         let map_started = Instant::now();
-        let mapped = pixels::map_rows(images.context(), &images.still_staging, pending.row_bytes,
-            pending.metadata.extent.height.get() as usize,
-            #[cfg(feature = "dev-log")] ["still_map", "still_rows", "still_unmap"]);
+        let mapped = pixels::map_after_completion(pending.completion.is_some(), || {
+            pixels::map_rows(images.context(), &images.still_staging, pending.row_bytes,
+                pending.metadata.extent.height.get() as usize,
+                #[cfg(feature = "dev-log")] ["still_map", "still_rows", "still_unmap"])
+        });
         let (guard, rows) = match mapped {
             Ok(Some(pair)) => pair,
             Ok(None) => {
@@ -495,7 +569,7 @@ impl Readbacks {
         let pending = self.pending.take().expect("mapped staging source");
         let result = images.cpu.checkout().map(|mut bytes| {
             // The guard stays local and outlives every read, including unwinding.
-            unsafe { copy_rows(rows, &mut bytes); }
+            unsafe { copy_rows(rows.into_copy_chunks(), &mut bytes); }
             Pixels { metadata: (*pending.metadata).clone(), bytes }
         });
         drop(guard);
@@ -652,5 +726,15 @@ mod tests {
         let resized = FrameExtent::new(3840, 2160).unwrap();
         budget.prepare(resized).unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(image_bytes(resized).unwrap() * CPU_IMAGES, 729_907_200);
+    }
+}
+
+#[cfg(all(test, feature = "dev-log"))]
+pub(super) fn fixture_download_worker(mut jobs: super::pipeline::channel::Receiver<VideoJob>) {
+    jobs.bind();
+    loop {
+        if let Ok(job) = jobs.try_recv() { job.copy(); }
+        else if jobs.is_drained() { break; }
+        else { jobs.wait(None); }
     }
 }

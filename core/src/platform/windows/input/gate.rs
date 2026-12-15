@@ -786,7 +786,7 @@ impl Gate {
         if let InputSample::Hid(sample) = &input.first().packet.sample {
             self.hid.reset(Some(sample.device));
         }
-        requests.retire_input(input);
+        requests.retire_suppressed(input);
     }
 
     fn publish(

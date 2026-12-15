@@ -1,5 +1,7 @@
 //! Destination completion registrations, owned by the existing capture executor.
 //! Cancelling an image never cancels the independent kernel event registration.
+use std::sync::Arc;
+use super::gpu::HARDWARE_CONVERSIONS;
 use std::{cell::{Cell, RefCell}, ffi::c_void, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     rc::Rc};
 #[cfg(feature = "dev-log")]
@@ -17,7 +19,8 @@ use super::{ProbeError, stage, unavailable, pipeline::{Event, Notify}};
 pub(super) enum Kind { Conversion, Thumbnail, Still }
 impl Kind {
     fn range(self) -> std::ops::Range<usize> {
-        match self { Self::Conversion => 0..1, Self::Thumbnail => 1..4, Self::Still => 4..5 }
+        let end = HARDWARE_CONVERSIONS + 3;
+        match self { Self::Conversion => 0..HARDWARE_CONVERSIONS, Self::Thumbnail => HARDWARE_CONVERSIONS..end, Self::Still => end..end + 1 }
     }
     #[cfg(feature = "dev-log")]
     fn index(self) -> usize { match self { Self::Conversion => 0, Self::Thumbnail => 1, Self::Still => 2 } }
@@ -53,8 +56,11 @@ struct Record {
     value: u64,
     registered: bool,
     done: Rc<Cell<bool>>,
+    // Cancellation can drop the sample before its GPU write retires.
+    _output: Option<Arc<ID3D11Texture2D>>,
     #[cfg(feature = "dev-log")] kind: Kind,
     #[cfg(feature = "dev-log")] slot: usize,
+    #[cfg(all(test, feature = "dev-log"))] measuring: bool,
 }
 impl Record {
     fn handle(&self) -> HANDLE { HANDLE(self.event.as_raw_handle()) }
@@ -64,7 +70,7 @@ impl Record {
         let _cpu = super::gpu_diagnostics::Cpu::new("completion_retire");
         unsafe { SetThreadpoolWait(self.wait, None, None); }
         #[cfg(all(test, feature = "dev-log"))]
-        if self.registered && !self.done.get() {
+        if !self.measuring && self.registered && !self.done.get() {
             use std::io::Write;
             let _ = writeln!(std::io::stderr(), "PERF_LAST phase=gpu_wait_disarmed kind={} slot={} fence={}",
                 self.kind.name(), self.slot, self.value);
@@ -126,10 +132,10 @@ impl Drop for Record {
     }
 }
 
-/// Exactly 1 conversion, 3 thumbnail, 1 still registrations, including retirees.
+/// Exactly 2 conversion, 3 thumbnail, 1 still registrations, including retirees.
 /// All methods run on the capture executor; Rc makes cross-thread use impossible.
 pub(super) struct Owner {
-    records: RefCell<[Option<Record>; 5]>,
+    records: RefCell<[Option<Record>; HARDWARE_CONVERSIONS + 4]>,
     notify: Notify,
     #[cfg(feature = "dev-log")] metrics: RefCell<Metrics>,
 }
@@ -139,6 +145,16 @@ impl Owner {
             #[cfg(feature = "dev-log")] metrics: RefCell::new(Metrics::default()),
         })
     }
+    #[cfg(all(test, feature = "dev-log"))]
+    pub fn fixture_measure(&self) {
+        self.metrics.borrow_mut().fixture = Some(Default::default());
+    }
+
+    #[cfg(all(test, feature = "dev-log"))]
+    pub fn fixture_take(&self) -> [Vec<(Option<u64>, u128)>; 3] {
+        self.metrics.borrow_mut().fixture.take().expect("completion measurement started")
+    }
+
     pub fn has_pending(&self) -> bool { self.records.borrow().iter().any(Option::is_some) }
     pub fn retiring(&self) -> bool { self.records.borrow().iter().flatten().any(|r| Rc::strong_count(&r.done) == 1) }
     pub fn available(&self, kind: Kind) -> bool { kind.range().any(|i| self.records.borrow()[i].is_none()) }
@@ -182,16 +198,31 @@ impl Owner {
         let mut fence = None;
         stage(unsafe { device5.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence) }, "Create the destination fence")?;
         let fence = fence.ok_or_else(|| unavailable("D3D11 did not return the destination fence"))?;
-        self.prepare_slot(index, fence, 1, kind).map(Some)
+        self.prepare_slot(index, fence, 1, kind, None).map(Some)
     }
-    pub fn prepare_existing(self: &Rc<Self>, fence: &ID3D11Fence, value: u64, kind: Kind) -> Result<Option<Prepared>, ProbeError> {
+    // T8 changes only fence ownership. Every event and wait still uses prepare_slot.
+    #[cfg(all(test, feature = "dev-log"))]
+    pub fn fixture_reuse(self: &Rc<Self>, kind: Kind, fence: &ID3D11Fence, value: u64)
+        -> Result<Prepared, ProbeError>
+    {
+        let _cpu = super::gpu_diagnostics::Cpu::new("completion_prepare");
+        self.service()?;
+        let index = kind.range().find(|&i| self.records.borrow()[i].is_none())
+            .expect("previous probe registration must be retired");
+        self.prepare_slot(index, fence.clone(), value, kind, None)
+    }
+
+    pub fn prepare_conversion(self: &Rc<Self>, fence: &ID3D11Fence, value: u64, output: &Arc<ID3D11Texture2D>)
+        -> Result<Option<Prepared>, ProbeError> {
+        let kind = Kind::Conversion;
         #[cfg(feature = "dev-log")]
         let _cpu = super::gpu_diagnostics::Cpu::new("completion_prepare");
         self.service()?;
         let Some(index) = kind.range().find(|&i| self.records.borrow()[i].is_none()) else { return Ok(None) };
-        self.prepare_slot(index, fence.clone(), value, kind).map(Some)
+        self.prepare_slot(index, fence.clone(), value, kind, Some(output.clone())).map(Some)
     }
-    fn prepare_slot(self: &Rc<Self>, index: usize, fence: ID3D11Fence, value: u64, _kind: Kind) -> Result<Prepared, ProbeError> {
+    fn prepare_slot(self: &Rc<Self>, index: usize, fence: ID3D11Fence, value: u64, _kind: Kind,
+        _output: Option<Arc<ID3D11Texture2D>>) -> Result<Prepared, ProbeError> {
         let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if raw.is_null() { return Err(unavailable("Create the destination GPU completion event")); }
         let event = unsafe { OwnedHandle::from_raw_handle(raw) };
@@ -199,8 +230,9 @@ impl Owner {
             #[cfg(feature = "dev-log")] start: Instant::now(), });
         let wait = stage(unsafe { CreateThreadpoolWait(Some(ready), Some((&mut *callback as *mut Callback).cast()), None) },
             "Create the destination GPU wait")?;
-        let record = Record { event, wait, _callback: callback, fence, value, registered: false, done: Rc::new(Cell::new(false)),
+        let record = Record { event, wait, _output, _callback: callback, fence, value, registered: false, done: Rc::new(Cell::new(false)),
             #[cfg(feature = "dev-log")] kind: _kind,
+            #[cfg(all(test, feature = "dev-log"))] measuring: self.metrics.borrow().fixture.is_some(),
             #[cfg(feature = "dev-log")] slot: index };
         // Reserve the slot before returning preparation to the caller.
         self.records.borrow_mut()[index] = Some(record);
@@ -223,10 +255,17 @@ impl Owner {
 struct Sample { count: u64, without_callback: u64, callback_max: u64, ready_max: u128, service_max: u128, total_max: u128 }
 #[cfg(feature = "dev-log")]
 #[derive(Default)]
-struct Metrics { samples: [Sample; 3], last: Option<Instant> }
+struct Metrics {
+    samples: [Sample; 3],
+    last: Option<Instant>,
+    #[cfg(test)]
+    fixture: Option<[Vec<(Option<u64>, u128)>; 3]>,
+}
 #[cfg(feature = "dev-log")]
 impl Metrics {
     fn record(&mut self, kind: Kind, callback: Option<u64>, ready_us: u128, total: u128) {
+        #[cfg(test)]
+        if let Some(rows) = self.fixture.as_mut() { rows[kind.index()].push((callback, total)); }
         let sample = &mut self.samples[kind.index()];
         sample.count = sample.count.saturating_add(1);
         sample.ready_max = sample.ready_max.max(ready_us);
@@ -309,9 +348,10 @@ pub(super) mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
     #[test]
-    #[ignore = "manual E4 production completion owner; real D3D copy, cancellation and five fixed slots"]
+    #[ignore = "manual E4 production completion owner; real D3D copy, cancellation and six fixed slots"]
     pub(in crate::platform::windows) fn e4_production_completion_slots_and_pixels() {
         let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
+        let _runtime = super::super::mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}"));
         let device = super::super::event_api_tests::device();
         let context = unsafe { device.GetImmediateContext().unwrap() };
         let dispatcher = super::super::pipeline::Dispatcher::start([crate::protocol::MonitorId(1)].into_iter()).unwrap();
@@ -322,7 +362,7 @@ pub(super) mod tests {
         let expected: Vec<u8> = (0..128 * 64 * 4).map(|i| (i * 47 % 251) as u8).collect();
         #[cfg(feature = "dev-log")]
         super::super::video_diagnostics::fixture_begin();
-        let kinds = [Kind::Conversion, Kind::Thumbnail, Kind::Thumbnail, Kind::Thumbnail, Kind::Still];
+        let kinds = [Kind::Conversion, Kind::Conversion, Kind::Thumbnail, Kind::Thumbnail, Kind::Thumbnail, Kind::Still];
         let prepared: Vec<_> = kinds.into_iter().map(|kind| owner.prepare(&device, kind).unwrap_or_else(|e| panic!("{e}")).unwrap()).collect();
         for kind in [Kind::Conversion, Kind::Thumbnail, Kind::Still] { assert!(!owner.available(kind)); }
         // Test-only process guard: never unwind a registered native HANDLE.
@@ -336,7 +376,7 @@ pub(super) mod tests {
         assert!(owner.retiring());
         assert!(!owner.available(Kind::Still));
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        eprintln!("PERF_LAST phase=e4_slots_submitted registered=5 cancelled=1");
+        eprintln!("PERF_LAST phase=e4_slots_submitted registered=6 cancelled=1");
         while owner.has_pending() {
             assert!(Instant::now() < deadline, "production completion notification missed its deadline");
             route.service();
@@ -358,7 +398,7 @@ pub(super) mod tests {
             assert!(Instant::now() < deadline,
                 "production readback missed its original deadline after {map_retries} map retries");
             if actual.is_empty() {
-                if super::super::pixels::poll_rows(&context, &target, 128 * 4, 64,
+                if super::super::pixels::poll_rows(&context, &target, 128 * 4, 64, false,
                     |row| actual.extend_from_slice(row),
                     #[cfg(feature = "dev-log")] ["e4_owner_map", "e4_owner_rows", "e4_owner_unmap"])
                     .unwrap_or_else(|e| panic!("{e}")) {
@@ -370,7 +410,7 @@ pub(super) mod tests {
                 #[cfg(feature = "dev-log")] ["e4_owner_map", "e4_owner_rows", "e4_owner_unmap"])
                 .unwrap_or_else(|e| panic!("{e}")) {
                 if !checked_disconnect {
-                    super::super::readback::check_closed_download(mapped, rows, expected.len());
+                    super::super::readback::check_closed_download(mapped, rows);
                     checked_disconnect = true;
                     continue;
                 }
@@ -398,14 +438,15 @@ pub(super) mod tests {
         assert!(Instant::now() < deadline, "pixel readback exceeded its original deadline");
         println!("E4 readback: map_retries={map_retries} map_elapsed_us={}", map_started.elapsed().as_micros());
         #[cfg(feature = "dev-log")]
-        super::super::video_diagnostics::fixture_end("e4_slots", 5, 0);
+        super::super::video_diagnostics::fixture_end("e4_slots", 6, 0);
         assert_eq!(actual, expected);
-        println!("E4 production owner: five bounded slots, cancelled ticket retained, GPU wake, exact pixels, registrations retired");
+        println!("E4 production owner: six bounded slots, cancelled ticket retained, GPU wake, exact pixels, registrations retired");
     }
     #[test]
     #[ignore = "manual E4 production Signal/registration failure with a live neighbouring registration"]
     fn e4_production_failure_preserves_other_registrations() {
         let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
+        let _runtime = super::super::mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}"));
         let device = super::super::event_api_tests::device();
         let context = unsafe { device.GetImmediateContext().unwrap() };
         let dispatcher = super::super::pipeline::Dispatcher::start([crate::protocol::MonitorId(1)].into_iter()).unwrap();
