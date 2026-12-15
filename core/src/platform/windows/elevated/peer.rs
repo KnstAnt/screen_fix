@@ -1,8 +1,7 @@
 use std::{
     cell::Cell,
-    collections::VecDeque,
     num::NonZeroU64,
-    sync::{Arc, mpsc, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -23,11 +22,6 @@ const WRITE_BUDGET: Duration = Duration::from_secs(1);
 const IDLE_READ: Duration = Duration::from_secs(86_400);
 /// Progress older than this cannot renew the collector lease.
 const LEASE_WINDOW: Duration = Duration::from_secs(1);
-const CONTROL_QUEUE: usize = 8;
-const QUERY_QUEUE: usize = 8;
-/// Query slots an optional read never takes, so that a required held read
-/// and the cancel of its predecessor always find room (D2).
-const REQUIRED_QUERY_SLOTS: usize = 2;
 use screen_fix_native_observation::channel::EVIDENCE_SLOTS;
 
 #[derive(Clone, Copy)]
@@ -98,8 +92,6 @@ pub(super) struct Peer {
     failures: Failures,
     command: channel::Sender<Commands>,
     query: channel::Sender<(ContextCommand, Instant)>,
-    /// Queries admitted and not yet selected for pipe I/O.
-    queued_queries: Arc<AtomicUsize>,
     status: ReadBatch<Status>,
     /// `None` is an input record whose payload did not decode (E3).
     input: ReadBatch<Option<GrantedInput>>,
@@ -119,8 +111,7 @@ struct Connection {
 
 impl Connection {
     fn record(&self, failure: Failure) {
-        let _ = self.failure.try_send(failure);
-        self.cancel.cancel();
+        self.cancel.record_failure(&self.failure, failure);
     }
 
 }
@@ -137,6 +128,15 @@ impl Failures {
             self.first.set(Some(failure));
             Some(failure)
         })
+    }
+
+    // The writer can fail between check() and enqueue. Its FIFO is dropped
+    // only after the writer has offered that failure to this connection.
+    fn submitted(&self, delivery: channel::Delivery<()>) -> Result<()> {
+        match delivery {
+            channel::Delivery::Queued | channel::Delivery::Evicted(()) => Ok(()),
+            channel::Delivery::Closed => Err(self.first().unwrap_or(Failure::Transport)),
+        }
     }
 
     fn check(&self, cancel: &Cancellation) -> Result<()> {
@@ -169,10 +169,8 @@ impl Peer {
         let (failure, incoming) = mpsc::sync_channel(1);
         let failures = Failures { incoming, first: Cell::new(None) };
         let connection = Arc::new(Connection { cancel: Arc::clone(&cancel), failure });
-        let (commands, command_queue) = channel::channel::<Commands>(Default::default());
-        let (queries, query_queue) = channel::channel::<(ContextCommand, Instant)>(Default::default());
-        let queued_queries = Arc::new(AtomicUsize::new(0));
-        let taken_queries = Arc::clone(&queued_queries);
+        let (commands, mut command_queue) = channel::channel::<Commands>(Default::default());
+        let (queries, mut query_queue) = channel::channel::<(ContextCommand, Instant)>(Default::default());
         let result = (|| {
             let status = read_batch(&connection, status, "elevated-control-read", channel::CAPACITY, Some(until),
                 |record| record.ok_or(Failure::Protocol))?;
@@ -181,27 +179,26 @@ impl Peer {
             // Malformed context is a protocol error. Decoded observations may be evicted.
             let observation = read_batch(&connection, observation, "elevated-context-read", channel::CAPACITY, None,
                 |record| Ok((clock::qpc().map_err(|_| Failure::Supervisor)?, record.ok_or(Failure::Protocol)?)))?;
-            spawn(&connection, "elevated-control-write", move || {
-                command.send(&Control::Configure { approved_count, pen_hid }, until)?;
+            spawn(&connection, "elevated-control-write", move |first| {
+                command.send_recorded(&Control::Configure { approved_count, pen_hid }, until, first)?;
                 for key in keys {
-                    command.send(&Control::Approval(key), until)?;
+                    command.send_recorded(&Control::Approval(key), until, first)?;
                 }
-                command.send(&Control::SealConfiguration, until)?;
-                write_batches(command_queue, CONTROL_QUEUE, |batch| {
-                    command.send(&batch.first, batch.until)?;
+                command.send_recorded(&Control::SealConfiguration, until, first)?;
+                write_batches(&mut command_queue, |batch| {
+                    command.send_recorded(&batch.first, batch.until, first)?;
                     if let Some(next) = batch.then {
-                        command.send(&next, batch.until)?;
+                        command.send_recorded(&next, batch.until, first)?;
                     }
                     Ok(())
                 })
             })?;
-            spawn(&connection, "elevated-context-write", move || {
-                write_batches(query_queue, QUERY_QUEUE, |(request, until)| {
-                    taken_queries.fetch_sub(1, Ordering::AcqRel);
-                    query.send(&request, until)
+            spawn(&connection, "elevated-context-write", move |first| {
+                write_batches(&mut query_queue, |(request, until)| {
+                    query.send_recorded(&request, until, first)
                 })
             })?;
-            Ok(Self { connection, failures, command: commands, query: queries, queued_queries, status, input, observation })
+            Ok(Self { connection, failures, command: commands, query: queries, status, input, observation })
         })();
         if result.is_err() {
             cancel.cancel();
@@ -221,50 +218,13 @@ impl Peer {
     fn send_commands(&self, first: Control, then: Option<Control>) -> Result<()> {
         self.failures.check(&self.connection.cancel)?;
         let batch = Commands { first, then, until: Instant::now() + WRITE_BUDGET };
-        match self.command.send_counted(batch, |_| ()) {
-            channel::Delivery::Queued | channel::Delivery::Evicted(()) => Ok(()),
-            channel::Delivery::Closed => Err(Failure::Transport),
-        }
+        self.failures.submitted(self.command.send_counted(batch, |_| ()))
     }
 
-    /// Queue a required query; a full queue fails the connection.
     pub(super) fn query(&self, request: ContextCommand) -> Result<()> {
         self.failures.check(&self.connection.cancel)?;
-        if self.send_query(request, QUERY_QUEUE)? { Ok(()) } else { Err(Failure::Transport) }
-    }
-
-    /// Keep the two existing required-query positions free for required work.
-    pub(super) fn try_query(&self, request: ContextCommand) -> Result<bool> {
-        self.failures.check(&self.connection.cancel)?;
-        self.send_query(request, QUERY_QUEUE - REQUIRED_QUERY_SLOTS)
-    }
-
-    fn send_query(&self, request: ContextCommand, limit: usize) -> Result<bool> {
-        if self.queued_queries.try_update(Ordering::AcqRel, Ordering::Acquire,
-            |queued| (queued < limit).then_some(queued + 1)).is_err()
-        {
-            return Ok(false);
-        }
         let deadline = Instant::now() + WRITE_BUDGET;
-        match self.query.send_counted((request, deadline), |_| ()) {
-            channel::Delivery::Queued => Ok(true),
-            channel::Delivery::Evicted(()) => {
-                self.queued_queries.fetch_sub(1, Ordering::AcqRel);
-                Ok(true)
-            }
-            channel::Delivery::Closed => {
-                self.queued_queries.fetch_sub(1, Ordering::AcqRel);
-                Err(Failure::Transport)
-            }
-        }
-    }
-
-    pub(super) fn admit_incoming(&mut self) {
-        // Intake also runs while a visit is waiting to open. Keep the latest
-        // full batch until the selector is allowed to dispatch it.
-        self.input.admit_latest(EVIDENCE_SLOTS);
-        self.status.admit();
-        self.observation.admit_latest(channel::CAPACITY);
+        self.failures.submitted(self.query.send_counted((request, deadline), |_| ()))
     }
 
     pub(super) fn status(&mut self) -> Result<Option<Status>> { self.status.next(&self.failures, &self.connection.cancel) }
@@ -284,48 +244,38 @@ impl Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         self.connection.cancel.cancel();
-        self.status.report("status");
-        self.input.report("input");
-        self.observation.report("context");
+        #[cfg(feature = "dev-log")]
+        {
+            self.status.report("status");
+            self.input.report("input");
+            self.observation.report("context");
+        }
     }
 }
 
 fn spawn(
     connection: &Arc<Connection>,
     name: &'static str,
-    work: impl FnOnce() -> Result<()> + Send + 'static,
+    work: impl FnOnce(&mpsc::SyncSender<Failure>) -> Result<()> + Send + 'static,
 ) -> Result<()> {
     let connection = Arc::clone(connection);
     thread::Builder::new().name(name.into()).spawn(crate::devlog::inherit(move || {
-        if let Err(failure) = work() {
-            connection.record(failure);
-        }
+        // Each failed send_recorded already offered the cause before cancel.
+        // Do not publish it again after the owner has freed the first slot.
+        let _ = work(&connection.failure);
     })).map(|_| ()).map_err(|_| Failure::Supervisor)
 }
 
-/// The native writer drains its FIFO before each pipe write. The command
-/// pair in a renewal/transition remains one operation through admission.
-fn write_batches<T>(mut incoming: channel::Receiver<T>, limit: usize,
+/// Keep both commands of a transition in one FIFO entry.
+fn write_batches<T>(incoming: &mut channel::Receiver<T>,
     mut write: impl FnMut(T) -> Result<()>) -> Result<()> {
     incoming.bind();
-    // One operation for this pass plus the existing waiting allowance.
-    // Query admission already bounds all outstanding queries to QUERY_QUEUE.
-    let capacity = limit + 1;
-    let mut pending = VecDeque::with_capacity(capacity);
-    let mut displaced = 0_u64;
     loop {
-        for _ in 0..channel::CAPACITY {
-            let Ok(batch) = incoming.try_recv() else { break; };
-            if pending.len() == capacity {
-                pending.pop_front();
-                displaced = displaced.saturating_add(1);
-            }
-            pending.push_back(batch);
-        }
-        if let Some(batch) = pending.pop_front() {
+        if let Ok(batch) = incoming.try_recv() {
             write(batch)?;
         } else if incoming.is_drained() {
-            crate::devlog::devlog!("elevated", "pipe writer transport={:?} local_evictions={displaced}", incoming.counts());
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("elevated", "pipe writer transport={:?}", incoming.counts());
             return Ok(());
         } else {
             incoming.wait(None);
@@ -334,57 +284,33 @@ fn write_batches<T>(mut incoming: channel::Receiver<T>, limit: usize,
 }
 
 #[test]
-fn full_control_batch_discards_whole_oldest_pair_and_drains_after_close() {
-    let (send, incoming) = channel::channel(Default::default());
+fn control_pairs_drain_in_order_after_close() {
+    let (send, mut incoming) = channel::channel(Default::default());
     for id in 0..channel::CAPACITY {
         send.send((id, Some(id)));
     }
     drop(send);
     let mut written = Vec::new();
-    let result = write_batches(incoming, CONTROL_QUEUE, |pair| {
+    let result = write_batches(&mut incoming, |pair| {
         written.push(pair);
         Ok(())
     });
     assert!(result.is_ok());
-    let first = channel::CAPACITY - (CONTROL_QUEUE + 1);
-    assert_eq!(written, (first..channel::CAPACITY).map(|id| (id, Some(id))).collect::<Vec<_>>());
+    assert_eq!(written, (0..channel::CAPACITY).map(|id| (id, Some(id))).collect::<Vec<_>>());
 }
 
-/// Local records admitted before the selector processes the lane.
 struct ReadBatch<T> {
     incoming: channel::Receiver<T>,
-    pending: VecDeque<T>,
-    displaced: u64,
 }
 
 impl<T> ReadBatch<T> {
+    #[cfg(feature = "dev-log")]
     fn report(&self, lane: &str) {
-        crate::devlog::devlog!("elevated", "reader={lane} transport={:?} pending={} local_evictions={}",
-            self.incoming.counts(), self.pending.len(), self.displaced);
-    }
-
-    fn admit(&mut self) {
-        while self.pending.len() < channel::CAPACITY {
-            let Ok(item) = self.incoming.try_recv() else { break; };
-            self.pending.push_back(item);
-        }
-    }
-
-    fn admit_latest(&mut self, limit: usize) {
-        for _ in 0..limit {
-            let Ok(item) = self.incoming.try_recv() else { break; };
-            if self.pending.len() == limit {
-                self.pending.pop_front();
-                self.displaced = self.displaced.saturating_add(1);
-            }
-            self.pending.push_back(item);
-        }
+        crate::devlog::devlog!("elevated", "reader={lane} transport={:?}", self.incoming.counts());
     }
 
     fn next(&mut self, failures: &Failures, cancel: &Cancellation) -> Result<Option<T>> {
-        if let Some(item) = self.pending.pop_front() { return Ok(Some(item)); }
-        // A producer can publish its terminal record between this poll's
-        // intake and close. Admit that tail on the next service boundary.
+        if let Ok(item) = self.incoming.try_recv() { return Ok(Some(item)); }
         let closed = self.incoming.is_closed();
         let live = failures.check(cancel);
         if !self.incoming.is_empty() { return Ok(None); }
@@ -403,7 +329,11 @@ fn read_batch<T: Record + Send + 'static, U: Send + 'static>(
     thread::Builder::new().name(name.into()).spawn(crate::devlog::inherit(move || {
         let failure = loop {
             let deadline = first_deadline.take().unwrap_or_else(|| Instant::now() + IDLE_READ);
-            let item = match source.receive_lossy(deadline).and_then(&received) {
+            let record = match source.receive_lossy(deadline, &connection.failure) {
+                Ok(record) => record,
+                Err(_) => return, // already offered by the lane, before cancel
+            };
+            let item = match received(record) {
                 Ok(item) => item,
                 Err(failure) => break failure,
             };
@@ -414,21 +344,62 @@ fn read_batch<T: Record + Send + 'static, U: Send + 'static>(
         // Publish the cause before last-sender drop makes this FIFO look closed.
         connection.record(failure);
     })).map_err(|_| Failure::Supervisor)?;
-    Ok(ReadBatch { incoming, pending: VecDeque::new(), displaced: 0 })
+    Ok(ReadBatch { incoming })
 }
 
 #[test]
-fn closed_read_batch_distinguishes_transport_and_local_evictions() {
-    let (send, incoming) = channel::channel_with_capacity(Default::default(), 3);
-    let mut batch = ReadBatch { incoming, pending: VecDeque::new(), displaced: 0 };
-    for id in 0..4 { send.send(id); }
-    batch.admit_latest(3);
-    assert_eq!(batch.pending.pop_front(), Some(1));
-    for id in 4..7 { send.send(id); }
+fn write_failure_between_check_and_enqueue_survives_another_lane_and_slot_reuse() {
+    for (first, other) in [(Failure::Protocol, Failure::PeerExited), (Failure::PeerExited, Failure::Protocol)] {
+        let (failure, incoming) = mpsc::sync_channel(1);
+        let connection = Connection { cancel: Arc::new(Cancellation::new().unwrap()), failure };
+        let failures = Failures { incoming, first: Cell::new(None) };
+        let (send, mut receive) = channel::channel(Default::default());
+        send.send(1);
+        assert!(failures.check(&connection.cancel).is_ok());
+        let result = write_batches(&mut receive, |_| {
+            connection.cancel.record_failure(&connection.failure, first);
+            Err(first)
+        });
+        assert_eq!(result, Err(first));
+        assert_eq!(connection.cancel.check(), Err(Failure::Cancelled));
+        connection.record(other);
+        drop(receive);
+        assert_eq!(failures.submitted(send.send_counted(2, |_| ())), Err(first));
+        // A later failure can now enter the empty cell but cannot replace the cached cause.
+        assert!(connection.failure.try_send(other).is_ok());
+        assert_eq!(failures.check(&connection.cancel), Err(first));
+        assert_eq!(failures.submitted(send.send_counted(3, |_| ())), Err(first));
+    }
+}
+
+#[test]
+fn closed_writer_without_a_cause_reports_transport() {
+    let (_failure, incoming) = mpsc::sync_channel(1);
+    let failures = Failures { incoming, first: Cell::new(None) };
+    let (send, receive) = channel::channel(Default::default());
+    drop(receive);
+    assert_eq!(failures.submitted(send.send_counted(1, |_| ())), Err(Failure::Transport));
+}
+
+#[test]
+fn read_lane_delivers_the_last_item_before_the_recorded_error() {
+    let (failure, incoming) = mpsc::sync_channel(1);
+    let connection = Connection { cancel: Arc::new(Cancellation::new().unwrap()), failure };
+    let failures = Failures { incoming, first: Cell::new(None) };
+    let (send, incoming) = channel::channel(Default::default());
+    let mut batch = ReadBatch { incoming };
+    send.send(1);
+    connection.record(Failure::ReadinessDeadline);
     drop(send);
-    batch.admit_latest(3);
-    assert!(batch.incoming.is_drained());
-    assert_eq!(batch.incoming.counts().evicted, 1);
-    assert_eq!(batch.displaced, 2);
-    assert_eq!(batch.pending.into_iter().collect::<Vec<_>>(), [4, 5, 6]);
+    assert_eq!(batch.next(&failures, &connection.cancel), Ok(Some(1)));
+    assert_eq!(batch.next(&failures, &connection.cancel), Err(Failure::ReadinessDeadline));
+}
+
+#[test]
+fn closed_read_lane_keeps_the_tail_in_the_transport() {
+    let (send, mut incoming) = channel::channel_with_capacity(Default::default(), 3);
+    for id in 0..4 { send.send(id); }
+    drop(send);
+    for id in 1..4 { assert_eq!(incoming.try_recv().unwrap(), id); }
+    assert!(incoming.is_drained());
 }

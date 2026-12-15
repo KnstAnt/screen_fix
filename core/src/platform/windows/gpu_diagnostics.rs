@@ -187,8 +187,43 @@ pub(super) struct Cpu { stage: &'static str, start: Instant }
 impl Cpu { pub fn new(stage: &'static str) -> Self { Self { stage, start: Instant::now() } } }
 impl Drop for Cpu {
     fn drop(&mut self) {
-        PROFILER.with(|cell| cell.borrow_mut().record(self.stage, "cpu_call", self.start.elapsed().as_micros()));
+        let us = self.start.elapsed().as_micros();
+        PROFILER.with(|cell| cell.borrow_mut().record(self.stage, "cpu_call", us));
+        #[cfg(test)]
+        {
+            use super::video_diagnostics::{fixture_sample, Stage};
+            let stage = match self.stage {
+                "completion_signal" => Stage::GpuSignal,
+                "completion_register" => Stage::GpuRegister,
+                "completion_flush" => Stage::GpuFlush,
+                "completion_slot_release" => Stage::GpuSlotRelease,
+                "e4_owner_map" => Stage::GpuMap,
+                "e4_owner_rows" => Stage::GpuRows,
+                "e4_owner_unmap" => Stage::GpuUnmap,
+                _ => return,
+            };
+            fixture_sample(stage, us);
+        }
     }
+}
+pub(super) fn record_wait(stage: &'static str, elapsed: Duration) {
+    PROFILER.with(|cell| cell.borrow_mut().record(stage, "wait", elapsed.as_micros()));
+    #[cfg(test)]
+    {
+        use super::video_diagnostics::{fixture_sample, Stage};
+        match stage {
+            "completion_event" => fixture_sample(Stage::GpuEventWait, elapsed.as_micros()),
+            "completion_callback_drain" => fixture_sample(Stage::GpuCallbackDrain, elapsed.as_micros()),
+            _ => {}
+        }
+    }
+}
+/// CPU download workers have no GPU queries and do not call capture poll().
+pub(super) fn report_downloads(drained: bool) {
+    PROFILER.with(|cell| {
+        let mut profiler = cell.borrow_mut();
+        if drained || profiler.since.elapsed() >= Duration::from_secs(1) { profiler.flush(); }
+    });
 }
 pub(super) fn poll() { PROFILER.with(|cell| cell.borrow_mut().poll()); }
 pub(super) struct Owner;

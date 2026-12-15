@@ -31,8 +31,7 @@ use crate::devlog::devlog;
 use elevated_lane::drain_elevated_prefix;
 use rows::{blind_pause_rows, discontinuity_row, pause_row, paused_slot_ranges, resume_row, staging_loss_row};
 use saves::{ElevatedSaves, route_fixture};
-pub(super) use writer::ReceiptPrefix;
-use writer::{BoundaryFlush, ContextWriter, InputTiming, InputWriter};
+use writer::{ContextWriter, InputTiming, InputWriter};
 
 /// The bounded wait for producer progress past a pause cutoff (§6.3).
 const PAUSE_CERTIFICATION_WAIT: Duration = Duration::from_millis(250);
@@ -43,6 +42,22 @@ const STOP_FINALIZATION_RESERVE: Duration = Duration::from_secs(2);
 const BOUNDARY_WAIT_STEP: Duration = Duration::from_millis(2);
 /// The service period of the helper and the context while paused.
 const PAUSED_SERVICE_STEP: Duration = Duration::from_millis(5);
+
+fn reserve_finalization(stop: Instant) -> Instant {
+    stop.checked_sub(STOP_FINALIZATION_RESERVE).unwrap_or(stop)
+}
+
+// Stop can overtake the environment notification carrying the suspend limit.
+fn collector_stop_limit(limits: super::pipeline::DrainLimits) -> Option<Instant> {
+    limits.stop.into_iter().chain(limits.forced).min()
+}
+
+/// Only tighten the original wait, even if it used the no-Stop fallback.
+pub(super) fn certification_until(
+    session: &WorkerSession, limits: super::pipeline::DrainLimits, until: Instant,
+) -> Instant {
+    session.capture_drain_limits(limits).stop.map_or(until, |stop| until.min(reserve_finalization(stop)))
+}
 
 pub(super) struct Session {
     layout: AttemptLayout,
@@ -61,8 +76,16 @@ pub(super) struct Session {
     result: std::sync::mpsc::SyncSender<(Result<InputPrefix, ProbeError>, Option<super::input_helper::HelperExit>)>,
 }
 
+// Local to the CPU loop. A suspend limit can arrive or be cleared while
+// the same pause is still draining, without a new capture boundary.
+#[derive(Default)]
+pub(super) struct ServiceTiming {
+    pub wait: std::cell::Cell<Duration>,
+    pub pause: std::cell::Cell<super::pipeline::DrainLimits>,
+}
+
 impl Session {
-    pub(super) async fn run(mut self, policy: std::rc::Rc<FramePolicy>, wait: std::rc::Rc<std::cell::Cell<Duration>>) {
+    pub(super) async fn run(mut self, policy: std::rc::Rc<FramePolicy>, step: std::rc::Rc<ServiceTiming>) {
         let env = PumpEnv { layout: &self.layout, frame_policy: &policy, session: &self.worker.0,
             topology: &self.topology, still_endpoints: &self.still_endpoints, still_rows: &self.still_rows,
             reports: self.reports.as_ref() };
@@ -83,7 +106,7 @@ impl Session {
             session.update_standard_evidence(|evidence| evidence.launched = true);
             devlog!("input", "standard helper started pen_hid={}", session.config().profile().pen_hid());
             let launched = Instant::now();
-            let Some(registration) = await_registration(&mut helper, session, &mut self.boundaries, &wait).await? else {
+            let Some(registration) = await_registration(&mut helper, session, &mut self.boundaries, &step.wait).await? else {
                 devlog!("input", "standard helper shut down before readiness: the session closed");
                 return Ok(InputPrefix::cancelled());
             };
@@ -102,7 +125,7 @@ impl Session {
             }
             let _apartment = super::com_apartment()?;
             pump(env, self.boundaries, self.controls, checks, self.input, self.context, self.executable_versions,
-                self.foreground, self.cursor_port, helper, registration, session_id, frequency, &wait).await
+                self.foreground, self.cursor_port, helper, registration, session_id, frequency, &step).await
         }.await;
         let _ = self.result.send((result, child_exit));
     }
@@ -136,7 +159,7 @@ pub(super) fn with_journal(
     let request = Session { layout: layout.clone(), foreground, input,
         context, worker: stop, boundaries, controls, topology, cursor_port, still_endpoints, still_rows, reports,
         executable_versions, result };
-    if !matches!(buffer.send_counted(request, |_| ()), super::pipeline::channel::Delivery::Queued) {
+    if buffer.send_or_return(request, |_| ()).is_err() {
         return Err(unavailable("The CPU buffer did not accept the input session"));
     }
     let (prefix, child_exit) = completed.recv().map_err(|_| unavailable("The CPU buffer ended before input finalization"))?;
@@ -155,8 +178,6 @@ impl Drop for StopOnExit {
 
 pub(super) struct InputPrefix {
     pub(super) cutoff: Option<AdmissionBoundary>,
-    pub(super) input: ReceiptPrefix,
-    pub(super) context: ReceiptPrefix,
     pub(super) capture: Option<InputCapture>,
 
 }
@@ -165,8 +186,6 @@ impl InputPrefix {
     pub(super) fn cancelled() -> Self {
         Self {
             cutoff: None,
-            input: ReceiptPrefix::default(),
-            context: ReceiptPrefix::default(),
             capture: None,
         }
     }
@@ -180,7 +199,7 @@ async fn pump(
     executable_versions: super::context::ExecutableVersions,
     foreground: super::context::ForegroundInbox, cursor_port: super::context::cursor::Port,
     helper: InputHelper, registration: InputRegistration, session_id: SessionId,
-    frequency: crate::protocol::QpcFrequency, wait: &std::cell::Cell<Duration>,
+    frequency: crate::protocol::QpcFrequency, step: &ServiceTiming,
 ) -> Result<InputPrefix, ProbeError> {
     let PumpEnv { layout, frame_policy, session, topology, still_endpoints, still_rows, .. } = env;
     let source = Selector::new(layout.id().clone(), session_id, frequency, session.config(), frame_policy, session)
@@ -196,10 +215,15 @@ async fn pump(
     let receiver = receiver::Receiver::new(session.hotkey_keys(), still_endpoints.clone(), still_rows.clone(),
         input_settings.known_controller_processes.clone().unwrap_or_default());
     let mut pump = Pump {
+        power: Default::default(),
         boundaries, controls, checks, launchers: Default::default(), checked_foreground: false, env, elevated_saves: ElevatedSaves::default(), elevated_visit: None,
         receiver,
         native_context, source, helper: HelperSlot { retired: None, active: Some(helper) },
         context: ContextWriter::new(context), input: InputWriter::new(input),
+    };
+    let yield_to_buffer = |boundaries: &super::pipeline::InputPrefix, delay| {
+        step.pause.set(boundaries.received_limits());
+        service_again(&step.wait, delay)
     };
     let mut phase = InputPhase::Admitted;
     let (cutoff, paused) = loop {
@@ -208,20 +232,9 @@ async fn pump(
                 phase = if pump.service_closing(&mut boundary)? {
                     pump.pause(boundary.poll)?
                 } else {
-                    service_again(wait, BOUNDARY_WAIT_STEP).await;
+                    yield_to_buffer(&pump.boundaries, BOUNDARY_WAIT_STEP).await;
                     InputPhase::Closing(boundary)
                 };
-                continue;
-            }
-            InputPhase::FlushInput(mut flush, pending) => {
-                let poll = pending.poll;
-                if pump.input.poll_boundary(&mut flush, poll.cutoff.time, session.capture_drain_limits(pump.boundaries.latest_limits()).stop)? {
-                    phase = pump.input_prefix_flushed(pending)?;
-                } else {
-                    pump.tick_paused(poll)?;
-                    service_again(wait, BOUNDARY_WAIT_STEP).await;
-                    phase = InputPhase::FlushInput(flush, pending);
-                }
                 continue;
             }
             InputPhase::VideoPrefix(mut pending) => {
@@ -231,26 +244,14 @@ async fn pump(
                     phase = pump.finish_pause_row(pending)?;
                 } else {
                     pump.tick_paused(pending.poll)?;
-                    service_again(wait, BOUNDARY_WAIT_STEP).await;
+                    yield_to_buffer(&pump.boundaries, BOUNDARY_WAIT_STEP).await;
                     phase = InputPhase::VideoPrefix(pending);
-                }
-                continue;
-            }
-            InputPhase::FlushContext(mut flush, state) => {
-                let closed = state.poll.cutoff;
-                if pump.context.poll_boundary(&mut flush, closed.time, session.capture_drain_limits(pump.boundaries.latest_limits()).stop)? {
-                    session.finish_pause(closed, PauseProducer::Input);
-                    phase = InputPhase::Paused(state);
-                } else {
-                    pump.tick_paused(state.poll)?;
-                    service_again(wait, BOUNDARY_WAIT_STEP).await;
-                    phase = InputPhase::FlushContext(flush, state);
                 }
                 continue;
             }
             InputPhase::Paused(mut state) => {
                 if pump.service_pause(&mut state)? {
-                    service_again(wait, PAUSED_SERVICE_STEP).await;
+                    yield_to_buffer(&pump.boundaries, PAUSED_SERVICE_STEP).await;
                     phase = InputPhase::Paused(state);
                 } else {
                     if let Some(stopped) = pump.end_pause(state)? {
@@ -265,7 +266,7 @@ async fn pump(
         let cutoff = match pump.admit_once()? {
             ControlFlow::Break(cutoff) => cutoff,
             ControlFlow::Continue(()) => {
-                service_again(wait, Duration::from_millis(5)).await;
+                yield_to_buffer(&pump.boundaries, Duration::from_millis(5)).await;
                 continue;
             }
         };
@@ -274,7 +275,10 @@ async fn pump(
         };
         phase = InputPhase::Closing(pump.begin_pause(closed)?);
     };
-    pump.stop(cutoff, paused, registration, remote, input_settings, wait).await
+    #[cfg(feature = "dev-log")]
+    devlog!("fifo", "input_checks={:?} video_boundaries={:?}", pump.checks.counts(), video_boundaries.counts());
+    step.pause.set(pump.boundaries.received_limits());
+    pump.stop(cutoff, paused, registration, remote, input_settings, &step.wait).await
 }
 
 /// A pause that lasted until Stop: its cutoff, its reasons and the paused
@@ -284,25 +288,25 @@ type PausedAtStop = (AdmissionBoundary, Vec<PauseReason>, Vec<PausedVideo>);
 enum InputPhase {
     Admitted,
     Closing(ClosingInput),
-    FlushInput(BoundaryFlush, PausePrefix),
     VideoPrefix(PausePrefix),
-    FlushContext(BoundaryFlush, PausedInput),
     Paused(PausedInput),
 }
 
 fn receive_video_boundaries(
     incoming: &mut super::pipeline::channel::Receiver<(AdmissionBoundary, PausedVideo)>,
-    closed: AdmissionBoundary, ranges: &mut BTreeMap<MonitorId, PausedVideo>,
+    closed: AdmissionBoundary, ranges: &mut Vec<PausedVideo>,
 ) {
     while let Ok((cutoff, range)) = incoming.try_recv() {
-        if cutoff == closed { ranges.entry(range.monitor).or_insert(range); }
+        // Retain the first position and the monitor order used by all three rows.
+        if cutoff == closed && let Err(at) = ranges.binary_search_by_key(&range.monitor, |entry| entry.monitor) {
+            ranges.insert(at, range);
+        }
     }
 }
 
 struct PausePrefix {
-    ranges: BTreeMap<MonitorId, PausedVideo>,
+    ranges: Vec<PausedVideo>,
     poll: PausedPoll,
-    staging_loss: Option<InputStagingLoss>,
     discarded_context: u64,
     controls: ControlPrefix,
     tail: Option<UncertifiedInputTail>,
@@ -335,7 +339,8 @@ struct PumpEnv<'a> {
 
 impl PumpEnv<'_> {
     /// Fail and cancel the foreground source; its frames are no longer published.
-    fn fail_source(self, source: &mut Selector<'_>, failure: screen_fix_elevated::Failure) {
+    fn fail_source(self, source: &mut Selector<'_>, context: &mut Context<'_>, failure: screen_fix_elevated::Failure) {
+        context.discard_elevated_clipboard(None);
         self.frame_policy.clear();
         self.session.fail_source(source.stage(), failure);
         source.cancel();
@@ -472,9 +477,9 @@ enum Closing {
 }
 
 impl Closing {
-    fn new(session: &WorkerSession, boundaries: &mut super::pipeline::InputPrefix, cutoff: Option<AdmissionBoundary>, paused: Option<PausedAtStop>) -> Result<Self, ProbeError> {
+    fn new(boundaries: &mut super::pipeline::InputPrefix, cutoff: Option<AdmissionBoundary>, paused: Option<PausedAtStop>) -> Result<Self, ProbeError> {
         let Some(cutoff) = cutoff else { return Ok(Self::NoAdmission) };
-        let receipt = boundaries.closing_receipt(cutoff, session.attempt_origin())?;
+        let receipt = boundaries.closing_receipt(cutoff)?;
         let elevated = boundaries.source_opening(receipt.boundary)?.elevated;
         Ok(match paused {
             Some((_, reasons, ranges)) => Self::WhilePaused { cutoff, receipt, elevated, reasons, ranges },
@@ -514,6 +519,7 @@ impl Closing {
 /// order the pump's locals did; each writer drops its pending flush outcome
 /// with its ingress, after the helpers.
 struct Pump<'a> {
+    power: super::controller::PowerState,
     boundaries: super::pipeline::InputPrefix,
     controls: ControlInbox,
     checks: super::pipeline::channel::Receiver<Option<super::controller::CheckReply>>,
@@ -535,8 +541,8 @@ impl Pump<'_> {
     fn tick_source(&mut self, active: Option<super::pipeline::InputOpening>) {
         let ordinary = self.helper.is_live().then(|| self.receiver.helper_checked());
         let changes = self.env.session.take_elevated_environment();
-        if let Err(failure) = self.source.tick(self.env.topology, active, changes, ordinary, &mut self.boundaries) {
-            self.env.fail_source(&mut self.source, failure);
+        if let Err(failure) = self.source.tick(self.env.topology, active, changes, ordinary, &mut self.boundaries, &mut self.native_context) {
+            self.env.fail_source(&mut self.source, &mut self.native_context, failure);
         }
     }
 
@@ -545,11 +551,21 @@ impl Pump<'_> {
     fn admit_once(&mut self) -> Result<ControlFlow<Option<AdmissionBoundary>>, ProbeError> {
         let session = self.env.session;
         let observed_at = clock::qpc()?;
-        let receipt = match self.boundaries.admission(observed_at, || session.attempt_origin())? {
+        let admission = self.boundaries.admission(observed_at);
+        if self.env.frame_policy.origin().is_none() && let Some(clock) = self.boundaries.origin() {
+            self.env.frame_policy.bind_origin(clock);
+        }
+        let receipt = match admission? {
             Admission::Closed(cutoff) => return Ok(ControlFlow::Break(cutoff)),
             _ if session.closing() => return Ok(ControlFlow::Continue(())),
             Admission::Starting => {
-                self.service_starting(observed_at)?;
+                // Startup checks can receive Start during this very poll.
+                // Bind before yielding the loop to any further WinEvent callbacks.
+                let result = self.service_starting(observed_at);
+                if let Some(clock) = self.boundaries.origin() {
+                    self.env.frame_policy.bind_origin(clock);
+                }
+                result?;
                 return Ok(ControlFlow::Continue(()));
             }
             Admission::Open(receipt) => receipt,
@@ -596,8 +612,8 @@ impl Pump<'_> {
             }
         }
         let controls = self.controls.take();
-        let wrote_control = controls.loss.is_some() || controls.notices().next().is_some();
-        self.receiver.accept_controls(&controls, receipt)?;
+        let wrote_control = !controls.records.is_empty();
+        self.receiver.accept_controls(&controls, receipt, false)?;
         match lane {
             Lane::Elevated => self.service_elevated(receipt, observed_at)?,
             Lane::OrdinaryLive if self.helper.is_live() => self.service_ordinary(receipt)?,
@@ -672,7 +688,7 @@ impl Pump<'_> {
         let session = self.env.session;
         // Read before the records so progress carries a suspend count no
         // older than its own receipt (S0 marks).
-        let power = session.suspend_marks();
+        let power = session.power().input.receive(&mut self.power);
         self.receiver.note_suspends(power.sequence);
         let mut accepted = Ok(());
         let polled = self.helper.poll_with_env(session, |record| {
@@ -780,12 +796,12 @@ impl Pump<'_> {
     fn begin_pause(&mut self, closed: AdmissionBoundary) -> Result<ClosingInput, ProbeError> {
         let session = self.env.session;
         self.env.frame_policy.clear();
-        self.native_context.discard_elevated_clipboard();
+        self.native_context.discard_elevated_clipboard(None);
         if let Err(failure) = self.source.close(closed.qpc) {
             session.fail_source(self.source.stage(), failure);
             self.source.cancel();
         }
-        let receipt = self.boundaries.closing_receipt(closed, session.attempt_origin())?;
+        let receipt = self.boundaries.closing_receipt(closed)?;
         Ok(ClosingInput {
             poll: PausedPoll { receipt, cutoff: closed,
                 retired: self.source.retired_ordinary == Some(closed.epoch),
@@ -836,8 +852,7 @@ impl Pump<'_> {
             elevated_lane::note_input_losses(&mut self.source, &mut self.receiver, staging_loss.as_ref(), receipt)?;
         }
         let tail = describe_tail(&self.receiver, &mut self.source, session, receipt, closed, certified);
-        let resume_chord = controls.notices().any(|notice| notice.outcome == ControlOutcome::ResumeRequested);
-        self.receiver.accept_controls(&controls, receipt)?;
+        let resume_chord = self.receiver.accept_controls(&controls, receipt, false)?;
         if let Some(certified) = certified {
             self.receiver.interrupt_certified(certified, closed.time, HeldBoundary::Pause);
         } else {
@@ -853,20 +868,16 @@ impl Pump<'_> {
         self.receiver.close_blinds(closed.time);
         self.receiver.publish(&mut self.native_context, &mut self.input, receipt, closed.time, true)?;
         session.reject_pending_fixture_saves();
-        self.receiver.finish_still_prefix(closed.time);
+        self.receiver.finish_still_prefix(closed.time, true);
         session.mark_input_prefix(closed);
         let discarded_context = self.native_context.pause(closed.qpc)?;
         let drain = PausedPoll { admitted: false, ..poll };
-        Ok(InputPhase::FlushInput(BoundaryFlush::new(), PausePrefix { ranges: BTreeMap::new(), poll: drain, staging_loss, discarded_context, controls, tail, resume_chord }))
-    }
-
-    fn input_prefix_flushed(&mut self, mut pending: PausePrefix) -> Result<InputPhase, ProbeError> {
-        let PausedPoll { cutoff: closed, receipt, .. } = pending.poll;
-        // The input prefix through the cutoff, with its pending gaps, is queued.
+        self.input.flush_pause(closed.time)?;
+        let pending = PausePrefix { ranges: Vec::with_capacity(session.config().monitors().len()), poll: drain, discarded_context, controls, tail, resume_chord };
         self.input.pause();
         let timing = ContextWriter::timing(receipt, closed.qpc)?
             .ok_or_else(|| unavailable("The input pause cutoff is invalid"))?;
-        if let Some(loss) = pending.staging_loss.take() {
+        if let Some(loss) = staging_loss {
             publish_staging_loss(&mut self.context, &loss, timing)?;
         }
         self.context.boundaries(self.native_context.close_hung_observation(), timing)?;
@@ -876,7 +887,6 @@ impl Pump<'_> {
     fn finish_pause_row(&mut self, pending: PausePrefix) -> Result<InputPhase, ProbeError> {
         let session = self.env.session;
         let PausePrefix { poll, controls, tail, ranges, resume_chord, discarded_context, .. } = pending;
-        let ranges: Vec<_> = ranges.into_values().collect();
         let PausedPoll { cutoff: closed, receipt, ordinary, .. } = poll;
         let timing = ContextWriter::timing(receipt, closed.qpc)?
             .ok_or_else(|| unavailable("The input pause cutoff is invalid"))?;
@@ -895,7 +905,9 @@ impl Pump<'_> {
         self.context.pause();
         self.context.record_suppressed(SuppressionClass::Pause, discarded_context);
         publish_controls(controls, receipt, closed.qpc, &mut self.context, |_, _| None)?;
-        Ok(InputPhase::FlushContext(BoundaryFlush::new(), PausedInput { poll, ranges, resume_chord,
+        self.context.flush(closed.time, true)?;
+        session.finish_pause(closed, PauseProducer::Input);
+        Ok(InputPhase::Paused(PausedInput { poll, ranges, resume_chord,
             discarded_context }))
     }
 
@@ -917,8 +929,8 @@ impl Pump<'_> {
         if !self.boundaries.pending(closed) { return Ok(false); }
         if session.closing() { return Ok(true); }
         let controls = self.controls.take();
-        let wrote_control = controls.loss.is_some() || controls.notices().next().is_some();
-        paused.resume_chord |= controls.notices().any(|notice| notice.outcome == ControlOutcome::ResumeRequested);
+        let wrote_control = !controls.records.is_empty();
+        paused.resume_chord |= self.receiver.accept_controls(&controls, receipt, true)?;
         publish_controls(controls, receipt, at, &mut self.context, |_, _| None)?;
         let through = receipt.clock.time(at)?;
         self.context.flush(through, wrote_control)?;
@@ -964,6 +976,8 @@ impl Pump<'_> {
             crate::package::metadata::SelectedSourceKind::Elevated
         } else { crate::package::metadata::SelectedSourceKind::Ordinary });
         self.context.boundary(resume, timing)?;
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("pause_resume", "closed={closed:?} opened={:?} reasons={reasons:?} discarded_context={discarded_context}", opened.boundary);
         // Losses noticed during the pause now follow the resume row.
         self.context.resume();
         self.input.resume();
@@ -989,9 +1003,10 @@ impl Pump<'_> {
         } = self;
         let session = env.session;
         env.frame_policy.clear();
-        native_context.discard_elevated_clipboard();
+        native_context.discard_elevated_clipboard(None);
         let stopped_qpc = cutoff.map_or_else(clock::qpc, |boundary| Ok(boundary.qpc))?;
-        let mut elevated_close = match source.begin_stop(stopped_qpc, session.capture_drain_limits(boundaries.latest_limits()).stop) {
+        let limits = session.capture_drain_limits(boundaries.latest_limits());
+        let mut elevated_close = match source.begin_stop(stopped_qpc, collector_stop_limit(limits)) {
             Ok(state) => state,
             Err(failure) => {
                 if cutoff.is_some() { session.source_finalization_failed(failure); }
@@ -1001,12 +1016,12 @@ impl Pump<'_> {
         native_context.stop_enrichment();
         session.reject_pending_fixture_saves();
         let final_controls = controls.take();
-        let closing = Closing::new(session, &mut boundaries, cutoff, paused)?;
-        if let Some((_, receipt)) = closing.open() {
-            receiver.accept_controls(&final_controls, receipt)?;
+        let closing = Closing::new(&mut boundaries, cutoff, paused)?;
+        if let Some((_, receipt)) = closing.closed() {
+            receiver.accept_controls(&final_controls, receipt, matches!(&closing, Closing::WhilePaused { .. }))?;
         }
-        let until = session.capture_drain_limits(boundaries.latest_limits()).stop.map_or_else(|| Instant::now() + PAUSE_CERTIFICATION_WAIT,
-            |deadline| deadline.checked_sub(STOP_FINALIZATION_RESERVE).unwrap_or(deadline));
+        let limits = session.capture_drain_limits(boundaries.latest_limits());
+        let until = limits.stop.map_or_else(|| Instant::now() + PAUSE_CERTIFICATION_WAIT, reserve_finalization);
         let mut shutdown = None;
         let mut helper_result = None;
         let mut accepted = Ok(());
@@ -1022,7 +1037,8 @@ impl Pump<'_> {
                 }
             }
             let ordinary = closing.ordinary().filter(|(cutoff, _)| helper.is_live()
-                && !receiver.certified_through(cutoff.time) && Instant::now() < until);
+                && !receiver.certified_through(cutoff.time)
+                && Instant::now() < certification_until(session, limits, until));
             if let Some((cutoff, receipt)) = ordinary {
                 helper.poll_paused(&mut receiver, &mut native_context, env,
                     PausedPoll { receipt, cutoff, admitted: true, ordinary: true, retired: source.retired_ordinary == Some(cutoff.epoch) }, &mut boundaries)?;
@@ -1104,15 +1120,12 @@ impl Pump<'_> {
             // Open input blind intervals end at the cutoff (already closed at a pause).
             receiver.close_blinds(cutoff.time);
             receiver.publish(&mut native_context, &mut input, receipt, cutoff.time, true)?;
-            receiver.finish_still_prefix(cutoff.time);
+            receiver.finish_still_prefix(cutoff.time, true);
             session.mark_input_prefix(cutoff);
-            let mut flush = BoundaryFlush::new();
-            while !input.poll_boundary(&mut flush, cutoff.time, session.capture_drain_limits(boundaries.latest_limits()).stop)? {
-                service_again(wait, BOUNDARY_WAIT_STEP).await;
-            }
+            // seal() drains this stream and performs the final OS flush.
         }
         elevated_saves.close();
-        let (input_prefix, context_prefix) = if let Some((cutoff, receipt)) = closing.closed() {
+        if let Some((cutoff, receipt)) = closing.closed() {
             let stopped = match boundaries.stop_receipt() {
                 Some(stop) => stop,
                 None if matches!(&closing, Closing::WhilePaused { .. }) => return Err(unavailable("Missing end of input pause")),
@@ -1160,17 +1173,18 @@ impl Pump<'_> {
                 context.boundary(stop, timing)?;
             }
             publish_controls(final_controls, receipt, stopped.qpc, &mut context, |_, _| None)?;
-            (input.seal(cutoff.time)?, context.seal(stopped.time)?)
+            let limits = session.capture_drain_limits(boundaries.latest_limits());
+            input.revoke(source.coverage.take_input_cuts(receipt.clock)?, limits.finalization.into_iter().chain(limits.forced).min());
+            input.seal(cutoff.time)?;
+            context.seal(stopped.time)?;
         } else if input.published().is_some() || context.last_receipt().is_some() {
             return Err(unavailable("The admitted input prefix has no closing boundary"));
-        } else {
-            (input.into_prefix(), context.into_prefix())
-        };
+        }
         let (devices, device_inventory_truncated) = receiver.finish_inventory()?;
         let pen = pen_capture(receiver.pen_observation(), registration, remote, devices.as_slice(), device_inventory_truncated);
         let hook_loss = receiver.hook_loss();
         Ok(InputPrefix {
-            cutoff, input: input_prefix, context: context_prefix,
+            cutoff,
             capture: Some(InputCapture {
                 registration, pen: Some(pen), publication: InputPublication::ApprovedReceiptGate, settings: Some(input_settings),
                 transport_overflow: receiver.overflowed(), devices: Some(devices), device_inventory_truncated,
@@ -1190,6 +1204,8 @@ fn finish_paused_notifications(native: &mut Context<'_>, context: &mut ContextWr
         count = count.saturating_add(suppressed);
     }
     context.record_suppressed(SuppressionClass::Pause, count);
+    #[cfg(feature = "dev-log")]
+    crate::devlog::devlog!("pause_loss", "start={start:?} end={end:?} stopping={stopping} suppressed_batch={count}");
     Ok(count)
 }
 
@@ -1308,18 +1324,19 @@ fn publish_controls(
     mut checkpoint: impl FnMut(RequestId, QpcTick) -> Option<SaveWindowContext>,
 ) -> Result<(), ProbeError> {
     let Some(timing) = ContextWriter::timing(receipt, observed)? else { return Ok(()) };
-    if let Some(loss) = controls.loss {
-        let event = json!({
-            "kind": "recorder_control_gap",
-            "index": context.next_index(),
-            "admitted_100ns": timing.admitted_100ns,
-            "dropped": loss.count,
-            "first_control_receipt_t_us": receipt.clock.time(loss.first)?,
-            "last_control_receipt_t_us": receipt.clock.time(loss.last)?,
-        });
-        context.boundary(event, timing)?;
-    }
-    for notice in controls.notices() {
+    for record in controls.records {
+        for loss in [record.loss, record.stall].into_iter().flatten() {
+            let event = json!({
+                "kind": "recorder_control_gap",
+                "index": context.next_index(),
+                "admitted_100ns": timing.admitted_100ns,
+                "dropped": loss.count,
+                "first_control_receipt_t_us": receipt.clock.time(loss.first)?,
+                "last_control_receipt_t_us": receipt.clock.time(loss.last)?,
+            });
+            context.boundary(event, timing)?;
+        }
+        let Some(notice) = record.notice else { continue };
         let activation = notice.activation;
         let request = matches!(notice.outcome, ControlOutcome::CheckpointRequested)
             .then(|| activation.checkpoint().id);
@@ -1365,13 +1382,26 @@ fn publish_context_health(
 #[cfg(test)]
 mod control_journal_tests {
     use super::*;
-    use crate::{package::journal::{JournalLimits, JournalOwner}, protocol::{AdmissionEpoch, ClockOrigin,
+    use crate::{package::journal::JournalOwner, protocol::{AdmissionEpoch, ClockOrigin,
         MessageTickMs, QpcFrequency, StreamId}, session::hotkey::{ControlNotice, HotkeyActivation, RecorderAction}};
+
+    #[test]
+    fn collector_stop_keeps_the_earliest_published_limit() {
+        use super::super::pipeline::DrainLimits;
+        let early = Instant::now();
+        let late = early + Duration::from_secs(2);
+        let stop = DrainLimits { stop: Some(late), ..Default::default() };
+        assert_eq!(collector_stop_limit(DrainLimits::default()), None);
+        assert_eq!(collector_stop_limit(stop), Some(late));
+        assert_eq!(collector_stop_limit(DrainLimits { forced: Some(early), ..Default::default() }), Some(early));
+        assert_eq!(collector_stop_limit(DrainLimits { forced: Some(early), ..stop }), Some(early));
+        assert_eq!(collector_stop_limit(DrainLimits { stop: Some(early), forced: Some(late), ..stop }), Some(early));
+    }
 
     #[test]
     fn pause_keeps_the_first_video_position_per_monitor_across_polls() {
         let (send, mut receive) = super::super::pipeline::channel::channel_with_capacity(Default::default(), 2);
-        let mut ranges = BTreeMap::new();
+        let mut ranges = Vec::new();
         let closed = AdmissionBoundary { epoch: AdmissionEpoch(2), qpc: QpcTick(100), time: SessionTimeUs(10) };
         let first = PausedVideo { monitor: MonitorId(1), first_paused_slot: 17, fps: 30 };
         let second = PausedVideo { monitor: MonitorId(2), first_paused_slot: 40, fps: 60 };
@@ -1387,8 +1417,17 @@ mod control_journal_tests {
         receive_video_boundaries(&mut receive, closed, &mut ranges);
         assert_eq!(ranges.len(), 2);
         let resumed = SessionTimeUs(1_000_010);
-        assert_eq!(ranges[&first.monitor].end_exclusive(closed.time, resumed), Some(47));
-        assert_eq!(ranges[&second.monitor].end_exclusive(closed.time, resumed), Some(100));
+        assert_eq!(ranges[0].end_exclusive(closed.time, resumed), Some(47));
+        assert_eq!(ranges[1].end_exclusive(closed.time, resumed), Some(100));
+        assert_eq!(ranges[0].end_exclusive(closed.time, closed.time), Some(17));
+        let stopped = SessionTimeUs(1_000_011);
+        assert_eq!(ranges[0].end_exclusive(closed.time, stopped), Some(48));
+        assert_eq!(ranges[1].end_exclusive(closed.time, stopped), Some(101));
+        ranges.clear();
+        send.send((closed, second));
+        send.send((closed, first));
+        receive_video_boundaries(&mut receive, closed, &mut ranges);
+        assert_eq!([ranges[0].monitor, ranges[1].monitor], [first.monitor, second.monitor]);
     }
 
     #[test]
@@ -1410,10 +1449,93 @@ mod control_journal_tests {
     }
 
     #[test]
+    fn paused_losses_follow_the_published_boundary_once() {
+        use crate::package::outcome::{GapRecord, LossReason};
+        use super::super::context::{admitted_gap, tests::paused_fixture};
+        use screen_fix_native_observation::LossSpan;
+        for (stopping, flush_first) in [(false, false), (false, true), (true, false)] {
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = std::env::temp_dir().join(format!("screen-fix-pause-{}-{nonce}.jsonl", std::process::id()));
+            let (ingress, journal) = JournalOwner::spawn(StreamId::Context, path.clone(),
+                |_| {}).unwrap();
+            let mut context = ContextWriter::new(ingress);
+            let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap()) };
+            let boundary = |epoch, t| AdmissionBoundary { epoch: AdmissionEpoch(epoch), qpc: QpcTick(t), time: SessionTimeUs(t) };
+            let closed = boundary(1, 10);
+            let end = boundary(2, 30);
+            let receipt = Receipt { clock, boundary: boundary(1,0), qpc: closed.qpc, tick_anchor: None };
+            let timing = |r: Receipt| ContextWriter::timing(r, r.qpc).unwrap_or_else(|e| panic!("{e}")).unwrap();
+            let reasons = [PauseReason::Sleep];
+            let mut pause = pause_row(&reasons, closed.time, None, &[], false, None).unwrap();
+            pause["capture_source"] = json!("ordinary");
+            context.boundary(pause, timing(receipt)).unwrap_or_else(|e| panic!("{e}"));
+            context.pause();
+            let (gap, known) = paused_fixture(receipt, closed.qpc, end.qpc, stopping);
+            assert_eq!(known, 3);
+            context.record_loss(gap, end.time).unwrap_or_else(|e| panic!("{e}"));
+            context.record_suppressed(SuppressionClass::Pause, known);
+            context.offer_gap(end.time).unwrap_or_else(|e| panic!("{e}"));
+            if stopping {
+                let stop = json!({"kind":"recorder_control","command":"stop_boundary","cutoff_t_us":closed.time,
+                    "stop_t_us":end.time,"paused_slots":[],"capture_source":"ordinary"});
+                context.boundary(stop, timing(Receipt { qpc: end.qpc, ..receipt })).unwrap_or_else(|e| panic!("{e}"));
+            } else {
+                let opened = Receipt { qpc: end.qpc, boundary: end, ..receipt };
+                context.boundary(discontinuity_row(closed, end.time, &reasons).unwrap(), timing(opened)).unwrap_or_else(|e| panic!("{e}"));
+                let mut resume = resume_row(&reasons, closed.time, &[], known, &context.take_paused_health()).unwrap();
+                resume["capture_source"] = json!("ordinary");
+                context.boundary(resume, timing(opened)).unwrap_or_else(|e| panic!("{e}"));
+                context.resume();
+                if flush_first { context.offer_gap(end.time).unwrap_or_else(|e| panic!("{e}")); }
+                let late_source = screen_fix_native_observation::LossCounter::default();
+                late_source.note(LossSpan { first: QpcTick(16), last: QpcTick(17), count: 2 });
+                let late = late_source.take().unwrap();
+                assert!(late_source.take().is_none());
+                let gap = admitted_gap(LossReason::NotificationOverflow, late, opened, QpcTick(40)).unwrap();
+                context.record_loss(gap, SessionTimeUs(40)).unwrap_or_else(|e| panic!("{e}"));
+                for _ in 0..2 { context.offer_gap(SessionTimeUs(40)).unwrap_or_else(|e| panic!("{e}")); }
+            }
+            context.seal(if stopping { end.time } else { SessionTimeUs(40) }).unwrap_or_else(|e| panic!("{e}"));
+            let summary = journal.finish().unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let rows: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            assert_eq!(rows[0]["kind"], "pause");
+            let first_gap = if stopping {
+                assert_eq!(rows[1]["command"], "stop_boundary");
+                assert_eq!(rows[1]["cutoff_t_us"], 10);
+                2
+            } else {
+                assert_eq!(rows[1]["kind"], "discontinuity");
+                assert_eq!(rows[2]["kind"], "resume");
+                assert_eq!(rows[2]["suppressed_context_notifications"], 3);
+                3
+            };
+            let mut total = 0;
+            for (index, row) in rows[first_gap..].iter().enumerate() {
+                assert_eq!(row["kind"], "gap");
+                let record: GapRecord = serde_json::from_value(row.clone()).unwrap();
+                assert_eq!(record.reason, LossReason::NotificationOverflow);
+                assert!(record.is_valid(SessionTimeUs(row["recv_t_us"].as_i64().unwrap())));
+                let (first, last) = if index == 0 { (11, 31) } else { (16, 17) };
+                assert_eq!((record.first_qpc, record.last_qpc), (Some(QpcTick(first)), Some(QpcTick(last))));
+                let expected = if index > 0 { 2 } else if stopping || flush_first { 5 } else { 7 };
+                assert_eq!(record.count, Some(expected));
+                total += record.count.unwrap();
+            }
+            assert_eq!(summary.suppressed_by_class[&SuppressionClass::Pause], 3);
+            assert_eq!(summary.gap_rows, if flush_first { 2 } else { 1 });
+            assert_eq!(summary.dropped, total);
+            assert_eq!(total, if stopping { 5 } else { 7 });
+            println!("PERF_PAUSE journal stop={stopping} flush_first={flush_first} known={known} gaps={} dropped={total}", summary.gap_rows);
+        }
+    }
+
+    #[test]
     fn repeat_start_records_command_outcome_and_original_receipt() {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("screen-fix-control-{}-{nonce}.jsonl", std::process::id()));
-        let (ingress, journal) = JournalOwner::spawn(StreamId::Context, path.clone(), JournalLimits::for_stream(StreamId::Context), |_| {}).unwrap();
+        let (ingress, journal) = JournalOwner::spawn(StreamId::Context, path.clone(), |_| {}).unwrap();
         let mut context = ContextWriter::new(ingress);
         let clock = ClockOrigin { origin_qpc: QpcTick(100), qpc_frequency: QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap()) };
         let open = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: clock.origin_qpc, time: SessionTimeUs(0) };
@@ -1423,16 +1545,19 @@ mod control_journal_tests {
         let batch = ControlPrefix::from(ControlNotice { activation, outcome: ControlOutcome::AlreadyStartingOrRecording });
         publish_controls(batch, receipt, receipt.qpc, &mut context, |_, _| panic!("unexpected checkpoint"))
             .unwrap_or_else(|error| panic!("{error}"));
-        let stop = HotkeyActivation { action: RecorderAction::Stop, sequence: 3, at: QpcTick(135), ..activation };
-        publish_controls(ControlPrefix::from(ControlNotice { activation: stop, outcome: ControlOutcome::StopRequested }),
-            receipt, receipt.qpc, &mut context, |_, _| panic!("unexpected checkpoint"))
+        let stop = HotkeyActivation { action: RecorderAction::Stop, sequence: 5, at: QpcTick(135), ..activation };
+        let mut tail = ControlPrefix::from(ControlNotice { activation: stop, outcome: ControlOutcome::StopRequested });
+        tail.records[0].loss = Some(crate::session::hotkey::ControlLoss {
+            first: QpcTick(125), last: QpcTick(130), count: Some(2),
+        });
+        publish_controls(tail, receipt, receipt.qpc, &mut context, |_, _| panic!("unexpected checkpoint"))
             .unwrap_or_else(|error| panic!("{error}"));
         drop(context);
         journal.finish().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         let rows: Vec<serde_json::Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         let row = &rows[0];
         assert_eq!(row["kind"], "recorder_control");
         assert_eq!(row["command"], "start");
@@ -1440,8 +1565,12 @@ mod control_journal_tests {
         assert_eq!(row["control_receipt_t_us"], 20);
         assert_eq!(row["recv_t_us"], 50);
         assert!(row["request_id"].is_null());
-        assert_eq!(rows[1]["command"], "stop");
-        assert_eq!(rows[1]["outcome"], "stop_requested");
-        assert_eq!(rows[1]["control_receipt_t_us"], 35);
+        assert_eq!(rows[1]["kind"], "recorder_control_gap");
+        assert_eq!(rows[1]["dropped"], 2);
+        assert_eq!(rows[1]["first_control_receipt_t_us"], 25);
+        assert_eq!(rows[1]["last_control_receipt_t_us"], 30);
+        assert_eq!(rows[2]["command"], "stop");
+        assert_eq!(rows[2]["outcome"], "stop_requested");
+        assert_eq!(rows[2]["control_receipt_t_us"], 35);
     }
 }

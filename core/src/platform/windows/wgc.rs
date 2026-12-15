@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -107,7 +107,6 @@ struct NativeCapture {
     device: IDirect3DDevice,
     arrival_token: Option<i64>,
     closed_token: Option<i64>,
-    item_closed: Arc<AtomicBool>,
     pub size: SizeInt32,
     pub border_visible: bool,
     pool_closed: bool,
@@ -126,7 +125,7 @@ impl NativeCapture {
             "Create the free-threaded WGC frame pool")?;
         let mut capture = Self {
             item, pool, session: None, device, arrival_token: None, closed_token: None,
-            item_closed: signals.closed.clone(), size, border_visible: true, pool_closed: false,
+            size, border_visible: true, pool_closed: false,
         };
         let arrival = signals.clone();
         capture.arrival_token = Some(stage(capture.pool.FrameArrived(
@@ -137,11 +136,9 @@ impl NativeCapture {
         ), "Subscribe to WGC frame availability")?);
 
         let closed = signals;
-        let item_closed = Arc::clone(&capture.item_closed);
         capture.closed_token = Some(stage(capture.item.Closed(
             &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-                item_closed.store(true, Ordering::Release);
-                closed.arrival();
+                closed.close();
                 Ok(())
             })
         ), "Subscribe to WGC item closure")?);
@@ -180,12 +177,20 @@ impl NativeCapture {
             stage(self.item.RemoveClosed(token), "Unsubscribe from WGC item closure")
         });
         let session = self.session.take().map_or(Ok(()), |session| {
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("wgc_close", "phase=callback_removal_finished arrival_ok={} closed_ok={}", arrival.is_ok(), closed.is_ok());
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("wgc_session_close");
             stage(session.Close(), "Close the WGC session")
         });
         let pool = if self.pool_closed {
             Ok(())
         } else {
             self.pool_closed = true;
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("wgc_close", "phase=before_pool_close session_ok={}", session.is_ok());
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("wgc_pool_close");
             stage(self.pool.Close(), "Close the WGC frame pool")
         };
         arrival.and(closed).and(session).and(pool)

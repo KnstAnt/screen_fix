@@ -1,4 +1,4 @@
-//! The CPU download owner selects Before/Seen. Capture retains native work for in-flight copies.
+//! The CPU owner selects every still and shares one physical job across its uses.
 //!
 //! - `slot`: public slots and the still rows they write;
 //! - `private`: journal reservations and selection for classified input;
@@ -14,11 +14,12 @@ mod slot;
 mod work;
 mod deadlines;
 
+#[cfg(any(test, feature = "dev-log"))]
 use std::time::Instant;
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, atomic::{AtomicI64, Ordering}},
+    sync::Arc,
 };
 
 use crate::{
@@ -31,7 +32,7 @@ use crate::{
 
 use super::{
     context::{MediaSnapshot, PointerLink},
-    native::{FrameHistory, Holds, NativeFrame},
+    native::{FrameHistory, NativeFrame},
     pipeline::{Wake, channel}, readback, still_png, still_rows,
     still_time::{self, Interval, Missing},
 };
@@ -39,13 +40,13 @@ use super::{
 pub(super) use work::FrameWork;
 
 pub(super) use private::{EarlyRows, trigger_rows};
-pub(super) use slot::{DropReason, Role, StillRow, Trigger, fallback_row, save_slot};
+pub(super) use slot::{DropReason, Role, StillRow, Trigger, save_slot};
 #[cfg(test)]
-pub(super) use slot::tests::saved_row;
+pub(super) use slot::tests::{elevated_row, elevated_row_at, saved_row};
 
 use private::Opening;
+pub(super) use scroll::SCROLL_US;
 use scroll::{MAX_SCROLLS, Scroll};
-pub(super) use settle::{QuietStep, quiet_step};
 use settle::Quiet;
 use slot::{DropLog, Public, Selected, SlotOutcome, State};
 
@@ -58,7 +59,7 @@ const SETTLED_US: i64 = 10_000_000;
 const OBSERVE_US: i64 = 2_000_000;
 
 pub(super) struct Rest {
-    pub reservation: still_rows::Reservation,
+    pub reservation: Option<still_rows::Reservation>,
     pub at: SessionTimeUs,
     pub admission: AdmissionEpoch,
     pub geometry: GeometryId,
@@ -68,7 +69,7 @@ pub(super) struct Rest {
 }
 
 pub(super) struct Save {
-    pub reservation: still_rows::Reservation,
+    pub reservation: Option<still_rows::Reservation>,
     pub confirmation: SaveObservation,
     pub geometry: GeometryId,
     pub admission: AdmissionEpoch,
@@ -103,77 +104,66 @@ impl Command {
     }
 }
 
-/// The input owner's progress, read by the still owner at each step.
-#[derive(Default)]
+/// ProvisionalRequests is the sole publisher. The endpoint retained for
+/// fixture saves only sends Save messages. Each update carries the current bounds together.
+#[derive(Clone, Copy, Default)]
 struct Signals {
-    notifications: std::sync::OnceLock<super::pipeline::Notify>,
-    /// The latest input activity; it postpones the next observe still.
-    last_activity: AtomicI64,
-    /// The input certification prefix (`Requests::input_progress`).
-    input_before: AtomicI64,
-    /// The latest approved action; it restarts the quiet run.
-    last_action: AtomicI64,
+    last_activity: i64,
+    input_before: i64,
+    // Input can resolve still registrations without certifying source coverage.
+    rows_before: i64,
+    last_action: i64,
 }
 
 #[derive(Clone)]
 pub(super) struct Requests {
-    send: channel::Sender<Command>,
+    commands: channel::Sender<Command>,
     saves: channel::Sender<Save>,
-    signals: Arc<Signals>,
-    owner: Arc<Wake>,
+    latest: std::cell::Cell<Signals>,
+    progress: channel::Sender<Signals>,
 }
 
 impl Requests {
-    pub fn connect_notifications(&self, notifications: super::pipeline::Notify) {
-        let _ = self.signals.notifications.set(notifications);
-    }
-    fn notify(&self) {
-        if let Some(notifications) = self.signals.notifications.get() {
-            notifications.publish(super::pipeline::Event::Input);
-        }
-        // Preserve the direct old wake until pending-state consumers migrate in E4.
-        self.owner.publish();
+    fn update(&self, select: impl FnOnce(&mut Signals) -> &mut i64, at: SessionTimeUs) {
+        let mut latest = self.latest.get();
+        let value = select(&mut latest);
+        if at.0 <= *value { return; }
+        *value = at.0;
+        self.latest.set(latest);
+        self.progress.send(latest);
     }
 
     pub fn recognized(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>, rows: EarlyRows,
-        scroll_links: [Option<std::sync::mpsc::Receiver<crate::protocol::EventRef>>; 2]) {
-        self.post(&self.send, Command::Opening(Opening { request, visit, rows, scroll_links, dispatched: Instant::now(),
+        scroll_links: [Option<crate::package::journal::EventKey>; 2]) {
+        self.commands.send(Command::Opening(Opening { request, visit, rows, scroll_links, #[cfg(any(test, feature = "dev-log"))] dispatched: Instant::now(),
             #[cfg(feature = "dev-log")]
             dispatched_session_us: super::clock::qpc().ok().and_then(crate::devlog::session_us),
         }));
     }
 
-    pub fn input_progress(&self, before: SessionTimeUs) {
-        self.signals.input_before.fetch_max(before.0, Ordering::Release);
-        self.notify();
+    pub fn input_progress(&self, before: SessionTimeUs, input_live: bool) {
+        let mut latest = self.latest.get();
+        if before.0 <= latest.rows_before && (!input_live || before.0 <= latest.input_before) { return; }
+        latest.rows_before = latest.rows_before.max(before.0);
+        if input_live { latest.input_before = latest.input_before.max(before.0); }
+        self.latest.set(latest);
+        self.progress.send(latest);
     }
 
     pub fn action(&self, at: SessionTimeUs) {
-        self.signals.last_action.fetch_max(at.0, Ordering::Release);
-        self.notify();
+        self.update(|marks| &mut marks.last_action, at);
     }
 
     pub fn activity(&self, at: SessionTimeUs) {
-        self.signals.last_activity.fetch_max(at.0, Ordering::Release);
-        self.notify();
+        self.update(|marks| &mut marks.last_activity, at);
     }
 
     pub fn confirmed_save(&self, save: Save) -> bool {
-        self.post(&self.saves, save)
+        !matches!(self.saves.send_counted(save, |_| ()), channel::Delivery::Closed)
     }
 
     pub fn pointer_rest(&self, rest: Rest) {
-        self.post(&self.send, Command::Rest(rest));
-    }
-
-    fn post<T>(&self, sender: &channel::Sender<T>, packet: T) -> bool {
-        if matches!(sender.send_counted(packet, |_| ()), channel::Delivery::Closed) { return false; }
-        // The channel woke its bound owner. Also notify the capture dispatcher
-        // so native/monitor waits observe the existing Input readiness reason.
-        if let Some(notifications) = self.signals.notifications.get() {
-            notifications.publish(super::pipeline::Event::Input);
-        }
-        true
+        self.commands.send(Command::Rest(rest));
     }
 }
 
@@ -212,90 +202,90 @@ impl Step<'_> {
     }
 }
 
-pub(super) struct Stills {
-    pub(super) progress: std::rc::Rc<std::cell::RefCell<(Instant, Option<channel::Receiver<Instant>>)>>,
-    selected_since: Option<Instant>,
-    pub(super) drain_reports: Option<super::readback::DrainSender>,
-    pub(super) watch: Option<channel::Sender<Option<Instant>>>,
-    watch_state: Option<Instant>,
-    pub(super) selection: Option<(super::readback_selection::Input, super::pipeline::Notify)>,
-    #[cfg(test)]
-    fixture_drain_wait: Option<Box<dyn FnMut(Instant, Instant)>>,
+pub(super) struct Inputs {
+    input: channel::Receiver<Command>,
+    saves: channel::Receiver<Save>,
+    marks: channel::Receiver<Signals>,
+    rows: still_rows::Rows,
+}
 
+pub(super) struct Stills {
     again: bool,
     input: channel::Receiver<Command>,
     rows: still_rows::Rows,
     receipt: SessionTimeUs,
     saves: channel::Receiver<Save>,
     deferred: VecDeque<Command>,
-    deferred_saves: VecDeque<Save>,
+    deferred_save: Option<Save>,
+    #[cfg(any(test, feature = "dev-log"))]
     rejected_commands: u64,
-    rejected_saves: u64,
-    signals: Arc<Signals>,
+    signals: Signals,
+    marks: channel::Receiver<Signals>,
     seen_action: SessionTimeUs,
     observer: Observer,
     scrolls: Vec<Scroll>,
-    holds: Holds,
+    copies: std::collections::HashMap<FrameId, FrameWork>,
     public: VecDeque<Public>,
     start: Option<Public>,
     quiet: Quiet,
     /// Development log of dropped slots (`dev-log` only).
     drop_log: DropLog,
     diagnostics: diagnostics::Diagnostics,
+    #[cfg(any(test, feature = "dev-log"))]
     pub counters: crate::package::metadata::StillBufferCounters,
-    retire_before: Option<SessionTimeUs>,
-}
-
-/// Keep admitted work when the old owner budget is full. Dropping an
-/// incoming save releases its original reservation with its original fallback.
-fn receive_pending<T>(input: &mut channel::Receiver<T>, pending: &mut VecDeque<T>, limit: usize) -> u64 {
-    let mut rejected = 0;
-    for _ in 0..channel::CAPACITY {
-        let Ok(packet) = input.try_recv() else { break; };
-        if pending.len() < limit { pending.push_back(packet); } else { rejected += 1; }
-    }
-    rejected
 }
 
 impl Stills {
-    pub fn new(rows: still_rows::Rows, budget: Arc<readback::Budget>) -> (Requests, Self) {
-        let owner = Arc::new(Wake::default());
-        owner.bind();
-        let (send, input) = channel::channel(owner.clone());
-        let (save_send, saves) = channel::channel(owner.clone());
-        let signals = Arc::new(Signals::default());
-        let observer = Observer { activity: SessionTimeUs(0), at: SessionTimeUs(OBSERVE_US), frame: None, change: None };
-        (Requests { send, saves: save_send, signals: Arc::clone(&signals), owner },
-         Self { progress: std::rc::Rc::new(std::cell::RefCell::new((Instant::now(), None))), selected_since: None, watch: None, drain_reports: None, watch_state: None, selection: None, #[cfg(test)] fixture_drain_wait: None, again: false, input, rows, receipt: SessionTimeUs(0), saves, deferred: VecDeque::new(), deferred_saves: VecDeque::new(), rejected_commands: 0, rejected_saves: 0, signals,
-             seen_action: SessionTimeUs(0), observer, scrolls: Vec::with_capacity(MAX_SCROLLS), holds: Holds::new(budget),
-             public: VecDeque::with_capacity(PUBLIC_SLOTS), start: None,
-             quiet: Quiet::default(), drop_log: DropLog::default(), diagnostics: Default::default(), counters: Default::default(), retire_before: None })
+    #[cfg(test)]
+    pub(super) fn take_test_opening(&mut self) -> Option<ProvisionalInputObservation> {
+        match self.input.try_recv().ok()? {
+            Command::Opening(opening) => Some(opening.request),
+            Command::Rest(_) => panic!("unexpected pointer rest"),
+        }
     }
 
-    pub fn receive_inputs(&mut self) {
-        self.rejected_commands = self.rejected_commands.saturating_add(receive_pending(&mut self.input, &mut self.deferred, CHANNEL));
-        self.rejected_saves = self.rejected_saves.saturating_add(receive_pending(&mut self.saves, &mut self.deferred_saves, SAVE_QUEUE + 1));
+    #[cfg(test)]
+    pub fn new(rows: still_rows::Rows, owner: Arc<Wake>) -> (Requests, Self) {
+        let (requests, inputs) = Self::inputs(rows, owner);
+        (requests, Self::open(inputs))
+    }
+
+    pub fn inputs(rows: still_rows::Rows, owner: Arc<Wake>) -> (Requests, Inputs) {
+        let (send, input) = channel::channel(owner.clone());
+        #[cfg(feature = "dev-log")]
+        send.classify(&["Opening", "Rest"], |command| match command { Command::Opening(_) => 0, Command::Rest(_) => 1 });
+        let (save_send, saves) = channel::channel(owner.clone());
+        let (progress, marks) = channel::channel_with_capacity(owner, 1);
+        (Requests { commands: send, saves: save_send, latest: Default::default(), progress },
+            Inputs { input, saves, marks, rows })
+    }
+
+    pub fn open(inputs: Inputs) -> Self {
+        let Inputs { input, saves, marks, rows } = inputs;
+        let observer = Observer { activity: SessionTimeUs(0), at: SessionTimeUs(OBSERVE_US), frame: None, change: None };
+        Self { again: false, input, rows, receipt: SessionTimeUs(0), saves, deferred: VecDeque::new(), deferred_save: None, #[cfg(any(test, feature = "dev-log"))] rejected_commands: 0, signals: Signals::default(), marks,
+             seen_action: SessionTimeUs(0), observer, scrolls: Vec::with_capacity(MAX_SCROLLS), copies: Default::default(),
+             public: VecDeque::with_capacity(PUBLIC_SLOTS), start: None,
+             quiet: Quiet::default(), drop_log: DropLog::default(), diagnostics: Default::default(), #[cfg(any(test, feature = "dev-log"))] counters: Default::default() }
     }
 
     pub fn arm_start(&mut self, boundary: AdmissionBoundary, geometry: GeometryId) {
         let mut start = Public::new(Trigger::Start, Role::Image, boundary.time, geometry, boundary.epoch,
             State::Selected(Selected::Waiting));
-        start.reservation = self.rows.reserve_public(boundary.time, start.fallback(DropReason::StartFrameUnavailable), None);
-        if start.reservation.is_some() {
-            self.start = Some(start);
-        }
+        start.reservation = self.rows.reserve_public(boundary.time, None);
+        self.start = Some(start);
     }
 
     pub fn step(
         &mut self, history: &FrameHistory, mode: &MonitorCapture, policy: &MediaSnapshot,
-        config: &ResolvedCaptureConfig, admission: AdmissionEpoch, now: SessionTimeUs,
-    ) {
+        config: &ResolvedCaptureConfig, admission: AdmissionEpoch, now: SessionTimeUs, png: &still_png::Inbox,
+    ) -> Option<SessionTimeUs> {
         self.again = false;
         let step = Step { history, mode, policy, config, admission, now };
-        let input_before = SessionTimeUs(self.signals.input_before.load(Ordering::Acquire));
-        self.receive_inputs();
+        if let Ok(latest) = self.marks.try_recv() { self.signals = latest; }
+        let input_before = SessionTimeUs(self.signals.input_before);
         self.receipt = self.receipt.max(now);
-        let action = SessionTimeUs(self.signals.last_action.load(Ordering::Acquire));
+        let action = SessionTimeUs(self.signals.last_action);
         if action > self.seen_action && action <= now {
             self.seen_action = action;
             self.quiet.invalidate(action);
@@ -305,22 +295,15 @@ impl Stills {
         let openings_drained = self.drain_commands(step);
         let interval = policy.still_interval(mode.geometry.id, mode.capture_epoch, admission, now, None);
         let input_before = openings_drained.then_some(input_before);
-        self.scroll_step(history, now, input_before);
+        let scroll_before = self.scroll_step(history, now, input_before);
         self.settle_step(step, interval, input_before);
         self.observe(step, interval);
-        self.rows.advance(self.receipt);
-        self.retire_before = None;
-        // An unknown refresh or unresolved selector is not a proof of irrelevance.
-        if openings_drained && self.deferred_saves.is_empty() && self.saves.is_empty()
-            && self.start.is_none() && self.scrolls.is_empty() && !self.public.iter().any(Public::unselected)
-            && let (Some(n), Some(d)) = (mode.refresh_numerator, mode.refresh_denominator)
-            && n != 0
-        {
-            let delay = config.calibrations().iter().map(|c| c.receipt_delay_p999_us.0).max().unwrap_or(0);
-            let lookback = delay.saturating_add((1_000_000 * u64::from(d.get())).div_ceil(u64::from(n)));
-            self.retire_before = input_before.and_then(|before| i64::try_from(lookback).ok()
-                .and_then(|lookback| before.0.checked_sub(lookback)).map(SessionTimeUs));
-        }
+        let before = self.work(history, &policy.bans, png, now);
+        self.release_history(step, input_before);
+        // Input can transfer a previously reserved action to this monitor.
+        // Do not pass an unresolved input or a command still awaiting selection.
+        (openings_drained && self.saves.is_empty() && self.deferred_save.is_none())
+            .then(|| before.min(scroll_before).min(SessionTimeUs(self.signals.rows_before)))
     }
 
     /// Process due save notifications in arrival order.
@@ -328,9 +311,9 @@ impl Stills {
         let now = step.now;
         let mut serviced = 0;
         for _ in 0..SAVE_QUEUE {
-            let Some(save) = self.deferred_saves.pop_front() else { break };
+            let Some(save) = self.deferred_save.take().or_else(|| self.saves.try_recv().ok()) else { break };
             if save.confirmation.time().recv_t_us > now {
-                self.deferred_saves.push_front(save);
+                self.deferred_save = Some(save);
                 break;
             }
             let at = save.confirmation.time().recv_t_us;
@@ -338,82 +321,57 @@ impl Stills {
             self.save_step(save, step, interval);
             serviced += 1;
         }
-        self.again |= serviced == SAVE_QUEUE && !self.deferred_saves.is_empty();
+        self.again |= serviced == SAVE_QUEUE && !self.saves.is_empty();
     }
 
     /// Take recognized actions and pointer rests received by `now`. True when every command received by `now` was taken.
     fn drain_commands(&mut self, step: Step<'_>) -> bool {
         let now = step.now;
-        let mut commands = std::mem::take(&mut self.deferred);
-        while let Some(command) = commands.pop_front() {
-            if self.deferred.iter().any(|earlier| earlier.blocks(&command)) {
-                self.deferred.push_back(command);
-                continue;
-            }
+        // Input ran on this thread before selection. Only a genuinely future
+        // receipt or a blocked stream needs to survive until another step.
+        let deferred = self.deferred.len();
+        for index in 0..deferred + channel::CAPACITY {
+            let Some(command) = (if index < deferred { self.deferred.pop_front() }
+                else { self.input.try_recv().ok() }) else { break };
             let at = command.received();
-            let (proof, visit) = match &command {
-                Command::Opening(opening) => (opening.request.foreground_at_receipt, opening.visit),
-                Command::Rest(rest) => (Some(rest.proof), rest.visit),
-            };
-            if at > now {
+            if at > now || self.deferred.iter().skip(deferred.saturating_sub(index + 1)).any(|old| old.blocks(&command)) {
+                if self.deferred.len() == CHANNEL {
+                    self.deferred.pop_front();
+                    #[cfg(any(test, feature = "dev-log"))]
+                    { self.rejected_commands = self.rejected_commands.saturating_add(1); }
+                }
                 self.deferred.push_back(command);
                 continue;
             }
-            let interval = proof.and_then(|proof| step.receipt_interval(proof, visit, at));
             match command {
                 Command::Opening(opening) => {
-                    self.counters.opening_queue_max_us = self.counters.opening_queue_max_us.max(
-                        u64::try_from(opening.dispatched.elapsed().as_micros()).unwrap_or(u64::MAX));
-                    self.counters.receipt_to_handle_max_us = self.counters.receipt_to_handle_max_us.max(
-                        now.0.saturating_sub(at.0).max(0) as u64);
+                    #[cfg(any(test, feature = "dev-log"))]
+                    { self.counters.opening_queue_max_us = self.counters.opening_queue_max_us.max(
+                        u64::try_from(opening.dispatched.elapsed().as_micros()).unwrap_or(u64::MAX)); }
+                    #[cfg(any(test, feature = "dev-log"))]
+                    { self.counters.receipt_to_handle_max_us = self.counters.receipt_to_handle_max_us.max(
+                        now.0.saturating_sub(at.0).max(0) as u64); }
                     #[cfg(feature = "dev-log")]
                     if let Some(delay) = opening.dispatched_session_us.and_then(|dispatch|
                         u64::try_from(dispatch - i128::from(at.0)).ok())
                     {
                         self.counters.receipt_to_dispatch_max_us = Some(self.counters.receipt_to_dispatch_max_us.unwrap_or(0).max(delay));
                     }
-                    self.select_action(opening, step, interval);
+                    self.select_action(opening, step);
                 }
-                Command::Rest(rest) => self.rest(rest, step, interval),
+                Command::Rest(rest) => {
+                    let interval = step.receipt_interval(rest.proof, rest.visit, at);
+                    self.rest(rest, step, interval);
+                }
             }
         }
-        // A producer can publish while selection is running. Receive its
-        // bounded batch before using the input prefix for quiet/scroll work.
-        let before = self.deferred.len();
-        let saves_were_empty = self.deferred_saves.is_empty();
-        self.receive_inputs();
-        let commands_waiting = !self.input.is_empty();
-        self.again |= self.deferred.len() > before || commands_waiting || saves_were_empty && !self.deferred_saves.is_empty();
-        self.deferred.is_empty() && !commands_waiting
+        self.again |= !self.input.is_empty();
+        self.deferred.is_empty() && self.input.is_empty()
     }
 
     fn start_step(&mut self, history: &FrameHistory, now: SessionTimeUs) {
         let Some(start) = self.start.as_mut() else { return };
-        if let Some((input, notify)) = &self.selection {
-            let State::Selected(selection) = &mut start.state else { return };
-            self.holds.resolve_buffer(selection, history);
-            if matches!(selection, Selected::Buffer(..)) { return; }
-            if matches!(selection, Selected::Waiting | Selected::AwaitNext(_)) {
-                if history.last_evicted.as_ref().is_some_and(|frame| frame.source_t_us >= start.at) {
-                    *selection = Selected::Missing(Missing::HistoryLost);
-                } else if (matches!(selection, Selected::Waiting) || now.0.saturating_sub(start.at.0) < SETTLED_US)
-                    && selection.needs_next(history) && let Some(tail) = history.records.back() {
-                    let scope = Interval { geometry: start.geometry, capture: tail.metadata.id.epoch,
-                        admission: start.admission, elevated_visit: None };
-                    let ticket = super::readback_selection::single(input, notify.clone(), history, scope,
-                        super::readback_selection::Query::Start(start.at));
-                    *selection = Selected::Buffer(ticket, still_png::Priority::Start);
-                    return;
-                } else if now.0.saturating_sub(start.at.0) < SETTLED_US {
-                    return;
-                } else {
-                    *selection = Selected::Missing(Missing::NoEligibleFrame);
-                }
-            }
-            if let Some(start) = self.start.take() { self.push_public(start); }
-            return;
-        }
-        let eligible = |frame: &FrameMetadata| frame.covered() && frame.admission == start.admission
+        let eligible = |frame: &FrameMetadata| frame.admission == start.admission
             && frame.geometry.id == start.geometry && frame.source_t_us >= start.at;
         // An evicted eligible frame preceded every frame still in history, so
         // a later frame is never presented as the first one (ALG §8.2).
@@ -426,9 +384,9 @@ impl Stills {
             return;
         }
         let Some(mut start) = self.start.take() else { return };
-        let selected = self.retain(first.unwrap_or(Err(Missing::NoEligibleFrame)), still_png::Priority::Start);
+        let selected = self.retain(first.unwrap_or(Err(Missing::NoEligibleFrame)));
         start.state = State::Selected(selected);
-        self.push_public(start);
+        self.enqueue_public(start);
     }
 
     fn save_step(&mut self, command: Save, step: Step<'_>, interval: Option<Interval>) {
@@ -440,7 +398,7 @@ impl Stills {
         let (trigger, role) = save_slot(save.kind());
         let state = match (save.kind(), interval) {
             (SaveKind::Checkpoint, Some(interval)) => {
-                State::Selected(self.choose_latest(step.history, interval, at, still_png::Priority::Checkpoint))
+                State::Selected(self.choose_latest(step.history, interval, at))
             }
             (SaveKind::Final, Some(_)) => {
                 self.quiet.invalidate(at);
@@ -452,7 +410,7 @@ impl Stills {
                 DropReason::SaveIntervalChanged
             }),
         };
-        self.push_public(Public { interval, save: Some(save), reservation: Some(command.reservation),
+        self.enqueue_public(Public { interval, save: Some(save), reservation: command.reservation,
             ..Public::new(trigger, role, at, command.geometry, command.admission, state) });
     }
 
@@ -469,23 +427,23 @@ impl Stills {
             let outcome = SlotOutcome::dropped(changed.unwrap_or(DropReason::FrameNotApproved));
             let slot = Public::new(Trigger::PointerRest, Role::Image, rest.at, rest.geometry, rest.admission,
                 State::Done(outcome.clone()));
-            rest.reservation.finish(slot.row(&outcome, &mut self.drop_log));
+            if let Some(row) = rest.reservation { row.finish(slot.row(&outcome, &mut self.drop_log)); }
             return;
         };
-        let selected = self.choose_latest(step.history, interval, rest.at, still_png::Priority::Idle);
-        self.push_public(Public { interval: Some(interval), pointer: rest.pointer, reservation: Some(rest.reservation),
+        let selected = self.choose_latest(step.history, interval, rest.at);
+        self.enqueue_public(Public { interval: Some(interval), pointer: rest.pointer, reservation: rest.reservation,
             ..Public::new(Trigger::PointerRest, Role::Image, rest.at, rest.geometry, admission, State::Selected(selected)) });
     }
 
-    pub fn changed(&mut self, frame: FrameMetadata) {
+    pub fn changed(&mut self, frame: &FrameMetadata) {
         let interval = Interval { geometry: frame.geometry.id, capture: frame.id.epoch,
-            admission: frame.admission, elevated_visit: frame.elevated_visit() };
+            admission: frame.admission, elevated: frame.capture_source == crate::package::metadata::SelectedSourceKind::Elevated };
         self.observer.change = Some((interval, frame.source_t_us));
     }
 
     fn observe(&mut self, step: Step<'_>, interval: Option<Interval>) {
         let now = step.now;
-        let activity = SessionTimeUs(self.signals.last_activity.load(Ordering::Relaxed));
+        let activity = SessionTimeUs(self.signals.last_activity);
         if activity > self.observer.activity {
             self.observer.activity = activity;
             self.observer.at = SessionTimeUs(activity.0.saturating_add(OBSERVE_US));
@@ -495,87 +453,42 @@ impl Stills {
         let Some(interval) = interval else { return };
         let changed = self.observer.change.is_some_and(|(scope, at)| scope == interval && now.0.saturating_sub(at.0) <= OBSERVE_US);
         if !changed { return; }
-        let selected = if let Some((input, notify)) = &self.selection {
-            let ticket = super::readback_selection::single(input, notify.clone(), step.history, interval,
-                super::readback_selection::Query::Observe(now));
-            Selected::Buffer(ticket, still_png::Priority::Idle)
-        } else {
+        let selected = {
             let Some(frame) = still_time::latest(step.history, interval, now) else { return };
             if Some(frame.metadata.id) == self.observer.frame { return; }
             self.observer.frame = Some(frame.metadata.id);
-            self.retain(Ok(frame), still_png::Priority::Idle)
+            self.retain(Ok(frame))
         };
         self.push_public(Public { interval: Some(interval),
             ..Public::new(Trigger::Observe, Role::Image, now, step.mode.geometry.id, step.admission, State::Selected(selected)) });
     }
 
-    fn choose_latest(&mut self, history: &FrameHistory, interval: Interval, cutoff: SessionTimeUs,
-        priority: still_png::Priority) -> Selected {
-        if let Some((input, notify)) = &self.selection {
-            let ticket = super::readback_selection::single(input, notify.clone(), history, interval, super::readback_selection::Query::Latest(cutoff));
-            return Selected::Buffer(ticket, priority);
-        }
+    fn choose_latest(&mut self, history: &FrameHistory, interval: Interval, cutoff: SessionTimeUs) -> Selected {
         let candidate = still_time::latest(history, interval, cutoff).ok_or(Missing::NoEligibleFrame);
-        self.retain(candidate, priority)
+        self.retain(candidate)
     }
 
-    fn retain(&mut self, frame: Result<&NativeFrame, Missing>, priority: still_png::Priority) -> Selected {
+    fn retain(&mut self, frame: Result<&NativeFrame, Missing>) -> Selected {
         let frame = match frame { Ok(frame) => frame, Err(reason) => return Selected::Missing(reason) };
-        match self.holds.retain(frame, priority) {
-            Some(held) => Selected::Retained(held),
-            None if !frame.native_pending() => Selected::Missing(Missing::HistoryLost),
-            None => Selected::Capacity,
-        }
+        Selected::Retained(frame.metadata.id)
     }
 
-    /// The first frame after `end`, retained at the next priority, which may
-    /// release lower-priority holds (ALG §4, IMG-7).
     fn select_next(&mut self, history: &FrameHistory, interval: Interval, end: SessionTimeUs) -> Selected {
-        if let Some((input, notify)) = &self.selection {
-            if history.last_evicted.as_ref().is_some_and(|frame| frame.source_t_us > end) {
-                return Selected::Missing(Missing::HistoryLost);
-            }
-            let tail = history.records.back();
-            if tail.is_none_or(|f| f.metadata.source_t_us <= end) {
-                return Selected::AwaitNext(tail.map(|f| f.metadata.id));
-            }
-            let ticket = super::readback_selection::single(input, notify.clone(), history, interval,
-                super::readback_selection::Query::Next(end));
-            return Selected::Buffer(ticket, still_png::Priority::Next);
-        }
         match still_time::next(history, interval, end) {
-            Ok(None) => Selected::Waiting,
-            Ok(Some(frame)) => self.retain(Ok(frame), still_png::Priority::Next),
+            Ok(None) => Selected::AwaitNext(history.records.back().map(|frame| frame.metadata.id)),
+            Ok(Some(frame)) => self.retain(Ok(frame)),
             Err(reason) => Selected::Missing(reason),
         }
     }
 
     fn push_public(&mut self, mut slot: Public) {
-        let Some(reservation) = slot.reservation.take()
-            .or_else(|| self.rows.reserve_public(self.receipt, slot.fallback(DropReason::StillOwnerClosed), slot.link.take())) else { return };
-        if self.public.len() >= PUBLIC_SLOTS {
-            let lowest = self.public.iter().enumerate()
-                .filter(|(_, old)| old.priority() < slot.priority()
-                    && matches!(old.state, State::Settling | State::Selected(_)))
-                .min_by_key(|(index, old)| (old.priority(), std::cmp::Reverse(*index)))
-                .map(|(index, _)| index);
-            if let Some(mut evicted) = lowest.and_then(|index| self.public.remove(index)) {
-                let row = evicted.row(&SlotOutcome::dropped(DropReason::LowerPriority), &mut self.drop_log);
-                if let Some(ticket) = evicted.reservation.take() {
-                    ticket.finish(row);
-                }
-            } else {
-                reservation.finish(slot.row(&SlotOutcome::dropped(DropReason::StillJobCapacity), &mut self.drop_log));
-                return;
-            }
-        }
-        slot.reservation = Some(reservation);
-        self.public.push_back(slot);
+        slot.reservation = self.rows.reserve_public(self.receipt, slot.link.take());
+        self.enqueue_public(slot);
     }
 
-    pub fn advance_idle(&mut self, through: SessionTimeUs) {
-        self.receipt = self.receipt.max(through);
-        self.rows.advance(self.receipt);
+    fn enqueue_public(&mut self, slot: Public) {
+        if self.public.len() >= PUBLIC_SLOTS { self.public.pop_front(); }
+        self.public.push_back(slot);
     }
 
     fn close_settled(&mut self, prefix: AdmissionBoundary, reason: DropReason) {
@@ -590,8 +503,7 @@ impl Stills {
         // Scrolls still need the last input ticks before their end is known.
         self.quiet.reset();
         for slot in &mut self.public {
-            if matches!(slot.state, State::Selected(Selected::Buffer(..)))
-                || matches!((&slot.trigger, &slot.state), (Trigger::Next, State::Selected(Selected::Retained(_)))) {
+            if matches!((&slot.trigger, &slot.state), (Trigger::Next, State::Selected(Selected::Retained(_)))) {
                 // Preserve the first closure reason across repeated prefix-drain passes.
                 slot.closed_selection.get_or_insert((prefix, reason));
             } else if slot.closed_selection.is_none() && slot.unselected() {
@@ -600,36 +512,29 @@ impl Stills {
         }
     }
 
-    /// Consume already delivered choices while their original history is still available.
+    /// Retain existing choices and close unselected requests for the old geometry.
     /// No new request may select a replacement from the next geometry.
-    fn finish_geometry_selections(&mut self, history: &FrameHistory, current: Option<GeometryId>) {
+    fn finish_geometry_selections(&mut self, current: Option<GeometryId>) {
         self.quiet.reset();
         for slot in &mut self.public {
             if current == Some(slot.geometry) { continue; }
-            if let State::Selected(choice) = &mut slot.state {
-                self.holds.resolve_buffer(choice, history);
-            }
             if slot.unselected() {
                 slot.state = State::dropped(DropReason::GeometryChangedBeforeSelection);
             }
         }
-        if let Some(mut start) = self.start.take_if(|slot| current.is_some()
-            || matches!(slot.state, State::Selected(Selected::Buffer(..)))) {
-            if let State::Selected(choice) = &mut start.state {
-                self.holds.resolve_buffer(choice, history);
-            }
+        if let Some(mut start) = self.start.take() {
             if start.unselected() {
                 start.state = State::dropped(DropReason::GeometryChangedBeforeStartFrame);
             }
-            self.push_public(start);
+            self.enqueue_public(start);
         }
         for scroll in std::mem::take(&mut self.scrolls) {
             self.drop_scroll(scroll, DropReason::GeometryChangedBeforeScrollEnd);
         }
     }
 
-    pub fn geometry_changed(&mut self, geometry: GeometryId, history: &FrameHistory) {
-        self.finish_geometry_selections(history, Some(geometry));
+    pub fn geometry_changed(&mut self, geometry: GeometryId) {
+        self.finish_geometry_selections(Some(geometry));
         self.observer.reset();
     }
 
@@ -649,12 +554,8 @@ impl Stills {
         );
         if let Some(mut start) = self.start.take() {
             let reason = at_boundary(DropReason::StopBeforeStartFrame, DropReason::PauseBeforeStartFrame);
-            if matches!(start.state, State::Selected(Selected::Buffer(..))) {
-                start.closed_selection = Some((prefix, reason));
-            } else {
-                start.state = State::dropped(reason);
-            }
-            self.push_public(start);
+            start.state = State::dropped(reason);
+            self.enqueue_public(start);
         }
         self.observer.reset();
         self.observer.at = SessionTimeUs(cutoff.time.0.saturating_add(OBSERVE_US));
@@ -665,86 +566,82 @@ impl Stills {
     fn select_final(&mut self, prefix: AdmissionBoundary, cutoff: AdmissionBoundary, history: &FrameHistory,
         mode: &MonitorCapture, capture_available: bool,
     ) {
-        let scope = Interval { geometry: mode.geometry.id, capture: mode.capture_epoch, admission: prefix.epoch, elevated_visit: None };
+        let scope = Interval { geometry: mode.geometry.id, capture: mode.capture_epoch, admission: prefix.epoch, elevated: false };
         let state = if !capture_available {
             State::dropped(DropReason::NoEligibleFinalFrameInCaptureEpoch)
-        } else if let Some((input, notify)) = &self.selection {
-            let ticket = super::readback_selection::single(input, notify.clone(), history, scope,
-                super::readback_selection::Query::Final(prefix.time));
-            State::Selected(Selected::Buffer(ticket, still_png::Priority::Final))
         } else {
             history.last_matching(|frame| super::readback_selection::final_frame(frame, scope, prefix.time))
                 .map_or_else(|| State::dropped(DropReason::NoEligibleFinalFrameInCaptureEpoch),
-                    |frame| State::Selected(self.retain(Ok(frame), still_png::Priority::Final)))
+                    |frame| State::Selected(self.retain(Ok(frame))))
         };
         self.push_public(Public::new(Trigger::Final, Role::Image, cutoff.time, mode.geometry.id, prefix.epoch, state));
     }
 
     /// End every queued confirmed save with `reason`.
     fn drop_queued_saves(&mut self, reason: DropReason) {
-        self.receive_inputs();
-        while let Some(command) = self.deferred_saves.pop_front().or_else(|| self.saves.try_recv().ok()) {
+        while let Some(command) = self.deferred_save.take().or_else(|| self.saves.try_recv().ok()) {
             let save = command.confirmation;
             let (trigger, role) = save_slot(save.kind());
             let at = save.time().recv_t_us;
-            self.push_public(Public { save: Some(save), reservation: Some(command.reservation),
+            self.enqueue_public(Public { save: Some(save), reservation: command.reservation,
                 ..Public::new(trigger, role, at, command.geometry, command.admission, State::dropped(reason)) });
         }
     }
 
+    pub fn prefix_processed(&mut self, cutoff: AdmissionBoundary) -> bool {
+        if let Ok(latest) = self.marks.try_recv() { self.signals = latest; }
+        self.signals.input_before > cutoff.time.0
+    }
+
     pub fn finish_input_prefix(&mut self, cutoff: AdmissionBoundary, history: &FrameHistory, mode: &MonitorCapture,
-        policy: &MediaSnapshot, config: &ResolvedCaptureConfig, certified: bool, expired: bool, stopping: bool) {
-        self.receive_inputs();
+        policy: &MediaSnapshot, config: &ResolvedCaptureConfig, certified: bool, stopping: bool) {
         let step = Step { history, mode, policy, config, admission: cutoff.epoch, now: cutoff.time };
-        self.deferred.retain(|command| command.received() < cutoff.time);
-        if certified || expired {
-            // The input prefix is closed. Process its last batch before closing selection.
-            while let Some(command) = self.deferred.pop_front() {
-                match command {
-                    Command::Opening(opening) => {
-                        let at = opening.request.time.recv_t_us;
-                        let interval = opening.request.foreground_at_receipt.and_then(|proof| step.receipt_interval(proof, opening.visit, at));
-                        self.select_action(opening, step, interval);
-                    }
-                    Command::Rest(rest) => {
-                        let interval = step.receipt_interval(rest.proof, rest.visit, rest.at);
-                        self.rest(rest, step, interval);
-                    }
+        self.start_step(history, cutoff.time);
+        self.select_waiting(history, cutoff.time);
+        self.drain_saves(Step { now: SessionTimeUs(cutoff.time.0.saturating_sub(1)), ..step });
+        // The producer has closed the prefix. Consume deferred receipts and
+        // then the remaining input directly, without staging another batch.
+        while let Some(command) = self.deferred.pop_front().or_else(|| self.input.try_recv().ok()) {
+            if command.received() >= cutoff.time { continue; }
+            match command {
+                Command::Opening(opening) => self.select_action(opening, step),
+                Command::Rest(rest) => {
+                    let interval = step.receipt_interval(rest.proof, rest.visit, rest.at);
+                    self.rest(rest, step, interval);
                 }
             }
-            if certified {
-                self.finish_scroll_prefix(history, cutoff.time, stopping);
-            } else {
-                for scroll in std::mem::take(&mut self.scrolls) {
-                    self.drop_scroll(scroll, DropReason::AdmissionClosedBeforeScrollEnd);
-                }
-            }
+        }
+        if certified {
+            self.finish_scroll_prefix(history, cutoff.time, stopping);
         } else {
-            self.drain_commands(step);
+            for scroll in std::mem::take(&mut self.scrolls) {
+                self.drop_scroll(scroll, DropReason::AdmissionClosedBeforeScrollEnd);
+            }
         }
         self.close_selection(cutoff, DropReason::AdmissionClosedBeforeSelection);
+    }
+
+    pub fn advance_rows(&self, before: SessionTimeUs, work_until: Option<std::time::Instant>) {
+        self.rows.advance_work(before, work_until);
     }
 
     pub fn advance_boundary(&self, at: SessionTimeUs) {
         self.rows.advance(SessionTimeUs(at.0.saturating_add(1)));
     }
 
-    /// Finish old selected work before replacing its native and CPU pools.
-    pub fn prepare_epoch_end(&mut self, history: &FrameHistory) {
-        self.finish_geometry_selections(history, None);
+    /// Close selection at retirement. Delivered work stays with the CPU owner.
+    pub fn prepare_epoch_end(&mut self) {
+        self.finish_geometry_selections(None);
     }
 
     pub fn flush_diagnostics(&mut self) {
         self.diagnostics.flush();
-        crate::devlog::devlog!("stills", "commands={:?} saves={:?} owner_rejected_commands={} owner_rejected_saves={}",
-            self.input.counts(), self.saves.counts(), self.rejected_commands, self.rejected_saves);
+        #[cfg(feature = "dev-log")]
+        for op in self.input.operation_counts() { crate::devlog::devlog!("fifo", "still_command={op:?}"); }
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stills", "commands={:?} saves={:?} owner_rejected_commands={}",
+            self.input.counts(), self.saves.counts(), self.rejected_commands);
     }
-    #[cfg(feature = "dev-log")]
-    pub fn retired_owner_wait(&mut self, used: usize) {
-        self.diagnostics.note(diagnostics::Event::RetiredOwnerWait, Some(used));
-    }
-
-
     pub fn drained(&self) -> bool {
         self.public.is_empty()
     }
@@ -755,7 +652,7 @@ impl Stills {
 mod scheduling_tests {
     use super::*;
     use crate::{capture::{input::WheelAxis, observation::ProvisionalInputKind}, protocol::{
-        DeviceId, Evidence, ObservationId, RecordTime, SourceSequence, UnavailableReason, ipc::Producer,
+        DeviceId, Evidence, ObservationId, RecordTime, UnavailableReason,
     }};
 
     pub(super) fn opening(kind: ProvisionalInputKind, device: u64, at: i64) -> Command {
@@ -765,8 +662,8 @@ mod scheduling_tests {
             id: ObservationId(at as u64), admission: AdmissionEpoch(1),
             time: RecordTime { recv_t_us: SessionTimeUs(at), source_t_us: None, source_uncertainty_us: None, coarse: None },
             kind, geometry: Evidence::Unavailable(UnavailableReason::NotObserved),
-            position: Evidence::Unavailable(UnavailableReason::NotObserved), device: Some(DeviceId(device)),
-            foreground_at_receipt: None, producer: Producer::RawInput, source_sequence: SourceSequence(1), packet_part: 0,
+            device: Some(DeviceId(device)),
+            foreground_at_receipt: None,
         }, visit: None, rows, scroll_links: [None, None], dispatched: std::time::Instant::now(),
             #[cfg(feature = "dev-log")] dispatched_session_us: None,
         })
@@ -774,44 +671,35 @@ mod scheduling_tests {
 
     #[test]
     fn geometry_retirement_consumes_ready_pixels_without_waiting_for_other_tickets() {
-        use super::super::readback_selection::{Candidate, Choice};
         use crate::protocol::{GeometryEpoch, QpcTick};
-        use std::sync::mpsc::sync_channel;
-        let history = FrameHistory {
-            records: VecDeque::new(), last_evicted: None, change_revision: 0,
-            #[cfg(feature = "dev-log")] metadata_compactions: 0,
-        };
         for replace_pool in [false, true] {
             let (_, mut rows, _worker) = still_png::Worker::new(1);
-            let (_, mut stills) = Stills::new(rows.remove(0), Arc::default());
-            let pixels = Arc::new(readback::fixture_pixels(1));
-            let meta = &pixels.metadata;
-            let ready = |priority| {
-                let (send, receive) = sync_channel(1);
-                let candidate = Candidate { id: meta.id, pixels: Some(pixels.clone()) };
-                assert!(send.try_send(Ok(Choice::Frame(candidate))).is_ok());
-                State::Selected(Selected::Buffer(receive, priority))
-            };
+            let (_, mut stills) = Stills::new(rows.remove(0), Default::default());
+            let pixels = readback::fixture_pixels(1);
+            let meta = pixels.metadata.clone();
+            stills.remember(meta.clone().into());
+            stills.receive_copy(meta.id, Ok(pixels));
+            let ready = || State::Selected(Selected::Retained(meta.id));
             let at = SessionTimeUs(1);
             stills.arm_start(AdmissionBoundary { epoch: meta.admission, qpc: QpcTick(1), time: at }, meta.geometry.id);
-            stills.start.as_mut().unwrap().state = ready(still_png::Priority::Start);
-            let (pending, ticket) = sync_channel(1);
-            for state in [ready(still_png::Priority::Next), State::Selected(Selected::Buffer(ticket, still_png::Priority::Next))] {
+            stills.start.as_mut().unwrap().reservation = None;
+            stills.start.as_mut().unwrap().state = ready();
+            for state in [ready(), State::Selected(Selected::AwaitNext(Some(meta.id)))] {
                 stills.public.push_back(Public::new(Trigger::Next, Role::Image, at, meta.geometry.id, meta.admission, state));
             }
             if replace_pool {
-                stills.prepare_epoch_end(&history);
+                stills.prepare_epoch_end();
             } else {
-                stills.geometry_changed(GeometryId { epoch: GeometryEpoch(2), ..meta.geometry.id }, &history);
+                stills.geometry_changed(GeometryId { epoch: GeometryEpoch(2), ..meta.geometry.id });
             }
             assert!(stills.start.is_none());
+            assert!(stills.public[2].reservation.is_none());
             assert!(matches!(stills.public[1].state,
                 State::Done(SlotOutcome::Dropped { reason: DropReason::GeometryChangedBeforeSelection })));
-            assert!(pending.try_send(Err(Missing::HistoryLost)).is_err());
-            let State::Selected(Selected::Retained(next)) = &stills.public[0].state else { panic!() };
-            let State::Selected(Selected::Retained(start)) = &stills.public[2].state else { panic!() };
-            assert_eq!(next.metadata.id, meta.id);
-            assert!(std::rc::Rc::ptr_eq(next, start));
+            for index in [0, 2] {
+                assert!(matches!(stills.public[index].state, State::Selected(Selected::Retained(id)) if id == meta.id));
+            }
+            assert_eq!(stills.copies.len(), 1);
         }
     }
 
@@ -819,11 +707,11 @@ mod scheduling_tests {
     fn closing_selection_checks_settled_confirmation_against_admission() {
         use crate::protocol::{GeometryEpoch, MonitorId, QpcTick};
         let (_, mut rows, _worker) = still_png::Worker::new(1);
-        let (_, mut stills) = Stills::new(rows.remove(0), Arc::default());
+        let (_, mut stills) = Stills::new(rows.remove(0), Default::default());
         let geometry = GeometryId { monitor: MonitorId(1), epoch: GeometryEpoch(1) };
         let prefix = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(100), time: SessionTimeUs(100) };
         for confirmed in [99, 100, 101] {
-            let state = State::Done(SlotOutcome::Saved { image: None, deduplicated: false, capture_revision: None });
+            let state = State::Done(SlotOutcome::Saved { image: None, deduplicated: false });
             let mut slot = Public::new(Trigger::Settled, Role::Image, SessionTimeUs(80), geometry, prefix.epoch, state);
             slot.settled_confirmed_t_us = Some(SessionTimeUs(confirmed));
             stills.public.push_back(slot);
@@ -835,27 +723,26 @@ mod scheduling_tests {
     }
 
     #[test]
-    fn future_commands_drain_into_the_old_budget_and_preserve_both_overflow_rules() {
+    fn later_progress_preserves_action_and_activity_maxima() {
         let (_, mut rows, _worker) = still_png::Worker::new(1);
-        let (requests, mut stills) = Stills::new(rows.remove(0), Arc::default());
-        let push = |id| {
-            assert!(requests.post(&requests.send, opening(ProvisionalInputKind::PreAction, 1, id)));
-        };
-        for id in 0..12 { push(id); }
-        stills.receive_inputs();
-        assert_eq!(requests.send.counts().evicted, 2);
-        for id in 12..=66 { push(id); stills.receive_inputs(); }
-        assert!(stills.input.is_empty());
-        assert_eq!(stills.rejected_commands, 1);
-        let ids = stills.deferred.iter().map(|command| {
-            let Command::Opening(item) = command else { panic!("expected opening") };
-            item.request.time.recv_t_us.0
-        }).collect::<Vec<_>>();
-        assert_eq!(ids, (2..66).collect::<Vec<_>>());
+        let capture = Arc::new(Wake::default());
+        let (requests, mut stills) = Stills::new(rows.remove(0), capture.clone());
+        requests.activity(SessionTimeUs(40));
+        assert!(capture.take());
+        requests.action(SessionTimeUs(30));
+        assert!(capture.take());
+        requests.action(SessionTimeUs(25));
+        assert!(!capture.take());
+        requests.input_progress(SessionTimeUs(60), true);
+        assert!(capture.take());
+        let marks = stills.marks.try_recv().unwrap();
+        assert_eq!((marks.last_activity, marks.last_action, marks.input_before, marks.rows_before), (40, 30, 60, 60));
+        requests.input_progress(SessionTimeUs(80), false);
+        let marks = stills.marks.try_recv().unwrap();
+        assert_eq!((marks.input_before, marks.rows_before), (60, 80));
+    }
 
-        // The surviving queue is already bounded. Process every due action,
-        // including the ninth, while leaving future receipts in order.
-        let worker = super::super::controller::WorkerSession::still_fixture(std::env::temp_dir());
+    fn command_fixture() -> (MonitorCapture, FrameHistory) {
         let pixels = readback::fixture_pixels(1);
         let mode = MonitorCapture {
             device_path: "still-command-fixture".into(), geometry: pixels.metadata.geometry,
@@ -868,14 +755,84 @@ mod scheduling_tests {
             records: VecDeque::new(), last_evicted: None, change_revision: 0,
             #[cfg(feature = "dev-log")] metadata_compactions: 0,
         };
+        (mode, history)
+    }
+
+    #[test]
+    fn late_action_uses_occurrence_for_the_ban_and_receipt_for_the_row() {
+        use super::super::context::{FramePolicy, identity::WindowProcess};
+        use crate::protocol::{QpcTick, WindowId, ipc::ProcessInstance};
+        use std::num::NonZeroU32;
+
+        let worker = super::super::controller::WorkerSession::still_fixture(std::env::temp_dir());
+        let (mode, history) = command_fixture();
+        let (_, mut rows, _worker) = still_png::Worker::new(1);
+        let (_, mut stills) = Stills::new(rows.remove(0), Default::default());
+        let owner = FramePolicy::default();
+        let mut policy = owner.connect_media(Default::default());
+        let boundary = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(0), time: SessionTimeUs(0) };
+        let a = WindowProcess { window: WindowId(1), thread: NonZeroU32::MIN,
+            process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 5 } };
+        let b = WindowProcess { window: WindowId(2), process: ProcessInstance { creation_filetime: 6, ..a.process }, ..a };
+        owner.publish(Some(a), SessionTimeUs(10), boundary, false);
+        owner.publish(Some(b), SessionTimeUs(50), boundary, false);
+        owner.foreground_unavailable_at(Some(SessionTimeUs(35)));
+        // A late ban covers [35, 50). All actions share a receipt timestamp.
+        for (index, (source, window, allowed)) in [
+            (Some(34), a, true), (Some(35), a, false), (Some(50), b, true), (None, b, true),
+        ].into_iter().enumerate() {
+            if index == 2 { owner.publish(Some(a), SessionTimeUs(65), boundary, false); }
+            let Command::Opening(mut item) = opening(ProvisionalInputKind::PreAction, 1, 60) else { unreachable!() };
+            item.request.id = ObservationId(index as u64 + 1);
+            item.request.geometry = Evidence::Observed(mode.geometry.id);
+            item.request.foreground_at_receipt = Some(ForegroundAtReceipt {
+                window: window.window, process: window.process, focus: None,
+            });
+            item.request.time.source_t_us = source.map(SessionTimeUs);
+            stills.select_action(item, Step { history: &history, mode: &mode, policy: policy.latest(),
+                config: worker.config(), admission: boundary.epoch, now: SessionTimeUs(70) });
+            for _ in 0..2 {
+                let slot = stills.public.pop_front().unwrap();
+                assert_eq!(slot.at, SessionTimeUs(60));
+                assert_eq!(slot.interval.is_some(), allowed);
+            }
+        }
+    }
+
+    #[test]
+    fn future_commands_evict_oldest_at_both_fifo_limits() {
+        let (_, mut rows, _worker) = still_png::Worker::new(1);
+        let (requests, mut stills) = Stills::new(rows.remove(0), Default::default());
+        let push = |id| {
+            assert!(!matches!(requests.commands.send_counted(opening(ProvisionalInputKind::PreAction, 1, id), |_| ()), channel::Delivery::Closed));
+        };
+        for id in 0..12 { push(id); }
+        let worker = super::super::controller::WorkerSession::still_fixture(std::env::temp_dir());
+        let (mode, history) = command_fixture();
         let mut policy = super::super::context::FramePolicy::default().connect_media(Default::default());
         let step = Step { history: &history, mode: &mode, policy: policy.latest(), config: worker.config(),
-            admission: AdmissionEpoch(1), now: SessionTimeUs(63) };
+            admission: AdmissionEpoch(1), now: SessionTimeUs(0) };
         assert!(!stills.drain_commands(step));
-        assert_eq!(stills.deferred.iter().map(|command| command.received().0).collect::<Vec<_>>(), [64, 65]);
-        assert!(stills.drain_commands(Step { now: SessionTimeUs(65), ..step }));
+        assert_eq!(stills.deferred.len(), channel::CAPACITY);
+        #[cfg(feature = "dev-log")]
+        assert_eq!(requests.commands.counts().evicted, 2);
+        for id in 12..=66 { push(id); assert!(!stills.drain_commands(step)); }
+        assert!(stills.input.is_empty());
+        assert_eq!(stills.rejected_commands, 1);
+        let ids = stills.deferred.iter().map(|command| {
+            let Command::Opening(item) = command else { panic!("expected opening") };
+            item.request.time.recv_t_us.0
+        }).collect::<Vec<_>>();
+        assert_eq!(ids, (3..=66).collect::<Vec<_>>());
+
+        // The surviving queue is already bounded. Process every due action,
+        // including the ninth, while leaving future receipts in order.
+        let step = Step { now: SessionTimeUs(63), ..step };
+        assert!(!stills.drain_commands(step));
+        assert_eq!(stills.deferred.iter().map(|command| command.received().0).collect::<Vec<_>>(), [64, 65, 66]);
+        assert!(stills.drain_commands(Step { now: SessionTimeUs(66), ..step }));
         assert!(stills.deferred.is_empty());
-        assert_eq!(stills.counters.receipt_to_handle_max_us, 61);
+        assert_eq!(stills.counters.receipt_to_handle_max_us, 60);
     }
 
     #[test]
@@ -892,27 +849,16 @@ mod scheduling_tests {
 
 #[cfg(test)]
 impl Stills {
-    pub(super) fn fixture_select(&mut self, images: &super::native::NativeImages, metadata: &FrameMetadata) {
-        assert!(self.fixture_try_select(images, metadata));
-    }
-    pub(super) fn fixture_try_select(&mut self, images: &super::native::NativeImages, metadata: &FrameMetadata) -> bool {
+    pub(super) fn fixture_try_select(&mut self, history: &FrameHistory, metadata: &FrameMetadata) -> bool {
         let interval = super::still_time::Interval { geometry: metadata.geometry.id, capture: metadata.id.epoch,
-            admission: metadata.admission, elevated_visit: metadata.elevated_visit() };
+            admission: metadata.admission, elevated: metadata.capture_source == crate::package::metadata::SelectedSourceKind::Elevated };
         let at = SessionTimeUs(metadata.source_t_us.0 - 1);
-        let selected = self.select_next(&images.history, interval, at);
+        let selected = self.select_next(history, interval, at);
         let retained = matches!(selected, slot::Selected::Retained(_));
         let mut slot = slot::Public::new(slot::Trigger::Next, slot::Role::Image, at,
             metadata.geometry.id, metadata.admission, slot::State::Selected(selected));
         slot.interval = Some(interval);
         self.public.push_back(slot);
         retained
-    }
-}
-
-#[cfg(test)]
-impl Stills {
-    pub(super) fn fixture_drain_hook(&mut self, hook: Box<dyn FnMut(Instant, Instant)>) { self.fixture_drain_wait = Some(hook); }
-    pub(super) fn fixture_before_drain_wait(&mut self, input: Instant, progress: Instant) {
-        if let Some(hook) = &mut self.fixture_drain_wait { hook(input, progress); }
     }
 }

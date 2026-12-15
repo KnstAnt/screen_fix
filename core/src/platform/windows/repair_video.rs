@@ -10,7 +10,7 @@ use super::{controller::WorkerSession, encode, encoder, h264, mp4, stage, unavai
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Piece {
-    pub source_index: u64,
+    pub source_index: usize,
     /// Segment-local retained timing, in 100 ns.
     pub pts: i64,
     pub duration: i64,
@@ -21,11 +21,10 @@ pub(super) struct Pictures<'a> {
     expected: &'a [(i64, i64)],
     size: [u32; 2],
     next: usize,
-    cached: Option<(u64, Arc<[u8]>)>,
 }
 impl<'a> Pictures<'a> {
     pub(super) fn open(path: &Path, expected: &'a [(i64, i64)], size: [u32; 2]) -> Result<Self, ProbeError> {
-        Ok(Self { decoder: Some(mp4::Decoder::open(path, size, None)?), expected, size, next: 0, cached: None })
+        Ok(Self { decoder: Some(mp4::Decoder::open(path, size, None)?), expected, size, next: 0 })
     }
     fn decode(&mut self, worker: &WorkerSession) -> Result<Option<IMFSample>, ProbeError> {
         let sample = self.decoder.as_mut().ok_or_else(|| unavailable("Repair decoder is closed"))?.next(&|| check(worker))?;
@@ -42,23 +41,18 @@ impl<'a> Pictures<'a> {
         self.next += 1;
         Ok(Some(sample))
     }
-    fn picture(&mut self, index: u64, worker: &WorkerSession) -> Result<Arc<[u8]>, ProbeError> {
+    fn picture(&mut self, index: usize, worker: &WorkerSession) -> Result<Arc<[u8]>, ProbeError> {
         if self.decoder.is_none() { return Err(unavailable("Repair source decoder is already closed")); }
-        if let Some((cached, bytes)) = &self.cached && *cached == index { return Ok(bytes.clone()); }
-        if index < self.next as u64 { return Err(unavailable("Repair pictures are not in source order")); }
-        self.cached = None;
+        if index < self.next { return Err(unavailable("Repair pictures are not in source order")); }
         loop {
-            let current = self.next as u64;
+            let current = self.next;
             let sample = self.decode(worker)?.ok_or_else(|| unavailable("Missing repair source picture"))?;
             if current == index {
-                let pixels = nv12(&sample, self.size)?;
-                self.cached = Some((index, pixels.clone()));
-                return Ok(pixels);
+                return nv12(&sample, self.size);
             }
         }
     }
     pub(super) fn finish(&mut self, worker: &WorkerSession) -> Result<(), ProbeError> {
-        self.cached = None;
         if self.decoder.is_some() {
             while self.decode(worker)?.is_some() {}
             self.decoder = None;
@@ -173,7 +167,7 @@ mod tests {
     const SIZE: [u32; 2] = [320, 240];
     fn time(index: usize, fps: u32) -> i64 { index as i64 * 10_000_000 / i64::from(fps) }
     struct Source {
-        path: PathBuf, fps: u32, sent: usize, received: usize, headers: h264::Headers,
+        path: PathBuf, fps: u32, pattern: usize, sent: usize, received: usize, headers: h264::Headers,
         mux: Option<mp4::Recording>, non_idr: Vec<bool>,
     }
     impl encode::EncodeOwner for Source {
@@ -185,9 +179,10 @@ mod tests {
             let pixels = (SIZE[0] * SIZE[1]) as usize;
             let mut nv12 = vec![128; pixels * 3 / 2];
             // High-luminance frame 3 is the forbidden visual marker.
+            let picture = index ^ self.pattern;
             for (position, y) in nv12[..pixels].iter_mut().enumerate() {
                 let band = (position % SIZE[0] as usize) * 3 / SIZE[0] as usize;
-                *y = if index == 3 { 220 } else if index & (1 << band) != 0 { 160 } else { 40 };
+                *y = if picture == 3 { 220 } else if picture & (1 << band) != 0 { 160 } else { 40 };
             }
             Ok(encode::Next::Frame(encode::Picture { input: encode::Input::Memory(Arc::from(nv12)),
                 pts: time(index, self.fps), duration: time(index + 1, self.fps) - time(index, self.fps), force_idr: index == 0 }))
@@ -240,8 +235,226 @@ mod tests {
     #[test]
     #[ignore = "manual Windows native H.264 repair qualification; does real encode, repair and decode"]
     fn repair_non_idr_chain_and_whole_frame_exclusion() {
-        for fps in [10, 30] { native_repair(fps); }
+        for fps in [10, 30] {
+            #[cfg(feature = "dev-log")]
+            super::super::video_diagnostics::fixture_begin();
+            native_repair(fps);
+            #[cfg(feature = "dev-log")]
+            super::super::video_diagnostics::fixture_end("mp4_repair_fps", fps as usize, 0);
+        }
     }
+    fn fixture_writer(path: PathBuf, fps: u32) -> (mp4::Recording, Vec<bool>) {
+        patterned_writer(path, fps, 0)
+    }
+    fn patterned_writer(path: PathBuf, fps: u32, pattern: usize) -> (mp4::Recording, Vec<bool>) {
+        let encoder = encoder::for_repair(SIZE, fps).unwrap_or_else(|e| panic!("{e}"));
+        let mut source = Source { path, fps, pattern, sent: 0, received: 0,
+            headers: h264::Headers::default(), mux: None, non_idr: Vec::new() };
+        assert_eq!(encode::record(&encoder.transform, None, &mut source).unwrap_or_else(|e| panic!("{e}")), 8);
+        encoder.finish().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(source.non_idr.len(), 8);
+        (source.mux.take().unwrap(), source.non_idr)
+    }
+
+    #[test]
+    #[ignore = "manual Windows Media Foundation qualification with real PNG owner and MP4 writers"]
+    fn consecutive_finish_jobs_on_one_monitor() {
+        use crate::package::metadata::AttemptLayout;
+        use std::time::Duration;
+        let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
+        let _runtime = super::super::mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}"));
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory = Directory(std::env::temp_dir().join(format!("screen-fix-finish-{}-{nonce}", std::process::id())));
+        let root = directory.0.clone();
+        std::fs::create_dir_all(root.join("raw")).unwrap();
+        let (png, rows, worker) = super::super::still_png::Worker::new(1);
+        let (ingress, journal) = worker.fixture_journal(root.join("raw/stills.jsonl"));
+        drop(rows);
+        let (ready, endpoint) = std::sync::mpsc::sync_channel(1);
+        let owner = std::thread::spawn(move || {
+            let session = WorkerSession::still_fixture(root.clone());
+            let layout = AttemptLayout::still_fixture(root);
+            worker.run_fixture(&layout, ingress, &session, |finish| {
+                assert!(ready.send(finish).is_ok());
+                Ok(())
+            }).2.unwrap_or_else(|e| panic!("{e}"));
+        });
+        let finish = endpoint.recv_timeout(Duration::from_secs(30)).unwrap().bind().unwrap_or_else(|e| panic!("{e}"));
+        let (send, results) = std::sync::mpsc::channel();
+        for number in [1, 2] {
+            let path = directory.0.join(format!("{number}.mp4"));
+            let expected = (0..8).map(|i| (time(i, 30), time(i + 1, 30) - time(i, 30))).collect();
+            eprintln!("PERF_LAST phase=finish_encode segment={number}");
+            let job = fixture_writer(path.clone(), 30).0.into_finish_job(SegmentId(number), expected, SIZE,
+                #[cfg(feature = "dev-log")] [1, 1, u64::from(number)]);
+            let send = send.clone();
+            eprintln!("PERF_LAST phase=finish_send segment={number}");
+            finish.fixture(job, send);
+        }
+        drop(send);
+        drop(finish);
+        drop(png);
+        for number in [1, 2] {
+            let path = directory.0.join(format!("{number}.mp4"));
+            eprintln!("PERF_LAST phase=finish_receive segment={number}");
+            let part = results.recv_timeout(Duration::from_secs(30)).unwrap()
+                .unwrap_or_else(|e| panic!("{e}")).unwrap();
+            assert_eq!(part.segment, SegmentId(number));
+            eprintln!("PERF_LAST phase=finish_publish segment={number}");
+            let verified = part.for_recording(|| None).unwrap_or_else(|e| panic!("{e}")).unwrap();
+            let published = verified.publish(|| None).unwrap_or_else(|e| panic!("{e}")).unwrap();
+            let timing: Vec<_> = (0..8).map(|i| (time(i, 30), time(i + 1, 30) - time(i, 30))).collect();
+            assert_eq!(published.timing, timing);
+            assert_eq!(published.local_end_100ns, time(8, 30));
+            assert!(published.bytes > 0);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), published.bytes);
+        }
+        owner.join().unwrap();
+        assert!(matches!(results.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        journal.finish().unwrap();
+        for number in [1, 2] {
+            eprintln!("PERF_LAST phase=finish_check_file segment={number}");
+            verify_fixture_file(&directory.0.join(format!("{number}.mp4")), 30);
+        }
+    }
+
+    // Check the bytes after publication independently of the submitted timing table.
+    fn verify_fixture_file(path: &std::path::Path, fps: u32) {
+        verify_pattern(path, fps, 0);
+    }
+    fn verify_pattern(path: &std::path::Path, fps: u32, pattern: usize) {
+        let mut decoder = mp4::Decoder::open(path, SIZE, None).unwrap_or_else(|e| panic!("{e}"));
+        for index in 0..8 {
+            let (sample, pts) = decoder.next(&|| Ok(())).unwrap_or_else(|e| panic!("{e}")).unwrap();
+            assert!(pts.abs_diff(time(index, fps)) <= 1);
+            verify_picture(&sample, index ^ pattern);
+        }
+        assert!(decoder.next(&|| Ok(())).unwrap_or_else(|e| panic!("{e}")).is_none());
+    }
+
+    fn finish_directory(label: &str) -> Directory {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = Directory(std::env::temp_dir().join(format!("screen-fix-{label}-{}-{nonce}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        dir
+    }
+
+    fn finish_job(path: PathBuf, number: u32, pattern: usize) -> mp4::FinishJob {
+        let expected = (0..8).map(|i| (time(i, 30), time(i + 1, 30) - time(i, 30))).collect();
+        patterned_writer(path, 30, pattern).0.into_finish_job(SegmentId(number), expected, SIZE,
+            #[cfg(feature = "dev-log")] [1 + pattern as u64, 1, u64::from(number)])
+    }
+
+    #[test]
+    #[ignore = "Windows native MP4 ownership on overflow, deadline, unwind and close"]
+    fn finish_release_on_both_mta_owners() {
+        use std::{sync::mpsc, thread, time::{Duration, Instant}};
+        use super::super::pipeline::channel::CAPACITY;
+        let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
+        let _runtime = super::super::mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}"));
+        let timeout = Duration::from_secs(60);
+        for unwind in [false, true] {
+            let directory = finish_directory("release");
+            let (ready, endpoint) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let (records, events) = mpsc::channel();
+            let (reply, results) = mpsc::channel();
+            let png = thread::spawn(move || {
+                let (send, mut queue) = mp4::handoff::open(Default::default()).unwrap_or_else(|e| panic!("{e}"));
+                assert!(ready.send(send).is_ok());
+                wait.recv_timeout(timeout).unwrap();
+                queue.service(|| {
+                    if unwind { panic!("fixture failure with an active writer"); }
+                    Some(Instant::now())
+                }, #[cfg(feature = "dev-log")] None, #[cfg(feature = "dev-log")] 0);
+            });
+            let owner = png.thread().id();
+            let sender = endpoint.recv_timeout(timeout).unwrap();
+            let port = sender.clone().bind().unwrap_or_else(|e| panic!("{e}"));
+            let count = if unwind { 3 } else { CAPACITY as u32 + 2 };
+            let make = |n| finish_job(directory.0.join(format!("{n}.mp4")), n, 0).observe(records.clone());
+            let check = |n, id| assert_eq!(events.recv_timeout(timeout).unwrap(), (SegmentId(n), id, true));
+            drop(make(0));
+            check(0, thread::current().id());
+            for n in 1..=count { port.fixture(make(n), reply.clone()); }
+            if !unwind {
+                check(1, thread::current().id());
+                check(2, thread::current().id());
+            }
+            assert!(events.try_recv().is_err());
+            resume.send(()).unwrap();
+            let outcome = png.join();
+            if unwind {
+                assert_eq!(outcome.unwrap_err().downcast_ref::<&str>().copied(), Some("fixture failure with an active writer"));
+            } else {
+                outcome.unwrap();
+                assert!(matches!(results.recv_timeout(timeout), Ok(Err(e)) if matches!(e.kind, super::super::ProbeKind::PublicationDeadline)));
+            }
+            for n in (if unwind { 1 } else { 3 })..=count { check(n, owner); }
+            port.fixture(make(count + 1), reply.clone());
+            check(count + 1, thread::current().id());
+            drop(port);
+            thread::spawn(move || drop(sender)).join().unwrap();
+            drop(reply);
+            drop(records);
+            assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+            assert!(matches!(results.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+            assert!(std::fs::read_dir(&directory.0).unwrap().all(|p| p.unwrap().path().extension().unwrap() != "mp4"));
+        }
+    }
+
+    #[test]
+    #[ignore = "Windows native two-monitor MP4 handoff with PNG held until both producers advance"]
+    fn same_segment_numbers_on_two_monitors() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
+        let _runtime = super::super::mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}"));
+        let (sender, mut png) = mp4::handoff::open(Default::default()).unwrap_or_else(|e| panic!("{e}"));
+        let directory = finish_directory("monitors");
+        let (records, events) = mpsc::channel();
+        let mut videos = Vec::new();
+        for pattern in [0, 7] {
+            let sender = sender.clone();
+            let records = records.clone();
+            let root = directory.0.clone();
+            videos.push(thread::spawn(move || {
+                let video = sender.bind().unwrap_or_else(|e| panic!("{e}"));
+                let (reply, results) = mpsc::channel();
+                for n in 1..=2 {
+                    let path = root.join(format!("m{pattern}-s{n}.mp4"));
+                    video.fixture(finish_job(path, n, pattern).observe(records.clone()), reply.clone());
+                }
+                (pattern, results)
+            }));
+        }
+        drop(sender);
+        drop(records);
+        let routes: Vec<_> = videos.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(events.try_recv().is_err());
+        for _ in 0..4 {
+            png.service(|| None, #[cfg(feature = "dev-log")] None, #[cfg(feature = "dev-log")] 0);
+        }
+        assert!(png.is_drained());
+        let mut ids = Vec::new();
+        for (id, owner, mta) in events.try_iter() {
+            assert!(mta && owner == thread::current().id());
+            ids.push(id.0);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 1, 2, 2]);
+        for (pattern, results) in routes {
+            for n in 1..=2 {
+                let part = results.recv_timeout(Duration::from_secs(30)).unwrap().unwrap_or_else(|e| panic!("{e}")).unwrap();
+                assert_eq!(part.segment, SegmentId(n));
+                let verified = part.for_recording(|| None).unwrap_or_else(|e| panic!("{e}")).unwrap();
+                let published = verified.publish(|| None).unwrap_or_else(|e| panic!("{e}")).unwrap();
+                assert_eq!(published.local_end_100ns, time(8, 30));
+                verify_pattern(&directory.0.join(format!("m{pattern}-s{n}.mp4")), 30, pattern);
+            }
+            assert!(matches!(results.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        }
+    }
+
     fn native_repair(fps: u32) {
         let _apartment = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
         let _runtime = super::super::mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}"));
@@ -250,26 +463,13 @@ mod tests {
         std::fs::create_dir(&directory.0).unwrap();
         let original = directory.0.join("source.mp4");
         let expected = (0..8).map(|i| (time(i, fps), time(i + 1, fps) - time(i, fps))).collect::<Vec<_>>();
-        let encoder = encoder::for_repair(SIZE, fps).unwrap_or_else(|e| panic!("{e}"));
-        let mut source = Source { path: original.clone(), fps, sent: 0, received: 0,
-            headers: h264::Headers::default(), mux: None, non_idr: Vec::new() };
-        assert_eq!(encode::record(&encoder.transform, None, &mut source).unwrap_or_else(|e| panic!("{e}")), 8);
-        encoder.finish().unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(source.non_idr.len(), 8);
-        assert!(source.non_idr[2..=4].iter().all(|non_idr| *non_idr),
+        let (mux, non_idr) = fixture_writer(original.clone(), fps);
+        assert!(non_idr[2..=4].iter().all(|non_idr| *non_idr),
             "fixture must exercise non-IDR pictures at the split, removed picture and retained successor");
-        source.mux.take().unwrap().close(SegmentId(1), expected.clone(), SIZE, || None, Box::new(|_| true))
+        mux.close(SegmentId(1), expected.clone(), SIZE, || None, Box::new(|_| true))
             .unwrap_or_else(|e| panic!("{e}")).unwrap().publish(None, &|| None).unwrap_or_else(|e| panic!("{e}")).unwrap();
         let original_bytes = std::fs::read(&original).unwrap();
-        {
-            let mut decoder = mp4::Decoder::open(&original, SIZE, None).unwrap_or_else(|e| panic!("{e}"));
-            for index in 0..8 {
-                let (sample, pts) = decoder.next(&|| Ok(())).unwrap_or_else(|e| panic!("{e}")).unwrap();
-                assert!(pts.abs_diff(time(index, fps)) <= 1);
-                verify_picture(&sample, index);
-            }
-            assert!(decoder.next(&|| Ok(())).unwrap_or_else(|e| panic!("{e}")).is_none());
-        }
+        verify_fixture_file(&original, fps);
         let worker = WorkerSession::still_fixture(directory.0.clone());
         worker.fixture_repair_ready(); worker.begin_repair().unwrap();
         let (stop, receive) = std::sync::mpsc::channel();
@@ -287,19 +487,24 @@ mod tests {
         let mut pending = Vec::new();
         for (index, range) in ranges.into_iter().enumerate() {
             let origin = time(range.start, fps).div_euclid(10) * 10;
-            let pieces = range.map(|i| Piece { source_index: i as u64,
+            let pieces = range.map(|i| Piece { source_index: i,
                 pts: time(i, fps) - origin, duration: time(i + 1, fps) - time(i, fps) }).collect::<Vec<_>>();
             let path = directory.0.join(format!("repaired-{index}.mp4"));
             let part = encode_run(&mut pictures, &pieces, &path, SegmentId(index as u32+2), fps, 8, &worker)
                 .unwrap_or_else(|e| panic!("{e}"));
-            assert_eq!(pictures.next, pieces.last().unwrap().source_index as usize + 1,
+            assert_eq!(pictures.next, pieces.last().unwrap().source_index + 1,
                 "closing a run must not drain or reopen the source decoder");
+            let previous = pieces.last().unwrap().source_index;
+            assert!(pictures.picture(previous, &worker).is_err());
+            assert_eq!(pictures.next, previous + 1);
             pending.push((path, part, pieces, origin));
         }
         pictures.finish(&worker).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(pictures.next, 8, "source is consumed exactly once");
         drop(pictures);
-        for (path, part, pieces, origin) in pending {
+        let mut verified = 0_usize;
+        for (path, mut part, pieces, origin) in pending {
+            part.check_short_index(fps);
             let published = part.publish(None, &|| None).unwrap_or_else(|e| panic!("{e}")).unwrap();
             let actual = container_bounds(&path, pieces.len(), &|| Ok(())).unwrap();
             let mut decoder = mp4::Decoder::open(&path, SIZE, None).unwrap_or_else(|e| panic!("{e}"));
@@ -307,7 +512,8 @@ mod tests {
                 let (sample, pts) = decoder.next(&|| Ok(())).unwrap_or_else(|e| panic!("{e}")).unwrap();
                 assert_eq!(pts, published.timing[index].0);
                 assert!(pts.abs_diff(piece.pts) <= mp4::TIMING_TOLERANCE_100NS);
-                verify_picture(&sample, usize::try_from(piece.source_index).unwrap());
+                verify_picture(&sample, piece.source_index);
+                verified += 1;
                 // The forbidden interior is deliberately not on either time
                 // grid. Rational container endpoints must also exclude it.
                 let forbidden = (time(3, fps) + 12_345, time(4, fps) - 12_345);
@@ -316,6 +522,8 @@ mod tests {
             assert!(decoder.next(&|| Ok(())).unwrap_or_else(|e| panic!("{e}")).is_none());
         }
         assert_eq!(std::fs::read(&original).unwrap(), original_bytes, "staging must preserve originals");
+        println!("PERF_LAST phase=mp4_repaired fps={fps} original={} verified={verified}", expected.len());
+        assert_eq!(verified, expected.len() - 1);
         super::super::live_repair::tests::native_transactions(&original, fps, |path, samples| {
             let mut decoder = mp4::Decoder::open(path, SIZE, None).unwrap_or_else(|e| panic!("{e}"));
             for &(source, expected_pts) in samples {

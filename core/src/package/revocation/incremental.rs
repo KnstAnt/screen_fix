@@ -4,9 +4,11 @@ use std::io::{Seek, SeekFrom};
 use crate::protocol::ClockOrigin;
 use super::super::{raw::Raw, timeline::Scope};
 fn invalid() -> io::Error { technical_error(io::ErrorKind::InvalidData, "Invalid incremental accepted history") }
+#[cfg(feature = "dev-log")]
 pub(crate) enum GlobalReason { UnknownSourceTime, EventLoss }
 pub(crate) struct Change {
     pub(crate) observation: Observation, pub(crate) stable: bool,
+    #[cfg(feature = "dev-log")]
     pub(crate) global: Option<GlobalReason>,
 }
 
@@ -14,11 +16,13 @@ pub(crate) struct Store {
     clock: ClockOrigin,
     cursor: NativeCursor,
     source: Option<PathBuf>,
+    #[cfg(any(test, feature = "dev-log"))]
     normalized: u64,
 }
 impl Store {
     pub(crate) fn live(clock: ClockOrigin) -> Self {
-        Self { clock, cursor: NativeCursor { revision: 0, offset: 0, previous: None }, source: None, normalized: 0 }
+        Self { clock, cursor: NativeCursor { revision: 0, offset: 0, previous: None }, source: None,
+            #[cfg(any(test, feature = "dev-log"))] normalized: 0 }
     }
     pub(crate) fn clock(&self) -> ClockOrigin { self.clock }
     pub(crate) fn revision(&self) -> u64 { self.cursor.revision }
@@ -50,7 +54,8 @@ impl Store {
             let raw = rows.read()?.ok_or_else(invalid)?;
             next.revision = next.revision.checked_add(1).ok_or_else(invalid)?;
             let change = Change::consume(raw, self.clock, next.revision, &mut next.previous)?;
-            self.normalized = self.normalized.checked_add(1).ok_or_else(invalid)?;
+            #[cfg(any(test, feature = "dev-log"))]
+            { self.normalized = self.normalized.saturating_add(1); }
             Ok(Some(change))
         })?;
         next.offset = rows.reader.stream_position()?;
@@ -67,12 +72,13 @@ impl Change {
         if observation.evidence.revision != revision { return Err(invalid()); }
         let stable = stable_read(*previous, raw);
         if !observation.unchanged() { *previous = Some(raw); }
+        #[cfg(feature = "dev-log")]
         let global = match raw.source {
             super::super::raw::Source::Loss { .. } => Some(GlobalReason::EventLoss),
             super::super::raw::Source::Transition { bounds: None, .. } => Some(GlobalReason::UnknownSourceTime),
             _ => None,
         };
-        Ok(Self { observation, stable, global })
+        Ok(Self { observation, stable, #[cfg(feature = "dev-log")] global })
     }
 }
 #[derive(Clone, Copy)]

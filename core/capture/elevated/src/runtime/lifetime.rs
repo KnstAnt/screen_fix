@@ -145,6 +145,16 @@ impl Lifetime {
         Some(Provider { slot })
     }
 
+    // Check the native return, not guard destruction after publication.
+    // The existing terminal lease survives release of the provider slot.
+    pub(super) fn provider_returned(&self, call: &Provider<'_>, at: QpcTick) -> Result<()> {
+        if at.0 >= call.slot.load(Acquire) {
+            self.stop();
+            return Err(Failure::Supervisor);
+        }
+        Ok(())
+    }
+
     pub(crate) fn provider_expired(&self, now: QpcTick) -> bool {
         self.providers.iter().any(|slot| {
             let until = slot.load(Acquire);
@@ -190,4 +200,27 @@ pub(super) struct Provider<'a> {
 
 impl Drop for Provider<'_> {
     fn drop(&mut self) { self.slot.store(0, Release); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_return_survives_slot_release_between_supervisor_polls() {
+        for kind in [ProviderKind::Read, ProviderKind::Ime, ProviderKind::Egress, ProviderKind::Teardown] {
+            let index = kind as usize;
+            for at in [99, 100, 101] {
+                let lifetime = Lifetime::new(QpcFrequency(std::num::NonZeroU64::MIN),
+                    Instant::now() + Duration::from_secs(5)).unwrap();
+                let slot = &lifetime.providers[index];
+                slot.store(100, Release);
+                let call = Provider { slot };
+                assert_eq!(lifetime.provider_returned(&call, QpcTick(at)).is_err(), at >= 100);
+                drop(call);
+                assert!(!lifetime.provider_expired(QpcTick(101)));
+                assert_eq!(lifetime.check(QpcTick(1)).is_err(), at >= 100);
+            }
+        }
+    }
 }

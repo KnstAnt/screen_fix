@@ -1,9 +1,17 @@
 # Video conversion delay diagnostics
 
+## Capture versus display, 13 December 2026
+
+Follow the [M1 decisions of 13 December 2026](SCREEN_FIX_M1_SPEC_ADDENDUM.md#m1-decisions-of-13-december-2026). A source has one capture stamp from WGC. Preserve max(dequeue, present) as capture receipt. A repeat preserves both stamps while its row receipt advances with the slot grid. Conversion completion, dequeue latency, queue handoff, publication and encode timing measure other events. They never shift capture time, eligibility boundaries or the original PTS. The direct ordinary handoff no longer needs a publication-time sample. Preserve any separate source-certification times.
+
+Under CLK-2/6 keep recv_t_us and reliable source_t_us or null. Order by (recv_t_us, seq). For PNG selection use reliable occurrence time directly. Only without it apply the applicable receiver rule once, including IMG-2 keyboard T8 or mouse T20 p99.9 subtraction from receipt. PRIV-2 compares the cutoff with frame capture and input receipt. Use mapped tick_ms minus 16 ms only for its specified pause cutoff. No added delivery interval, second correction or required third timestamp.
+
+An affected capture invalidates all its uses, including a repeat across segment rotation. A prohibited display interval alone removes the affected presentation and leaves legal uses of a valid source intact. No frame-rate tolerance is added to the capture predicate. P6/14 applies these checks to elevated and ordinary repair, including final revision comparison. P6/15 replaces FrameCoverage with the existing immutable snapshots of scoped prohibitions. Later changes are handled by live and sealed correction. The stages listed below describe dated measurements and do not require new approval waits. A completed still can outlive its pixel buffer and a trimmed prohibition snapshot. The pre-submit check alone cannot prove this case. Mixed MP4 parts and changes after segment closure also depend on live and final correction.
+
 The initial revision added CPU/fence observations. The GPU-detail revision adds
 separate GPU timestamp intervals and queues video submission before thumbnail
 submission for the same approved native image. It preserves frame selection,
-VID-4 slot selection, the single conversion, GPU4/RAM20 and publication approval.
+VID-4 slot selection, the single conversion, four GPU textures and the 22-buffer CPU pool and publication approval.
 This ordering change is not a repair for ready-but-uncollected conversions.
 All new state, timers, formatting and extra fence probes are compiled only with
 `dev-log`. Use a release diagnostic build:
@@ -20,6 +28,12 @@ cargo test -p screen-fix-core --release --lib --features dev-log video_diagnosti
 ```
 
 ## Pressure reason at refusal
+
+A conversion fence observation measures completion of the original conversion commands.
+It does not prove that the separate completion notification, a later Map retry, or CPU
+row copying has finished. The extra diagnostic read never retires a completion ticket
+or wakes the capture owner. Normal sample access still requires the owner's completion
+check, including the applicable ticket.
 
 The existing bounded `video pressure: conversion busy` series now includes:
 
@@ -106,17 +120,13 @@ scheduling, shared GPU work and diagnostic overhead. Avoid suspend while measuri
 - Frequent short polling gaps with large incomplete-fence offsets: the GPU queue
   remains unfinished; this is not explained by merely infrequent CPU checks.
 - Large `blit_call` / `signal_flush`: CPU/driver calls themselves held the owner.
-- Resource-limit counts or the existing video queue-full series: downstream
+- Resource-limit counts or missing encoder inputs: downstream
   ownership/consumption pressure, distinct from pending conversion.
 
 Two in-flight conversions could hide short GPU latency but would require changing
 the documented single-conversion contract and bounding output surfaces/software
 staging separately. They do not increase sustained GPU throughput. Separate OS
 processes are not needed for this experiment. No such change is included here.
-
-Status: static checks and independent review only; the assistant did not compile
-or run the recorder/tests. Existing successful stress tests predate this change.
-
 
 ## GPU-detail revision (2026-12-02)
 

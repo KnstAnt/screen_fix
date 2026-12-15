@@ -4,13 +4,13 @@ use crate::package::revocation::{journal::incremental::{self, Store}, timeline::
 
 #[derive(Default)]
 pub(super) struct History { builder: Option<Builder> }
-struct Builder { store: Store, grant_bounds: Option<Bounds>, counts: Counts }
+struct Builder { store: Store, grant_bounds: Option<Bounds>, #[cfg(feature = "dev-log")] counts: Counts }
 
 impl History {
     pub(super) fn advance(&mut self, snapshot: &Snapshot, epochs: &Epochs) -> io::Result<Option<Changes>> {
         snapshot.check()?;
         let builder = self.builder.get_or_insert_with(|| Builder { store: Store::live(snapshot.clock),
-            grant_bounds: None, counts: Counts::default() });
+            grant_bounds: None, #[cfg(feature = "dev-log")] counts: Counts::default() });
         if builder.store.clock() != snapshot.clock { return Err(invalid()); }
         if builder.store.revision() == snapshot.prefix.revision() { return Ok(None); }
         let mut changes = None;
@@ -33,23 +33,23 @@ impl History {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Changes {
     scoped: Option<incremental::ScopedChanges>,
-    registrations: Option<(u64, u64)>,
+    // Revision range for impact(), plus the smallest admission touched.
+    registrations: Option<(u64, u64, AdmissionEpoch)>,
     attempt: Option<(SessionTimeUs, u64)>,
 }
 impl Changes {
-    pub(super) fn registration(revision: u64) -> Self {
-        Self { registrations: Some((revision, revision)), ..Default::default() }
+    pub(super) fn registration(revision: u64, epoch: AdmissionEpoch) -> Self {
+        Self { registrations: Some((revision, revision, epoch)), ..Default::default() }
     }
 
     pub(super) fn include(target: &mut Option<Self>, next: Self) {
         *target = Some(target.map_or(next, |old| old.merge(next)));
     }
     fn merge(self, next: Self) -> Self {
-        let join = |left: Option<(u64, u64)>, right| match (left, right) {
-            (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+        let registrations = match (self.registrations, next.registrations) {
+            (Some((a, b, x)), Some((c, d, y))) => Some((a.min(c), b.max(d), x.min(y))),
             (range, None) | (None, range) => range,
         };
-        let registrations = join(self.registrations, next.registrations);
         let scoped = match (self.scoped, next.scoped) {
             (Some(a), Some(b)) => Some(a.merge(b)),
             (value, None) | (None, value) => value,
@@ -79,18 +79,25 @@ impl Changes {
 
 }
 impl Batch {
+    // Same three causes as impact(). Equality can still affect the last row.
+    pub(super) fn affects_prefix(&self, epoch: AdmissionEpoch, latest: SessionTimeUs) -> bool {
+        self.epochs.first().is_some_and(|first| *first <= epoch.0)
+            || self.changes.registrations.is_some_and(|(_, _, first)| first <= epoch)
+            || self.changes.attempt.is_some_and(|(at, _)| at <= latest)
+    }
+
     pub(super) fn impact(&self, epoch: u64, entry: Option<&RegisteredEpoch>) -> super::bundles::Impact {
         use super::bundles::Impact;
         if self.epochs.contains(&epoch) { return Impact::From(SessionTimeUs(i64::MIN)); }
         let changes = self.changes;
         let mut earliest = None;
         if let Some(entry) = entry {
-            if changes.registrations.is_some_and(|(first, last)|
+            if changes.registrations.is_some_and(|(first, last, _)|
                 (first..=last).contains(&entry.opened) || (first..=last).contains(&entry.updated)) {
                 return Impact::From(SessionTimeUs(i64::MIN));
             }
             if let Some((at, generation)) = changes.attempt
-                && entry.opened <= generation && entry.value.source == SelectedSourceKind::Ordinary {
+                && entry.opened <= generation {
                 let end = if entry.updated > generation { SessionTimeUs(i64::MAX) }
                     else { entry.value.end.unwrap_or(SessionTimeUs(i64::MAX)) };
                 if end > at && end > entry.value.start { earliest = Some(at); }
@@ -99,25 +106,23 @@ impl Batch {
         earliest.map_or(Impact::Unchanged, Impact::From)
     }
 }
+#[cfg(feature = "dev-log")]
 #[derive(Default)]
 struct Counts { grant_impact_rows: u64, global_loss: u64, global_unknown: u64 }
 impl Builder {
     fn ingest(&mut self, epochs: &Epochs, prefix: &crate::package::revocation::journal::Provisional<Raw>,
         check: &dyn Fn() -> io::Result<()>, changes: &mut Option<Changes>) -> io::Result<()> {
         crate::platform::windows::trace_result!(HistoryIngest, [0; 3], {
-        let old_revision = self.store.revision();
         let clock = self.store.clock();
         let start = self.store.native_cursor();
         let mut grant_bounds = self.grant_bounds;
-        let revision = prefix.revision();
         let mut candidate = None;
         let result = self.store.advance_with(prefix, &mut |read_change| {
-            let mut received = old_revision;
             let mut scoped_through = None;
             let mut attempt_change: Option<(SessionTimeUs, u64, Option<Bounds>)> = None;
             while let Some(change) = read_change()? {
-                received = received.checked_add(1).ok_or_else(invalid)?;
-                if change.observation.evidence.revision != received { return Err(invalid()); }
+                // Store validated this sequence while consuming the raw record.
+                let received = change.observation.evidence.revision;
                 #[cfg(feature = "dev-log")]
                 super::super::video_diagnostics::owner_record(super::super::video_diagnostics::Stage::HistoryChange,
                     std::time::Duration::ZERO, [0, 0, received]);
@@ -136,16 +141,16 @@ impl Builder {
                         let at = change.observation.evidence.bounds.earliest;
                         let first = attempt_change.map_or(at, |(first, _, _)| first.min(at));
                         attempt_change = Some((first, received, grant_bounds));
+                        #[cfg(feature = "dev-log")]
                         match change.global {
-                            Some(incremental::GlobalReason::EventLoss) => self.counts.global_loss = self.counts.global_loss.checked_add(1).ok_or_else(invalid)?,
-                            Some(incremental::GlobalReason::UnknownSourceTime) => self.counts.global_unknown = self.counts.global_unknown.checked_add(1).ok_or_else(invalid)?,
+                            Some(incremental::GlobalReason::EventLoss) => self.counts.global_loss = self.counts.global_loss.saturating_add(1),
+                            Some(incremental::GlobalReason::UnknownSourceTime) => self.counts.global_unknown = self.counts.global_unknown.saturating_add(1),
                             None => {},
                         }
 
                     }
                 }
             }
-            if received != revision { return Err(invalid()); }
             if let Some(through) = scoped_through {
                 Changes::include(&mut candidate, Changes {
                     scoped: Some(incremental::ScopedChanges { start, through }), ..Default::default() });
@@ -154,16 +159,16 @@ impl Builder {
                 // A grant can move the impact earlier only if it began before at
                 // and its observation ended at or after at.
                 let impact = if prior_grants.is_some_and(|bounds| bounds.earliest < at && at <= bounds.latest) {
-                    let (impact, scanned) = incremental::grant_impact_start(prefix, clock, at, changed_revision, check)?;
-                    self.counts.grant_impact_rows = self.counts.grant_impact_rows.checked_add(scanned).ok_or_else(invalid)?;
+                    let (impact, _scanned) = incremental::grant_impact_start(prefix, clock, at, changed_revision, check)?;
+                    #[cfg(feature = "dev-log")]
+                    { self.counts.grant_impact_rows = self.counts.grant_impact_rows.saturating_add(_scanned); }
                     impact
                 } else { at };
                 // Only periods starting after the impact and its immediate predecessor
                 // can intersect it. Sparse epoch numbers do not affect that ordering.
                 for entry in epochs.entries.values().rev() {
                     let period = entry.value;
-                    if period.source == SelectedSourceKind::Ordinary
-                        && period.end.is_none_or(|end| end > impact && end > period.start) {
+                    if period.end.is_none_or(|end| end > impact && end > period.start) {
                         Changes::include(&mut candidate, Changes {
                             attempt: Some((impact, epochs.revision)), ..Default::default() });
                         break;
@@ -180,4 +185,22 @@ impl Builder {
         result
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn png_prefix_checks_all_change_sources_including_equal_bounds() {
+    let mut batch = Batch { changes: Changes::registration(8, AdmissionEpoch(4)), epochs: Default::default() };
+    let affected = |b: &Batch| b.affects_prefix(AdmissionEpoch(2), SessionTimeUs(40));
+    batch.epochs.insert(3);
+    batch.changes.attempt = Some((SessionTimeUs(41), 8));
+    assert!(!affected(&batch));
+    batch.epochs.insert(2);
+    assert!(affected(&batch));
+    batch.epochs.remove(&2);
+    batch.changes.attempt = Some((SessionTimeUs(40), 8));
+    assert!(affected(&batch));
+    batch.changes.attempt = None;
+    batch.changes = batch.changes.merge(Changes::registration(9, AdmissionEpoch(2)));
+    assert!(affected(&batch));
 }

@@ -51,7 +51,6 @@ pub(crate) struct HeldSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SyntheticHeldEdge {
-    pub t_us: SessionTimeUs,
     pub edge: HeldEdge,
     pub reason: HeldBoundary,
 }
@@ -246,7 +245,7 @@ impl PhysicalHeld {
     /// Called only with a desktop/integrity-verified modifier/button snapshot.
     /// Ordinary keys retain any independently observed evidence.
     pub fn synchronize(
-        &mut self, synchronization: HeldSynchronization, t_us: SessionTimeUs,
+        &mut self, synchronization: HeldSynchronization,
     ) -> Vec<SyntheticHeldEdge> {
         let HeldSynchronization { modifiers, physical_buttons, swapped, caps_lock, keys } = synchronization;
         let prior = self.snapshot();
@@ -263,28 +262,28 @@ impl PhysicalHeld {
             let identity = HeldIdentity { device: None, holding: Holding::Key {
                 vk: modifier.vk(), scan: None, modifier: Some(modifier),
             } };
-            self.synchronize_one(identity, modifiers & bit != 0, prior.modifiers & bit != 0, t_us, &mut edges);
+            self.synchronize_one(identity, modifiers & bit != 0, prior.modifiers & bit != 0, &mut edges);
         }
         for physical in Button::ALL {
             let logical = physical.mapped(swapped);
             let identity = HeldIdentity { device: None, holding: Holding::Button { logical, physical: Some(physical) } };
             self.synchronize_one(
                 identity, physical_buttons & button_bit(physical) != 0, prior.buttons & button_bit(logical) != 0,
-                t_us, &mut edges,
+                &mut edges,
             );
         }
         edges
     }
 
     fn synchronize_one(
-        &mut self, identity: HeldIdentity, down: bool, previously_down: bool, t_us: SessionTimeUs,
+        &mut self, identity: HeldIdentity, down: bool, previously_down: bool,
         edges: &mut Vec<SyntheticHeldEdge>,
     ) {
         if down {
             self.held.insert(identity);
         }
         if down != previously_down {
-            edges.push(SyntheticHeldEdge { edge: HeldEdge { identity, down }, t_us, reason: HeldBoundary::Synchronization });
+            edges.push(SyntheticHeldEdge { edge: HeldEdge { identity, down }, reason: HeldBoundary::Synchronization });
         }
     }
 
@@ -386,14 +385,14 @@ impl PublishedHeld {
     }
 
     pub fn close(
-        &mut self, t_us: SessionTimeUs, reason: HeldBoundary, selection: impl Fn(HeldIdentity) -> bool,
+        &mut self, reason: HeldBoundary, selection: impl Fn(HeldIdentity) -> bool,
     ) -> Vec<SyntheticHeldEdge> {
         let mut closed = Vec::new();
         self.held.retain(|identity| {
             if !selection(*identity) {
                 return true;
             }
-            closed.push(SyntheticHeldEdge { t_us, edge: HeldEdge { identity: *identity, down: false }, reason });
+            closed.push(SyntheticHeldEdge { edge: HeldEdge { identity: *identity, down: false }, reason });
             false
         });
         closed
@@ -477,20 +476,19 @@ mod tests {
             assert!(!observe(&mut held, release, 2_000, None).held.alt_gr);
         }
 
-        // A pause closes the selected published holdings with synthetic releases at its time.
+        // A pause closes the selected published holdings with synthetic releases.
         let mut held = PhysicalHeld::default();
         let shift = observe(&mut held, hook_key(0xa0, 0x2a, 0), 0, None).edge.expect("a shift edge");
         let button = observe(&mut held, hook_pointer(WM_LBUTTONDOWN, 0), 1_000, None).edge.expect("a button edge");
         let mut published = PublishedHeld::default();
         published.published(shift);
         published.published(button);
-        let at = SessionTimeUs(9_000);
-        let keys = published.close(at, HeldBoundary::Pause, |identity| matches!(identity.holding, Holding::Key { .. }));
+        let keys = published.close(HeldBoundary::Pause, |identity| matches!(identity.holding, Holding::Key { .. }));
         assert_eq!(keys, [SyntheticHeldEdge {
-            t_us: at, edge: HeldEdge { identity: shift.identity, down: false }, reason: HeldBoundary::Pause,
+            edge: HeldEdge { identity: shift.identity, down: false }, reason: HeldBoundary::Pause,
         }]);
         assert_eq!(published.modifiers_and_buttons(), (0, button_bit(Button::Left)));
-        assert_eq!(published.close(at, HeldBoundary::Pause, |_| true).len(), 1);
+        assert_eq!(published.close(HeldBoundary::Pause, |_| true).len(), 1);
         assert!(!published.buttons_down());
     }
 }

@@ -10,7 +10,7 @@ use std::{
 use crate::protocol::SessionTimeUs;
 #[cfg(test)]
 use crate::protocol::StreamId;
-use crate::package::journal::{JournalError, JournalGroup, JournalFile, JournalStep, StreamSummary, JOURNAL_CAPACITY, Flush, ReadablePrefix};
+use crate::package::journal::{JournalError, JournalGroup, JournalFile, JournalStep, StreamSummary, Flush, ReadablePrefix};
 use super::timeline::{self, Evidence, Span};
 use super::reconcile::{self, Observation};
 
@@ -53,11 +53,84 @@ pub(crate) const CHUNK_RECORDS: usize = 1024;
 const MERGE_FAN_IN: u64 = 16;
 const RECORD_BYTES: u64 = 4096;
 
+// Source evidence alone absorbs the larger burst. A visit still yields
+// to the other journals and Frames after at most 256 FIFO commands.
+const EVIDENCE_CAPACITY: usize = 10_000;
+const EVIDENCE_BATCH: usize = 256;
+
 enum Command<T> {
     Append(T),
     Prefix { kind: Flush, published: Option<ReadablePrefix>, reply: mpsc::SyncSender<ReadablePrefix> },
     #[cfg(test)]
     Inspect(mpsc::SyncSender<(Option<u64>, (u64, u64))>),
+}
+
+#[cfg(feature = "dev-log")]
+type Queued<T> = (std::time::Instant, Command<T>);
+#[cfg(not(feature = "dev-log"))]
+type Queued<T> = Command<T>;
+
+#[cfg(all(test, windows))]
+pub(crate) fn report_raw_layout() {
+    use super::raw::Raw;
+    use std::mem::size_of;
+    use screen_fix_native_observation::fifo::{Sender, Receiver};
+    let (entry, shared, senders) = screen_fix_native_observation::fifo::layout_bytes::<Queued<Raw>>();
+    println!("PERF_EVIDENCE_LAYOUT raw={} command={} queued={} timing_extra={} capacity={} batch={} queue_payload={} batch_payload=0 sender_handle={} receiver_handle={} shared={shared} senders={senders} allocator_overhead=NA_not_exposed",
+        size_of::<Raw>(), size_of::<Command<Raw>>(), entry,
+        entry - size_of::<Command<Raw>>(), EVIDENCE_CAPACITY, EVIDENCE_BATCH,
+        EVIDENCE_CAPACITY * entry,
+        size_of::<Sender<Queued<Raw>>>(), size_of::<Receiver<Queued<Raw>>>());
+}
+
+#[cfg(feature = "dev-log")]
+impl<T> Command<T> {
+    fn index(&self) -> usize {
+        match self {
+            Self::Append(_) => 0,
+            Self::Prefix { .. } => 1,
+            #[cfg(test)]
+            Self::Inspect(_) => 2,
+        }
+    }
+}
+
+#[cfg(feature = "dev-log")]
+#[derive(Default)]
+struct Writing {
+    extracted: [u64; 3],
+    max_age_us: [u128; 3],
+    batches: u64,
+    max_batch: usize,
+    append_us: u128,
+    prefix_us: u128,
+    buffered_requests: u64,
+    disk_requests: u64,
+    reused: u64,
+    unread_replies: u64,
+    last: Option<std::time::Instant>,
+}
+
+#[cfg(feature = "dev-log")]
+impl Writing {
+    fn report(&mut self, file: &JournalFile, fifo: screen_fix_native_observation::fifo::Counts, final_batch: bool) {
+        crate::devlog::devlog!("evidence_io",
+            "final={final_batch} capacity={} initial_depth=0 depth={} peak={} merged=0 append_received={} append_age_max_us={} prefix_received={} prefix_age_max_us={} written_revision={} bytes={} synced_revision={:?} batches={} max_batch={} append_us={} prefix_us={} buffered_requests={} disk_requests={} reused={} unread_replies={}",
+            fifo.capacity, fifo.depth, fifo.observed_peak, self.extracted[0], self.max_age_us[0],
+            self.extracted[1], self.max_age_us[1], file.written_rows(), file.appended_bytes(),
+            file.synced_rows(), self.batches, self.max_batch, self.append_us, self.prefix_us,
+            self.buffered_requests, self.disk_requests, self.reused, self.unread_replies);
+        self.last = Some(std::time::Instant::now());
+    }
+}
+
+fn invalidate(failed: &AtomicBool, _reason: &'static str) {
+    #[cfg(feature = "dev-log")]
+    if !failed.swap(true, Ordering::Release) {
+        crate::devlog::devlog!("evidence_invalid", "first_reason={_reason}");
+    }
+    #[cfg(not(feature = "dev-log"))]
+    failed.store(true, Ordering::Release);
 }
 
 type HistoryService = Box<dyn FnMut(&mut JournalFile) -> bool + Send>;
@@ -66,7 +139,7 @@ pub(crate) struct Recorder<T: JournalRecord = Evidence> {
     history: std::sync::mpsc::SyncSender<HistoryService>,
     pub(crate) wake: Arc<screen_fix_native_observation::fifo::Wake>,
     path: PathBuf,
-    input: screen_fix_native_observation::fifo::Sender<Command<T>>,
+    input: screen_fix_native_observation::fifo::Sender<Queued<T>>,
     failed: Arc<AtomicBool>,
 }
 
@@ -88,13 +161,9 @@ impl<T: JournalRecord> Recorder<T> {
     }
 
     fn send(&self, command: Command<T>) -> bool {
-        use screen_fix_native_observation::fifo::Delivery;
-        match self.input.send_counted(command, |lost| {
-            if matches!(lost, Command::Append(_)) { self.invalidate(); }
-        }) {
-            Delivery::Queued | Delivery::Evicted(()) => !self.failed(),
-            Delivery::Closed => false,
-        }
+        #[cfg(feature = "dev-log")]
+        let command = (std::time::Instant::now(), command);
+        self.input.send_or_return(command, |_| ()).is_ok() && !self.failed()
     }
 
     pub(crate) fn snapshot_from(&self, kind: Flush, published: Option<ReadablePrefix>,
@@ -106,11 +175,12 @@ impl<T: JournalRecord> Recorder<T> {
             return Err(io::Error::other("Evidence prefix request unavailable"));
         }
         let prefix = loop {
-            check()?;
-            check_open_failure(&self.failed)?;
             match result.recv_timeout(std::time::Duration::from_millis(5)) {
                 Ok(value) => break value,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    check()?;
+                    check_open_failure(&self.failed)?;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::other("Evidence prefix disconnected")),
             }
         };
@@ -127,10 +197,13 @@ impl<T: JournalRecord> Recorder<T> {
     #[cfg(test)]
     pub(crate) fn snapshot_counts(&self) -> (u64, u64) { self.state().1 }
     pub fn failed(&self) -> bool { self.failed.load(Ordering::Acquire) }
-    pub fn invalidate(&self) { self.failed.store(true, Ordering::Release); }
+    pub fn invalidate(&self) { invalidate(&self.failed, "producer"); }
     pub fn append(&self, record: T) -> bool {
         let valid = !self.failed() && record.valid_for_append();
         if valid && self.send(Command::Append(record)) { return true; }
+        #[cfg(feature = "dev-log")]
+        invalidate(&self.failed, if valid { "append_unavailable" } else { "invalid_append" });
+        #[cfg(not(feature = "dev-log"))]
         self.invalidate();
         false
     }
@@ -157,7 +230,7 @@ impl<T: JournalRecord> Owner<T> {
         let failed = Arc::new(AtomicBool::new(false));
         let failure = failed.clone();
         let wake = group.wake.clone();
-        let (input, mut commands) = screen_fix_native_observation::fifo::channel_with_capacity::<Command<T>>(wake.clone(), JOURNAL_CAPACITY);
+        let (input, mut commands) = screen_fix_native_observation::fifo::channel_with_capacity::<Queued<T>>(wake.clone(), EVIDENCE_CAPACITY);
         let (history, attachment) = mpsc::sync_channel::<HistoryService>(1);
         let mut service = None;
         let mut readable: Option<ReadablePrefix> = None;
@@ -165,13 +238,26 @@ impl<T: JournalRecord> Owner<T> {
         let mut last_native = None;
         #[cfg(test)]
         let mut counts = (0, 0);
-        let mut batch = Vec::with_capacity(JOURNAL_CAPACITY);
+        #[cfg(feature = "dev-log")]
+        let mut stats = Writing::default();
+        let resume = wake.clone();
         let result = group.add_source(path.clone(), move |file| {
-            for _ in 0..JOURNAL_CAPACITY {
+            #[cfg(feature = "dev-log")]
+            let mut processed = 0;
+            for _ in 0..EVIDENCE_BATCH {
                 let Ok(command) = commands.try_recv() else { break; };
-                batch.push(command);
-            }
-            for command in batch.drain(..) {
+                #[cfg(feature = "dev-log")]
+                let command = {
+                    let (at, command) = command;
+                    let i = command.index();
+                    stats.extracted[i] += 1;
+                    stats.max_age_us[i] = stats.max_age_us[i].max(at.elapsed().as_micros());
+                    command
+                };
+                #[cfg(feature = "dev-log")]
+                { processed += 1; }
+                #[cfg(feature = "dev-log")]
+                let started = std::time::Instant::now();
                 match command {
                     Command::Append(mut record) => {
                         let revision = file.written_rows().checked_add(1).ok_or_else(|| file.error(JournalStep::Order, None))?;
@@ -192,14 +278,17 @@ impl<T: JournalRecord> Owner<T> {
                                 last_session = Some(at);
                             }
                         }
+                        #[cfg(feature = "dev-log")]
+                        { stats.append_us += started.elapsed().as_micros(); }
                     }
                     Command::Prefix { kind, published, reply } => {
                         let rows = file.written_rows();
-                        let known = published.filter(|prefix| prefix.rows == rows).or(readable)
-                            .filter(|prefix| prefix.rows == rows);
+                        let known = published.into_iter().chain(readable).find(|prefix| prefix.rows == rows);
                         let prefix = if file.synced_rows() == Some(rows) || (known.is_some() && matches!(kind, Flush::Buffered)) {
                             #[cfg(test)]
                             { counts.1 += 1; }
+                            #[cfg(feature = "dev-log")]
+                            { stats.reused += 1; }
                             match known {
                                 Some(prefix) => prefix,
                                 None => file.flushed_prefix()?,
@@ -211,16 +300,45 @@ impl<T: JournalRecord> Owner<T> {
                             file.flushed_prefix()?
                         };
                         readable = Some(prefix);
-                        let _ = reply.try_send(prefix);
+                        let _response = reply.try_send(prefix);
+                        #[cfg(feature = "dev-log")]
+                        {
+                            stats.prefix_us += started.elapsed().as_micros();
+                            stats.unread_replies += u64::from(_response.is_err());
+                            match kind {
+                                Flush::Buffered => stats.buffered_requests += 1,
+                                Flush::Os => stats.disk_requests += 1,
+                            }
+                        }
                     }
                     #[cfg(test)]
                     Command::Inspect(reply) => { let _ = reply.try_send((file.synced_rows(), counts)); }
                 }
             }
+            #[cfg(feature = "dev-log")]
+            if processed != 0 {
+                stats.batches += 1;
+                stats.max_batch = stats.max_batch.max(processed);
+            }
             if service.is_none() { service = attachment.try_recv().ok(); }
             if let Some(step) = &mut service && !step(file) { service = None; }
-            Ok(!commands.is_closed() || !commands.is_empty())
-        }, move |error| { failure.store(true, Ordering::Release); on_failure(error); });
+            // Observe closure before the tail, as in Receiver::is_drained.
+            // A later enqueue/close publishes its own wake. Re-arm the same
+            // owner latch for an existing tail, including after Stop.
+            let closed = commands.is_closed();
+            let pending = !commands.is_empty();
+            if pending { resume.publish(); }
+            let open = !closed || pending;
+            #[cfg(feature = "dev-log")]
+            if !open || stats.last.is_none_or(|at| at.elapsed().as_secs() >= 1) {
+                stats.report(file, commands.counts(), !open);
+            }
+            Ok(open)
+        }, move |error| {
+            invalidate(&failure, "writer");
+            crate::devlog::devlog!("evidence_io", "writer_failed step={:?}", error.step);
+            on_failure(error);
+        });
         Self { recorder: Recorder { history, wake, path, input, failed }, result }
     }
     pub fn recorder(&self) -> Recorder<T> { self.recorder.clone() }
@@ -229,10 +347,17 @@ impl<T: JournalRecord> Owner<T> {
     }
     pub fn seal(self) -> io::Result<Sealed<T>> {
         self.recorder.input.close();
-        let summary = self.result.recv().map_err(io::Error::other)?.map_err(io::Error::other)?;
+        crate::devlog::devlog!("evidence_seal", "phase=input_closed");
+        let result = self.result.recv().map_err(io::Error::other).and_then(|result| result.map_err(io::Error::other));
+        #[cfg(feature = "dev-log")]
+        if result.is_err() { crate::devlog::devlog!("evidence_seal", "result=writer_error"); }
+        let summary = result?;
         if self.recorder.failed() || summary.dropped != 0 || summary.data_rows != summary.rows || summary.offered != summary.rows {
+            crate::devlog::devlog!("evidence_seal", "result=incomplete rows={} offered={} dropped={}", summary.rows, summary.offered, summary.dropped);
             return Err(technical_error(io::ErrorKind::Other, "The accepted foreground evidence journal is incomplete"));
         }
+        crate::devlog::devlog!("evidence_seal", "result=ok revision={} buffered_flushes={} disk_syncs={} disk_max_us={}",
+            summary.rows, summary.buffered_flushes, summary.os_flushes, summary.os_flush_max_us);
         Ok(Sealed { path: self.recorder.path.clone(), revision: summary.rows, failed: self.recorder.failed.clone(), _record: PhantomData })
     }
 }
@@ -269,11 +394,25 @@ impl Provisional<Observation> {
     }
 }
 impl<T: JournalRecord> Sealed<T> {
+    #[cfg(feature = "dev-log")]
+    pub(crate) fn source_bytes(&self) -> Option<u64> { std::fs::metadata(&self.path).ok().map(|m| m.len()) }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn check(&self) -> io::Result<()> { check_open_failure(&self.failed) }
 }
 
 pub(crate) struct Ordered { starts: PathBuf, ends: PathBuf, pub revision: u64, failed: Arc<AtomicBool>, source_failed: Option<Arc<AtomicBool>> }
+#[cfg(all(test, feature = "dev-log"))]
+#[derive(Default, serde::Serialize)]
+pub(crate) struct OrderMetrics {
+    source_sorts: u64, start_sorts: u64, end_sorts: u64, other_sorts: u64,
+    source_rows: u64, sort_rows: u64, merged_rows: u64, merge_passes: u64,
+    sort_files: u64, sort_bytes: u64, sort_us: u128,
+    resolved: u64, empty_source: u64, input_rows: u64, output_rows: u64,
+    resolve_files: u64, resolve_bytes: u64,
+    start_reused: u64, end_reused: u64, end_shared: u64,
+    missing_bytes: u64, pub(crate) errors: u64,
+}
+
 #[derive(Clone)]
 pub(crate) struct SourceOrder { starts: PathBuf, revision: u64, failed: Arc<AtomicBool> }
 
@@ -420,9 +559,18 @@ impl SourceOrder {
     pub(crate) fn resolve_for_operation(&self, admission: u64, directory: &Path,
         check: &dyn Fn() -> io::Result<()>) -> io::Result<Ordered> {
         if self.revision != 0 { return self.resolve_inner(admission, directory, check, false); }
+        #[cfg(feature = "dev-log")]
+        let completed = crate::platform::windows::order_span(false, 0);
         check()?;
         check_open_failure(&self.failed)?;
         if File::open(&self.starts)?.metadata()?.len() != 0 { return Err(super::rows::invalid()); }
+        #[cfg(feature = "dev-log")]
+        {
+            completed();
+            crate::devlog::devlog!("approval_repair", "action=resolve revision=0 reason=empty_source input_rows=0 output_rows=0 temporary_files=0 temporary_bytes=0");
+            #[cfg(test)]
+            crate::platform::windows::fixture_order(|m| m.empty_source += 1);
+        }
         Ok(Ordered { starts: self.starts.clone(), ends: self.starts.clone(), revision: 0,
             failed: self.failed.clone(), source_failed: None })
     }
@@ -435,6 +583,8 @@ impl SourceOrder {
         self.resolve_inner(admission, directory, check, true)
     }
     fn resolve_inner(&self, admission: u64, directory: &Path, check: &dyn Fn() -> io::Result<()>, durable: bool) -> io::Result<Ordered> {
+        #[cfg(feature = "dev-log")]
+        let completed = crate::platform::windows::order_span(false, self.revision);
         check()?;
         check_open_failure(&self.failed)?;
         fs::create_dir_all(directory)?;
@@ -481,7 +631,13 @@ impl SourceOrder {
         if original_overflow || original_count != self.revision {
             return Err(technical_error(io::ErrorKind::Other, "The sorted foreground source history is incomplete"));
         }
-        writer.flush()?; if durable { writer.get_ref().sync_all()?; } drop(writer);
+        writer.flush()?; if durable { writer.get_ref().sync_all()?; }
+        #[cfg(feature = "dev-log")]
+        let temporary_bytes = writer.get_ref().metadata().ok().map(|metadata| metadata.len());
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("approval_repair", "action=resolve revision={} input_rows={original_count} output_rows={count} temporary_files=1 temporary_bytes={temporary_bytes:?} start_reused={start_ordered} end_reused={end_ordered} end_shared={}",
+            self.revision, !end_ordered && !durable && (count <= 1 || all_points));
+        drop(writer);
         let validation = Validation::Derived { seal: self.revision, count };
         if start_ordered && end_ordered {
             // Neither sort will read the file. Verify its stored rows and count
@@ -509,6 +665,22 @@ impl SourceOrder {
             fs::remove_file(path)?;
         }
         check_open_failure(&self.failed)?;
+        #[cfg(feature = "dev-log")]
+        {
+            completed();
+            #[cfg(test)]
+            crate::platform::windows::fixture_order(|m| {
+                m.resolved += 1;
+                m.input_rows += original_count;
+                m.output_rows += count;
+                m.resolve_files += 1;
+                m.resolve_bytes += temporary_bytes.unwrap_or_default();
+                m.missing_bytes += u64::from(temporary_bytes.is_none());
+                m.start_reused += u64::from(start_ordered);
+                m.end_reused += u64::from(end_ordered);
+                m.end_shared += u64::from(!end_ordered && ends == starts);
+            });
+        }
         Ok(Ordered { starts, ends, revision: self.revision, failed: self.failed.clone(), source_failed: None })
     }
 }
@@ -678,6 +850,11 @@ pub(crate) fn sort_input<T: serde::Serialize + serde::de::DeserializeOwned, K: O
     directory: &Path, label: &str, expected: Option<u64>, order: &dyn Fn(&T) -> K,
     next: &mut dyn FnMut() -> io::Result<Option<T>>, validate: &mut dyn FnMut(&T, u64) -> io::Result<()>,
     read: &mut dyn FnMut() -> io::Result<()>, check: &dyn Fn() -> io::Result<()>, durable: bool) -> io::Result<PathBuf> {
+    #[cfg(feature = "dev-log")]
+    let completed = crate::platform::windows::order_span(true, expected.unwrap_or_default());
+    #[cfg(feature = "dev-log")]
+    let (started, mut sort_us, mut merged_rows, mut bytes) =
+        (std::time::Instant::now(), 0_u128, 0_u64, Some(0_u64));
     let mut runs = 0_u64;
     let mut read_revision = 0_u64;
     let mut output: Option<BufWriter<File>> = None;
@@ -693,10 +870,18 @@ pub(crate) fn sort_input<T: serde::Serialize + serde::de::DeserializeOwned, K: O
             read_revision = read_revision.checked_add(1).ok_or_else(|| technical_error(io::ErrorKind::Other, "Evidence revision overflow"))?;
             validate(record, read_revision)?; read()?;
         }
+        #[cfg(feature = "dev-log")]
+        let sort_start = std::time::Instant::now();
         chunk.sort_unstable_by_key(order);
+        #[cfg(feature = "dev-log")]
+        { sort_us += sort_start.elapsed().as_micros(); }
         // A temporary run may span chunks if their sorted key ranges meet in order.
         // Overlapping ranges still go through the bounded merge below.
         if durable || last_key.is_none_or(|last| last > order(&chunk[0])) {
+            #[cfg(feature = "dev-log")]
+            if let Some(writer) = &output {
+                bytes = bytes.and_then(|sum| sum.checked_add(writer.get_ref().metadata().ok()?.len()));
+            }
             output = Some(BufWriter::new(File::create_new(run(directory, label, 0, runs))?));
             runs = runs.checked_add(1).ok_or_else(|| technical_error(io::ErrorKind::Other, "Too many evidence runs"))?;
         }
@@ -705,9 +890,15 @@ pub(crate) fn sort_input<T: serde::Serialize + serde::de::DeserializeOwned, K: O
         for event in chunk { check()?; write_row(writer, &event)?; }
         writer.flush()?;
     }
+    #[cfg(feature = "dev-log")]
+    if let Some(writer) = &output {
+        bytes = bytes.and_then(|sum| sum.checked_add(writer.get_ref().metadata().ok()?.len()));
+    }
     drop(output);
     if expected.is_some_and(|count| read_revision != count) { return Err(technical_error(io::ErrorKind::Other, "Truncated sealed foreground evidence sequence")); }
     if runs == 0 { File::create_new(run(directory, label, 0, 0))?; runs = 1; }
+    #[cfg(feature = "dev-log")]
+    let mut temporary_files = runs;
     let mut pass = 0;
     while runs > 1 {
         let mut merged = 0;
@@ -715,13 +906,40 @@ pub(crate) fn sort_input<T: serde::Serialize + serde::de::DeserializeOwned, K: O
         while first < runs {
             let end = first.saturating_add(MERGE_FAN_IN).min(runs);
             let paths = (first..end).map(|i| run(directory, label, pass, i)).collect::<Vec<_>>();
-            merge_keyed_with_flush::<T, K>(&paths, &run(directory, label, pass + 1, merged), order, check, read, durable)?;
+            let target = run(directory, label, pass + 1, merged);
+            let _count = merge_keyed_with_flush::<T, K>(&paths, &target, order, check, read, durable)?;
+            #[cfg(feature = "dev-log")]
+            {
+                merged_rows += _count;
+                temporary_files += 1;
+                bytes = bytes.and_then(|sum| sum.checked_add(fs::metadata(&target).ok()?.len()));
+            }
             for path in paths { fs::remove_file(path)?; }
             first = end; merged += 1;
         }
         runs = merged; pass += 1;
     }
     check()?;
+    #[cfg(feature = "dev-log")]
+    completed();
+    #[cfg(all(test, feature = "dev-log"))]
+    crate::platform::windows::fixture_order(|m| {
+        match label {
+            "source" => { m.source_sorts += 1; m.source_rows += read_revision; }
+            "resolved-start" => m.start_sorts += 1,
+            "resolved-end" => m.end_sorts += 1,
+            _ => m.other_sorts += 1,
+        }
+        m.sort_rows += read_revision;
+        m.merged_rows += merged_rows;
+        m.merge_passes += pass as u64;
+        m.sort_files += temporary_files;
+        m.sort_bytes += bytes.unwrap_or_default();
+        m.missing_bytes += u64::from(bytes.is_none());
+        m.sort_us += sort_us;
+    });
+    #[cfg(feature = "dev-log")]
+    crate::devlog::devlog!("approval_repair", "action=sort kind={label} rows={read_revision} merged_rows={merged_rows} passes={pass} temporary_files={temporary_files} temporary_bytes={bytes:?} sort_us={sort_us} elapsed_us={}", started.elapsed().as_micros());
     Ok(run(directory, label, pass, 0))
 }
 

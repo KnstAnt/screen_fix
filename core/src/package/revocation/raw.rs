@@ -24,6 +24,8 @@ pub(crate) enum Source {
         anchor: Option<MessageTickAnchor>,
         bounds: Option<(QpcTick, QpcTick)>,
     },
+    /// Exact lifecycle boundary for one admission. Receipt may be much later.
+    Boundary { admission: u64, at: QpcTick, allowed: bool },
     Snapshot {
         read: Read,
         admission: u64,
@@ -89,6 +91,7 @@ impl JournalRecord for Raw {
                     && permission.is_some() == generation.is_some() && generation != Some(0)
                     && permission.is_none_or(|p| p.earliest <= p.latest
                         && read.clock.time(read.after).ok() == Some(p.latest)),
+                Source::Boundary { admission, at, .. } => admission != 0 && at <= self.received,
                 Source::Loss { first, count } => count != 0 && first <= self.received,
                 Source::Barrier => true,
             }
@@ -127,6 +130,13 @@ impl Raw {
                 evidence.bounds = Bounds::new(clock.time(read.before).ok()?, clock.time(read.after).ok()?)?;
                 evidence.eligibility = if permission.is_some() { Eligibility::Allowed } else { Eligibility::Unknown };
                 (ObservationKind::Snapshot { ordinary_permission: permission }, generation)
+            }
+            Source::Boundary { admission, at, allowed } => {
+                let at = clock.time(at).ok()?;
+                evidence.scope = Scope::Admission(admission);
+                evidence.bounds = Bounds { earliest: at, latest: at };
+                evidence.eligibility = if allowed { Eligibility::Allowed } else { Eligibility::Unknown };
+                (ObservationKind::Boundary, None)
             }
             Source::Loss { first, .. } => {
                 evidence.bounds = Bounds::new(clock.time(first).ok()?, received)?;

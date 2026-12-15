@@ -19,7 +19,7 @@ use screen_fix_core::{
 };
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use screen_fix_core::session::hotkey::{ControlOutcome, DEBUGGER_FUNCTION, HotkeyActivation, HotkeyBindings, RecorderAction};
+use screen_fix_core::session::hotkey::{ControlOutcome, DEBUGGER_FUNCTION, HotkeyBindings, RecorderAction};
 
 /// The Recorder's state. Fields drop in declaration order: the running
 /// attempt's handle (which submits Stop) before the indicator window and the
@@ -59,7 +59,7 @@ impl Indicator {
 /// The setup form: what the next attempt records, and where.
 #[derive(Default)]
 struct Setup {
-    record_clipboard: bool,
+    clipboard_enabled_at: Option<u64>,
     record_pen: bool,
     approved_executables: Vec<ExecutableIdentity>,
     approved_windows: Option<Result<platform::ApprovedWindows, String>>,
@@ -102,7 +102,10 @@ struct HotkeyState {
     bindings: HotkeyBindings,
     registered: Option<platform::RecorderHotkeys>,
     error: Option<String>,
-    probe: Option<Receiver<Result<platform::RecorderHotkeys, String>>>,
+    registering: bool,
+    ready: bool,
+    dirty: bool,
+    invalid: bool,
 }
 
 /// The pending reply and the last result of the fixture Save producer.
@@ -210,20 +213,16 @@ impl eframe::App for ScreenFix {
 
         if self.close_after_recording && matches!(&self.state, RecordingState::Complete(Ok(result))
             if matches!(result.outcome, SessionOutcome::Complete | SessionOutcome::Cancelled)) {
+            self.hotkeys.registered = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
         self.close_after_recording &= self.incomplete_pending || matches!(self.state, RecordingState::Running { .. });
-
-        if matches!(self.state, RecordingState::Idle | RecordingState::Complete(_)) {
-            if let Some(hotkeys) = self.hotkeys.registered.as_mut() {
-                // The hotkey pump requests a repaint for a Start activation; it
-                // does not report the previous attempt's hotkeys clearing.
-                if let Some(activation) = hotkeys.take_start() {
-                    self.start_recording(ctx, Some(activation));
-                } else if !hotkeys.ready_for_start() {
-                    ctx.request_repaint_after(Duration::from_millis(40));
-                }
-            }
+        if !self.close_after_recording && ctx.input(|input| input.viewport().close_requested())
+            && !matches!(self.state, RecordingState::Running { .. }) && !self.incomplete_pending
+        {
+            self.hotkeys.registered = None;
+            return;
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -275,6 +274,7 @@ impl ScreenFix {
         self.indicator.window = None;
         match platform::attach_recorder_window(id) {
             Ok(mut window) => {
+                if let Some(controller) = &self.hotkeys.registered { window.watch_starts(controller); }
                 let observed = match &self.state {
                     RecordingState::Running { session, .. } => window.observe(session),
                     _ => Ok(()),
@@ -328,6 +328,35 @@ impl ScreenFix {
             }
         }
         self.acknowledge_panel(ui);
+        self.publish_setup(ctx);
+    }
+
+    fn pick_path(&mut self, ctx: &egui::Context, choose: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+        if let Some(controller) = &mut self.hotkeys.registered {
+            // Withdraw the previous setup until the new selection (or Cancel)
+            // has been processed. Do not displace a pending registration.
+            let result = controller.file_dialog(true).and_then(|()| {
+                if self.hotkeys.ready { controller.configure(self.hotkeys.bindings, None) } else { Ok(()) }
+            });
+            self.hotkeys.ready = false;
+            if let Err(error) = result {
+                self.hotkeys.error = Some(error.to_string());
+                self.hotkeys.registered = None;
+                self.hotkeys.registering = false;
+                return None;
+            }
+        }
+        let path = choose();
+        // A Start already accepted before entering the picker owns the opt-in.
+        self.poll_hotkeys(ctx);
+        if let Some(controller) = &mut self.hotkeys.registered
+            && let Err(error) = controller.file_dialog(false)
+        {
+            self.hotkeys.error = Some(error.to_string());
+            self.hotkeys.registered = None;
+            self.hotkeys.registering = false;
+        }
+        path
     }
 
     /// The setup form and Start, shown while no attempt runs.
@@ -339,6 +368,7 @@ impl ScreenFix {
             if ui.add_enabled(selected || self.setup.selected.len() < MAX_SELECTED_MONITORS,
                 egui::Checkbox::new(&mut selected, &item.label)).changed()
             {
+                self.hotkeys.dirty = true;
                 self.setup.manual_monitors = true;
                 if selected {
                     self.setup.selected.push(SelectedMonitor {
@@ -354,16 +384,19 @@ impl ScreenFix {
             ui.label(format!("Selected monitor {} is disconnected.", missing.id.0));
         }
         if self.setup.has_disconnected() && ui.button("Remove disconnected selections").clicked() {
+            self.hotkeys.dirty = true;
             self.setup.manual_monitors = true;
             let displays = &self.setup.displays;
             self.setup.selected.retain(|entry| is_connected(displays, &entry.key));
         }
+        let previous_pace = self.setup.pace;
         egui::ComboBox::from_label("Capture rate")
             .selected_text(match self.setup.pace { CapturePace::Fps30 => "30 FPS", CapturePace::Fps60 => "60 FPS pilot" })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.setup.pace, CapturePace::Fps30, "30 FPS");
                 ui.selectable_value(&mut self.setup.pace, CapturePace::Fps60, "60 FPS pilot");
             });
+        if self.setup.pace != previous_pace { self.hotkeys.dirty = true; }
         if let Some(error) = &self.setup.display_error {
             ui.label(error);
         }
@@ -379,6 +412,7 @@ impl ScreenFix {
             let field = egui::TextEdit::singleline(&mut path)
                 .hint_text("Choose a folder or paste its path");
             if ui.add_sized([(ui.available_width() - 82.0).max(40.0), 22.0], field).changed() {
+                self.hotkeys.dirty = true;
                 self.setup.folder = PathBuf::from(path.trim());
             }
             if ui.button("Browse…").clicked() {
@@ -388,21 +422,26 @@ impl ScreenFix {
                 if !self.setup.folder.as_os_str().is_empty() {
                     dialog = dialog.set_directory(&self.setup.folder);
                 }
-                if let Some(folder) = dialog.pick_folder() {
+                if let Some(folder) = self.pick_path(ctx, || dialog.pick_folder()) {
+                    self.hotkeys.dirty = true;
                     self.setup.folder = folder;
                 }
             }
         });
-        ui.checkbox(&mut self.setup.record_clipboard, "Log clipboard changes");
-        ui.checkbox(&mut self.setup.record_pen, "Record pen input");
+        let mut clipboard = self.setup.clipboard_enabled_at.is_some();
+        if ui.checkbox(&mut clipboard, "Log clipboard changes").changed() {
+            self.setup.clipboard_enabled_at = clipboard.then(platform::RecorderHotkeys::clipboard_opt_in_time);
+            self.hotkeys.dirty = true;
+        }
+        if ui.checkbox(&mut self.setup.record_pen, "Record pen input").changed() { self.hotkeys.dirty = true; }
         let idle = self.setup.probe.is_none();
         let addable = self.setup.approved_executables.len() < MAX_APPROVED_EXECUTABLES;
         if ui.add_enabled(idle && addable, egui::Button::new("Add executable…")).clicked() {
-            let chosen = rfd::FileDialog::new()
+            let chosen = self.pick_path(ctx, || rfd::FileDialog::new()
                 .set_title("Choose the application whose input may be recorded")
                 .set_parent(frame)
                 .add_filter("Executables", &["exe"])
-                .pick_file();
+                .pick_file());
             if let Some(chosen) = chosen {
                 self.start_inventory(ctx, Some(chosen));
             }
@@ -420,6 +459,7 @@ impl ScreenFix {
             });
         }
         if let Some(index) = removed {
+            self.hotkeys.dirty = true;
             self.setup.approved_executables.remove(index);
             self.setup.approved_windows = None;
             if !self.setup.approved_executables.is_empty() {
@@ -471,7 +511,12 @@ impl ScreenFix {
         ui.label(format!("Before typing private information in the approved application, pause recording with Ctrl+Alt+F{pause_key}. Resume only when the private information is no longer visible."));
         ui.label("M1 does not hide the recorder or other windows from captured displays. The recording indicator can appear in video and stills.");
         if ui.add_enabled(issue.is_none(), egui::Button::new("Start recording")).clicked() {
-            self.start_recording(ctx, None);
+            self.publish_setup(ctx);
+            if self.hotkeys.ready && let Some(controller) = &self.hotkeys.registered
+                && let Err(error) = controller.start()
+            {
+                self.hotkeys.error = Some(error.to_string());
+            }
         }
     }
 
@@ -524,20 +569,26 @@ impl ScreenFix {
             self.command_error = session.submit(SessionCommand::Resume(PauseReason::User)).err();
         }
         let active = !stopping && matches!(status.phase, SessionPhase::Starting | SessionPhase::Recording | SessionPhase::Paused);
-        if ui.add_enabled(active, egui::Button::new("Stop recording")).clicked() {
-            self.command_error = session.submit(SessionCommand::Stop).err();
-            *stop_requested |= self.command_error.is_none();
-        }
+        let stop = ui.add_enabled(active, egui::Button::new("Stop recording")).clicked();
         // Stop cancels the wait; the user starts again with the child approved.
-        let mut approve = None;
-        if !stopping && status.phase == SessionPhase::Starting
+        let approve = if !stopping && status.phase == SessionPhase::Starting
             && matches!(status.startup, StartupStep::AwaitingApprovedApplication)
             && let Some(found) = &status.launcher_child
             && ui.button(format!("Stop and also approve {}", found.child_name())).clicked()
         {
+            Some(found.clone())
+        } else {
+            None
+        };
+        let close = ui.ctx().input(|input| input.viewport().close_requested());
+        if close {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_after_recording = true;
+        }
+        if stop || approve.is_some() || close {
+            // Stop is latched even if signalling the controller fails.
             self.command_error = session.submit(SessionCommand::Stop).err();
-            *stop_requested |= self.command_error.is_none();
-            approve = self.command_error.is_none().then(|| found.clone());
+            *stop_requested = true;
         }
         if let Some(error) = self.command_error {
             ui.label(match error {
@@ -545,14 +596,7 @@ impl ScreenFix {
                 CommandError::PauseUnavailable => "This pause command is unavailable.",
                 CommandError::ControllerUnavailable => "The session controller is unavailable.",
             });
-        }
-        if ui.ctx().input(|input| input.viewport().close_requested()) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.command_error = session.submit(SessionCommand::Stop).err();
-            *stop_requested |= self.command_error.is_none();
-            self.close_after_recording = *stop_requested;
-        }
-        if let Some(found) = approve {
+        } else if let Some(found) = approve {
             self.setup.approve_child(&found);
             self.refresh_inventory(ui.ctx());
         }
@@ -582,6 +626,7 @@ impl ScreenFix {
                 self.state = RecordingState::Idle;
             }
             if std::mem::take(&mut self.close_after_recording) {
+                self.hotkeys.registered = None;
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -591,6 +636,9 @@ impl ScreenFix {
         let indicator = &self.indicator;
         if indicator.window.is_none() || indicator.window_error.is_some() || indicator.error.is_some() {
             return Some("The recording indicator is unavailable. Restart Screen Fix before recording.");
+        }
+        if self.hotkeys.invalid && !self.hotkeys.dirty {
+            return Some("Correct the recording configuration before starting.");
         }
         if self.incomplete_pending {
             return Some("Acknowledge the incomplete recording result below before starting again.");
@@ -608,14 +656,11 @@ impl ScreenFix {
         if setup.folder.as_os_str().is_empty() {
             return Some("Choose the output directory.");
         }
-        if self.hotkeys.probe.is_some() {
+        if self.hotkeys.registering {
             return Some("Wait for recorder hotkey registration.");
         }
-        let Some(hotkeys) = self.hotkeys.registered.as_ref().filter(|hotkeys| hotkeys.available()) else {
+        if self.hotkeys.registered.is_none() || self.hotkeys.error.is_some() {
             return Some("Register all recorder hotkeys before starting.");
-        };
-        if !hotkeys.ready_for_start() {
-            return Some("Waiting for the previous attempt's hotkeys to clear.");
         }
         None
     }
@@ -662,6 +707,7 @@ impl ScreenFix {
                 return;
             }
         };
+        self.hotkeys.dirty = true;
         if let Some(resolved) = inventory.resolved_executable {
             match resolved {
                 Ok(executable) => if !self.setup.approved_executables.contains(&executable)
@@ -669,6 +715,11 @@ impl ScreenFix {
                 {
                     self.setup.approved_executables.push(executable);
                 },
+                Err(error) if matches!(self.state, RecordingState::Running { .. }) => {
+                    self.setup.approved_windows = Some(Err(error.to_string()));
+                    self.setup.probe = None;
+                    return;
+                }
                 Err(error) => {
                     let remedy = error.remedy();
                     self.state = recording_error(error.to_string(), self.setup.snapshot(error.into_diagnostic()), remedy, ctx);
@@ -707,50 +758,62 @@ impl ScreenFix {
     }
 
     fn register_hotkeys(&mut self, ctx: &egui::Context) {
-        if self.hotkeys.probe.is_some() {
-            return;
-        }
-        let previous = self.hotkeys.registered.take();
-        let bindings = self.hotkeys.bindings;
-        let (send, receive) = mpsc::sync_channel(1);
-        let ctx = ctx.clone();
-        match thread::Builder::new().name("setup-hotkeys".into()).spawn(move || {
-            drop(previous);
+        if self.hotkeys.registering { return; }
+        if self.hotkeys.registered.is_none() {
+            // A replacement controller has no retirement boundary from the old one.
+            self.setup.clipboard_enabled_at = None;
             let repaint = ctx.clone();
-            let result = platform::RecorderHotkeys::open(bindings, std::sync::Arc::new(move || repaint.request_repaint()))
-                .map_err(|error| error.to_string());
-            let _ = send.try_send(result);
-            ctx.request_repaint();
-        }) {
-            Ok(_) => self.hotkeys.probe = Some(receive),
-            Err(error) => self.hotkeys.error = Some(format!("Could not start hotkey registration: {error}.")),
+            match platform::RecorderHotkeys::open(std::sync::Arc::new(move || repaint.request_repaint())) {
+                Ok(controller) => {
+                    if let Some(window) = &mut self.indicator.window { window.watch_starts(&controller); }
+                    self.hotkeys.registered = Some(controller);
+                }
+                Err(error) => {
+                    self.hotkeys.error = Some(error.to_string());
+                    return;
+                }
+            }
+        }
+        self.hotkeys.ready = false;
+        if let Some(controller) = &self.hotkeys.registered {
+            match controller.register(self.hotkeys.bindings) {
+                Ok(()) => self.hotkeys.registering = true,
+                Err(error) => self.hotkeys.error = Some(error.to_string()),
+            }
         }
     }
 
     fn poll_hotkeys(&mut self, ctx: &egui::Context) {
-        let Some(receive) = &self.hotkeys.probe else { return; };
-        let result = match receive.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err("The hotkey registration worker exited.".into()),
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(100));
-                return;
+        let Some(controller) = &self.hotkeys.registered else { return };
+        let registration = controller.registration();
+        // A controller exit can leave a published attempt in the other channel.
+        let started = controller.started();
+        match registration {
+            Ok(result) => {
+                self.hotkeys.registering = false;
+                self.hotkeys.error = result.err().map(|error| error.to_string());
             }
-        };
-        self.hotkeys.probe = None;
-        match result {
-            Ok(hotkeys) => {
-                self.hotkeys.registered = Some(hotkeys);
-                self.hotkeys.error = None;
+            Err(TryRecvError::Disconnected) => {
+                self.hotkeys.registered = None;
+                self.hotkeys.registering = false;
+                self.hotkeys.ready = false;
+                self.hotkeys.error = Some("The session controller exited.".into());
             }
-            Err(error) => { self.hotkeys.error = Some(error); }
+            Err(TryRecvError::Empty) => {}
+        }
+        if let Ok(result) = started {
+            self.hotkeys.ready = false;
+            self.last_status = None;
+            self.setup.clipboard_enabled_at = None;
+            self.command_error = None;
+            self.accept_start(ctx, result);
         }
     }
 
     fn hotkey_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let previous = self.hotkeys.bindings;
         ui.collapsing("Recorder hotkeys", |ui| {
-            ui.add_enabled_ui(self.hotkeys.probe.is_none(), |ui| {
+            ui.add_enabled_ui(!self.hotkeys.registering, |ui| {
                 for action in RecorderAction::ALL {
                     let mut function = self.hotkeys.bindings.function(action);
                     egui::ComboBox::from_label(action.name())
@@ -767,8 +830,8 @@ impl ScreenFix {
         if RecorderAction::ALL.into_iter().any(|action| self.hotkeys.bindings.function(action) == DEBUGGER_FUNCTION) {
             ui.label("Windows reserves F12 for debugger use. If registration fails, choose a different function key under Recorder hotkeys.");
         }
-        let available = self.hotkeys.registered.as_ref().is_some_and(platform::RecorderHotkeys::available);
-        if self.hotkeys.probe.is_some() {
+        let available = self.hotkeys.registered.is_some() && self.hotkeys.error.is_none();
+        if self.hotkeys.registering {
             ui.label("Checking and registering recorder hotkeys…");
         } else {
             if !available {
@@ -780,28 +843,41 @@ impl ScreenFix {
         }
     }
 
-    fn start_recording(&mut self, ctx: &egui::Context, activation: Option<HotkeyActivation>) {
-        if !matches!(self.state, RecordingState::Idle | RecordingState::Complete(_))
-            || self.start_issue().is_some()
-        {
+    fn publish_setup(&mut self, ctx: &egui::Context) {
+        if self.hotkeys.registering || self.hotkeys.error.is_some() { return; }
+        let Some(controller) = &self.hotkeys.registered else { return };
+        if self.hotkeys.dirty { self.hotkeys.invalid = false; }
+        let ready = matches!(self.state, RecordingState::Idle | RecordingState::Complete(_))
+            && !self.close_after_recording && self.start_issue().is_none();
+        if !ready {
+            if self.hotkeys.ready || self.hotkeys.dirty {
+                if let Err(error) = controller.configure(self.hotkeys.bindings, None) {
+                    self.hotkeys.error = Some(error.to_string());
+                }
+                self.hotkeys.ready = false;
+                self.hotkeys.dirty = false;
+            }
             return;
         }
-        let Some(hotkeys) = &mut self.hotkeys.registered else { return };
-        self.last_status = None;
-        self.command_error = None;
+        if self.hotkeys.ready && !self.hotkeys.dirty { return; }
+        self.hotkeys.dirty = false;
         let setup = &self.setup;
-        let clipboard = if setup.record_clipboard { ClipboardMode::OptIn } else { ClipboardMode::Disabled };
         let approved = setup.approved_executables.clone();
-        let config = ResolvedProfile::m1_stub(NonZeroU16::MIN, approved, clipboard, setup.pace)
+        let config = ResolvedProfile::m1_stub(NonZeroU16::MIN, approved, ClipboardMode::Disabled, setup.pace)
             .and_then(|profile| ResolvedCaptureConfig::new(
                 setup.folder.clone(),
                 setup.selected.clone(),
                 profile.with_pen_hid(setup.record_pen),
                 Vec::new(),
-            ));
+            )).and_then(|config| config.with_display_ids(&setup.display_ids));
         let config = match config {
             Ok(config) => config,
             Err(error) => {
+                self.hotkeys.ready = false;
+                self.hotkeys.invalid = true;
+                if let Err(failure) = controller.configure(self.hotkeys.bindings, None) {
+                    self.hotkeys.error = Some(failure.to_string());
+                }
                 self.state = recording_error(
                     error.to_string(),
                     self.setup.snapshot(diagnostic(FailureComponent::Interface, "Resolve the recording configuration")),
@@ -810,14 +886,30 @@ impl ScreenFix {
                 return;
             }
         };
-        match platform::start_recording_with_hotkeys(config, hotkeys, activation) {
+        match controller.configure(self.hotkeys.bindings, Some((config, setup.clipboard_enabled_at))) {
+            Ok(()) => self.hotkeys.ready = true,
+            Err(error) => {
+                self.hotkeys.ready = false;
+                self.hotkeys.error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn accept_start(&mut self, ctx: &egui::Context, result: Result<std::rc::Rc<SessionHandle>, screen_fix_core::CaptureError>) {
+        match result {
             Ok(session) => {
-                let session = std::rc::Rc::new(session);
-                let observed = self.indicator.window.as_mut().map_or(Ok(()), |window| window.observe(&session));
-                self.setup.record_clipboard = false;
+                let observed = self.indicator.window.as_mut().map(|window| window.observe(&session));
+                #[cfg(feature = "fixture-save")]
+                {
+                    // The previous attempt can end before session_controls polls its reply.
+                    self.fixture = FixtureState::default();
+                }
                 self.state = RecordingState::Running { session, status: SessionStatus::default(), stop_requested: false };
-                if let Err(error) = observed {
-                    self.fail_indicator(error.to_string(), error.into_diagnostic());
+                match observed {
+                    Some(Ok(())) if self.indicator.error.is_none() => {}
+                    Some(Err(error)) => self.fail_indicator(error.to_string(), error.into_diagnostic()),
+                    _ => self.fail_indicator("The recording indicator is unavailable.".into(),
+                        diagnostic(FailureComponent::Interface, "Attach the recording indicator")),
                 }
             }
             Err(error) => {
@@ -989,7 +1081,7 @@ fn pause_label(reason: PauseReason) -> &'static str {
 /// The approved application's windows outside the selected monitors.
 fn coverage_lines(ui: &mut egui::Ui, unselected: usize, incomplete: bool) {
     if unselected != 0 {
-        ui.label(format!("The approved application has a window on {unselected} unselected monitor(s)."));
+        ui.label(format!("The approved application has a window on {unselected} unselected monitor(s). Their screens are not recorded. Permitted input is still logged."));
     }
     if incomplete {
         ui.label("Some approved window locations could not be verified.");

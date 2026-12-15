@@ -7,7 +7,7 @@ use std::{
 
 use screen_fix_native_observation::fifo;
 use screen_fix_protocol::ipc::elevated::{
-    ContextEvidence, GrantedInput, InputEvidence, VisitBinding,
+    GrantedInput, InputEvidence,
     runtime::{CoverageReason, Observation, Record},
 };
 
@@ -29,9 +29,7 @@ trait Outgoing {
 
     fn focus(&self) -> &BoundFocus;
 
-    /// The binding of the record, and whether it may leave while the grant
-    /// is still opening.
-    fn scope(&self) -> (VisitBinding, bool);
+    fn allow_opening(&self) -> bool { false }
 
     fn record(&self) -> &Self::Record;
 
@@ -49,7 +47,6 @@ impl Outgoing for input::Item {
 
     fn focus(&self) -> &BoundFocus { &self.focus }
 
-    fn scope(&self) -> (VisitBinding, bool) { (self.record.visit, false) }
 
     fn record(&self) -> &GrantedInput { &self.record }
 
@@ -75,37 +72,30 @@ impl Outgoing for outbox::Item {
 
     fn focus(&self) -> &BoundFocus { &self.focus }
 
-    fn scope(&self) -> (VisitBinding, bool) { (self.focus.visit, self.allow_opening) }
+    fn allow_opening(&self) -> bool { self.allow_opening }
 
     fn record(&self) -> &Observation { &self.evidence }
 
     /// A pending read or commit is rechecked under a provider-backed budget.
     fn gate(&mut self) -> Result<bool> {
-        if let Some(delivery) = &self.delivery
-            && !matches!(delivery, super::context::Delivery::Held(..))
-        {
+        if let Some(delivery) = &self.delivery {
             if self.focus.abort.check().is_err() || self.grant.read_floor(false).is_err() {
                 return Ok(false);
             }
             let lifetime = &self.grant.session().lifetime;
             let deadline = lifetime.after(qpc()?, GATE)?;
-            let Some(_provider) = lifetime.provider(ProviderKind::Egress, deadline) else {
+            let Some(provider) = lifetime.provider(ProviderKind::Egress, deadline) else {
                 return Err(Failure::Supervisor);
             };
-            delivery.gate(&self.grant, &self.focus.abort, &mut self.evidence)?;
+            let completed = delivery.gate(&self.grant, &self.focus.abort, &mut self.evidence)?;
+            lifetime.provider_returned(&provider, completed)?;
         }
         Ok(true)
     }
 
     fn sent(self, published: &mut PublishedProgress) {
-        match self.evidence {
-            Observation::Progress { before_qpc, .. } => self.grant.context_progress(&self.focus, before_qpc, published),
-            Observation::Item { evidence: ContextEvidence::Held(read), .. } => {
-                if let (Some(end), Some(super::context::Delivery::Held(send, wake))) = (read.completed_qpc, self.delivery) {
-                    if send.send(outbox::OwnerEvent::HeldDelivered(read.binding, end)).is_ok() { wake.publish(); }
-                }
-            }
-            _ => {}
+        if let Observation::Progress { before_qpc, .. } = self.evidence {
+            self.grant.context_progress(&self.focus, before_qpc, published);
         }
     }
 }
@@ -128,30 +118,32 @@ fn egress<I: Outgoing>(
 ) -> Result<()> {
     queue.bind();
     let mut published = PublishedProgress::default();
-    let mut pending = Vec::new();
-    while cancel.check().is_ok() {
+    while cancel.check().is_ok() && !queue.is_closed() {
         queue.wait(Some(Instant::now() + POLL));
-        pending.extend(std::iter::from_fn(|| queue.try_recv().ok()).take(capacity));
-        let mut scope = None;
-        for (position, mut item) in pending.drain(..).enumerate() {
+        let batch = queue.depth().min(capacity);
+        let mut scope: Option<Arc<Grant>> = None;
+        for position in 0..batch {
+            let Ok(mut item) = queue.try_recv() else { break };
+            if queue.is_closed() { break; }
             if position != 0 && position % 256 == 0 {
                 if cancel.check().is_err() { return Ok(()); }
             }
-            let binding = item.scope();
-            if scope.as_ref().is_none_or(|(grant, previous, _)| {
-                !Arc::ptr_eq(grant, item.grant()) || *previous != binding
-            }) {
+            if scope.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, item.grant())) {
                 let grant = item.grant();
                 let _ = grant.verify_token(); // Failure is latched for qualification.
-                scope = Some((Arc::clone(grant), binding, grant.qualify_egress(item.focus(), binding.1)));
+                scope = Some(Arc::clone(grant));
             }
-            if let Some((_, _, true)) = &scope {
+            // E3 scopes token inspection to a batch, but window, desktop
+            // and foreground bindings apply to each outgoing record.
+            if item.grant().qualify_egress(item.focus(), item.allow_opening()) {
                 if !item.gate()? { continue; }
-                if writer.send_inner(item.record(), Instant::now() + ESSENTIAL_PROGRESS, Some((item.grant().cancellation(), &item.focus().abort)))? {
+                if writer.send_inner(item.record(), Instant::now() + ESSENTIAL_PROGRESS, Some((item.grant().cancellation(), &item.focus().abort)), None)? {
                     item.sent(&mut published);
                 }
             }
         }
     }
+    // Links retains the pipe. A normal end of egress must leave control alive for Stopped.
+    if queue.is_closed() { writer.0.cancel_on_drop = false; }
     Ok(())
 }

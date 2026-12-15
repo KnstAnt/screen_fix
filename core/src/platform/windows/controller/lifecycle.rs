@@ -8,15 +8,13 @@ use std::{
     cell::{Cell, RefCell},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicI64, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
 };
 
 use crate::{
     capture::save::{FixtureSave, FixtureSaveError, FixtureSaveResult},
-    devlog::devlog,
     platform::windows::clock,
     protocol::SaveId,
     session::{AdmissionBoundary, CommandError, PauseReason, SessionCommand},
@@ -55,9 +53,11 @@ impl Default for CorrectionInbox {
     }
 }
 
+pub(super) type FixtureOpening = Option<AdmissionBoundary>;
+
 #[derive(Default)]
 pub(super) struct Lifecycle {
-    pub(super) fixture_opening: OnceLock<super::super::pipeline::channel::Sender<Option<AdmissionBoundary>>>,
+    pub(super) fixture_opening: OnceLock<super::super::pipeline::channel::Sender<FixtureOpening>>,
     pub(super) fixture_saves: FixtureInbox,
     pub(super) first_source_failure: OnceLock<crate::session::SourceFailure>,
     pub(super) first_attempt: Arc<OnceLock<crate::session::fault::FaultReport>>,
@@ -68,17 +68,29 @@ pub(super) struct Lifecycle {
     pub(super) facts: Mutex<Facts>,
     pub(super) pipeline: OnceLock<Arc<super::super::pipeline::Pipeline>>,
     pub(super) startup_checks: OnceLock<super::super::pipeline::channel::Sender<Option<super::startup::CheckReply>>>,
-    stop: AtomicBool,
+    stop: OnceLock<()>,
+    #[cfg(feature = "dev-log")]
+    pub(super) stop_request: OnceLock<(&'static str, Option<crate::protocol::QpcTick>)>,
     pub(super) environment: Arc<EnvironmentSignals>,
-    pub(super) controller_qpc: AtomicI64,
+    pub(super) controller_progress: ControllerProgress,
     pub(super) hotkey_keys: [u16; 4],
     pub(super) repair_epochs: OnceLock<super::super::pipeline::channel::Sender<super::super::live_repair::Epoch>>,
     pub(super) frames_opening: OnceLock<FramesOpening>,
 }
 
+/// Only the selector consumes controller heartbeat samples. This is not
+/// the attempt time origin and never substitutes for the selector's QPC.
+pub(super) struct ControllerProgress(pub(super) concurrent_queue::ConcurrentQueue<crate::protocol::QpcTick>);
+impl Default for ControllerProgress {
+    fn default() -> Self { Self(concurrent_queue::ConcurrentQueue::bounded(1)) }
+}
+
 impl Lifecycle {
-    pub(super) fn for_controller(hotkey_keys: [u16; 4], facts: &Facts) -> Self {
+    pub(super) fn for_controller(hotkey_keys: [u16; 4], facts: &Facts, monitors: impl Iterator<Item = crate::protocol::MonitorId>) -> Self {
         Self {
+            environment: Arc::new(EnvironmentSignals {
+                power: super::environment::PowerChannels::new(monitors), ..Default::default()
+            }),
             hotkey_keys, first_attempt: facts.first_attempt.clone(),
             origin: facts.bounds.origin.clone(), ..Self::default()
         }
@@ -87,7 +99,7 @@ impl Lifecycle {
     #[cfg(test)]
     pub(super) fn new(hotkey_keys: [u16; 4]) -> Self {
         let facts = Facts::default();
-        let mut lifecycle = Self::for_controller(hotkey_keys, &facts);
+        let mut lifecycle = Self::for_controller(hotkey_keys, &facts, std::iter::once(crate::protocol::MonitorId(1)));
         lifecycle.facts = Mutex::new(facts);
         lifecycle
     }
@@ -110,7 +122,7 @@ impl Lifecycle {
     }
 
     pub(super) fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+        self.stop.get().is_some()
     }
 
     /// The Windows session is ending.
@@ -129,14 +141,13 @@ impl Lifecycle {
     }
 
     /// Latch Stop. True when this call set the latch first.
-    pub(super) fn latch_stop(&self, reason: &'static str) -> bool {
-        let first = !self.stop.swap(true, Ordering::AcqRel);
-        if first {
-            self.close_startup_checks();
-            devlog!("session", "stop requested: {reason}");
-        }
-        if first { self.pipeline_notify().publish(super::super::pipeline::Event::Control); }
-        first
+    pub(super) fn latch_stop(&self, _reason: &'static str) -> bool {
+        if self.stop.set(()).is_err() { return false; }
+        #[cfg(feature = "dev-log")]
+        let _ = self.stop_request.set((_reason, clock::qpc().ok()));
+        self.close_startup_checks();
+        self.pipeline_notify().publish(super::super::pipeline::Event::Control);
+        true
     }
 
     pub(super) fn session_end_stop_deadline(&self) -> Option<Instant> {
@@ -157,31 +168,35 @@ impl Lifecycle {
     }
 }
 
-pub(super) fn request_stop(lifecycle: &Lifecycle, wake: &SyncSender<()>, reason: &'static str) {
+pub(super) fn request_stop(
+    lifecycle: &Lifecycle, wake: &screen_fix_native_observation::wake::WakeEvent, reason: &'static str,
+) -> Result<(), CommandError> {
     lifecycle.latch_stop(reason);
-    // A full wake slot already guarantees that the controller wakes up.
-    let _ = wake.try_send(());
+    // A failed signal does not undo the latched Stop.
+    wake.set().map_err(|_| CommandError::ControllerUnavailable)
 }
 
 pub(crate) struct Control {
-    pub(super) fixture_openings: RefCell<super::super::pipeline::channel::Receiver<Option<AdmissionBoundary>>>,
-    pub(super) opening: Cell<Option<AdmissionBoundary>>,
+    pub(super) fixture_openings: RefCell<super::super::pipeline::channel::Receiver<FixtureOpening>>,
+    pub(super) opening: Cell<FixtureOpening>,
     pub(super) next_save: Cell<u64>,
     pub(super) lifecycle: Arc<Lifecycle>,
     pub(super) commands: super::super::pipeline::channel::Sender<SessionCommand>,
-    pub(super) wake: SyncSender<()>,
+    pub(super) wake: Arc<screen_fix_native_observation::wake::WakeEvent>,
 }
 
 impl Control {
     pub(crate) fn stop_for_indicator_failure(&self) {
-        request_stop(&self.lifecycle, &self.wake, "indicator failure");
+        let _ = request_stop(&self.lifecycle, &self.wake, "indicator failure");
     }
 
     pub(crate) fn confirm_fixture_save(
         &self, signal: FixtureSave,
     ) -> Result<Receiver<FixtureSaveResult>, FixtureSaveError> {
         let qpc = clock::qpc().map_err(|_| FixtureSaveError::ClockUnavailable)?;
-        if let Ok(opening) = self.fixture_openings.borrow_mut().try_recv() { self.opening.set(opening); }
+        if let Ok(opening) = self.fixture_openings.borrow_mut().try_recv() {
+            self.opening.set(opening);
+        }
         let boundary = self.opening.get().filter(|_| !self.lifecycle.closing()).ok_or(FixtureSaveError::AdmissionClosed)?;
         let origin = self.lifecycle.origin.get().copied().ok_or(FixtureSaveError::ClockUnavailable)?;
         if qpc < boundary.qpc { return Err(FixtureSaveError::ClockUnavailable); }
@@ -200,8 +215,7 @@ impl Control {
 
     pub(crate) fn submit(&self, command: SessionCommand) -> Result<(), CommandError> {
         if command == SessionCommand::Stop {
-            request_stop(&self.lifecycle, &self.wake, "user stop command");
-            return Ok(());
+            return request_stop(&self.lifecycle, &self.wake, "user stop command");
         }
         if !matches!(command, SessionCommand::Pause(PauseReason::User) | SessionCommand::Resume(PauseReason::User)) {
             return Err(CommandError::PauseUnavailable);
@@ -209,8 +223,7 @@ impl Control {
         if matches!(self.commands.send_counted(command, |_| ()), super::super::pipeline::channel::Delivery::Closed) {
             return Err(CommandError::ControllerUnavailable);
         }
-        let _ = self.wake.try_send(());
-        Ok(())
+        self.wake.set().map_err(|_| CommandError::ControllerUnavailable)
     }
 }
 
@@ -218,10 +231,13 @@ impl Control {
 #[test]
 fn controller_and_workers_share_the_same_start_and_first_failure() {
     let facts = Facts::default();
-    let lifecycle = Lifecycle::for_controller([0; 4], &facts);
+    let lifecycle = Lifecycle::for_controller([0; 4], &facts, std::iter::empty());
     assert!(Arc::ptr_eq(&facts.bounds.origin, &lifecycle.origin));
     assert!(Arc::ptr_eq(&facts.first_attempt, &lifecycle.first_attempt));
     let _fixture = lifecycle.lock();
-    lifecycle.latch_stop("controller ownership fixture");
+    assert!(lifecycle.latch_stop("controller ownership fixture"));
+    assert!(!lifecycle.latch_stop("subsequent stop"));
+    #[cfg(feature = "dev-log")]
+    assert_eq!(lifecycle.stop_request.get().map(|request| request.0), Some("controller ownership fixture"));
     assert!(lifecycle.stop_requested());
 }

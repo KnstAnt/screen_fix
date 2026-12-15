@@ -1,5 +1,6 @@
 //! Live owners use the real evidence journal.
 use super::*;
+use super::super::context::FramePolicy;
 use crate::{capture::frame::{CaptureColor, FrameExtent, FrameMetadata, MonitorGeometry},
     package::revocation::{journal::Owner as Journal, raw::{Capture, Read, Source}, timeline::Bounds},
     protocol::{CaptureEpoch, ClockOrigin, FrameId, FrameSequence, GeometryEpoch, GeometryId, MonitorId, SegmentId,
@@ -8,14 +9,14 @@ use super::super::{controller::{CorrectionOwner, Receipt}, context::identity::Wi
 use std::num::{NonZeroU32, NonZeroU64};
 
 type FrameCommands = super::super::pipeline::channel::Receiver<super::super::video::JournalCommand>;
-struct Fixture { frames: Mutex<(FrameCommands, Withdrawals)>, mp4_updates: Mutex<super::super::pipeline::channel::Receiver<BundleUpdate>>, installs: Mutex<super::super::pipeline::channel::Receiver<Prepared>>, root: PathBuf, journal: Option<Journal<Raw>>, handle: Handle, policy: FramePolicy, receipt: Receipt, disk_gate: Arc<Mutex<()>> }
+struct Fixture { withdrawals: Mutex<super::super::pipeline::channel::Receiver<Withdrawal>>, frames: Mutex<(FrameCommands, Withdrawals)>, mp4_updates: Mutex<super::super::pipeline::channel::Receiver<BundleUpdate>>, installs: Mutex<super::super::pipeline::channel::Receiver<Prepared>>, root: PathBuf, journal: Option<Journal<Raw>>, handle: Handle, policy: FramePolicy, receipt: Receipt, disk_gate: Arc<Mutex<()>> }
 impl Fixture {
     fn delivered(&self, id: FrameId) -> bool {
         let mut frames = self.frames.lock().unwrap();
         let (input, delivered) = &mut *frames;
         while let Ok(command) = input.try_recv() {
             if let super::super::video::JournalCommand::Withdrawal { id, captured } = command {
-                delivered.accept(id, captured);
+                delivered.insert(id, captured);
             }
         }
         delivered.contains(id)
@@ -38,34 +39,42 @@ impl Fixture {
     fn advance(&self, history: &mut cache::History, snapshot: &Snapshot) -> io::Result<()> {
         let changes = self.with_epochs(|epochs| history.advance(snapshot, epochs))?;
         if let Some(change) = changes {
-            if let Some(png) = self.handle.0.png_updates.get() { png.send(MediaUpdate::Repair(RepairUpdate::History(change, snapshot.prefix.readable_prefix()))); }
+            if let Some(png) = self.handle.0.png_updates.get() { png.send(RepairUpdate::History(change, snapshot.prefix.readable_prefix())); }
             cache::Changes::include(&mut self.handle.0.registration.lock().unwrap().fixture_epochs.changes, change);
         }
         Ok(())
     }
     fn drain_mp4(&self, progress: &mut bundles::Progress) {
+        let mut withdrawals = self.withdrawals.lock().unwrap();
+        while let Ok(update) = withdrawals.try_recv() { progress.receive_withdrawal(update.id, update.captured); }
         let mut input = self.mp4_updates.lock().unwrap();
         while let Ok(update) = input.try_recv() { progress.receive(update); }
     }
     fn process(&self, snapshot: &Snapshot, progress: &mut bundles::Progress) -> io::Result<WaitFor> {
         self.advance(&mut progress.fixture_history, snapshot)?;
         self.drain_mp4(progress);
+        if let Some(wait) = progress.fixture_installation(&self.handle)? { return Ok(wait); }
         self.with_epochs(|epochs| bundles::process(&self.handle, snapshot, progress, epochs))
     }
     fn correct_images(&self, progress: &mut ImageProgress, rows: u64) -> io::Result<ImageCorrection> {
+        // This inline driver stands in for a healthy controller and PNG owner.
+        // Another role may have consumed the previous sample on this thread.
+        self.handle.0.worker.fixture_repair_handoff();
         progress.fixture_connect(&self.handle);
         let bytes = if rows == 0 { 0 } else { fs::metadata(self.root.join("raw/image_provenance.jsonl"))?.len() };
-        self.handle.correct_images(progress, crate::package::journal::ReadablePrefix { rows, bytes }, |_| Ok(()))
+        self.handle.correct_images(self.receipt.clock, progress, crate::package::journal::ReadablePrefix { rows, bytes }, |_| Ok(()))
     }
     fn new() -> Self { Self::with_start(true) }
-    fn with_start(started: bool) -> Self { Self::with_root(started, std::env::temp_dir(), super::super::pipeline::channel::CAPACITY) }
+    fn with_start(started: bool) -> Self {
+        Self::with_root(started, std::env::temp_dir(), super::super::pipeline::channel::CAPACITY, SessionTimeUs(0))
+    }
     #[cfg(feature = "dev-log")]
     fn performance(observed_frames: usize) -> Self {
         let parent = std::env::var_os("SCREEN_FIX_PERF_ROOT").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         fs::create_dir_all(&parent).unwrap();
-        Self::with_root(true, parent, observed_frames.max(super::super::pipeline::channel::CAPACITY))
+        Self::with_root(true, parent, observed_frames.max(super::super::pipeline::channel::CAPACITY), SessionTimeUs(0))
     }
-    fn with_root(started: bool, parent: PathBuf, observed_frames: usize) -> Self {
+    fn with_root(started: bool, parent: PathBuf, observed_frames: usize, withdrawal_time: SessionTimeUs) -> Self {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = parent.join(format!("screen-fix-live-{}-{nonce}", std::process::id()));
         fs::create_dir(&root).unwrap(); fs::create_dir(root.join("raw")).unwrap();
@@ -79,13 +88,16 @@ impl Fixture {
         // This fixture inspects Frames deliveries after a complete correction pass.
         let (send, frames) = super::super::pipeline::channel::channel_with_capacity(Default::default(), observed_frames);
         let handle = Handle::create(&root, &worker, journal.recorder(), install, send).unwrap();
-        handle.0.fixture_withdrawal_time.set(SessionTimeUs(0)).unwrap();
+        handle.0.fixture_withdrawal_time.set(withdrawal_time).unwrap();
+        let (direct, withdrawals) = super::super::pipeline::channel::channel(Default::default());
+        handle.0.mp4_withdrawals.set(direct).map_err(|_| ()).unwrap();
         let (mp4, mp4_updates) = super::super::pipeline::channel::channel(Default::default());
         handle.0.mp4_updates.set(mp4).map_err(|_| ()).unwrap();
         let policy = FramePolicy::with_evidence(worker.pipeline_notify(), Capture { observer_qpc: clock.origin_qpc, frequency: clock.qpc_frequency, recorder: journal.recorder() });
         assert!(policy.attach_live(handle.clone()));
+        if started { policy.bind_origin(clock); }
         if started { handle.fixture_epoch(receipt.boundary, SelectedSourceKind::Ordinary, None).unwrap_or_else(|error| panic!("{error}")); }
-        Self { frames: Mutex::new((frames, Default::default())), mp4_updates: Mutex::new(mp4_updates), installs: Mutex::new(installs), root, journal: Some(journal), handle, policy, receipt, disk_gate: Arc::new(Mutex::new(())) }
+        Self { withdrawals: Mutex::new(withdrawals), frames: Mutex::new((frames, Default::default())), mp4_updates: Mutex::new(mp4_updates), installs: Mutex::new(installs), root, journal: Some(journal), handle, policy, receipt, disk_gate: Arc::new(Mutex::new(())) }
     }
     fn read(&self, before: i64, after: i64, allowed: bool) {
         let _disk = self.disk_gate.lock().unwrap();
@@ -157,11 +169,11 @@ impl Drop for HealthyDisk {
         if let Some(join) = self.join.take() { let _ = join.join(); }
     }
 }
-fn frame(sequence: u64, source: i64) -> FrameMetadata {
+pub(in crate::platform::windows) fn frame(sequence: u64, source: i64) -> FrameMetadata {
     FrameMetadata { capture_source: crate::package::metadata::SelectedSourceKind::Ordinary, id: FrameId { monitor: MonitorId(1), epoch: CaptureEpoch(1), sequence: FrameSequence(sequence) },
         geometry: MonitorGeometry { id: GeometryId { monitor: MonitorId(1), epoch: GeometryEpoch(1) },
             bounds: PhysicalRect::new(0, 0, 320, 240).unwrap(), dpi_x: None, dpi_y: None },
-        admission: AdmissionEpoch(1), approval_generation: None, coverage: None,
+        admission: AdmissionEpoch(1), approval_generation: None,
         source_t_us: SessionTimeUs(source), recv_t_us: SessionTimeUs(source + 1), source_uncertainty_us: Some(UncertaintyUs(0)),
         color: CaptureColor::Sdr, extent: FrameExtent::new(320, 240).unwrap() }
 }
@@ -192,9 +204,17 @@ fn withdrawal_age_limit_applies_before_the_first_sweep() {
     let expired = SessionTimeUs(boundary.0 - 1);
     let old = frame(1, expired.0).id;
     let exact = frame(2, boundary.0).id;
-    assert!(!f.handle.withdraw_capture(old, expired).unwrap());
+    let recent = SessionTimeUs(boundary.0 + 1);
+    let inside = frame(3, recent.0).id;
+    assert!(f.handle.withdraw_capture(inside, recent).unwrap());
+    assert!(f.delivered(inside));
+    let after_limit = f.handle.withdraw_capture(old, expired).unwrap();
+    println!("PERF_LAST phase=withdrawal_age age_us=60000001 expected=false actual={after_limit}");
+    assert!(!after_limit);
     assert!(!f.delivered(old));
-    assert!(f.handle.withdraw_capture(exact, boundary).unwrap());
+    let at_limit = f.handle.withdraw_capture(exact, boundary).unwrap();
+    println!("PERF_LAST phase=withdrawal_age age_us=60000000 expected=true actual={at_limit}");
+    assert!(at_limit);
     assert!(f.delivered(exact));
 
     // The sweep overtakes delivery by one microsecond. It can expire active
@@ -203,10 +223,56 @@ fn withdrawal_age_limit_applies_before_the_first_sweep() {
     video.expire(SessionTimeUs(boundary.0 + 1));
     png.receive_events();
     f.drain_mp4(&mut video);
-    assert!(!png.withdrawn(exact));
+    assert!(png.withdrawn(exact));
     for pending in [png.finish(), video.finish(false)] {
+        assert!(pending.contains(inside));
         assert!(pending.contains(exact));
         assert!(!pending.contains(old));
+    }
+}
+
+#[test]
+fn timely_withdrawal_survives_empty_prefix_and_late_publication_without_rearming() {
+    let f = Fixture::with_root(true, std::env::temp_dir(), super::super::pipeline::channel::CAPACITY, SessionTimeUs(1000));
+    let mut progress = ImageProgress::default();
+    progress.fixture_connect(&f.handle);
+    let at = SessionTimeUs(50);
+    let id = frame(1, at.0).id;
+    assert!(f.handle.withdraw_capture(id, at).unwrap());
+    assert_eq!(f.correct_images(&mut progress, 0).unwrap(), ImageCorrection::Complete);
+    progress.expire(SessionTimeUs(at.0 + 60_000_001));
+    assert!(progress.withdrawn(id));
+    assert!(!f.handle.images_dirty(&progress));
+
+    let file = format!("raw/images/{}.png", "e".repeat(64));
+    let mut row = png_occurrence(1, &file, at.0);
+    row["published"] = serde_json::json!(true);
+    append_png_provenance(&f, row);
+    let bytes = fs::metadata(f.root.join("raw/image_provenance.jsonl")).unwrap().len();
+    let mut revoked = std::collections::HashSet::new();
+    let prefix = crate::package::journal::ReadablePrefix { rows: 1, bytes };
+    f.handle.correct_images(f.receipt.clock, &mut progress, prefix, |batch| {
+        revoked.extend(batch.frames);
+        Ok(())
+    }).unwrap();
+    assert_eq!(revoked, std::collections::HashSet::from([id]));
+    assert!(!f.handle.images_dirty(&progress));
+    progress.expire(SessionTimeUs(at.0 + 120_000_001));
+    assert!(!f.handle.images_dirty(&progress));
+    let transferred = progress.finish();
+    assert!(transferred.contains(id));
+    // Both halves can name one digest. Only the matching capture is forbidden.
+    let image = |id: FrameId| serde_json::json!({"id":id, "capture_source":"ordinary",
+        "approval_generation":1, "recv_t_us":51, "source_t_us":50});
+    let other = frame(2, at.0).id;
+    let relative = file.strip_prefix("raw/").unwrap();
+    for (before, seen) in [(id, other), (other, id), (id, id)] {
+        let mut row = serde_json::json!({"kind":"still", "admission_epoch":1,
+            "file":relative, "frame":image(before), "seen_frame":image(seen), "seen_outcome":{"kind":"saved"}});
+        super::super::repair::correct_still_row(&mut row, &mut |_, _, _| Ok(true),
+            &mut |target| Ok(transferred.contains(target)), &mut |_, _| Ok(())).unwrap();
+        assert_eq!(row["file"].as_str(), (before != id).then_some(relative));
+        assert_eq!(row["seen_file"].as_str(), (seen != id).then_some(relative));
     }
 }
 
@@ -256,33 +322,30 @@ fn delayed_wgc_frame_in_short_reopened_interval_keeps_its_source_permission() {
 }
 
 #[test]
-fn semantic_revision_keeps_raw_reads_and_marks_unknown_or_overlapping_reads() {
+fn history_keeps_raw_reads_and_marks_unknown_or_overlapping_reads() {
     let mut history = cache::History::default();
     let f = Fixture::new();
+    let mut changed = || {
+        let snapshot = f.handle.snapshot(false).unwrap();
+        f.with_epochs(|epochs| history.advance(&snapshot, epochs)).unwrap().is_some()
+    };
     f.read(0, 0, true);
-    let initial = f.policy.repair_revision();
-    let wake = f.handle.0.wake.clone();
-    let mut revisions = f.policy.connect_repair_revisions(wake.clone()).unwrap();
-    assert!(wake.take());
-    assert_eq!(revisions.try_recv().unwrap(), initial);
+    assert!(changed());
     f.read(10, 11, true); f.read(20, 21, true);
-    assert_eq!(f.policy.repair_revision(), initial);
-    assert!(revisions.is_empty());
-    assert!(!wake.take());
+    assert!(!changed());
     f.read(30, 31, false);
-    assert!(wake.take());
-    let unknown = f.policy.repair_revision(); assert!(unknown > initial);
-    f.read(40, 41, false); assert_eq!(f.policy.repair_revision(), unknown);
-    f.read(40, 42, false); assert!(f.policy.repair_revision() > unknown, "overlap cannot be ignored");
-    let latest = f.policy.repair_revision();
-    f.policy.fixture_with_write(|| assert_eq!(revisions.try_recv().unwrap(), latest));
-    assert!(revisions.is_empty());
+    assert!(changed());
+    f.read(40, 41, false);
+    assert!(!changed());
+    f.read(40, 42, false);
+    assert!(changed(), "overlap cannot be ignored");
     let prefix = f.journal.as_ref().unwrap().snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap();
     let normalized = prefix.normalize(f.receipt.clock, &f.root.join("normalized"), || Ok(())).unwrap();
     assert_eq!(normalized.sources_checked(&f.root.join("normalized-source"), &|| Ok(())).unwrap().revision(), 6, "stable reads remain available to a delayed event");
-    f.event(15, 50); let event = f.policy.repair_revision();
-    f.read(60, 60, true); assert!(f.policy.repair_revision() > event);
-    f.advance(&mut history, &f.handle.snapshot(false).unwrap()).unwrap();
+    f.event(15, 50);
+    assert!(changed());
+    f.read(60, 60, true);
+    assert!(changed());
 }
 #[test]
 fn unchanged_foreground_revision_does_not_dispatch_media_correction() {
@@ -343,6 +406,11 @@ impl Handle {
     pub(in crate::platform::windows) fn register_video(&self, summary: &crate::package::metadata::SegmentSummary,
         rows: &[super::super::slots::Row], grace: i64) -> Result<(), super::super::ProbeError> {
         use crate::package::{ArtifactKind, journal::JournalFile};
+        // Measure the actual released-file handoff, including verified rows.
+        #[cfg(feature = "dev-log")]
+        let _registration = super::super::video_diagnostics::owner_span(
+            super::super::video_diagnostics::Stage::VideoRegister,
+            [u64::from(summary.monitor.0), u64::from(summary.segment.0), rows.len() as u64]);
         let mut slot = self.0.fixture_frames.lock().unwrap();
         if slot.is_none() {
             let path = self.root().join(ArtifactKind::Journal(StreamId::Frames).relative_uri());
@@ -363,6 +431,12 @@ impl Handle {
 /// Each correction uses the actual CURRENT version, never the original MP4.
 pub(in crate::platform::windows) fn native_transactions(original: &Path, fps: u32,
     verify: impl Fn(&Path, &[(usize, i64)])) {
+    for pending in [false, true] {
+        native_transaction(original, fps, pending, &verify);
+    }
+}
+
+fn native_transaction(original: &Path, fps: u32, pending: bool, verify: &impl Fn(&Path, &[(usize, i64)])) {
     use crate::{package::{ArtifactKind, metadata::{SegmentSummary, SegmentEncoding, VideoCapacity, Geometry},
         revocation::rows::Rows}, protocol::SegmentId};
     use super::super::slots::{Row, Slot, Source as FrameSource};
@@ -390,7 +464,11 @@ pub(in crate::platform::windows) fn native_transactions(original: &Path, fps: u3
         geometry: Geometry { display_id: "live-fixture".into(), desktop_rect: [0,0,320,240], source_size: [320,240],
             video_size: [320,240], content_rect: None, video_scale: None } };
     let media = f.root.join(ArtifactKind::VideoSegment { monitor: MonitorId(1), segment: SegmentId(1) }.relative_uri());
-    fs::create_dir_all(media.parent().unwrap()).unwrap(); fs::copy(original, &media).unwrap();
+    let mut summary = summary;
+    if pending { summary.published_bytes = None; }
+    let input = repair::segment_input(&f.root, &summary);
+    fs::create_dir_all(media.parent().unwrap()).unwrap();
+    fs::copy(original, &input).unwrap();
     let frames_path = f.root.join(ArtifactKind::Journal(StreamId::Frames).relative_uri());
     let mut writer = crate::package::journal::JournalFile::create(StreamId::Frames, frames_path.clone()).unwrap();
     for row in &index {
@@ -400,7 +478,8 @@ pub(in crate::platform::windows) fn native_transactions(original: &Path, fps: u3
     writer.flush(crate::package::journal::Flush::Os).unwrap();
     f.handle.record_segment(summary.clone()).unwrap();
     f.handle.register_written_video([(&summary, index.as_slice())], writer.rewrite_version(), writer.readable_prefix().unwrap()).unwrap_or_else(|error| panic!("{error}"));
-    assert!(media.is_file(), "the written Frames row still points to verified media");
+    assert!(input.is_file());
+    assert_eq!(media.is_file(), !pending);
     let mut video = vec![super::super::video::empty_summary(summary.monitor, fps, true)];
     video[0].segments.push(summary.clone());
     video[0].slots = index.len() as u64;
@@ -435,12 +514,14 @@ pub(in crate::platform::windows) fn native_transactions(original: &Path, fps: u3
         }
         let before = video[0].segments.clone();
         let physical = |segment| f.root.join(ArtifactKind::VideoSegment { monitor: MonitorId(1), segment }.relative_uri());
-        assert!(before.iter().all(|segment| physical(segment.segment).is_file()));
+        assert!(before.iter().all(|segment| repair::segment_input(&f.root, segment).is_file()));
         writer = prepared.apply(writer, &mut video).unwrap().0;
         let ids: Vec<_> = video[0].segments.iter().map(|segment| segment.segment.0).collect();
         assert_eq!(ids, if forbidden == 3 { vec![2, 4] } else { vec![2, 3, 6, 8] });
         if forbidden == 3 {
+            assert!(!input.exists());
             let mut rotation = summary.clone();
+            rotation.published_bytes = Some(fs::metadata(original).unwrap().len());
             rotation.segment = SegmentId(3);
             rotation.common_start_us = SessionTimeUs(base + time(9) / 10);
             rotation.encoding.as_mut().unwrap().first_frame = frame(10, rotation.common_start_us.0).id;
@@ -455,7 +536,7 @@ pub(in crate::platform::windows) fn native_transactions(original: &Path, fps: u3
                 row.verified(rotation.segment, i as u64, time(i), time(i+1)-time(i));
                 rows.push(row);
             }
-            writer = super::super::video::publish_fixture_rotation(writer, &mut video, &f.root, &f.handle, original, rotation, rows);
+            writer = super::super::video::publish_fixture_rotation(writer, &mut video, &f.root, &f.handle, original, rotation, rows, pending);
             assert_eq!(video[0].segments.iter().map(|item| item.segment.0).collect::<Vec<_>>(), [2, 3, 4]);
             f.drain_mp4(&mut bundle_progress);
             let (before, mut published) = f.handle.fixture_segment_rows(&bundle_progress, MonitorId(1), SegmentId(3)).unwrap();
@@ -568,33 +649,35 @@ fn png_live_withdrawal_preserves_files_and_never_resurrects_withdrawn_occurrence
 
 #[test]
 fn still_completion_after_correction_cannot_restore_a_withdrawn_reference() {
-    use crate::package::{ArtifactKind, journal::{JournalLimits, JournalOwner}};
+    use crate::package::{ArtifactKind, journal::JournalOwner};
     use super::super::{still_rows::StillJournal, stills::saved_row};
 
-    let f = Fixture::new();
+    let f = Fixture::with_root(true, std::env::temp_dir(), super::super::pipeline::channel::CAPACITY, SessionTimeUs(1000));
     let path = f.root.join(ArtifactKind::Journal(StreamId::Stills).relative_uri());
     let (mut ingress, writer) = JournalOwner::spawn(StreamId::Stills, path.clone(),
-        JournalLimits::for_stream(StreamId::Stills), |error| {
+        |error| {
             eprintln!("Stills fixture failed at {:?}: {:?}", error.step, error.source);
         }).unwrap();
     let (lanes, mut stills) = StillJournal::new(1, Default::default());
     let mut progress = ImageProgress::default();
     progress.fixture_connect(&f.handle);
     let at = SessionTimeUs(1000);
-    let pending = lanes[0].reserve(at, None).unwrap();
+    let pending = lanes[0].reserve(at).unwrap();
     stills.receive_inputs();
     let saved = saved_row();
     let value = saved.value().unwrap();
     let id = serde_json::from_value(value["frame"]["id"].clone()).unwrap();
-    f.handle.withdraw_capture(id, SessionTimeUs(150)).unwrap();
+    let captured = SessionTimeUs(value["frame"]["source_t_us"].as_i64().unwrap());
+    assert!(f.handle.withdraw_capture(id, captured).unwrap());
     let targets = std::collections::BTreeSet::from([format!("raw/{}", value["file"].as_str().unwrap())]);
     let live = f.handle.clone();
     ingress.correct_stills(move |writer| live.correct_current_stills(writer, &RevokedImages { files: targets, frames: [id].into() })).unwrap();
 
+    progress.receive_events();
+    progress.expire(SessionTimeUs(captured.0 + 60_000_001));
     pending.finish(saved);
     drop(lanes);
-    progress.receive_events();
-    stills.finish(&mut ingress, Some(&progress)).unwrap_or_else(|error| panic!("{error}"));
+    stills.finish(&mut ingress, Some(&mut progress)).unwrap_or_else(|error| panic!("{error}"));
     drop(ingress);
     assert_eq!(writer.finish().unwrap().data_rows, 1);
     let row: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
@@ -605,12 +688,12 @@ fn still_completion_after_correction_cannot_restore_a_withdrawn_reference() {
 }
 
 #[test]
-fn actual_owner_thread_closes_registration_and_joins_before_installation() {
+fn actual_owner_closes_registration_and_releases_job_loop() {
     use crate::package::{ArtifactKind, journal::JournalFile};
     let f = Fixture::new();
     let root = f.root.join("thread-owner"); fs::create_dir(&root).unwrap(); fs::create_dir(root.join("raw")).unwrap();
     let policy = FramePolicy::default();
-    let mut owner = Owner::start(&root, &f.handle.0.worker, f.journal.as_ref().unwrap().recorder(), &policy, super::super::pipeline::channel::channel(Default::default()).0, super::super::pipeline::channel::channel(Default::default()).0).unwrap();
+    let mut owner = Owner::start(&root, &f.handle.0.worker, f.journal.as_ref().unwrap().recorder(), super::super::pipeline::channel::channel(Default::default()).0, super::super::pipeline::channel::channel(Default::default()).0).unwrap();
     let handle = owner.handle(); assert!(policy.attach_live(handle.clone()));
     let wake = Arc::new(super::super::pipeline::Wake::default());
     wake.bind();
@@ -621,7 +704,7 @@ fn actual_owner_thread_closes_registration_and_joins_before_installation() {
     owner.epochs.send(Epoch { epoch: boundary.epoch, start: boundary.time, source: SelectedSourceKind::Ordinary, end: Some(cutoff) });
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        if let Ok(MediaUpdate::Repair(RepairUpdate::Epoch(entry))) = updates.try_recv() {
+        if let Ok(RepairUpdate::Epoch(entry)) = updates.try_recv() {
             assert_eq!(owner.handle.attempt_origin(), Some(f.receipt.clock));
             assert_eq!(entry.value.epoch, boundary.epoch);
             assert_eq!(entry.value.start, boundary.time);
@@ -635,7 +718,11 @@ fn actual_owner_thread_closes_registration_and_joins_before_installation() {
     f.handle.0.worker.fixture_repair_ready(); f.handle.0.worker.begin_repair().unwrap();
     frames.finish().unwrap();
     owner.finish(&mut []).unwrap();
-    assert!(owner.join.is_none() && owner.history.is_none());
+    assert!(owner.history.is_none() && owner.closed_jobs.is_none());
+    // finish_live consumed the result. The sender lives through the closed-segment loop.
+    assert!(matches!(owner.live_result.recv_timeout(Duration::from_secs(8)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)),
+        "repair owner must release the result sender after the last job");
     assert!(handle.0.registration.lock().unwrap().closed);
     assert!(!root.join("live_repair").exists());
     assert!(!f.handle.0.worker.attempt_failed(), "successful finish precedes the deliberately invalid transfer");
@@ -645,7 +732,7 @@ fn actual_owner_thread_closes_registration_and_joins_before_installation() {
 
 #[test]
 fn png_owner_waits_for_admission_then_corrects_and_can_cancel_before_start() {
-    use crate::package::{ArtifactKind, journal::{JournalLimits, JournalOwner}, metadata::AttemptLayout};
+    use crate::package::{ArtifactKind, metadata::AttemptLayout};
     use super::super::{pipeline::Dispatcher, still_png};
     use std::sync::mpsc::sync_channel;
 
@@ -654,10 +741,8 @@ fn png_owner_waits_for_admission_then_corrects_and_can_cancel_before_start() {
         let dispatcher = Dispatcher::start([MonitorId(1)].into_iter()).unwrap();
         f.handle.0.worker.connect_fixture_pipeline(dispatcher.pipeline.clone());
         let layout = AttemptLayout::still_fixture(f.root.clone());
-        let (journal, journal_owner) = JournalOwner::spawn(StreamId::Stills,
-            f.root.join(ArtifactKind::Journal(StreamId::Stills).relative_uri()),
-            JournalLimits::for_stream(StreamId::Stills), |_| {}).unwrap();
         let (png, lanes, mut worker) = still_png::Worker::new(1);
+        let (journal, journal_owner) = worker.fixture_journal(f.root.join(ArtifactKind::Journal(StreamId::Stills).relative_uri()));
         worker.connect_boundaries(&f.handle.0.worker.pipeline_notify()).unwrap_or_else(|e| panic!("{e}"));
         worker.attach_live(&f.policy).unwrap_or_else(|e| panic!("{e}"));
         let (entered, iterations) = sync_channel(0);
@@ -690,6 +775,7 @@ fn png_owner_waits_for_admission_then_corrects_and_can_cancel_before_start() {
                 fs::create_dir(f.root.join("raw/images")).unwrap();
                 fs::write(f.root.join(&file), b"forbidden fixture image").unwrap();
                 session.fixture_boundary(f.receipt, false);
+                f.policy.bind_origin(f.receipt.clock);
                 session.fixture_repair_disk();
                 f.handle.fixture_epoch(f.receipt.boundary, SelectedSourceKind::Ordinary, None).unwrap_or_else(|error| panic!("{error}"));
                 f.read(0, 0, true); f.event(120, 250); f.read(260, 260, false);
@@ -753,7 +839,7 @@ fn queued_png_applies_delivered_ban_without_waiting_for_history() {
         pixels.metadata.source_t_us = SessionTimeUs(150);
         pixels.metadata.recv_t_us = SessionTimeUs(151);
         let id = pixels.metadata.id;
-        let ticket = inbox.request(pixels, Priority::BeforeSeen, true, None).unwrap();
+        let ticket = inbox.request(pixels, Priority::BeforeSeen, true).unwrap();
         if prohibited { f.policy.foreground_unavailable_at(Some(SessionTimeUs(150))); }
         let snapshots = f.handle.0.snapshot_number.load(Ordering::Acquire);
         let mut counters = PngCounters::default();
@@ -773,9 +859,9 @@ fn queued_png_applies_delivered_ban_without_waiting_for_history() {
 }
 
 #[test]
-fn png_owner_waits_for_missing_epoch_without_rebuilding_on_input_wakes() {
-    use crate::package::{ArtifactKind, journal::{JournalLimits, JournalOwner}, metadata::AttemptLayout};
-    use super::super::{pipeline::{Dispatcher, Event}, still_png};
+fn png_owner_waits_for_missing_epoch_without_rebuilding_on_healthy_disk_updates() {
+    use crate::package::{ArtifactKind, metadata::AttemptLayout};
+    use super::super::{pipeline::Dispatcher, still_png};
     use std::sync::mpsc::sync_channel;
     let f = Fixture::new();
     let dispatcher = Dispatcher::start([MonitorId(1)].into_iter()).unwrap();
@@ -789,10 +875,8 @@ fn png_owner_waits_for_missing_epoch_without_rebuilding_on_input_wakes() {
         "admission_epoch":2,"source_t_us":150,"source_uncertainty_us":0,
         "approval_generation":1,"published":true
     }).to_string()+"\n").unwrap();
-    let (journal, journal_owner) = JournalOwner::spawn(StreamId::Stills,
-        f.root.join(ArtifactKind::Journal(StreamId::Stills).relative_uri()),
-        JournalLimits::for_stream(StreamId::Stills), |_| {}).unwrap();
     let (png, lanes, mut worker) = still_png::Worker::new(1);
+    let (journal, journal_owner) = worker.fixture_journal(f.root.join(ArtifactKind::Journal(StreamId::Stills).relative_uri()));
     worker.attach_live(&f.policy).unwrap_or_else(|e| panic!("{e}"));
     let (entered, iterations) = sync_channel(0);
     let (resume, next) = sync_channel(0);
@@ -808,11 +892,10 @@ fn png_owner_waits_for_missing_epoch_without_rebuilding_on_input_wakes() {
         assert!(f.root.join(&file).exists());
         for _ in 0..2 {
             session.fixture_repair_disk();
-            session.pipeline_notify().publish(Event::Input);
             resume.send(()).unwrap();
             iterations.recv_timeout(Duration::from_secs(8)).unwrap();
             assert_eq!(f.handle.0.snapshot_number.load(Ordering::Acquire), snapshots,
-                "Input and healthy disk notifications cannot rerun an unchanged pending proof");
+                "Healthy disk notifications cannot rerun an unchanged pending proof");
         }
         // Epoch publication alone, without a new PNG or policy event, must
         // release correction. The image lies outside this closed domain.
@@ -839,6 +922,7 @@ fn png_saves_before_epoch_registration_without_waiting_for_history() {
     for stop in [false, true] {
         let f = Fixture::with_start(false);
         f.handle.0.worker.fixture_boundary(f.receipt, false);
+        f.policy.bind_origin(f.receipt.clock);
         f.handle.0.worker.fixture_repair_disk();
         fs::create_dir(f.root.join("raw/images")).unwrap();
         let layout = AttemptLayout::still_fixture(f.root.clone());
@@ -849,10 +933,10 @@ fn png_saves_before_epoch_registration_without_waiting_for_history() {
         pixels.metadata.recv_t_us = SessionTimeUs(151);
         pixels.metadata.source_uncertainty_us = Some(UncertaintyUs(0));
         f.read(0, 0, true); // one read cannot establish the settled tail
-        let ticket = inbox.request(pixels, Priority::BeforeSeen, true, None).unwrap();
+        let ticket = inbox.request(pixels, Priority::BeforeSeen, true).unwrap();
         let mut counters = PngCounters::default();
         let snapshots = f.handle.0.snapshot_number.load(Ordering::Acquire);
-        let revision = f.policy.repair_revision();
+        let revision = f.policy.event_revision();
         if stop { f.handle.0.worker.request_stop(); }
         worker.fixture_step(&layout, &f.handle.0.worker, &mut counters);
         let Some(Outcome::Saved { reference, reused: false, .. }) = ticket.poll() else {
@@ -864,7 +948,7 @@ fn png_saves_before_epoch_registration_without_waiting_for_history() {
         assert_eq!(row["frame_id"], serde_json::to_value(frame(1, 150).id).unwrap());
         assert_eq!(row["source_t_us"], 150);
         f.read(1, 1, true);
-        assert_eq!(f.policy.repair_revision(), revision, "stable reads do not invalidate old media");
+        assert_eq!(f.policy.event_revision(), revision, "stable reads do not invalidate old media");
         assert!(layout.path(reference.kind).exists());
         assert_eq!(f.handle.0.snapshot_number.load(Ordering::Acquire), snapshots, "no new long proof");
         assert_eq!(counters.new_images, 1);
@@ -911,7 +995,10 @@ fn exhausted_or_cancelled_epoch_cannot_publish() {
         let f = Fixture::new();
         let generation = if cancel { 1 } else { u64::MAX };
         f.handle.0.registration.lock().unwrap().fixture_epochs.revision = generation;
-        f.handle.0.cancel.store(cancel, Ordering::Release);
+        if cancel {
+            let _ = f.handle.failure(invalid());
+            assert!(f.handle.0.worker.attempt_failed());
+        }
         let opening = AdmissionBoundary { epoch: AdmissionEpoch(2), ..f.receipt.boundary };
         assert!(f.handle.fixture_epoch(opening, SelectedSourceKind::Ordinary, None).is_err());
         let registry = f.handle.0.registration.lock().unwrap();
@@ -920,8 +1007,21 @@ fn exhausted_or_cancelled_epoch_cannot_publish() {
     }
 }
 
+pub(in crate::platform::windows) fn handoff_summary(metadata: &FrameMetadata, segment: SegmentId) -> crate::package::metadata::SegmentSummary {
+    use crate::package::metadata::{SegmentSummary, SegmentEncoding, VideoCapacity, Geometry};
+    let monitor = metadata.id.monitor;
+    SegmentSummary { monitor: monitor, segment, frame_count: 1,
+        common_start_us: SessionTimeUs(100), local_end_100ns: 1_000, published_bytes: Some(8),
+        encoding: Some(SegmentEncoding { admission_epoch: AdmissionEpoch(1), first_frame: metadata.id,
+            first_geometry: GeometryEpoch(1), fps: 10, software: true, configured_peak_bitrate: 1_000_000,
+            configured_mean_bitrate: 1_000_000, capacity: VideoCapacity { segment_pictures: 1, staged_slots: 2 },
+            slot_decision_grace_us: 0, rejected_encoders: Vec::new() }),
+        geometry: Geometry { display_id: "handoff-fixture".into(), desktop_rect: [0,0,320,240], source_size: [320,240],
+            video_size: [320,240], content_rect: None, video_scale: None } }
+}
+
 fn handoff_fixture(f: &Fixture, monitor: MonitorId, segment: SegmentId) -> (crate::package::metadata::SegmentSummary, super::super::slots::Row, PathBuf) {
-    use crate::package::{ArtifactKind, metadata::{SegmentSummary, SegmentEncoding, VideoCapacity, Geometry}};
+    use crate::package::ArtifactKind;
     use super::super::slots::{Source as FrameSource, Row, Slot};
     let mut metadata = frame(1, 100);
     metadata.id.monitor = monitor; metadata.geometry.id.monitor = monitor;
@@ -929,14 +1029,7 @@ fn handoff_fixture(f: &Fixture, monitor: MonitorId, segment: SegmentId) -> (crat
     let mut row = Row::pending(monitor, AdmissionEpoch(1), slot, slot.end, slot.end,
         Some(FrameSource { metadata: &metadata, change: Some(1.0), repeated: false }), Some(false));
     row.verified(segment, 0, 0, 1_000);
-    let summary = SegmentSummary { monitor: monitor, segment, frame_count: 1,
-        common_start_us: SessionTimeUs(100), local_end_100ns: 1_000, published_bytes: Some(8),
-        encoding: Some(SegmentEncoding { admission_epoch: AdmissionEpoch(1), first_frame: metadata.id,
-            first_geometry: GeometryEpoch(1), fps: 10, software: true, configured_peak_bitrate: 1_000_000,
-            configured_mean_bitrate: 1_000_000, capacity: VideoCapacity { segment_pictures: 1, staged_slots: 2 },
-            slot_decision_grace_us: 0, rejected_encoders: Vec::new() }),
-        geometry: Geometry { display_id: "handoff-fixture".into(), desktop_rect: [0,0,320,240], source_size: [320,240],
-            video_size: [320,240], content_rect: None, video_scale: None } };
+    let summary = handoff_summary(&metadata, segment);
     // This fixture tests the verifier-to-registration boundary, not the codec;
     // existing real-codec fixtures establish the verifier's released-file input.
     let media = f.root.join(ArtifactKind::VideoSegment { monitor: monitor, segment }.relative_uri());
@@ -985,6 +1078,8 @@ fn surviving_prefix_skips_evicted_publication_and_reads_next_segment() {
     }
     let prefix = file.readable_prefix().unwrap();
     send.send(BundleUpdate::Prefix { version: 0, prefix });
+    assert_eq!(input.depth(), 2);
+    #[cfg(feature = "dev-log")]
     assert_eq!(input.counts().evicted, 1);
     let mut progress = bundles::Progress::default();
     while let Ok(update) = input.try_recv() { progress.receive(update); }
@@ -1096,8 +1191,7 @@ fn finished_owner_rejects_registration_at_zero_and_nonzero_generations() {
         let root = f.root.join("reserved-owner");
         fs::create_dir(&root).unwrap(); fs::create_dir(root.join("raw")).unwrap();
         let frames = JournalFile::create(StreamId::Frames, root.join(ArtifactKind::Journal(StreamId::Frames).relative_uri())).unwrap();
-        let policy = FramePolicy::default();
-        let mut owner = Owner::start(&root, &f.handle.0.worker, f.journal.as_ref().unwrap().recorder(), &policy, super::super::pipeline::channel::channel(Default::default()).0, super::super::pipeline::channel::channel(Default::default()).0).unwrap();
+        let mut owner = Owner::start(&root, &f.handle.0.worker, f.journal.as_ref().unwrap().recorder(), super::super::pipeline::channel::channel(Default::default()).0, super::super::pipeline::channel::channel(Default::default()).0).unwrap();
         let handle = owner.handle();
         if generation != 0 {
             handle.fixture_epoch(f.receipt.boundary, SelectedSourceKind::Ordinary, None).unwrap_or_else(|e| panic!("{e}"));
@@ -1137,8 +1231,15 @@ fn concurrent_fixture_publications_expose_both_complete_groups() {
     drop(state);
     let mut progress = bundles::Progress::default();
     f.drain_mp4(&mut progress);
+    f.handle.0.worker.fixture_repair_handoff();
     for monitor in [MonitorId(1), MonitorId(2)] {
-        assert!(f.handle.fixture_segment_rows(&progress, monitor, crate::protocol::SegmentId(1)).is_ok());
+        let (_, mut rows) = f.handle.fixture_segment_rows(&progress, monitor, SegmentId(1))
+            .unwrap_or_else(|error| panic!("monitor {monitor:?}: {error}"));
+        let row = rows.next(&|| Ok(())).unwrap().unwrap();
+        let id = FrameId { monitor, epoch: CaptureEpoch(1), sequence: FrameSequence(1) };
+        assert_eq!(row["frame_id"], serde_json::to_value(id).unwrap());
+        assert_eq!(row["monitor"], serde_json::to_value(monitor).unwrap());
+        assert!(rows.next(&|| Ok(())).unwrap().is_none());
     }
 }
 
@@ -1203,6 +1304,82 @@ fn late_transition_rechecks_png_before_the_closed_epoch_end_without_a_live_index
 }
 
 #[test]
+fn late_boundary_rechecks_elevated_png_without_video_after_source_handoff() {
+    let f = Fixture::new();
+    let mut history = cache::History::default();
+    let mut progress = ImageProgress::default();
+    let raw = Capture { observer_qpc: f.receipt.clock.origin_qpc, frequency: f.receipt.clock.qpc_frequency,
+        recorder: f.journal.as_ref().unwrap().recorder() };
+    let elevated = AdmissionBoundary { epoch: AdmissionEpoch(2), qpc: QpcTick(100), time: SessionTimeUs(100) };
+    let ordinary = AdmissionBoundary { epoch: AdmissionEpoch(3), qpc: QpcTick(200), time: SessionTimeUs(200) };
+    for (boundary, source, end) in [
+        (f.receipt.boundary, SelectedSourceKind::Ordinary, 100),
+        (elevated, SelectedSourceKind::Elevated, 200),
+        (ordinary, SelectedSourceKind::Ordinary, 300),
+    ] {
+        f.handle.fixture_epoch(boundary, source, None).unwrap_or_else(|e| panic!("{e}"));
+        f.handle.fixture_epoch(boundary, source, Some(SessionTimeUs(end))).unwrap_or_else(|e| panic!("{e}"));
+    }
+    raw.append(QpcTick(110), Source::Boundary { admission: 2, at: QpcTick(100), allowed: true });
+    raw.append(QpcTick(165), Source::Boundary { admission: 2, at: QpcTick(160), allowed: true });
+    let file = format!("raw/images/{}.png", "e".repeat(64));
+    fs::create_dir(f.root.join("raw/images")).unwrap();
+    fs::write(f.root.join(&file), b"shared").unwrap();
+    let uses = [(1, 119), (2, 120), (3, 159), (4, 160), (5, 210)];
+    for (seq, at) in uses {
+        let mut row = png_occurrence(seq, &file, at);
+        row["admission_epoch"] = if at < 200 { 2.into() } else { 3.into() };
+        if at < 200 { row["capture_source"] = "elevated".into(); }
+        row["published"] = (seq != 3).into();
+        append_png_provenance(&f, row);
+    }
+    f.correct_images(&mut progress, 5).unwrap();
+    for (seq, at) in uses { assert!(!f.delivered(frame(seq, at).id)); }
+    raw.append(QpcTick(290), Source::Boundary { admission: 2, at: QpcTick(120), allowed: false });
+    f.advance(&mut history, &f.handle.snapshot(false).unwrap()).unwrap();
+    f.correct_images(&mut progress, 5).unwrap();
+    for (seq, at) in uses {
+        assert_eq!(f.delivered(frame(seq, at).id), (120..160).contains(&at));
+    }
+    assert_eq!(fs::read(f.root.join(file)).unwrap(), b"shared");
+}
+
+#[test]
+fn later_epoch_does_not_reopen_a_completed_png_prefix() {
+    let f = Fixture::new();
+    f.read(0, 0, true);
+    f.read(100, 100, true);
+    f.handle.fixture_epoch(f.receipt.boundary, SelectedSourceKind::Ordinary, Some(SessionTimeUs(100)))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let file = format!("raw/images/{}.png", "c".repeat(64));
+    fs::create_dir(f.root.join("raw/images")).unwrap();
+    fs::write(f.root.join(&file), b"png fixture").unwrap();
+    append_png_provenance(&f, png_occurrence(1, &file, 50));
+    let mut progress = ImageProgress::default();
+    assert_eq!(f.correct_images(&mut progress, 1).unwrap(), ImageCorrection::Complete);
+    let path = f.root.join("raw/image_provenance.jsonl");
+    let prefix = crate::package::journal::ReadablePrefix { rows: 1, bytes: fs::metadata(&path).unwrap().len() };
+    let next = AdmissionBoundary { epoch: AdmissionEpoch(2), qpc: QpcTick(100), time: SessionTimeUs(100) };
+    f.handle.fixture_epoch(next, SelectedSourceKind::Ordinary, None).unwrap_or_else(|e| panic!("{e}"));
+    // A re-open, even with zero selected rows, would fail during this pass.
+    let saved = path.with_extension("saved");
+    fs::rename(&path, &saved).unwrap();
+    let result = f.handle.correct_images(f.receipt.clock, &mut progress, prefix, |_| panic!("unexpected rewrite"));
+    fs::rename(saved, path).unwrap();
+    assert_eq!(result.unwrap(), ImageCorrection::Complete);
+    append_png_provenance(&f, png_occurrence(2, &file, 60));
+    f.correct_images(&mut progress, 2).unwrap();
+    assert_eq!(progress.sequence(), 2);
+    assert!(f.handle.withdraw_capture(frame(1, 50).id, SessionTimeUs(50)).unwrap());
+    let bytes = fs::metadata(f.root.join("raw/image_provenance.jsonl")).unwrap().len();
+    let mut revoked = std::collections::HashSet::new();
+    f.handle.correct_images(f.receipt.clock, &mut progress, crate::package::journal::ReadablePrefix { rows: 2, bytes },
+        |batch| { revoked.extend(batch.frames); Ok(()) }).unwrap();
+    assert!(revoked.contains(&frame(1, 50).id));
+    assert!(!revoked.contains(&frame(2, 60).id));
+}
+
+#[test]
 fn png_suffix_reports_each_withdrawn_use_of_a_shared_digest() {
     let f = Fixture::new(); f.read(0,0,true); f.read(100,100,true);
     fs::create_dir(f.root.join("raw/images")).unwrap();
@@ -1215,11 +1392,16 @@ fn png_suffix_reports_each_withdrawn_use_of_a_shared_digest() {
     assert!(!f.handle.0.root.join("snapshots").exists());
     assert_eq!(progress.sequence(),1);
     // Same digest, new occurrence without any change to admission revisions.
-    let revisions = f.policy.repair_revision();
+    let revisions = f.policy.event_revision();
     append_png_provenance(&f,png_occurrence(2,&file,60));
-    assert_eq!(revisions,f.policy.repair_revision());
+    assert_eq!(revisions,f.policy.event_revision());
     f.handle.withdraw_capture(frame(1, 50).id, SessionTimeUs(50)).unwrap();
-    f.correct_images(&mut progress,2).unwrap();
+    let bytes = fs::metadata(f.root.join("raw/image_provenance.jsonl")).unwrap().len();
+    let mut revoked = std::collections::HashSet::new();
+    f.handle.correct_images(f.receipt.clock, &mut progress, crate::package::journal::ReadablePrefix { rows: 2, bytes },
+        |batch| { revoked.extend(batch.frames); Ok(()) }).unwrap();
+    assert!(revoked.contains(&frame(1, 50).id));
+    assert!(!revoked.contains(&frame(2, 60).id));
     assert!(f.root.join(&file).exists(), "ingest all new protectors before reducing a digest");
     f.handle.withdraw_capture(frame(2, 60).id, SessionTimeUs(60)).unwrap();
     f.correct_images(&mut progress,2).unwrap();
@@ -1248,11 +1430,12 @@ fn png_legacy_elevated_evidence_has_no_ordinary_frame_to_withdraw() {
 }
 #[test]
 fn png_epoch_arrival_revisits_pending_without_treating_registration_as_permission() {
-    for prohibited in [false, true] {
+    for (source, prohibited) in [(SelectedSourceKind::Ordinary, false), (SelectedSourceKind::Ordinary, true),
+        (SelectedSourceKind::Elevated, false), (SelectedSourceKind::Elevated, true)] {
         let f = Fixture::new();
         f.read(0, 0, true);
         f.read(100, 100, true);
-        // Both snapshots belong to epoch 1. Ordinary epoch 2 starts without
+        // Both snapshots belong to epoch 1. The next admission starts without
         // a ban. Only the second case adds a prohibition before capture.
         if prohibited {
             let raw = Capture { observer_qpc: f.receipt.clock.origin_qpc, frequency: f.receipt.clock.qpc_frequency,
@@ -1266,6 +1449,8 @@ fn png_epoch_arrival_revisits_pending_without_treating_registration_as_permissio
         let id = frame(1, 150).id;
         let mut row = png_occurrence(1, &file, 150);
         row["admission_epoch"] = 2.into();
+        row["capture_source"] = serde_json::to_value(source).unwrap();
+        row["published"] = true.into();
         append_png_provenance(&f, row);
         let mut progress = ImageProgress::default();
         assert_eq!(f.correct_images(&mut progress, 1).unwrap(), ImageCorrection::Pending(WaitFor::epoch()));
@@ -1276,7 +1461,7 @@ fn png_epoch_arrival_revisits_pending_without_treating_registration_as_permissio
             .unwrap_or_else(|error| panic!("{error}"));
         let opening = AdmissionBoundary { epoch: AdmissionEpoch(2), time: SessionTimeUs(100),
             qpc: QpcTick(100), ..f.receipt.boundary };
-        f.handle.fixture_epoch(opening, SelectedSourceKind::Ordinary, Some(SessionTimeUs(200)))
+        f.handle.fixture_epoch(opening, source, Some(SessionTimeUs(200)))
             .unwrap_or_else(|error| panic!("{error}"));
         let result = f.correct_images(&mut progress, 1).unwrap();
         let delivered = f.delivered(id);
@@ -1289,6 +1474,86 @@ fn png_epoch_arrival_revisits_pending_without_treating_registration_as_permissio
     }
 }
 #[test]
+fn png_equal_starts_keep_distinct_ends_and_individual_withdrawals() {
+    let f = Fixture::new();
+    f.read(0, 0, true);
+    f.read(100, 100, true);
+    let digest = format!("raw/images/{:064x}.png", 1);
+    fs::create_dir(f.root.join("raw/images")).unwrap();
+    fs::write(f.root.join(&digest), b"shared").unwrap();
+    // Two identities at [50,50], then [50,150], then a repeated use of
+    // the first frame. The late transition must affect only the wider use.
+    for seq in 1..=4 {
+        let mut row = png_occurrence(seq, &digest, if seq == 3 { 100 } else { 50 });
+        if seq == 3 { row["source_uncertainty_us"] = 50.into(); }
+        if seq == 4 { row["frame_id"] = serde_json::to_value(frame(1, 50).id).unwrap(); }
+        append_png_provenance(&f, row);
+    }
+    let mut progress = ImageProgress::default();
+    let mut history = cache::History::default();
+    assert_eq!(f.correct_images(&mut progress, 4).unwrap(), ImageCorrection::Complete);
+    for seq in 1..=3 { assert!(!f.delivered(frame(seq, 0).id)); }
+    f.event(120, 200);
+    f.read(210, 210, false);
+    f.advance(&mut history, &f.handle.snapshot(false).unwrap()).unwrap();
+    assert_eq!(f.correct_images(&mut progress, 4).unwrap(), ImageCorrection::Complete);
+    for seq in 1..=3 {
+        let delivered = f.delivered(frame(seq, 0).id);
+        println!("PERF_LAST phase=png_equal_start id={seq} expected={} actual={delivered}", seq == 3);
+        assert_eq!(delivered, seq == 3);
+    }
+    // Drain the owner's own notification before isolating the next command.
+    f.correct_images(&mut progress, 4).unwrap();
+    let before = progress.evaluated;
+    assert!(f.handle.withdraw_capture(frame(1, 50).id, SessionTimeUs(50)).unwrap());
+    f.correct_images(&mut progress, 4).unwrap();
+    let evaluated = progress.evaluated - before;
+    println!("PERF_LAST phase=png_repeated expected=2 actual={evaluated} shared={}", f.root.join(&digest).is_file());
+    assert_eq!(evaluated, 2);
+    assert!(progress.withdrawn(frame(1, 50).id));
+    assert!(!progress.withdrawn(frame(2, 50).id));
+    assert!(f.root.join(&digest).is_file());
+}
+
+#[test]
+fn png_mixed_fences_keep_the_domain_of_each_admission() {
+    let f = Fixture::new();
+    f.read(0, 0, true);
+    f.read(50, 50, true);
+    f.handle.fixture_epoch(f.receipt.boundary, SelectedSourceKind::Ordinary, Some(SessionTimeUs(100)))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let opening = AdmissionBoundary { epoch: AdmissionEpoch(2), time: SessionTimeUs(100),
+        qpc: QpcTick(100), ..f.receipt.boundary };
+    f.handle.fixture_epoch(opening, SelectedSourceKind::Ordinary, None).unwrap_or_else(|error| panic!("{error}"));
+    let file = format!("raw/images/{:064x}.png", 1);
+    let future = i64::MAX - 2;
+    // The identical boundary tick is outside the first domain and inside
+    // the second. Pending captures in between must keep their own positions.
+    for (index, (admission, source)) in [(2_u64, future), (1, 50), (2, 100), (1, 100),
+        (2, future), (2, 150), (1, 99)].into_iter().enumerate() {
+        let mut row = png_occurrence(index as u64 + 1, &file, source);
+        row["admission_epoch"] = admission.into();
+        append_png_provenance(&f, row);
+    }
+    let mut progress = ImageProgress::default();
+    let result = f.correct_images(&mut progress, 7).unwrap();
+    let expected = ImageCorrection::Pending(WaitFor { epoch_registration: true, fence: Some(SessionTimeUs(future + 1)) });
+    println!("PERF_LAST phase=png_domains expected_pending=true exact_pending={} evaluated={} cursor={}",
+        result == expected, progress.evaluated, progress.sequence());
+    assert_eq!(result, expected);
+    assert_eq!(progress.evaluated, 7);
+    for seq in 1..=7 {
+        let id = frame(seq, 0).id;
+        let actual = progress.withdrawn(id);
+        let delivered = f.delivered(id);
+        println!("PERF_LAST phase=png_domain_capture sequence={seq} expected={} actual={actual} delivered={delivered}", seq == 4);
+        assert_eq!(actual, seq == 4, "capture {seq}");
+        assert_eq!(delivered, seq == 4, "Frames {seq}");
+    }
+    assert_eq!(progress.sequence(), 7);
+}
+
+#[test]
 fn png_cursor_rejects_truncated_committed_suffix_without_advancing_it() {
     use std::io::Write;
     let f = Fixture::new(); f.read(0,0,true);
@@ -1299,8 +1564,8 @@ fn png_cursor_rejects_truncated_committed_suffix_without_advancing_it() {
     let prefix = crate::package::journal::ReadablePrefix { rows: 1, bytes: fs::metadata(f.root.join("raw/image_provenance.jsonl")).unwrap().len() };
     let mut output = fs::OpenOptions::new().append(true).open(f.root.join("raw/image_provenance.jsonl")).unwrap();
     output.write_all(b"{\"seq\":2").unwrap(); output.sync_all().unwrap();
-    assert!(f.handle.correct_images(&mut progress, prefix, |_| Ok(Default::default())).is_ok(), "an incomplete tail is outside the committed prefix");
-    assert!(f.handle.correct_images(&mut progress,
+    assert!(f.handle.correct_images(f.receipt.clock, &mut progress, prefix, |_| Ok(Default::default())).is_ok(), "an incomplete tail is outside the committed prefix");
+    assert!(f.handle.correct_images(f.receipt.clock, &mut progress,
         crate::package::journal::ReadablePrefix { bytes: prefix.bytes + 1, ..prefix }, |_| Ok(Default::default())).is_err());
     assert!(f.correct_images(&mut progress,2).is_err());
     assert_eq!(progress.sequence(),1);
@@ -1317,15 +1582,15 @@ fn real_png_worker_consumes_fast_and_dedup_provenance_without_revision_change() 
     assert_eq!(worker.fixture_correct_images(&f.handle.0.worker).unwrap_or_else(|error| panic!("{error}")),0);
     let mut counters = PngCounters::default();
     for sequence in 1..=2 {
-        let before = f.policy.repair_revision();
+        let before = f.policy.event_revision();
         let mut pixels = fixture_pixels(1); // Identical pixels exercise the real dedup branch.
         pixels.metadata.source_t_us = SessionTimeUs(50);
         pixels.metadata.recv_t_us = SessionTimeUs(51);
         pixels.metadata.source_uncertainty_us = Some(UncertaintyUs(0));
-        let ticket = inbox.request(pixels,Priority::BeforeSeen,true,None).unwrap();
+        let ticket = inbox.request(pixels,Priority::BeforeSeen,true).unwrap();
         worker.fixture_step(&layout,&f.handle.0.worker,&mut counters);
         assert!(matches!(ticket.poll(),Some(Outcome::Saved { reused, .. }) if reused == (sequence == 2)));
-        assert_eq!(before,f.policy.repair_revision());
+        assert_eq!(before,f.policy.event_revision());
         assert_eq!(worker.fixture_correct_images(&f.handle.0.worker).unwrap_or_else(|error| panic!("{error}")),sequence);
     }
 
@@ -1341,7 +1606,7 @@ fn real_png_worker_consumes_fast_and_dedup_provenance_without_revision_change() 
     pixels.metadata.recv_t_us = SessionTimeUs(330);
     let provenance = f.root.join("raw/image_provenance.jsonl");
     let before = fs::read(&provenance).unwrap();
-    let ticket = inbox.request(pixels, Priority::BeforeSeen, true, None).unwrap();
+    let ticket = inbox.request(pixels, Priority::BeforeSeen, true).unwrap();
     worker.fixture_step(&layout, &f.handle.0.worker, &mut counters);
     assert!(matches!(ticket.poll(), Some(Outcome::Dropped(super::super::still_png::Dropped::ApprovalSuppressed))));
     assert_eq!(fs::read(provenance).unwrap(), before);
@@ -1456,7 +1721,7 @@ fn attempt_notification_uses_registered_source_and_skips_missing_admissions() {
     f.event(10, 95);
     f.advance(&mut history, &f.handle.snapshot(false).unwrap()).unwrap();
     let changed = f.handle.0.registration.lock().unwrap().fixture_epochs.changes.take().unwrap();
-    assert!(matches!(fixture_impact(&f.handle, changed, 4).unwrap(), bundles::Impact::Unchanged));
+    assert!(matches!(fixture_impact(&f.handle, changed, 4).unwrap(), bundles::Impact::From(SessionTimeUs(10))));
     assert!(matches!(fixture_impact(&f.handle, changed, 6).unwrap(), bundles::Impact::From(SessionTimeUs(10))));
     assert!(matches!(fixture_impact(&f.handle, changed, 5).unwrap(), bundles::Impact::Unchanged));
 }
@@ -1493,7 +1758,7 @@ fn png_pass_delivers_exact_revoked_frames_and_propagates_journal_failure() {
     progress.fixture_connect(&f.handle);
     f.handle.withdraw_capture(id, SessionTimeUs(50)).unwrap();
     let bytes = fs::metadata(f.root.join("raw/image_provenance.jsonl")).unwrap().len();
-    let result = f.handle.correct_images(&mut progress, crate::package::journal::ReadablePrefix { rows: 1, bytes }, |revoked| {
+    let result = f.handle.correct_images(f.receipt.clock, &mut progress, crate::package::journal::ReadablePrefix { rows: 1, bytes }, |revoked| {
         assert_eq!(revoked.files, [file.clone()].into());
         assert_eq!(revoked.frames, [id].into());
         Err(io::Error::other("closed Stills writer"))
@@ -1501,6 +1766,108 @@ fn png_pass_delivers_exact_revoked_frames_and_propagates_journal_failure() {
     assert!(result.is_err());
     assert_eq!(progress.sequence(), 0);
 }
+#[test]
+fn withdrawal_fifo_pressure_preserves_the_sealed_capture_decision() {
+    use crate::package::revocation::history::{Permission, PermissionBatch};
+    use super::super::pipeline::{Dispatcher, channel::CAPACITY};
+    for pressure in 0..=2 {
+        let mut f = Fixture::new();
+        let dispatcher = Dispatcher::start([MonitorId(1)].into_iter()).unwrap();
+        f.handle.0.worker.connect_fixture_pipeline(dispatcher.pipeline.clone());
+        let mut lane = dispatcher.pipeline.notifier().connect_video_withdrawals(MonitorId(1)).unwrap();
+        let mut png = ImageProgress::default();
+        png.fixture_connect(&f.handle);
+        let mut mp4 = bundles::Progress::default();
+        f.read(0,0,true);
+        f.read(100,100,true);
+        let (summary, mut row, _) = handoff_fixture(&f, MonitorId(1), SegmentId(1));
+        row.source_t_us = Some(SessionTimeUs(120));
+        row.capture_recv_t_us = Some(SessionTimeUs(121));
+        let target = row.frame_id.unwrap();
+        f.handle.register_video(&summary, &[row], 0).unwrap_or_else(|error| panic!("{error}"));
+        f.event(110,200);
+        f.read(210,210,false);
+        f.read(300,300,true);
+        f.read(400,400,true);
+        assert!(f.handle.withdraw_capture(target, SessionTimeUs(120)).unwrap());
+        if pressure != 0 {
+            let epoch = f.handle.0.registration.lock().unwrap().fixture_epochs.entries[&AdmissionEpoch(1)];
+            for n in 0..CAPACITY {
+                let (next, _, _) = handoff_fixture(&f, MonitorId(1), SegmentId(n as u32 + 2));
+                f.handle.record_segment(next).unwrap();
+                f.handle.0.png_updates.get().unwrap().send(RepairUpdate::Epoch(epoch));
+                if pressure == 2 {
+                    assert!(f.handle.withdraw_capture(frame(n as u64 + 10, 120).id, SessionTimeUs(120)).unwrap());
+                }
+            }
+        }
+        f.handle.0.worker.request_stop();
+        f.handle.0.fixture_frames.lock().unwrap().take().unwrap().finish().unwrap();
+        f.handle.0.mp4_withdrawals.get().unwrap().close();
+        f.handle.0.mp4_updates.get().unwrap().close();
+        #[cfg(feature = "dev-log")]
+        {
+            assert_eq!(f.mp4_updates.lock().unwrap().counts().evicted, if pressure == 0 { 0 } else { 2 });
+            assert_eq!(f.withdrawals.lock().unwrap().counts().evicted, if pressure == 2 { 1 } else { 0 });
+            assert_eq!(f.handle.0.png_withdrawals.get().unwrap().counts().evicted, if pressure == 2 { 1 } else { 0 });
+        }
+        let mut inventory = false;
+        let mut prefix = false;
+        let mut input = f.mp4_updates.lock().unwrap();
+        while let Ok(update) = input.try_recv() {
+            match &update {
+                BundleUpdate::Published(segment) => inventory |= segment.segment == summary.segment,
+                BundleUpdate::Prefix { .. } => prefix = true,
+                _ => panic!("unexpected handoff"),
+            }
+            mp4.receive(update);
+        }
+        drop(input);
+        assert_eq!((inventory, prefix), (pressure == 0, pressure == 0));
+        f.drain_mp4(&mut mp4);
+        let video = std::iter::from_fn(|| lane.try_recv().ok()).map(|w| w.id).collect::<Vec<_>>();
+        let accepted = png.finish();
+        let closed = mp4.finish(false);
+        for id in [target, frame(CAPACITY as u64 + 9, 120).id] {
+            let expected = if id == target { pressure != 2 } else { pressure == 2 };
+            assert_eq!(f.delivered(id), expected);
+            assert_eq!(video.contains(&id), expected);
+            assert_eq!(accepted.contains(id), expected);
+            assert_eq!(closed.contains(id), expected);
+        }
+
+        // Even when every copy was evicted, the sealed late event still bans
+        // the first use. The other reference to the same digest remains valid.
+        let domain = Domain { epoch: 1, source: SelectedSourceKind::Ordinary,
+            span: Span::new(SessionTimeUs(0), SessionTimeUs(500)).unwrap() };
+        let request = |t| Permission::Capture(Bounds::new(SessionTimeUs(t), SessionTimeUs(t)).unwrap());
+        let late = Capture { observer_qpc: f.receipt.clock.origin_qpc, frequency: f.receipt.clock.qpc_frequency,
+            recorder: f.journal.as_ref().unwrap().recorder() };
+        let sealed = f.journal.take().unwrap().seal().unwrap();
+        let batch = sealed.with_source(f.receipt.clock, &f.root.join("sealed-source"), &|| Ok(()), |source| {
+            assert!(sealed.revision() > 0);
+            assert_eq!(source.revision(), sealed.revision());
+            source.with_resolved(1, &f.root.join("sealed-order"), &|| Ok(()), |ordered| {
+                PermissionBatch::build(domain, Some(ordered), vec![request(120), request(320)], &|| Ok(()))
+            })
+        }).unwrap();
+        let file = format!("images/{}.png", "a".repeat(64));
+        let capture = |n, t| serde_json::json!({"id":frame(n,t).id,"capture_source":"ordinary",
+            "source_t_us":t,"recv_t_us":t+1,"source_uncertainty_us":0});
+        let still = serde_json::json!({"seq":1,"recv_t_us":401,"kind":"still","admission_epoch":1,"file":file,
+            "frame":capture(1,120),"seen_frame":capture(2,320),"seen_outcome":{"kind":"saved"}});
+        sealed.check().unwrap();
+        super::super::repair::fixture_install_withdrawal(&f.root, summary, &batch, &accepted, still);
+        sealed.check().unwrap();
+        // An append after seal invalidates the proof checked before the final
+        // repair receipt, even though installation itself already succeeded.
+        late.append(QpcTick(510), Source::Transition { foreground: true, prohibited: None,
+            source_tick: None, anchor: None, bounds: Some((QpcTick(310), QpcTick(310))) });
+        assert!(sealed.check().is_err());
+        println!("PERF_LAST phase=withdrawal_fifo pressure={pressure} inventory={inventory} prefix={prefix} direct={} sealed_before=false sealed_seen=true", accepted.contains(target));
+    }
+}
+
 #[test]
 fn late_png_correction_agrees_with_the_sealed_capture_decision() {
     use crate::package::revocation::history::{Permission, PermissionBatch};
@@ -1672,6 +2039,7 @@ fn history_performance_stress_matrix() {
     history_performance_samples();
 }
 fn history_performance_samples() {
+    crate::package::revocation::journal::report_raw_layout();
     eprintln!("PERF history_diagnostics dev_log={} sink={} counters={}", cfg!(feature = "dev-log"),
         if cfg!(feature = "dev-log") { "fixture_file" } else { "disabled" },
         if cfg!(feature = "dev-log") { "owner_timing" } else { "NA" });
@@ -1680,25 +2048,21 @@ fn history_performance_samples() {
         let mut f = Fixture::new();
         let _disk = HealthyDisk::start(&f);
         let started = Instant::now();
-        // Keep one FIFO slot for Prefix. Only the fixture waits between batches.
-        // Leave the last batch for cold adoption, without warming History.
-        let batch = crate::package::journal::JOURNAL_CAPACITY - 1;
+        // A single burst, without prefix requests from the feed. Cold
+        // adoption takes the first snapshot. Capacity is tested separately
+        // with JournalGroup held before its first service.
         let evidence = &f.handle.0.evidence;
-        let mut wait = std::time::Duration::ZERO;
         for i in 0..size {
-            if i != 0 && i % batch == 0 {
-                let before = Instant::now();
-                let prefix = evidence.snapshot(crate::package::journal::Flush::Buffered, &|| Ok(()))
-                    .unwrap_or_else(|e| panic!("history={size} submitted={i} failed={}: {e}", evidence.failed()));
-                assert_eq!(prefix.readable_prefix().rows, i as u64, "history={size} incomplete batch");
-                wait += before.elapsed();
-            }
             let at = (i as i64) * 100;
             f.read(at, at, true);
-            assert!(!evidence.failed(), "history={size} evidence invalid after read {i}, batch={batch}");
+            let invalid = evidence.failed();
+            if invalid {
+                eprintln!("PERF_LAST phase=history_feed history={size} expected_invalid=false actual_invalid={invalid} index={i} burst={size} reason=evidence_invalid");
+            }
+            assert!(!invalid, "history={size} evidence invalid after read {i}, burst={size}");
         }
-        let feed = started.elapsed().saturating_sub(wait);
-        eprintln!("PERF history={size} batch={batch} prefix_wait_us={}", wait.as_micros());
+        let feed = started.elapsed();
+        eprintln!("PERF history={size} burst={size} intermediate_prefixes=0 prefix_wait_us=NA");
         performance_samples("feed", size, &mut [feed.as_micros()]);
         let adopt = |history: &mut cache::History| {
             let snapshot = f.handle.snapshot(false)
@@ -1747,19 +2111,38 @@ fn history_performance_samples() {
         let started = Instant::now();
         let snapshot = f.handle.snapshot(false).unwrap();
         f.advance(&mut history, &snapshot).unwrap();
-        let seal = f.journal.take().unwrap().seal().unwrap();
+        let report_started = Instant::now();
+        eprintln!("PERF_LAST phase=before_evidence_seal history={size}");
+        let report_time = report_started.elapsed();
+        let seal = f.journal.take().unwrap().seal().unwrap_or_else(|error| {
+            eprintln!("PERF_LAST phase=history_seal history={size} expected=sealed actual=error prefix_rows={} reason=seal_failed", snapshot.prefix.readable_prefix().rows);
+            panic!("{error:?}")
+        });
+        #[cfg(feature = "dev-log")]
+        super::super::video_diagnostics::fixture_begin();
         let normalized = seal.normalize(f.receipt.clock, &f.root.join("perf-reference.jsonl"), || Ok(())).unwrap();
         let source = normalized.sources_checked(&f.root.join("perf-source"), &|| Ok(())).unwrap();
         let ordered = source.resolve_checked(1, &f.root.join("perf-ordered"), &|| Ok(())).unwrap();
         let span = Span::new(SessionTimeUs(0), end).unwrap();
         snapshot.prefix.with_source(snapshot.clock, &f.root.join("live-source"), &|| snapshot.check(), |source| {
             source.with_resolved(1, &f.root.join("live-ordered"), &|| snapshot.check(), |current| {
-                assert!(current.same_allowed(&ordered, 1, span, |_| {}, &|| snapshot.check())?);
+                let same = current.same_allowed(&ordered, 1, span, |_| {}, &|| snapshot.check())?;
+                if !same {
+                    eprintln!("PERF_LAST phase=order_reference history={size} expected=true actual={same} sealed={} prefix={}",
+                        seal.revision(), snapshot.prefix.revision());
+                }
+                assert!(same);
                 Ok(())
             })
         }).unwrap();
         assert!(!f.handle.0.root.join("history-cache").try_exists().unwrap());
-        performance_samples("full_reference_check", size, &mut [started.elapsed().as_micros()]);
+        performance_samples("full_reference_check", size, &mut [started.elapsed().saturating_sub(report_time).as_micros()]);
+        #[cfg(feature = "dev-log")]
+        let _ = super::super::video_diagnostics::fixture_end("history", size, 0);
+        eprintln!("PERF history={size} before_seal_report_us={}", report_time.as_micros());
+        eprintln!("PERF_HISTORY_SEAL history={size} revision={} bytes={} prefix_rows={} prefix_bytes={}",
+            seal.revision(), fs::metadata(f.root.join("raw/evidence.jsonl")).unwrap().len(),
+            snapshot.prefix.readable_prefix().rows, snapshot.prefix.readable_prefix().bytes);
     }
 }
 

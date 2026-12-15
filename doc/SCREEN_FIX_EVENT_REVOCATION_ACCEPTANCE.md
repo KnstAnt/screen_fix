@@ -1,16 +1,6 @@
-# Event revocation acceptance — 2026-12-03
+# Windows acceptance for revocation
 
-> Current status, 2026-12-04: the user-run 02:41 Windows matrix passed all 31 stages,
-> and the latest supplied recording completed with package validation. See
-> [current validation and accepted seen behavior](SCREEN_FIX_VALIDATION_20261204.md) for exact coverage and remaining limits.
-> Earlier execution-pending/failure statements below are dated historical checkpoints
-> and are superseded only for the checks explicitly confirmed in that report.
-
-Implementation: R1–R7 connected. Independent static review covers the combined owner,
-repair, reader and publication path. No build, typecheck, formatter, test or application
-was executed in this session, as required by the project context. The following execution
-checks remain for the Windows qualification pass; they are not reported as passed.
-
+Use the [current M1 rules](M1_CURRENT.md) for the withdrawal scope, publication conditions and open checks.
 ## Automated fixtures supplied
 
 - Native delivery, loss, source-time normalization, stale publication, Pause/Stop/source

@@ -1,17 +1,10 @@
-use std::sync::atomic::{Ordering, compiler_fence};
+pub(crate) use screen_fix_native_observation::erase;
 
 use windows_sys::Win32::Security::Cryptography::{
     BCryptGenRandom, BCryptHash, BCRYPT_HMAC_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
 
 use crate::win::{Failure, Result};
-
-pub(crate) fn erase<T: Copy + Default>(values: &mut [T]) {
-    for item in values {
-        unsafe { std::ptr::write_volatile(item, T::default()) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
 
 /// Secret bytes are written in their final location and passed by
 /// reference; a move would leave an unerased copy behind (E4).

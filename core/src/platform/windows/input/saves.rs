@@ -141,8 +141,7 @@ pub(super) fn route_fixture(
     } else {
         native.checkpoint_context(received.qpc, source).ok_or(FixtureSaveError::InvalidRouting)?.fallback_routing()
     };
-    let SaveRouting::Monitors { monitors, .. } = &routing else { return Err(FixtureSaveError::InvalidRouting) };
-    let targets = monitors.as_slice().to_vec();
+    let SaveRouting::Monitors { .. } = &routing else { return Err(FixtureSaveError::InvalidRouting) };
     let time = received.clock.time(received.qpc).map_err(|_| FixtureSaveError::ClockUnavailable)?;
     let evidence = SaveEvidence {
         id: notice.id, time: RecordTime { recv_t_us: time, source_t_us: None, source_uncertainty_us: None, coarse: None },
@@ -150,26 +149,19 @@ pub(super) fn route_fixture(
     };
     let confirmation = ConfirmedSave::new(env.layout.id().clone(), env.session.config(), evidence, routing)
         .map_err(|_| FixtureSaveError::InvalidRouting)?;
+    let observations = confirmation.observations().ok_or(FixtureSaveError::InvalidRouting)?;
+    let targets = observations.len();
     let mut admitted = 0;
-    for &monitor in &targets {
+    for confirmation in observations {
+        let monitor = confirmation.monitor();
         let Some(geometry) = native.save_geometry(monitor, received.qpc) else { continue; };
         let Some(endpoint) = env.still_endpoints.get(&monitor) else { continue; };
-        let Some(confirmation) = confirmation.for_monitor(monitor) else { continue; };
-        let (trigger, role) = stills::save_slot(confirmation.kind());
-        let fallback = stills::fallback_row(trigger, role, time, crate::protocol::Evidence::Observed(geometry),
-            open.boundary.epoch, None, stills::DropReason::SaveHandoffUnavailable).with_save(&confirmation);
-        let reservation = match env.still_rows.reserve(time, Some(fallback)) {
-            Ok(reservation) => reservation,
-            Err(reason) => {
-                env.still_rows.note_loss(time, reason);
-                continue;
-            }
-        };
+        let reservation = env.still_rows.reserve_public(time, None);
         if endpoint.confirmed_save(stills::Save { reservation, confirmation, geometry, admission: open.boundary.epoch, proof, visit }) {
             admitted += 1;
         }
     }
-    if admitted == targets.len() {
+    if admitted == targets {
         Ok(notice.id)
     } else if admitted == 0 {
         Err(FixtureSaveError::MonitorUnavailable)

@@ -12,13 +12,9 @@
 
 use std::{
     io,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-        mpsc::{RecvTimeoutError, SyncSender, sync_channel},
-    },
+    cell::Cell,
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
@@ -40,16 +36,11 @@ pub enum StartupError<E> {
     Timeout,
 }
 
-/// Who settled the startup race: nobody yet, the thread (ready), or the
-/// starter (gave up waiting).
-const PENDING: u8 = 0;
-const CLAIMED: u8 = 1;
-const ABANDONED: u8 = 2;
+use crate::fifo;
 
 /// The owner thread's side of the startup report.
 pub struct Startup<T, E> {
-    report: SyncSender<Result<(u32, T), E>>,
-    state: Arc<AtomicU8>,
+    report: Cell<Option<fifo::Sender<Result<(u32, T), E>>>>,
 }
 
 impl<T, E> Startup<T, E> {
@@ -57,17 +48,13 @@ impl<T, E> Startup<T, E> {
     /// when the starter no longer waits; the thread then ends without serving.
     pub fn ready(&self, value: T) -> bool {
         let thread_id = unsafe { GetCurrentThreadId() };
-        // Claim before sending: once claimed, the starter waits for the report
-        // instead of giving up, so both sides agree that the thread started.
-        if self.state.compare_exchange(PENDING, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return false;
-        }
-        self.report.try_send(Ok((thread_id, value))).is_ok()
+        let Some(report) = self.report.take() else { return false };
+        !matches!(report.send_counted(Ok((thread_id, value)), |_| ()), fifo::Delivery::Closed)
     }
 
     /// Report why the thread could not start.
     pub fn fail(&self, error: E) {
-        let _ = self.report.try_send(Err(error));
+        if let Some(report) = self.report.take() { report.send(Err(error)); }
     }
 }
 
@@ -93,29 +80,31 @@ where
     R: Send + 'static,
     E: Send + 'static,
 {
-    let (report, initialized) = sync_channel(1);
-    let state = Arc::new(AtomicU8::new(PENDING));
-    let startup = Startup { report, state: Arc::clone(&state) };
+    let (report, mut initialized) = fifo::channel_with_capacity(Default::default(), 1);
+    initialized.bind();
+    let startup = Startup { report: Cell::new(Some(report)) };
     let handle = thread::Builder::new().name(name.into()).spawn(move || body(startup))
         .map_err(StartupError::Spawn)?;
-    let mut result = initialized.recv_timeout(STARTUP_WAIT);
-    // On timeout, give up unless the thread already claimed the start; a
-    // claimed report is already in flight, so take it. A thread that claims
-    // after this point gets false from `ready` and ends without serving.
-    if matches!(result, Err(RecvTimeoutError::Timeout))
-        && state.compare_exchange(PENDING, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_err()
-    {
-        result = initialized.recv().map_err(|_| RecvTimeoutError::Disconnected);
-    }
+    let deadline = Instant::now() + STARTUP_WAIT;
+    // Close before reading the last possible report. A racing ready either
+    // remains in the FIFO or sees a closed receiver and leaves its native loop.
+    let result = loop {
+        if Instant::now() >= deadline { initialized.close(); }
+        match initialized.try_recv() {
+            Ok(report) => break Some(report),
+            Err(error) if error.is_closed() => break None,
+            Err(_) => initialized.wait(Some(deadline)),
+        }
+    };
     drop(initialized);
     match result {
-        Ok(Ok((thread_id, value))) => Ok((OwnerThread { thread_id, handle, join_on_failure }, value)),
+        Some(Ok((thread_id, value))) => Ok((OwnerThread { thread_id, handle, join_on_failure }, value)),
         result => {
             on_failure();
             if join_on_failure { let _ = handle.join(); }
             Err(match result {
-                Ok(Err(error)) => StartupError::Failed(error),
-                Ok(Ok(_)) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => StartupError::Timeout,
+                Some(Err(error)) => StartupError::Failed(error),
+                Some(Ok(_)) | None => StartupError::Timeout,
             })
         }
     }
@@ -137,5 +126,24 @@ impl<R> OwnerThread<R> {
             return Err(error);
         }
         Ok(self.handle.join())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_close_preserves_only_a_report_already_sent() {
+        for early in [true, false] {
+            let (send, mut receive) = fifo::channel_with_capacity(Default::default(), 1);
+            let startup = Startup::<u32, ()> { report: Cell::new(Some(send)) };
+            if !early { receive.close(); }
+            assert_eq!(startup.ready(7), early);
+            startup.fail(());
+            receive.close();
+            assert_eq!(receive.try_recv().ok().map(|r| r.unwrap().1), early.then_some(7));
+            assert!(receive.is_drained());
+        }
     }
 }

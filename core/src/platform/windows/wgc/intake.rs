@@ -1,20 +1,21 @@
 //! The capture thread dequeues, copies and closes each WGC frame.
 use super::*;
-use std::sync::atomic::AtomicU64;
 use crate::protocol::MonitorId;
 use super::super::pipeline;
 
 pub(super) struct Signals {
-    pub(super) closed: Arc<AtomicBool>,
-    revision: AtomicU64,
+    closed: std::sync::OnceLock<()>,
     notify: pipeline::Notify,
 }
 impl Signals {
     pub fn new(notify: pipeline::Notify) -> Arc<Self> {
-        Arc::new(Self { closed: Arc::new(AtomicBool::new(false)), revision: AtomicU64::new(1), notify })
+        Arc::new(Self { closed: std::sync::OnceLock::new(), notify })
     }
     pub fn arrival(&self) {
-        self.revision.fetch_add(1, Ordering::Release);
+        self.notify.publish(pipeline::Event::Wgc);
+    }
+    pub fn close(&self) {
+        let _ = self.closed.set(());
         self.notify.publish(pipeline::Event::Wgc);
     }
 }
@@ -66,7 +67,6 @@ pub(in crate::platform::windows) struct Capture {
     owner: std::rc::Rc<returns::Owner>,
     signals: Arc<Signals>,
     generation: u64,
-    empty_revision: Option<u64>,
     #[cfg(feature = "dev-log")] monitor: MonitorId,
     pub size: SizeInt32,
     pub border_visible: bool,
@@ -81,24 +81,22 @@ impl Capture {
             NativeCapture::start(item.clone(), &device, size, format, borderless, signals.clone()))?;
         let border_visible = native.border_visible;
         Ok((Self { owner: std::rc::Rc::new(returns::Owner::new(native, fault_handler)), signals, generation,
-            empty_revision: None, #[cfg(feature = "dev-log")] monitor: _monitor, size, border_visible }, color, fallback))
+            #[cfg(feature = "dev-log")] monitor: _monitor, size, border_visible }, color, fallback))
     }
 
     pub fn frames_returned(&self) -> bool { std::rc::Rc::strong_count(&self.owner) == 1 }
 
-    pub fn item_closed(&self) -> bool { self.signals.closed.load(Ordering::Acquire) }
+    pub fn item_closed(&self) -> bool { self.signals.closed.get().is_some() }
 
     pub fn newest(&mut self) -> Result<Option<BorrowedFrame>, ProbeError> {
         self.owner.check()?;
         let native = &self.owner.native;
-        if self.empty_revision == Some(self.signals.revision.load(Ordering::Acquire)) { return Ok(None); }
         let mut newest = None;
         for _ in 0..POOL_BUFFERS {
             if std::rc::Rc::strong_count(&self.owner) > POOL_BUFFERS as usize { break; }
-            let before = self.signals.revision.load(Ordering::Acquire);
             let frame = match native.pool.TryGetNextFrame() {
                 Ok(frame) => frame,
-                Err(error) if error.code().is_ok() => { self.empty_revision = Some(before); break; }
+                Err(error) if error.code().is_ok() => break,
                 Err(error) => return stage(Err(error), "Get the next WGC frame"),
             };
             let mut borrowed = BorrowedFrame { frame: Some(frame), owner: self.owner.clone(), received: QpcTick(0),
@@ -122,7 +120,6 @@ impl Capture {
         let owner = std::rc::Rc::get_mut(&mut self.owner).ok_or_else(|| unavailable("A WGC frame still owns the previous pool"))?;
         let result = owner.native.reconfigure(size, hdr, white_known)?;
         self.generation = generation;
-        self.empty_revision = None;
         self.size = size;
         Ok(result)
     }

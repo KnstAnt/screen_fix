@@ -24,8 +24,10 @@ pub fn has_ime(focus: Option<FocusSnapshot>) -> Option<bool> {
     Some(unsafe { ImmIsIME(focus.focus.keyboard_layout as usize as HKL) != 0 })
 }
 
-pub fn read(foreground: WindowProcess, focus: Option<FocusSnapshot>, expires: Instant) -> State {
-    read_inner(foreground, focus, expires, || true, false)
+pub fn read(
+    foreground: WindowProcess, focus: Option<FocusSnapshot>, expires: Instant, guard: impl Fn() -> bool,
+) -> State {
+    read_inner(foreground, focus, expires, guard, false)
 }
 
 pub fn read_scoped(
@@ -61,7 +63,8 @@ fn read_inner(
     if !valid() { return State::Unknown; }
     let open = send(window, IMC_GETOPENSTATUS, expires);
     let conversion = (open == Some(1) && valid()).then(|| send(window, IMC_GETCONVERSIONMODE, expires)).flatten();
-    if !valid() || !active(foreground, Some(focus)) || Instant::now() >= expires {
+    // Only the scoped path performs owner and IME-window calls after active().
+    if !valid() || (scoped && !active(foreground, Some(focus))) || Instant::now() >= expires {
         return State::Unknown;
     }
     match (open, conversion) {

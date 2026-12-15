@@ -15,7 +15,7 @@ use crate::protocol::{AttemptId, MonitorId, SegmentId, SessionTimeUs, StreamId};
 
 use super::{
     ArtifactKind,
-    journal::{FinalRow, JournalIngress, JournalLimits, JournalOwner, StreamSummary},
+    journal::{FinalRow, JournalIngress, JournalOwner, StreamSummary},
     journal_file,
     metadata::{
         AttemptManifest, CaptureDisposition, HealthSummary, InputBlind, InputBlindReason, MANIFEST_VERSION, PackageError,
@@ -54,7 +54,7 @@ fn journal(
     root: &Path, stream: StreamId, write: impl FnOnce(&mut JournalIngress) -> TestResult, finals: Vec<FinalRow>,
 ) -> TestResult<StreamSummary> {
     let (mut ingress, owner) =
-        JournalOwner::spawn(stream, root.join(journal_file(stream)), JournalLimits::for_stream(stream), |_| {})?;
+        JournalOwner::spawn(stream, root.join(journal_file(stream)), |_| {})?;
     write(&mut ingress)?;
     // The writer drains until its ingress closes.
     drop(ingress);

@@ -7,7 +7,7 @@ use std::{
 
 use concurrent_queue::PopError;
 use screen_fix_elevated::{Failure, READINESS, Result};
-use screen_fix_native_observation::{LossSpan, StaticLease};
+use screen_fix_native_observation::StaticLease;
 use screen_fix_protocol::{
     AdmissionEpoch, AttemptId, GeometryId, QpcFrequency, QpcTick, SessionId,
     ipc::{EnvironmentChange, FocusAtReceipt, InputRegistration, ProducerGap, elevated::{
@@ -32,7 +32,7 @@ use super::{
     peer::{Peer, Progress},
     visit::{Change, Host, Recovered, add_time, matches_target},
 };
-use super::super::{clock, context::{ACCESS_RECHECK, FramePolicy, identity::WindowProcess}, display::topology::BufferTopology,
+use super::super::{clock, context::{ACCESS_RECHECK, Context, FramePolicy, Invalidation, identity::WindowProcess}, display::topology::BufferTopology,
     pipeline::{InputOpening, InputPrefix, channel::{self, Delivery}},
     preflight::{Foreground, ForegroundApproval, classify_expected_foreground}};
 
@@ -79,7 +79,9 @@ pub(in crate::platform::windows) struct Selector<'a> {
     helper_check: Option<HelperCheck>,
     /// The suspend count at the last tick that found the attached collector
     /// live (E4). A larger count means the system slept since.
+    power: super::super::controller::PowerState,
     live_suspends: u64,
+    controller_progress: QpcTick,
     /// The collector was lost across a system sleep. It is not relaunched in
     /// this attempt (A2, A5): elevated foregrounds stay with the standard
     /// source and are suppressed (E4).
@@ -141,19 +143,20 @@ impl<'a> Selector<'a> {
             opened: None, ingress: None, queue: ContextQueue::default(), interrupted: None,
             closed_before: None, focus_deadline: None, loss: None, recovered: None,
             environment_sequence: 0, geometry_revision: None, stopping: false, stage: SourceStage::Foreground,
-            helper_check: None, live_suspends: 0, collector_lost: false,
+            helper_check: None, power: Default::default(), live_suspends: 0, controller_progress: QpcTick(0), collector_lost: false,
         })
     }
 
     pub(in crate::platform::windows) fn tick(
         &mut self, topology: &BufferTopology,
         active: Option<InputOpening>, changes: u32, ordinary: Option<QpcTick>, boundaries: &mut InputPrefix,
+        context: &mut Context<'_>,
     ) -> Result<()> {
         let session = self.session_status;
         if let Some(change) = boundaries.take_source_change() {
             self.change = Some(change);
         }
-        let result = self.service(topology, active, changes, ordinary, boundaries);
+        let result = self.service(topology, active, changes, ordinary, boundaries, context);
         let Some(host) = self.host.as_ref() else { return result; };
         if host.live() {
             if result.is_ok() { self.mark_live(); }
@@ -165,7 +168,7 @@ impl<'a> Selector<'a> {
         // last live, and no elevated epoch open. There is no relaunch. The
         // suspend count needs no resume mark, which may not be recorded yet
         // when the dead peer is seen (D3).
-        let slept = session.suspend_marks().sequence > self.live_suspends;
+        let slept = session.power().selector.receive(&mut self.power).sequence > self.live_suspends;
         if result.is_err() && slept && active.is_none_or(|open| !open.elevated) {
             self.host = None;
             self.pending = None;
@@ -182,6 +185,7 @@ impl<'a> Selector<'a> {
     fn service(
         &mut self, topology: &BufferTopology,
         active: Option<InputOpening>, mut changes: u32, ordinary: Option<QpcTick>, boundaries: &mut InputPrefix,
+        context: &mut Context<'_>,
     ) -> Result<()> {
         let session = self.session_status;
         let observed = clock::qpc().map_err(|_| Failure::Supervisor)?;
@@ -207,6 +211,7 @@ impl<'a> Selector<'a> {
             && session.started() && self.authorized(boundaries, visit.epoch)
         {
             if session.fail_classified_source(failure) {
+                context.discard_elevated_clipboard(None);
                 self.frames.clear();
                 self.cancel();
             }
@@ -220,6 +225,7 @@ impl<'a> Selector<'a> {
             if open.elevated {
                 let host = self.host.as_mut().ok_or(Failure::Protocol)?;
                 if !host.foreground_current() || changes != 0 {
+                    context.discard_elevated_clipboard(None);
                     self.stage = SourceStage::Cleanup;
                     self.interrupt(observed);
                     self.require_source_change(open.boundary.epoch);
@@ -243,7 +249,7 @@ impl<'a> Selector<'a> {
             Self::environment(host, &mut self.environment_sequence, changes, observed, cleanup)?;
         }
         self.poll_launch(boundaries)?;
-        self.poll_host(active.map(|open| open.boundary))?;
+        self.poll_host(active.map(|open| open.boundary), context)?;
         let preparation = if active.is_none() {
             let pending = boundaries.source_preparation();
             if let Some(change) = boundaries.take_source_change() { self.change = Some(change); }
@@ -432,10 +438,6 @@ impl<'a> Selector<'a> {
         self.ingress.as_mut().map(|ingress| ingress.take_prior().collect()).unwrap_or_default()
     }
 
-    pub(in crate::platform::windows) fn take_context_losses(&mut self, cutoff: Option<QpcTick>) -> (bool, Option<LossSpan>) {
-        self.queue.take_losses(cutoff)
-    }
-
     pub(in crate::platform::windows) fn require_held(&mut self, visit: VisitBinding, now: QpcTick) {
         if let Some(host) = self.host.as_mut().filter(|host| host.binding() == Some(visit)) {
             host.require_held(now);
@@ -530,7 +532,6 @@ impl<'a> Selector<'a> {
         let session = self.session_status;
         let frames = self.frames;
         let restrict = |visit, before| restrict_visit(frames, session, &self.coverage, visit, before);
-        closing.host.admit_incoming();
         for _ in 0..WORK_PER_POLL {
             if closing.stopped { break; }
             let status = closing.host.next_status()?;
@@ -551,6 +552,14 @@ impl<'a> Selector<'a> {
                     if !closing.closed { return Err(Failure::Protocol); }
                     session.update_elevated_evidence(|evidence| evidence.stopped = true);
                     closing.stopped = true;
+                }
+                Some(Status::Invalidated { visit, reason, .. })
+                    if matches!(reason, Revocation::LateNotice | Revocation::WitnessLost)
+                        && closing.host.historical(visit) =>
+                {
+                    if let Some(failure) = revocation_failure(reason) {
+                        session.source_finalization_failed(failure);
+                    }
                 }
                 Some(Status::Closed { visit, before_qpc })
                     if closing.active.is_some_and(|active| same_grant(active, visit)) =>
@@ -630,7 +639,7 @@ impl<'a> Selector<'a> {
                 // the standard helper newer than this switch request (E4).
                 if self.host.is_some() {
                     // The request belongs to this switch; a sleep restarts it.
-                    let suspends = session.suspend_marks().sequence;
+                    let suspends = session.power().selector.receive(&mut self.power).sequence;
                     let current = self.helper_check.filter(|check| check.epoch == phase.epoch && check.suspends == suspends);
                     let check = match current {
                         Some(check) => check,
@@ -805,17 +814,16 @@ impl<'a> Selector<'a> {
         self.session_status.update_elevated_evidence(|evidence| evidence.withdrawn_launches = evidence.withdrawn_launches.saturating_add(1));
     }
 
-    fn poll_host(&mut self, active: Option<AdmissionBoundary>) -> Result<()> {
-        let Some(host) = self.host.as_mut() else { return Ok(()); };
-        host.admit_incoming();
-        self.poll_status(active)?;
+    fn poll_host(&mut self, active: Option<AdmissionBoundary>, context: &mut Context<'_>) -> Result<()> {
+        if self.host.is_none() { return Ok(()); }
+        self.poll_status(active, context)?;
         self.poll_observations()?;
         self.poll_input(active)?;
-        self.revoke_on_pressure()
+        self.revoke_on_pressure(context)
     }
 
     /// Apply up to `WORK_PER_POLL` collector statuses.
-    fn poll_status(&mut self, active: Option<AdmissionBoundary>) -> Result<()> {
+    fn poll_status(&mut self, active: Option<AdmissionBoundary>, context: &mut Context<'_>) -> Result<()> {
         let (frames, session) = (self.frames, self.session_status);
         for _ in 0..WORK_PER_POLL {
             let Some(host) = self.host.as_mut() else { break; };
@@ -830,13 +838,20 @@ impl<'a> Selector<'a> {
                 self.loss = Some(report);
             }
             let change = host.status(status, now)?;
-            self.apply_change(change, active, now)?;
+            self.apply_change(change, active, now, context)?;
         }
         Ok(())
     }
 
     /// Apply the grant change of one collector status, applied at `now`.
-    fn apply_change(&mut self, change: Change, active: Option<AdmissionBoundary>, now: QpcTick) -> Result<()> {
+    fn apply_change(&mut self, change: Change, active: Option<AdmissionBoundary>, now: QpcTick, context: &mut Context<'_>) -> Result<()> {
+        // Keep the collector's reason and original cutoff before the statuses
+        // merge into the earliest interruption for the input prefix.
+        let mut withdraw = |binding, cause| {
+            if context.visit().and_then(|visit| visit.elevated_binding()) == Some(binding) {
+                context.discard_elevated_clipboard(cause);
+            }
+        };
         let session = self.session_status;
         if crate::devlog::ENABLED {
             log_change(&change);
@@ -849,9 +864,7 @@ impl<'a> Selector<'a> {
             }
             Change::ReadRejected { read, reason } => {
                 if self.opened.is_some_and(|opened| opened.binding == read.visit) {
-                    let frames = self.frames;
-                    self.queue.push(now, ContextDelivery::Rejected(read, reason),
-                        |visit, before| restrict_visit(frames, session, &self.coverage, visit, before));
+                    self.queue.push(now, ContextDelivery::Rejected(read, reason));
                 }
             }
             Change::InputOpened { binding, focus, completed, snapshot, coverage, registration } => {
@@ -863,6 +876,7 @@ impl<'a> Selector<'a> {
                 self.pending = None;
             }
             Change::InputClosed { binding, before, loss } => {
+                withdraw(binding, loss.is_none().then_some(Invalidation::Focus(before)));
                 self.retire_queue();
                 self.opened = None;
                 keep_earlier(&mut self.interrupted, before);
@@ -872,6 +886,11 @@ impl<'a> Selector<'a> {
                 }
             }
             Change::Invalidated { binding, before, reason } => {
+                withdraw(binding, match reason {
+                    Revocation::Foreground => Some(Invalidation::Foreground(before)),
+                    Revocation::Focus => Some(Invalidation::Focus(before)),
+                    _ => None,
+                });
                 self.retire_queue();
                 self.opened = None;
                 keep_earlier(&mut self.interrupted, before);
@@ -888,6 +907,7 @@ impl<'a> Selector<'a> {
                 }
             }
             Change::Closed { binding, before } => {
+                withdraw(binding, None);
                 keep_earlier(&mut self.interrupted, before);
                 keep_earlier(&mut self.closed_before, before);
                 self.focus_deadline = None;
@@ -938,7 +958,7 @@ impl<'a> Selector<'a> {
             if same_visit && self.opened.is_some()
                 && !matches!(observation, Observation::Progress { .. } | Observation::Item { evidence: ContextEvidence::Held(_), .. })
             {
-                self.queue.push(arrived, ContextDelivery::Observation(observation), restrict);
+                self.queue.push(arrived, ContextDelivery::Observation(observation));
             }
         }
         Ok(())
@@ -959,16 +979,16 @@ impl<'a> Selector<'a> {
 
     /// Staging pressure ends the open visit before its earliest lost
     /// record: the visit is restricted, interrupted and revoked.
-    fn revoke_on_pressure(&mut self) -> Result<()> {
+    fn revoke_on_pressure(&mut self, context: &mut Context<'_>) -> Result<()> {
         let Some(host) = self.host.as_mut() else { return Ok(()); };
         let (frames, session) = (self.frames, self.session_status);
         let restrict = |visit, before| restrict_visit(frames, session, &self.coverage, visit, before);
         let pressure = self.ingress.as_ref().and_then(Ingress::pressure_before);
         if let Some(before) = pressure { keep_earlier(&mut self.closed_before, before); }
-        let local_cutoff = pressure.into_iter().chain(self.queue.pressure_first()).min();
-        if let Some(before) = local_cutoff
+        if let Some(before) = pressure
             && let Some(opened) = self.opened.take()
         {
+            context.discard_elevated_clipboard(None);
             restrict(opened.binding, before);
             keep_earlier(&mut self.interrupted, before);
             keep_earlier(&mut self.closed_before, before);
@@ -1003,13 +1023,14 @@ impl<'a> Selector<'a> {
     /// without its resume may still precede the sleep itself, so the collector
     /// can yet die across it (D3).
     fn mark_live(&mut self) {
-        let marks = self.session_status.suspend_marks();
+        let marks = self.session_status.power().selector.receive(&mut self.power);
         let outstanding = marks.sequence != 0 && marks.resume.is_none();
         self.live_suspends = marks.sequence - u64::from(outstanding);
     }
 
-    fn progress(&self, pump: QpcTick) -> Result<Progress> {
-        let controller = self.session_status.controller_qpc();
+    fn progress(&mut self, pump: QpcTick) -> Result<Progress> {
+        if let Some(at) = self.session_status.controller_progress() { self.controller_progress = at; }
+        let controller = self.controller_progress;
         let now = clock::qpc().map_err(|_| Failure::Supervisor)?;
         Ok(Progress { now, controller, pump })
     }
@@ -1034,8 +1055,9 @@ impl Drop for Selector<'_> {
 }
 
 fn restrict_visit(frames: &FramePolicy, session: &WorkerSession, coverage: &VisitCoverage, visit: VisitBinding, before: QpcTick) {
+    coverage.restrict_input(visit, before);
     frames.restrict_elevated(visit, before);
-    if let Some(time) = session.attempt_origin().and_then(|clock| clock.time(before).ok()) {
+    if let Some(time) = frames.origin().and_then(|clock| clock.time(before).ok()) {
         coverage.restrict(session, visit, time);
     }
 }
@@ -1065,13 +1087,13 @@ fn drain_closed_lanes(
     Ok(context_exited && input_exited)
 }
 
-/// Hand the locally admitted input batch to the `ingress`; without one a
+/// Hand input directly from the transport to the `ingress`; without one a
 /// record is dropped. Returns whether the input lane exited, which ends the
 /// drain only once the collector `stopped`.
 fn drain_input(
     host: &mut Host, ingress: &mut Option<Ingress>, restrict: impl Fn(VisitBinding, QpcTick) + Copy, stopped: bool,
 ) -> Result<bool> {
-    loop {
+    for _ in 0..screen_fix_native_observation::channel::EVIDENCE_SLOTS {
         let record = match host.next_input() {
             Ok(Some(record)) => record,
             Ok(None) => break,
@@ -1229,7 +1251,7 @@ impl Classifier {
         }
         if let Some(proof) = foreground && self.pending.is_none()
             && (self.current.is_none() || self.checked_at.is_none_or(|when| when.elapsed() >= ACCESS_RECHECK))
-            && matches!(self.request.send_counted(proof, |_| ()), Delivery::Queued)
+            && self.request.send_or_return(proof, |_| ()).is_ok()
         {
             self.pending = Some(proof);
             self.checked_at = Some(Instant::now());

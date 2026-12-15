@@ -143,8 +143,26 @@ impl LossCounter {
     }
 }
 
+/// Clear initialized secret data before releasing its storage.
+pub fn erase<T: Copy + Default>(values: &mut [T]) {
+    for item in values {
+        unsafe { std::ptr::write_volatile(item, T::default()) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clears_callback_buffers() {
+        let mut utf16 = [65_u16, 0xd83d, 0xde00];
+        let mut bytes = [1_u8, 255];
+        super::erase(&mut utf16);
+        super::erase(&mut bytes);
+        assert_eq!(utf16, [0; 3]);
+        assert_eq!(bytes, [0; 2]);
+    }
+
     use super::*;
 
     fn span(count: u64, first: i64, last: i64) -> LossSpan {

@@ -42,6 +42,7 @@ pub(crate) enum RowKind {
     CursorAsset,
     Focus,
     Element,
+    Deleted,
     KeyDown,
     KeyUp,
     PointerDown,
@@ -72,6 +73,15 @@ impl RowKind {
             | Self::Scroll | Self::Pen)
     }
 
+    pub(super) fn press_identity(self, value: &Value) -> (&'static str, String, Option<u64>) {
+        let key = matches!(self, RowKind::KeyDown | RowKind::KeyUp);
+        // Synthetic and ordinary rows carry the same key, button and device
+        // fields; a touchpad-attributed row keeps its reporting device apart.
+        let device = if value["source_device"].is_null() { &value["device"] } else { &value["source_device"] };
+        let device = (device["status"] == "observed").then(|| device["detail"].as_u64()).flatten();
+        if key { ("key", value["vk"].to_string(), device) } else { ("button", value["button"].to_string(), device) }
+    }
+
     /// The boundary, loss, health and suppression kinds a `stream` journal may
     /// hold inside a pause interval (gate 4). The gate itself judges a context
     /// `pause`, `resume` and unapproved `foreground` row.
@@ -79,7 +89,7 @@ impl RowKind {
         match stream {
             StreamId::Context => matches!(self, Self::Discontinuity | Self::Gap | Self::Health | Self::RecorderControl
                 | Self::RecorderControlGap | Self::InputSourceLoss),
-            StreamId::Input => matches!(self, Self::Gap | Self::Blind | Self::InputHealth | Self::SuppressedInterval),
+            StreamId::Input => matches!(self, Self::Gap | Self::Blind | Self::InputHealth | Self::SuppressedInterval | Self::Deleted),
             StreamId::Frames | StreamId::Stills => false,
         }
     }

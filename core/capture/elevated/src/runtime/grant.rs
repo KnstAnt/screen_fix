@@ -1,6 +1,6 @@
 use std::{
     num::NonZeroU64,
-    sync::{Arc, atomic::{AtomicU8, AtomicBool, AtomicI64, AtomicU64, Ordering::{Acquire, AcqRel, Release}}},
+    sync::{Arc, atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::{Acquire, AcqRel, Release}}},
 };
 
 use screen_fix_native_observation::fifo;
@@ -42,52 +42,14 @@ impl State for Phase {
     fn raw(self) -> u8 { self as u8 }
 }
 
-enum LossReport {
+pub(super) enum LossReport {
     Input(InputLoss),
     Late(Cut),
     Uncertain(Cut),
 }
 
-struct ReportSender {
-    channel: fifo::Sender<LossReport>,
-    submitted: AtomicU8,
-}
-
-impl ReportSender {
-    fn channel(wake: &Arc<fifo::Wake>) -> (Arc<Self>, fifo::Receiver<LossReport>) {
-        let (channel, receiver) = fifo::channel_with_capacity(wake.clone(), 3);
-        (Arc::new(Self { channel, submitted: AtomicU8::new(0) }), receiver)
-    }
-
-    const INPUT: u8 = 1;
-    const LATE: u8 = 2;
-    const UNCERTAIN: u8 = 4;
-    const RETIRED: u8 = 8;
-
-    fn send(&self, report: LossReport) -> bool {
-        // Only the notices thread can report Late and it cancels this
-        // binding before reading its next notice. All Uncertain reports
-        // name the same armed QPC. Input keeps the first gap for resync.
-        let bit = match &report {
-            LossReport::Input(_) => Self::INPUT,
-            LossReport::Late(_) => Self::LATE,
-            LossReport::Uncertain(_) => Self::UNCERTAIN,
-        };
-        let old = self.submitted.fetch_or(bit, AcqRel);
-        if old & (bit | Self::RETIRED) != 0 { return false; }
-        self.channel.send(report);
-        true
-    }
-
-    fn retire(&self) -> Result<()> {
-        // A terminal report and retirement of its binding compete at this
-        // single admission point, including a report still being enqueued.
-        self.submitted.try_update(AcqRel, Acquire, |bits| {
-            (bits & (Self::LATE | Self::UNCERTAIN | Self::RETIRED) == 0).then_some(bits | Self::RETIRED)
-        }).map(|_| ()).map_err(|_| Failure::TargetChanged)
-    }
-
-}
+pub(super) const REPORT_CAPACITY: usize = 20;
+pub(super) type Report = (VisitBinding, LossReport);
 
 #[derive(Clone)]
 pub(super) struct BoundFocus {
@@ -95,12 +57,11 @@ pub(super) struct BoundFocus {
     pub(super) native: Option<FocusAtReceipt>,
     pub(super) abort: Arc<Cancellation>,
     serial: u64,
-    reports: Arc<ReportSender>,
 }
 
 impl BoundFocus {
-    fn new(visit: VisitBinding, native: Option<FocusAtReceipt>, serial: u64, reports: Arc<ReportSender>) -> Result<Self> {
-        Ok(Self { visit, native, serial, reports, abort: Arc::new(Cancellation::new()?) })
+    fn new(visit: VisitBinding, native: Option<FocusAtReceipt>, serial: u64) -> Result<Self> {
+        Ok(Self { visit, native, serial, abort: Arc::new(Cancellation::new()?) })
     }
 }
 
@@ -110,12 +71,9 @@ type Watermark = (VisitBinding, QpcTick);
 pub(super) type PublishedProgress = [Option<Watermark>; STREAMS];
 pub(super) struct ProgressSenders {
     streams: [fifo::Sender<Watermark>; STREAMS],
-    initial_reports: Arc<ReportSender>,
 }
 
 pub(super) struct DeliveredProgress {
-    wake: Arc<fifo::Wake>,
-    reports: fifo::Receiver<LossReport>,
     input_loss: Option<InputLoss>,
     earliest: Option<Cut>,
     inputs: [fifo::Receiver<Watermark>; STREAMS],
@@ -127,37 +85,38 @@ impl DeliveredProgress {
     pub(super) fn channel(wake: &Arc<fifo::Wake>, binding: VisitBinding) -> (ProgressSenders, Self) {
         let lanes: [_; STREAMS] = std::array::from_fn(|_| fifo::channel_with_capacity(wake.clone(), 1));
         let senders = std::array::from_fn(|i| lanes[i].0.clone());
-        let (initial_reports, reports) = ReportSender::channel(wake);
-        let outputs = ProgressSenders { streams: senders, initial_reports };
+        let outputs = ProgressSenders { streams: senders };
         let progress = Self {
             inputs: lanes.map(|(_, input)| input), binding, through: [0; STREAMS],
-            wake: wake.clone(), reports, earliest: None, input_loss: None,
+            earliest: None, input_loss: None,
         };
         (outputs, progress)
     }
 
-    fn receive_losses(&mut self) {
-        while let Ok(report) = self.reports.try_recv() {
-            match report {
-                LossReport::Input(loss) => self.input_loss = Some(loss),
-                LossReport::Late(cut) | LossReport::Uncertain(cut) => {
-                    if self.earliest.is_none_or(|old| cut.before < old.before) {
-                        self.earliest = Some(cut);
-                    }
+    pub(super) fn record(&mut self, report: LossReport) {
+        match report {
+            LossReport::Input(loss) => {
+                if self.input_loss.is_none_or(|old| loss.before < old.before) {
+                    self.input_loss = Some(loss);
                 }
+            }
+            LossReport::Late(mut cut) | LossReport::Uncertain(mut cut) => {
+                if let Some(old) = self.earliest {
+                    cut.before = cut.before.min(old.before);
+                    if old.reason == Revocation::WitnessLost { cut.reason = old.reason; }
+                }
+                self.earliest = Some(cut);
             }
         }
     }
 
-    fn cut(&mut self) -> Option<Cut> {
-        self.receive_losses();
-        self.earliest
+    pub(super) fn witness_lost(&self) -> bool {
+        self.earliest.is_some_and(|cut| cut.reason == Revocation::WitnessLost)
     }
 
     pub(super) fn binding(&self) -> VisitBinding { self.binding }
 
-    fn rebind(&mut self, binding: VisitBinding, reports: fifo::Receiver<LossReport>) {
-        self.reports = reports;
+    fn rebind(&mut self, binding: VisitBinding) {
         self.binding = binding;
         self.through.fill(0);
         self.earliest = None;
@@ -166,7 +125,7 @@ impl DeliveredProgress {
 
     pub(super) fn certified(&mut self, armed: QpcTick, cut: QpcTick) -> QpcTick {
         let proven = QpcTick(self.least()).max(armed);
-        cut.min(proven).min(self.cut().map_or(proven, |report| report.before))
+        cut.min(proven).min(self.earliest.map_or(proven, |report| report.before))
             .min(self.input_loss.map_or(proven, |loss| loss.before))
     }
 
@@ -205,6 +164,8 @@ pub(super) struct Reopened {
 
 /// The per-connection state that every grant of the connection shares.
 pub(super) struct Session {
+    pub(super) reports: std::sync::mpsc::SyncSender<Report>,
+    pub(super) wake: Arc<fifo::Wake>,
     /// The Recorder process.
     pub(super) peer: Arc<Process>,
     pub(super) witness: View,
@@ -276,7 +237,7 @@ impl Grant {
         }
         let expires_qpc = AtomicI64::new(request.expires_qpc.0);
         let hook_revision = AtomicU64::new(request.visit.focus_revision);
-        let initial = BoundFocus::new(request.visit, None, 1, delivered.initial_reports)?;
+        let initial = BoundFocus::new(request.visit, None, 1)?;
         let grant = Arc::new(Self {
             target, expires_qpc, hook_revision, delivered: delivered.streams, armed_qpc: qpc()?, session,
             stop: Arc::new(Cancellation::new()?), phase: AtomicState::new(Phase::Preparing), lower_qpc: AtomicI64::new(0),
@@ -335,7 +296,7 @@ impl Grant {
     }
 
     pub(super) fn owner_loss(&self, now: QpcTick, history: &super::witness::History, progress: &mut DeliveredProgress) -> Option<Cut> {
-        let reported = progress.cut();
+        let reported = progress.earliest;
         let expiry = QpcTick(self.expires_qpc.load(Acquire));
         let expired = (now >= expiry).then_some(Cut { reason: Revocation::Expired, before: expiry });
         let witnessed = match history.loss_since(progress.binding(), self.target.window) {
@@ -346,7 +307,8 @@ impl Grant {
         };
         // The reason selects suspend versus close. Coverage ends at the
         // earliest known boundary, even when another reason takes priority.
-        let reason = reported.or(expired).or(witnessed)?.reason;
+        let reason = witnessed.filter(|cut| cut.reason == Revocation::WitnessLost)
+            .or(expired).or(reported).or(witnessed)?.reason;
         let before = [reported, expired, witnessed].into_iter().flatten().map(|cut| cut.before).min()?;
         Some(Cut { reason, before })
     }
@@ -543,21 +505,18 @@ impl Grant {
     fn replace_binding(&self, progress: &mut DeliveredProgress, bound: &BoundFocus, next: VisitBinding, native: Option<FocusAtReceipt>, from: Phase) -> Result<BoundFocus> {
         let serial = NonZeroU64::new(self.scope_serial()).ok_or(Failure::ScopeClosed)?.get();
         let next_serial = serial.checked_add(1).ok_or(Failure::Supervisor)?;
-        let (send, receive) = ReportSender::channel(&progress.wake);
-        let opened = BoundFocus::new(next, native, next_serial, send)?;
+        let opened = BoundFocus::new(next, native, next_serial)?;
         if serial != bound.serial { return Err(Failure::TargetChanged); }
-        bound.reports.retire()?;
         bound.abort.cancel();
         self.transition(from, Phase::Opening)?;
         self.scope_serial.compare_exchange(serial, next_serial, AcqRel, Acquire).map_err(|_| Failure::ScopeClosed)?;
-        progress.rebind(next, receive);
+        progress.rebind(next);
         Ok(opened)
     }
 
     pub(super) fn input_loss(&self, bound: &BoundFocus, loss: InputLoss) {
-        if self.phase.load() == Phase::Active && self.scope_serial() == bound.serial && bound.abort.check().is_ok()
-            && bound.reports.send(LossReport::Input(loss))
-        {
+        if self.phase.load() == Phase::Active && self.scope_serial() == bound.serial && bound.abort.check().is_ok() {
+            self.report(bound.visit, LossReport::Input(loss));
             self.paused_serial.fetch_max(bound.serial, AcqRel);
             bound.abort.cancel();
         }
@@ -566,7 +525,6 @@ impl Grant {
     pub(super) fn reopen_input(&self, bound: &BoundFocus, progress: &mut DeliveredProgress) -> Result<Option<Reopened>> {
         if self.phase.load() != Phase::Active || !self.input_paused() { return Ok(None); }
         let now = self.check_focus(bound.native)?;
-        progress.receive_losses();
         if progress.earliest.is_some() { return Err(Failure::TargetChanged); }
         let Some(loss) = progress.input_loss else { return Ok(None); };
         let previous = bound.visit;
@@ -622,8 +580,16 @@ impl Grant {
         self.invalidate(bound, LossReport::Late(Cut { reason: Revocation::LateNotice, before }));
     }
 
+    fn report(&self, visit: VisitBinding, report: LossReport) {
+        // Loss of the boundary itself prevents certification, unlike an ordinary evidence gap.
+        if self.session.reports.try_send((visit, report)).is_err() {
+            self.session.stop.cancel();
+        }
+        self.session.wake.publish();
+    }
+
     fn invalidate(&self, bound: &BoundFocus, report: LossReport) {
-        if !bound.reports.send(report) { return; }
+        self.report(bound.visit, report);
         self.invalid_serial.fetch_max(bound.serial, AcqRel);
         bound.abort.cancel();
     }
@@ -662,3 +628,47 @@ impl Grant {
     }
 }
 
+
+#[cfg(test)]
+mod report_order_tests {
+    use super::*;
+
+    use screen_fix_protocol::{AdmissionEpoch, FocusGeneration, WindowId, ipc::{ProcessInstance, elevated::WindowInstance}};
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn delayed_report_retains_original_visit() {
+        let visit = VisitBinding {
+            epoch: AdmissionEpoch(1), source_generation: NonZeroU64::MIN, grant: NonZeroU64::MIN,
+            witness_revision: 1, focus_generation: FocusGeneration(1), focus_revision: 1,
+            resync_revision: NonZeroU64::MIN,
+            foreground: WindowInstance {
+                window: WindowId(1), thread: NonZeroU32::MIN,
+                process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 },
+            },
+        };
+        let next = VisitBinding { focus_revision: 2, ..visit };
+        let (tx, rx) = std::sync::mpsc::sync_channel(REPORT_CAPACITY);
+        let (_, mut progress) = DeliveredProgress::channel(&Arc::default(), visit);
+        progress.rebind(next);
+        for at in 0..REPORT_CAPACITY {
+            assert!(tx.try_send((visit, LossReport::Late(Cut {
+                reason: Revocation::LateNotice, before: QpcTick(at as i64),
+            }))).is_ok());
+        }
+        assert!(matches!(tx.try_send((next, LossReport::Uncertain(Cut {
+            reason: Revocation::WitnessLost, before: QpcTick(1),
+        }))), Err(std::sync::mpsc::TrySendError::Full(_))));
+        for at in 0..REPORT_CAPACITY {
+            let (origin, LossReport::Late(cut)) = rx.try_recv().unwrap() else { panic!() };
+            assert_eq!(origin, visit);
+            assert_eq!(cut.before, QpcTick(at as i64));
+        }
+        assert_eq!(progress.binding(), next);
+        progress.record(LossReport::Uncertain(Cut { reason: Revocation::WitnessLost, before: QpcTick(10) }));
+        progress.record(LossReport::Late(Cut { reason: Revocation::LateNotice, before: QpcTick(10) }));
+        assert!(progress.witness_lost());
+        progress.rebind(visit);
+        assert!(progress.earliest.is_none());
+    }
+}

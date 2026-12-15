@@ -5,10 +5,9 @@ use std::num::NonZeroU64;
 use crate::{
     package::outcome::{LossEvidence, LossProducer, LossReason},
     protocol::{SessionTimeUs, ipc::{InputSample, Producer}},
-    util::widen,
 };
 
-use super::{HeldInput, InputGap};
+use super::InputGap;
 
 /// A keyboard record, raw or hook.
 pub(crate) fn is_key(sample: &InputSample) -> bool {
@@ -54,36 +53,6 @@ impl ProducerLoss {
         let keys = NonZeroU64::new(self.keys)
             .map(|count| LossEvidence::sensitive(reason, Some(LossProducer::from(producer)), count));
         keys.into_iter().chain(self.others.map(|gap| gap.evidence()))
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct SampleLoss {
-    pub(crate) interval: Option<(SessionTimeUs, SessionTimeUs)>,
-    /// Every lost record of each producer, for the held invalidation.
-    pub(crate) by_producer: [Option<InputGap>; Producer::ALL.len()],
-    /// The same records split by privacy class, for their loss evidence.
-    evidence: [ProducerLoss; Producer::ALL.len()],
-}
-
-impl SampleLoss {
-    /// One staged input lost to staging pressure. The caller retires it.
-    pub(crate) fn record(&mut self, input: &HeldInput) {
-        let slot = input.first();
-        let at = slot.time.recv_t_us;
-        let producer = slot.packet.sample.producer();
-        let gap = InputGap::logical(producer, LossReason::StagingPressure, at);
-        let pending = &mut self.by_producer[producer.index()];
-        *pending = Some(pending.map_or(gap, |old| old.merge(gap)));
-        self.evidence[producer.index()].record(gap, is_key(&slot.packet.sample));
-        widen(&mut self.interval, at);
-    }
-
-    /// The loss evidence of every producer, in producer order.
-    pub(crate) fn evidence(&self) -> impl Iterator<Item = LossEvidence> + '_ {
-        Producer::ALL.into_iter().flat_map(|producer| {
-            self.evidence[producer.index()].evidence(LossReason::StagingPressure, producer)
-        })
     }
 }
 

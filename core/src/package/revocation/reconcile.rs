@@ -13,6 +13,7 @@ pub(crate) enum ObservationKind {
     /// Desktop, notice loss, access or lifecycle discontinuity. Never infer
     /// the state before/through a barrier from a later ordinary snapshot.
     Barrier,
+    Boundary,
     Snapshot {
         /// A finite, previously accepted ordinary FrameApproval, not a new
         /// historical token certificate. None for unknown/elevated snapshots.
@@ -35,6 +36,11 @@ impl Observation {
         match self.observation {
             ObservationKind::Unchanged | ObservationKind::Prohibition | ObservationKind::Foreground => self.evidence.scope == Scope::Attempt
                 && self.evidence.eligibility == Eligibility::Unknown && self.approval_generation.is_none(),
+            ObservationKind::Boundary => matches!(self.evidence.scope, Scope::Admission(epoch) if epoch != 0)
+                && self.evidence.bounds.earliest == self.evidence.bounds.latest
+                && self.evidence.bounds.latest <= self.evidence.received
+                && matches!(self.evidence.eligibility, Eligibility::Allowed | Eligibility::Unknown)
+                && self.approval_generation.is_none(),
             ObservationKind::Barrier => self.evidence.eligibility == Eligibility::Unknown && self.approval_generation.is_none(),
             ObservationKind::Snapshot { ordinary_permission } => matches!(self.evidence.scope, Scope::Admission(epoch) if epoch != 0)
                 && ((self.evidence.eligibility == Eligibility::Allowed) == ordinary_permission.is_some())
@@ -159,11 +165,13 @@ impl State {
                 *pending = Some(Pending { evidence, group: next_group, confirmed_by: None, resolved: false });
                 *last_known_snapshot = None;
             }
-            ObservationKind::Prohibition | ObservationKind::Barrier => {
-                if matches!(item.observation, ObservationKind::Prohibition) {
+            ObservationKind::Prohibition | ObservationKind::Barrier | ObservationKind::Boundary => {
+                // Exact boundaries break inference across a handoff. A stale
+                // ordinary read cannot release a later admission restriction.
+                if matches!(item.observation, ObservationKind::Prohibition | ObservationKind::Boundary)
+                    && evidence.eligibility == Eligibility::Unknown {
                     *prohibition_through = Some(prohibition_through.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
                 }
-                if evidence.eligibility != Eligibility::Unknown { return Err(Error::Invalid(Invalid::Permission)); }
                 if let Some(waiting) = pending.take() { emit(waiting.evidence).map_err(Error::Output)?; }
                 *barrier_end = Some(barrier_end.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));
                 *transition_upper = Some(transition_upper.map_or(evidence.bounds.latest, |end| end.max(evidence.bounds.latest)));

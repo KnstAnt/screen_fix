@@ -145,7 +145,7 @@ fn e1_wgc_transfer_return_resize() {
         let mut last_source = None;
         let size = capture.size;
         let extent = FrameExtent::new(size.Width as u32, size.Height as u32).unwrap();
-        let images = NativeImages::new(&device, extent, &Arc::new(Budget::default()))
+        let images = NativeImages::new(&device, extent, &std::rc::Rc::new(Budget::default()))
             .unwrap_or_else(|e| panic!("{e}"));
         let mut retained = None;
         let mut outstanding = 0;
@@ -348,7 +348,7 @@ fn production_handoff(events: bool) {
         let mut last_source = None;
         let size = capture.size;
         let extent = FrameExtent::new(size.Width as u32, size.Height as u32).unwrap();
-        let images = NativeImages::new(&device, extent, &Arc::new(Budget::default())).unwrap_or_else(|e| panic!("{e}"));
+        let images = NativeImages::new(&device, extent, &std::rc::Rc::new(Budget::default())).unwrap_or_else(|e| panic!("{e}"));
         for number in 0..8 {
             let sequence = generation * 8 + number;
             window.change(sequence, false);
@@ -420,7 +420,7 @@ fn e5_wgc_source_return_after_destination_failure() {
         let (mut capture, _, _) = start_monitor(item, &device, size, false, true, false,
             id, 0, dispatcher.pipeline.notifier(), None).unwrap_or_else(|e| panic!("{e}"));
         let extent = FrameExtent::new(size.Width as u32, size.Height as u32).unwrap();
-        let images = NativeImages::new(&device, extent, &Arc::new(Budget::default())).unwrap_or_else(|e| panic!("{e}"));
+        let images = NativeImages::new(&device, extent, &std::rc::Rc::new(Budget::default())).unwrap_or_else(|e| panic!("{e}"));
         window.change(1, false);
         let deadline = Instant::now() + Duration::from_secs(5);
         let frame = loop {

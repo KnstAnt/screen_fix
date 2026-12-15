@@ -47,9 +47,9 @@ impl MotionSampler {
         let t = first.time.recv_t_us;
         self.expire(t);
         self.emit_ready(&mut resolve);
-        if self.prefix.len() == MAX_PENDING {
-            let lost = self.prefix.pop_front().expect("full motion prefix");
-            resolve(Sampled::Dropped(lost.input));
+        if self.prefix.len() == MAX_PENDING && let Some(old) = self.prefix.pop_front() {
+            // Return ownership only so the caller can release private reservations.
+            resolve(Sampled::Dropped(old.input));
         }
         let sample = match &first.packet.sample {
             InputSample::Hid(report) if report.is_pen() => {

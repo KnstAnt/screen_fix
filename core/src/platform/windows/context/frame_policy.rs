@@ -1,7 +1,7 @@
 //! The context owner publishes only a bounded foreground admission interval.
 //! Capture and video take nonblocking copies without querying a window.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 #[cfg(test)]
 use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
@@ -17,7 +17,7 @@ type PolicyMut<'a> = std::cell::RefMut<'a, State>;
 type PolicyMut<'a> = RwLockWriteGuard<'a, State>;
 
 use crate::{
-    capture::frame::{ApprovalGeneration, FrameCoverage, FrameMetadata},
+    capture::frame::{ApprovalGeneration, FrameMetadata},
     protocol::{AdmissionEpoch, ClockOrigin, MonitorId, QpcTick, SessionTimeUs, ipc::{ForegroundAtReceipt, elevated::VisitBinding}},
 };
 use crate::session::AdmissionBoundary;
@@ -40,7 +40,6 @@ pub(in crate::platform::windows) struct FramePolicy {
     // Concurrent fixtures drive the observer independently of the input pump.
     #[cfg(test)]
     state: Arc<RwLock<State>>,
-    repair_updates: Connection<channel::Sender<u64>>,
     notifications: super::super::pipeline::Notify,
     evidence: Option<Capture>,
     live: Connection<super::super::live_repair::Handle>,
@@ -48,27 +47,30 @@ pub(in crate::platform::windows) struct FramePolicy {
 
 #[derive(Default)]
 struct State {
+    // Owned by the buffer's message loop. Notices keep their original ticks.
+    origin: Option<ClockOrigin>,
     generation: ApprovalGeneration,
     approval: Option<(WindowProcess, FrameApproval)>,
-    // Only media already owned by a bounded pipeline keeps a token alive.
-    coverage: Vec<Weak<FrameCoverage>>,
     event_revision: u64,
-    repair_revision: u64,
-    last_snapshot: Option<(u64, AdmissionEpoch, Option<(u64, SessionTimeUs)>, QpcTick)>,
     bans_changed: bool,
     ban_outputs: Vec<channel::Sender<Arc<BanSnapshot>>>,
     media_outputs: Vec<channel::Sender<MediaSnapshot>>,
     media_bans: Arc<BanSnapshot>,
     foreground_bans: Vec<Prohibition>,
-    ordinary_grants: Vec<SessionTimeUs>,
+    grants: Vec<SessionTimeUs>,
     admission_bans: std::collections::BTreeMap<u64, Vec<Prohibition>>,
     // Source-time lower bounds for the capture/still owner and video slot owner.
-    media: Vec<(channel::Receiver<MediaProgress>, MediaProgress)>,
+    media: Vec<(ProgressSource, MediaProgress)>,
     observer_closed: bool,
 }
 
+enum ProgressSource {
+    Stills(MonitorId),
+    Video(channel::Receiver<MediaProgress>),
+}
+
 #[derive(Default, PartialEq)]
-struct MediaProgress {
+pub(in crate::platform::windows) struct MediaProgress {
     next: Option<(AdmissionEpoch, SessionTimeUs)>,
     held: Vec<(AdmissionEpoch, Bounds)>,
 }
@@ -84,7 +86,17 @@ pub(in crate::platform::windows) struct MediaBans {
     current: Arc<BanSnapshot>,
 }
 
+#[cfg(feature = "dev-log")]
+impl Drop for MediaBans {
+    fn drop(&mut self) {
+        crate::devlog::devlog!("fifo", "media_bans={:?}", self.updates.counts());
+    }
+}
+
 impl MediaBans {
+    pub fn current(&self) -> &BanSnapshot { &self.current }
+    pub fn snapshot(&self) -> &Arc<BanSnapshot> { &self.current }
+
     pub fn latest(&mut self) -> &BanSnapshot {
         if let Ok(latest) = self.updates.try_recv() { self.current = latest; }
         &self.current
@@ -93,6 +105,7 @@ impl MediaBans {
 
 #[derive(Clone)]
 pub(in crate::platform::windows) struct MediaSnapshot {
+    #[cfg(test)]
     pub revision: u64,
     pub bans: Arc<BanSnapshot>,
     source: Option<(WindowProcess, FrameApproval)>,
@@ -100,7 +113,18 @@ pub(in crate::platform::windows) struct MediaSnapshot {
 
 impl MediaSnapshot {
     pub fn elevated(&self) -> Option<&FrameApproval> {
-        self.source.as_ref().map(|(_, grant)| grant).filter(|grant| grant.coverage.is_some())
+        self.source.as_ref().map(|(_, grant)| grant).filter(|grant| grant.visit.is_some())
+    }
+
+    /// Ordinary actions already carry the matching receipt proof from complete_action.
+    pub fn action_interval(&self, geometry: crate::protocol::GeometryId, capture: crate::protocol::CaptureEpoch,
+        epoch: AdmissionEpoch, at: SessionTimeUs, proof: ForegroundAtReceipt, visit: Option<VisitBinding>,
+    ) -> Option<super::super::still_time::Interval> {
+        if visit.is_some() {
+            return self.still_interval(geometry, capture, epoch, at, Some((proof, visit)));
+        }
+        (!self.bans.prohibited(epoch, Bounds { earliest: at, latest: at }))
+            .then_some(super::super::still_time::Interval { geometry, capture, admission: epoch, elevated: false })
     }
 
     /// The still interval at this timestamp, with receipt identity checked for input-triggered work.
@@ -114,22 +138,17 @@ impl MediaSnapshot {
             && (window.process != proof.process || visit != event_visit || (visit.is_some() && window.window != proof.window)) {
             return None;
         }
-        let point = Bounds { earliest: at, latest: at };
-        if self.bans.admissions.get(&epoch.0).is_some_and(|runs| Prohibition::intersects(runs, point)) { return None; }
-        let closed = match &source.coverage {
-            Some(coverage) => coverage.before().is_some_and(|before| at >= before),
-            None => Prohibition::intersects(&self.bans.foreground, point),
-        };
-        (!closed).then_some(super::super::still_time::Interval { geometry, capture, admission: epoch, elevated_visit: visit })
+        let closed = self.bans.prohibited(epoch, Bounds { earliest: at, latest: at });
+        (!closed).then_some(super::super::still_time::Interval { geometry, capture, admission: epoch, elevated: visit.is_some() })
     }
 
-    /// Source binding for a video position inside the admitted prefix.
+    #[cfg(test)]
+    /// Fixture inspection of the current intake binding only.
     pub fn video_source(&self, epoch: AdmissionEpoch, start: SessionTimeUs, end: SessionTimeUs) -> Option<FrameApproval> {
         let (_, source) = self.source.as_ref()?;
         if end <= start || source.epoch != epoch || start < source.since { return None; }
         let bounds = Bounds { earliest: start, latest: SessionTimeUs(end.0 - 1) };
-        if self.bans.admissions.get(&epoch.0).is_some_and(|runs| Prohibition::intersects(runs, bounds))
-            || source.coverage.as_ref().and_then(|coverage| coverage.before()).is_some_and(|cut| end > cut) {
+        if self.bans.prohibited(epoch, bounds) {
             return None;
         }
         Some(source.clone())
@@ -137,25 +156,45 @@ impl MediaSnapshot {
 }
 
 pub(in crate::platform::windows) struct MediaPolicy {
-    progress: channel::Sender<MediaProgress>,
+    progress: Option<channel::Sender<MediaProgress>>,
     pub live: Option<super::super::live_repair::Handle>,
     updates: channel::Receiver<MediaSnapshot>,
     current: MediaSnapshot,
 }
 
+#[cfg(feature = "dev-log")]
+impl Drop for MediaPolicy {
+    fn drop(&mut self) {
+        crate::devlog::devlog!("fifo", "media_policy={:?} media_progress={:?}", self.updates.counts(), self.progress.as_ref().map(|progress| progress.counts()));
+    }
+}
+
 impl MediaPolicy {
-    pub fn media_progress(&self, epoch: AdmissionEpoch, next: SessionTimeUs, held: &mut Vec<(AdmissionEpoch, Bounds)>) {
-        self.progress.send(MediaProgress { next: Some((epoch, next)), held: std::mem::take(held) });
+    pub fn video_progress(&self, epoch: AdmissionEpoch, next: SessionTimeUs, held: Vec<(AdmissionEpoch, Bounds)>)
+        -> (channel::Sender<MediaProgress>, MediaProgress) {
+        (self.progress.as_ref().expect("video progress").clone(), MediaProgress { next: Some((epoch, next)), held })
+    }
+
+    #[cfg(test)]
+    pub fn media_progress(&self, epoch: AdmissionEpoch, next: SessionTimeUs, held: Vec<(AdmissionEpoch, Bounds)>) {
+        self.progress.as_ref().unwrap().send(MediaProgress { next: Some((epoch, next)), held });
     }
 
     pub fn latest(&mut self) -> &MediaSnapshot {
         if let Ok(update) = self.updates.try_recv() { self.current = update; }
+        // The last queued snapshot can carry bans, but cannot renew a closed source.
+        if self.updates.is_drained() { self.current.source = None; }
         &self.current
     }
 }
 
 impl BanSnapshot {
-    pub fn ordinary_prohibited(&self, epoch: AdmissionEpoch, bounds: Bounds) -> bool {
+    pub fn rejects(&self, frame: &FrameMetadata) -> bool {
+        let (epoch, bounds) = frame.retained_source();
+        self.prohibited(epoch, bounds)
+    }
+
+    pub fn prohibited(&self, epoch: AdmissionEpoch, bounds: Bounds) -> bool {
         Prohibition::intersects(&self.foreground, bounds)
             || self.admissions.get(&epoch.0).is_some_and(|runs| Prohibition::intersects(runs, bounds))
     }
@@ -205,7 +244,7 @@ impl Prohibition {
 impl State {
     // Progress is only needed for trimming. A delayed owner retains extra
     // history and never advances another monitor or the other lane.
-    fn receive_progress(&mut self) {
+    fn receive_progress(&mut self, mut changed: bool) {
         // Only the policy owner retires history. PNG can outlive every video
         // and capture lane. Without another update, State itself drops it.
         if !self.media.is_empty() && self.media_outputs.iter().all(|tx| tx.is_closed())
@@ -216,15 +255,16 @@ impl State {
             self.ban_outputs.clear();
             self.media_bans = Arc::default();
             self.foreground_bans = Vec::new();
-            self.ordinary_grants = Vec::new();
+            self.grants = Vec::new();
             self.admission_bans.clear();
             self.bans_changed = false;
             return;
         }
-        let State { media, foreground_bans, admission_bans, ordinary_grants, bans_changed, .. } = self;
-        let mut changed = false;
-        for (receive, current) in media.iter_mut() {
-            if let Ok(update) = receive.try_recv() && *current != update {
+        let State { media, foreground_bans, admission_bans, grants, bans_changed, .. } = self;
+        for (source, current) in media.iter_mut() {
+            let ProgressSource::Video(receive) = source else { continue };
+            let update = receive.try_recv().ok();
+            if let Some(update) = update && *current != update {
                 *current = update;
                 changed = true;
             }
@@ -252,12 +292,12 @@ impl State {
         // delayed notice before that query. Keep every grant above the first
         // possible future source or slot and the predecessors of held sources.
         let future = owners().filter_map(|owner| owner.next.map(|(_, at)| at)).min().unwrap();
-        let past = ordinary_grants.partition_point(|at| *at <= future);
+        let past = grants.partition_point(|at| *at <= future);
         if past > 1 {
             let mut keep = vec![past - 1];
             for (_, bounds) in owners().flat_map(|owner| owner.held.iter()) {
                 if bounds.earliest < future {
-                    let end = ordinary_grants[..past].partition_point(|at| *at <= bounds.earliest);
+                    let end = grants[..past].partition_point(|at| *at <= bounds.earliest);
                     if end != 0 { keep.push(end - 1); }
                 }
             }
@@ -265,7 +305,7 @@ impl State {
             keep.dedup();
             if keep.len() != past {
                 let mut i = 0;
-                ordinary_grants.extract_if(..past, |_| {
+                grants.extract_if(..past, |_| {
                     let obsolete = keep.binary_search(&i).is_err();
                     i += 1;
                     obsolete
@@ -275,29 +315,34 @@ impl State {
     }
 
     fn media_snapshot(&self) -> MediaSnapshot {
-        MediaSnapshot { revision: self.event_revision, bans: self.media_bans.clone(), source: self.approval.clone() }
+        MediaSnapshot { #[cfg(test)] revision: self.event_revision, bans: self.media_bans.clone(), source: self.approval.clone() }
     }
 
     fn ban_snapshot(&self) -> BanSnapshot {
         BanSnapshot { foreground: self.foreground_bans.clone(), admissions: self.admission_bans.clone() }
     }
 
-    fn binding(&self) -> Option<(WindowProcess, ApprovalGeneration)> {
-        self.approval.as_ref().map(|(window, grant)| (*window, grant.generation))
+    fn binding(&self) -> Option<(WindowProcess, ApprovalGeneration, Option<SessionTimeUs>)> {
+        self.approval.as_ref().map(|(window, grant)| (*window, grant.generation, grant.visit.map(|_| grant.observed)))
+    }
+
+    fn grant(&mut self, since: SessionTimeUs) {
+        if self.grants.last() != Some(&since) && let Err(i) = self.grants.binary_search(&since) {
+            self.grants.insert(i, since);
+        }
     }
 
     fn prohibit_foreground(&mut self, bounds: Option<Bounds>) {
         let start = bounds.map_or(SessionTimeUs(i64::MIN), |bounds| bounds.earliest);
         let release = bounds.and_then(|bounds| {
-            let next = self.ordinary_grants.partition_point(|&at| at <= bounds.latest);
-            self.ordinary_grants.get(next).copied()
+            let next = self.grants.partition_point(|&at| at <= bounds.latest);
+            self.grants.get(next).copied()
         });
         self.bans_changed |= Prohibition::insert(&mut self.foreground_bans, start, release);
     }
 
     fn changed(&mut self) {
         self.event_revision = self.event_revision.saturating_add(1);
-        self.repair_revision = self.repair_revision.saturating_add(1);
     }
     /// Replace the approval with a new one under the next generation. When
     /// the generations are exhausted, nothing is approved.
@@ -315,27 +360,22 @@ pub(in crate::platform::windows) struct FrameApproval {
     observed: SessionTimeUs,
     #[cfg(test)]
     certified_before: Option<SessionTimeUs>,
-    pub coverage: Option<Arc<FrameCoverage>>,
+    pub visit: Option<VisitBinding>,
 }
 
 struct PolicyWrite<'a> {
-    previous_event: u64,
-    previous_repair: u64,
-    repair_updates: Option<&'a channel::Sender<u64>>,
-    previous_binding: Option<(WindowProcess, ApprovalGeneration)>,
-    state: Option<PolicyMut<'a>>,
-    notifications: &'a super::super::pipeline::Notify,
+    previous_binding: Option<(WindowProcess, ApprovalGeneration, Option<SessionTimeUs>)>,
+    state: PolicyMut<'a>,
 }
 impl std::ops::Deref for PolicyWrite<'_> {
     type Target = State;
-    fn deref(&self) -> &State { self.state.as_ref().expect("policy write guard") }
+    fn deref(&self) -> &State { &self.state }
 }
 impl std::ops::DerefMut for PolicyWrite<'_> {
-    fn deref_mut(&mut self) -> &mut State { self.state.as_mut().expect("policy write guard") }
+    fn deref_mut(&mut self) -> &mut State { &mut self.state }
 }
 impl Drop for PolicyWrite<'_> {
     fn drop(&mut self) {
-        self.receive_progress();
         let binding_changed = self.previous_binding != self.binding();
         let changed = std::mem::take(&mut self.bans_changed);
         if changed {
@@ -347,8 +387,8 @@ impl Drop for PolicyWrite<'_> {
                 true
             });
         }
-        // Each slot sees the visit, revision and all prohibitions from one update.
-        if (changed || binding_changed || self.previous_event != self.event_revision) && !self.media_outputs.is_empty() {
+        // Each slot sees the visit and prohibitions from the same update.
+        if (changed || binding_changed) && !self.media_outputs.is_empty() {
             let snapshot = self.media_snapshot();
             self.media_outputs.retain(|output| {
                 if output.is_closed() { return false; }
@@ -356,16 +396,28 @@ impl Drop for PolicyWrite<'_> {
                 true
             });
         }
-        let revision = self.repair_revision;
-        if revision != self.previous_repair && let Some(output) = self.repair_updates {
-            output.send(revision);
-        }
-        drop(self.state.take());
-        self.notifications.publish(super::super::pipeline::Event::Policy);
     }
 }
 
 impl FramePolicy {
+    pub fn still_progress(&self, id: MonitorId, epoch: AdmissionEpoch, next: SessionTimeUs,
+        fill: impl FnOnce(&mut Vec<(AdmissionEpoch, Bounds)>)) {
+        let state = self.borrow_mut();
+        let mut write = PolicyWrite { previous_binding: state.binding(), state };
+        let Some((_, progress)) = write.media.iter_mut()
+            .find(|(source, _)| matches!(source, ProgressSource::Stills(monitor) if *monitor == id)) else { return };
+        // WGC supplies exact source times. Distinct presentations can round
+        // to the same microsecond. The current frontier already protects that
+        // instant. Releases can only shorten the held set until it advances.
+        if progress.next == Some((epoch, next)) { return; }
+        progress.next = Some((epoch, next));
+        progress.held.clear();
+        fill(&mut progress.held);
+        write.receive_progress(true);
+    }
+
+    pub fn still_snapshot(&self) -> MediaSnapshot { self.borrow().media_snapshot() }
+
     #[cfg(test)]
     pub(in crate::platform::windows) fn fixture_with_write(&self, work: impl FnOnce()) {
         let _write = self.write(); work();
@@ -389,10 +441,10 @@ impl FramePolicy {
     fn borrow_mut(&self) -> PolicyMut<'_> { self.state.write().unwrap_or_else(PoisonError::into_inner) }
 
     fn write(&self) -> PolicyWrite<'_> {
-        let state = self.borrow_mut();
-        PolicyWrite { previous_event: state.event_revision, previous_repair: state.repair_revision, repair_updates: self.repair_updates.get(),
-            previous_binding: state.binding(), state: Some(state),
-            notifications: &self.notifications }
+        let mut state = self.borrow_mut();
+        // Retire old intervals before inserting the event being published.
+        state.receive_progress(false);
+        PolicyWrite { previous_binding: state.binding(), state }
     }
 
     #[cfg(test)]
@@ -406,12 +458,18 @@ impl FramePolicy {
         let mut state = self.borrow_mut();
         let (send, updates) = channel::channel_with_capacity(wake, 1);
         state.ban_outputs.push(send);
-        MediaBans { updates, current: Arc::new(state.ban_snapshot()) }
+        MediaBans { updates, current: state.media_bans.clone() }
     }
 
     pub fn connect_monitor(&self, id: MonitorId) -> Option<(MediaPolicy, MediaPolicy)> {
         let video_wake = self.notifications.video_wake(id)?;
-        let capture = self.connect_media(self.notifications.capture_wake()?);
+        let capture = {
+            let mut state = self.borrow_mut();
+            let (send, updates) = channel::channel_with_capacity(self.notifications.capture_wake()?, 1);
+            state.media_outputs.push(send);
+            state.media.push((ProgressSource::Stills(id), MediaProgress::default()));
+            MediaPolicy { progress: None, live: None, updates, current: state.media_snapshot() }
+        };
         let mut video = self.connect_media(video_wake);
         video.live = self.live().cloned();
         Some((capture, video))
@@ -422,18 +480,8 @@ impl FramePolicy {
         let (send, updates) = channel::channel_with_capacity(wake, 1);
         state.media_outputs.push(send);
         let (progress, receive) = channel::channel_with_capacity(Default::default(), 1);
-        state.media.push((receive, MediaProgress::default()));
-        MediaPolicy { progress, live: None, updates, current: state.media_snapshot() }
-    }
-
-    /// The latest revision invalidates every earlier correction decision.
-    /// Serialize the initial value with publication so it cannot overwrite a change.
-    pub fn connect_repair_revisions(&self, wake: Arc<channel::Wake>) -> Option<channel::Receiver<u64>> {
-        let state = self.borrow();
-        let (send, receive) = channel::channel_with_capacity(wake, 1);
-        self.repair_updates.set(send).ok()?;
-        self.repair_updates.get()?.send(state.repair_revision);
-        Some(receive)
+        state.media.push((ProgressSource::Video(receive), MediaProgress::default()));
+        MediaPolicy { progress: Some(progress), live: None, updates, current: state.media_snapshot() }
     }
 
     #[cfg(test)]
@@ -447,19 +495,37 @@ impl FramePolicy {
     }
 
     pub fn restrict_elevated(&self, visit: VisitBinding, before: QpcTick) {
+        let received = self.evidence.as_ref().map(|_| super::super::clock::qpc());
         let mut state = self.write();
-        state.coverage.retain(|coverage| {
-            let Some(coverage) = coverage.upgrade() else { return false; };
-            if coverage.visit == visit { coverage.restrict(before); }
-            true
-        });
-        if state.approval.as_ref().is_some_and(|(_, approval)| approval.elevated_visit() == Some(visit)) {
+        if let (Some(evidence), Some(received)) = (&self.evidence, received) {
+            match received {
+                Ok(received) => evidence.append(received, Source::Boundary { admission: visit.epoch.0, at: before, allowed: false }),
+                Err(_) => evidence.recorder.invalidate(),
+            }
+        }
+        let start = state.origin.and_then(|clock| clock.time(before).ok()).unwrap_or(SessionTimeUs(i64::MIN));
+        // A late cut cannot cross a later opening, even after a source handoff.
+        let end = state.grants.get(state.grants.partition_point(|&at| at <= start)).copied();
+        let changed = Prohibition::insert(state.admission_bans.entry(visit.epoch.0).or_default(), start, end);
+        state.bans_changed |= changed;
+        state.changed();
+        if state.approval.as_ref().is_some_and(|(_, grant)| grant.epoch == visit.epoch
+            && grant.since <= start && end.is_none_or(|until| grant.observed < until)) {
             state.approval = None;
         }
     }
 
+    pub(in crate::platform::windows) fn bind_origin(&self, clock: ClockOrigin) {
+        self.borrow_mut().origin.get_or_insert(clock);
+    }
+
+    pub(in crate::platform::windows) fn origin(&self) -> Option<ClockOrigin> {
+        self.borrow().origin
+    }
+
     fn notice_bounds(&self, lo: QpcTick, hi: QpcTick) -> Option<Bounds> {
-        let clock = self.live()?.attempt_origin()?;
+        self.live()?;
+        let clock = self.origin()?;
         Bounds::new(clock.time(lo).ok()?, clock.time(hi).ok()?)
     }
 
@@ -467,7 +533,7 @@ impl FramePolicy {
         let at = super::super::clock::qpc().ok();
         let bounds = at.and_then(|q| self.notice_bounds(q, q));
         let mut state = self.write();
-        if state.approval.as_ref().is_some_and(|(_, approval)| approval.coverage.is_none()) {
+        if state.approval.as_ref().is_some_and(|(_, approval)| approval.visit.is_none()) {
             state.prohibit_foreground(bounds);
             self.evidence_barrier(at);
         }
@@ -476,11 +542,9 @@ impl FramePolicy {
     }
 
     pub fn event_revision(&self) -> u64 { self.borrow().event_revision }
-    #[cfg(test)]
-    pub fn repair_revision(&self) -> u64 { self.borrow().repair_revision }
 
     #[cfg(test)]
-    pub fn ordinary_prohibited(&self, epoch: AdmissionEpoch, bounds: Bounds) -> bool {
+    pub fn prohibited(&self, epoch: AdmissionEpoch, bounds: Bounds) -> bool {
         let state = self.borrow();
         Prohibition::intersects(&state.foreground_bans, bounds)
             || state.admission_bans.get(&epoch.0).is_some_and(|runs| Prohibition::intersects(runs, bounds))
@@ -505,22 +569,22 @@ impl FramePolicy {
     }
 
     #[cfg(test)]
-    fn observe_foreground_proof(&self, proof: Option<WindowProcess>, thread: u32) {
+    pub(in crate::platform::windows) fn observe_foreground_proof(&self, proof: Option<WindowProcess>, thread: u32) {
         Self::observe_foreground_at(&mut self.write(), proof, thread, None);
     }
 
     fn observe_foreground_at(state: &mut State, proof: Option<WindowProcess>, thread: u32, at: Option<Bounds>) -> bool {
         state.changed();
         if let (Some(bounds), Some((_, grant))) = (at, &state.approval)
-            && grant.coverage.is_none() && bounds.latest < grant.since {
+            && grant.visit.is_none() && bounds.latest < grant.since {
             state.prohibit_foreground(at);
             return true;
         }
-        if state.approval.as_ref().is_none_or(|(previous, approval)| approval.coverage.is_some()
+        if state.approval.as_ref().is_none_or(|(previous, approval)| approval.visit.is_some()
             || state.event_revision == u64::MAX || !proof.is_some_and(|proof| proof.process == previous.process
                 && (thread == 0 || proof.thread.get() == thread))) {
             state.prohibit_foreground(at);
-            if state.approval.as_ref().is_some_and(|(_, grant)| grant.coverage.is_none()) {
+            if state.approval.as_ref().is_some_and(|(_, grant)| grant.visit.is_none()) {
                 state.approval = None;
             }
             return true;
@@ -542,7 +606,7 @@ impl FramePolicy {
         let mut state = self.write();
         state.prohibit_foreground(bounds);
         state.changed();
-        if state.approval.as_ref().is_some_and(|(_, grant)| grant.coverage.is_none()
+        if state.approval.as_ref().is_some_and(|(_, grant)| grant.visit.is_none()
             && bounds.is_none_or(|b| b.latest >= grant.since)) {
             state.approval = None;
         }
@@ -573,7 +637,7 @@ impl FramePolicy {
             self.evidence_barrier(received);
         }
         state.changed();
-        if state.approval.as_ref().is_some_and(|(_, approval)| approval.coverage.is_none()) { state.approval = None; }
+        if state.approval.as_ref().is_some_and(|(_, approval)| approval.visit.is_none()) { state.approval = None; }
     }
 
 
@@ -621,10 +685,7 @@ impl FramePolicy {
         if publication.is_some() {
             if let Some((_, grant)) = &state.approval {
                 let since = grant.since;
-                if state.ordinary_grants.last() != Some(&since)
-                    && let Err(i) = state.ordinary_grants.binary_search(&since) {
-                    state.ordinary_grants.insert(i, since);
-                }
+                state.grant(since);
                 let mut changed = Prohibition::release(&mut state.foreground_bans, observed);
                 if let Some(runs) = state.admission_bans.get_mut(&boundary.epoch.0) {
                     changed |= Prohibition::release(runs, observed);
@@ -638,21 +699,10 @@ impl FramePolicy {
         }
         if publication.is_some() && let (Some(evidence), Some(read)) = (&self.evidence, read) {
             let approval = state.approval.as_ref().map(|(_, approval)| approval)
-                .filter(|approval| approval.coverage.is_none() && approval.epoch == boundary.epoch);
-            let grant = approval.map(|approval| (approval.generation.0, approval.since));
+                .filter(|approval| approval.visit.is_none() && approval.epoch == boundary.epoch);
             evidence.append(read.after, Source::Snapshot { read, admission: boundary.epoch.0,
                 permission: approval.and_then(|approval| Bounds::new(approval.since, approval.observed)),
-                generation: grant.map(|grant| grant.0) });
-            // Retain every raw read: a later delayed native event can need it.
-            // Only a sequential read of the same semantic grant and native
-            // revision is known not to shrink permission. It may expand it;
-            // already withdrawn doubtful frames are deliberately not restored.
-            let stable = state.last_snapshot.is_some_and(|(revision, epoch, previous, after)|
-                revision == state.event_revision && epoch == boundary.epoch && previous == grant && read.before >= after);
-            if !stable {
-                state.repair_revision = state.repair_revision.saturating_add(1);
-            }
-            state.last_snapshot = Some((state.event_revision, boundary.epoch, grant, read.after));
+                generation: approval.map(|grant| grant.generation.0) });
         }
         drop(state);
         let publication = publication?;
@@ -667,7 +717,7 @@ impl FramePolicy {
         if let Some(window) = window {
             if let Some((previous, approval)) = &mut state.approval
                 && previous.process == window.process && approval.epoch == boundary.epoch && !interrupted
-                && approval.coverage.is_none() && approval.fresh(observed)
+                && approval.visit.is_none() && approval.fresh(observed)
             {
                 let changed = previous.window != window.window;
                 *previous = window;
@@ -683,13 +733,13 @@ impl FramePolicy {
                     observed.0, old.map(|a| a.generation.0), old.map(|a| a.since.0), old.map(|a| a.observed.0),
                     old.map(|a| i128::from(observed.0) - i128::from(a.observed.0)), ELEVATED_MAX_AGE_US, old.is_some(),
                     previous.is_some_and(|p| p.process == window.process), old.is_some_and(|a| a.epoch == boundary.epoch),
-                    interrupted, old.is_some_and(|a| a.coverage.is_some()), old.is_some_and(|a| a.fresh(observed)),
+                    interrupted, old.is_some_and(|a| a.visit.is_some()), old.is_some_and(|a| a.fresh(observed)),
                     state.generation.0.checked_add(1)))
             };
             state.approve(window, |generation| FrameApproval {
                 generation, epoch: boundary.epoch, since: observed.max(boundary.time), observed,
                 #[cfg(test)] certified_before: None,
-                coverage: None,
+                visit: None,
             });
             Some(OrdinaryPublication { transition: Some(Transition::Replaced(previous)),
                 same_process: previous.is_some_and(|previous| previous.process == window.process),
@@ -703,21 +753,28 @@ impl FramePolicy {
     }
 
     pub fn publish_elevated(
-        &self, visit: VisitBinding, since: SessionTimeUs, observed: SessionTimeUs,
+        &self, visit: VisitBinding, opening: QpcTick, received: QpcTick,
         certified_before: SessionTimeUs, boundary: AdmissionBoundary, clock: ClockOrigin,
     ) {
-        let since = since.max(boundary.time);
-        if visit.epoch != boundary.epoch || since > observed || certified_before > observed {
+        let at = opening.max(boundary.qpc);
+        let (Ok(since), Ok(observed)) = (clock.time(at), clock.time(received)) else {
+            self.clear();
+            return;
+        };
+        if visit.epoch != boundary.epoch || at > received || certified_before > observed {
             self.clear();
             return;
         }
         #[cfg(test)]
         let certified_before = certified_before.max(since);
         let mut state = self.write();
-        // Invalidate ordinary evidence that was read before the source handoff.
-        if state.approval.as_ref().is_some_and(|(_, approval)| approval.coverage.is_none()) { self.evidence_barrier(super::super::clock::qpc().ok()); }
+        state.origin.get_or_insert(clock);
+        // Source handoff closes the old admission. A receipt-time attempt
+        // barrier here would also revoke the newly opened admission.
         state.changed();
         let window = WindowProcess::from(visit.foreground);
+        if state.approval.as_ref().is_some_and(|(_, grant)| grant.epoch == visit.epoch && grant.visit.is_some()
+            && grant.since > since) { return; }
         if let Some((_, approval)) = &mut state.approval && approval.elevated_visit() == Some(visit)
             && approval.fresh(observed)
         {
@@ -726,22 +783,28 @@ impl FramePolicy {
             { approval.certified_before = Some(certified_before); }
             return;
         }
-        state.coverage.retain(|coverage| coverage.strong_count() != 0);
-        let existing = state.coverage.iter().filter_map(Weak::upgrade).find(|coverage| coverage.visit == visit);
-        let coverage = existing.unwrap_or_else(|| {
-            let coverage = Arc::new(FrameCoverage::new(visit, clock));
-            state.coverage.push(Arc::downgrade(&coverage));
-            coverage
-        });
-        if coverage.before().is_some() {
-            state.approval = None;
+        // A repeated opening cannot override a newer cut. An opening at
+        // exactly the disputed tick leaves the source unproved.
+        if state.admission_bans.get(&visit.epoch.0).is_some_and(|runs|
+            runs.iter().any(|ban| since <= ban.start && ban.start <= observed
+                && ban.end.is_none_or(|until| observed < until))) {
             return;
         }
         state.approve(window, |generation| FrameApproval {
             generation, epoch: boundary.epoch, since, observed,
             #[cfg(test)] certified_before: Some(certified_before),
-            coverage: Some(coverage),
+            visit: Some(visit),
         });
+        if state.approval.is_none() { return; }
+        state.grant(since);
+        let mut changed = Prohibition::release(&mut state.foreground_bans, since);
+        if let Some(runs) = state.admission_bans.get_mut(&visit.epoch.0) {
+            changed |= Prohibition::release(runs, since);
+        }
+        state.bans_changed |= changed;
+        if let Some(evidence) = &self.evidence {
+            evidence.append(received, Source::Boundary { admission: visit.epoch.0, at, allowed: true });
+        }
     }
 
     #[cfg(test)]
@@ -808,34 +871,21 @@ pub(in crate::platform::windows) enum ApprovalReadError {
 impl FrameApproval {
     pub fn capture_visit_at(&self, epoch: AdmissionEpoch, source: SessionTimeUs, receipt: SessionTimeUs) -> bool {
         self.epoch == epoch && self.fresh(receipt) && self.since <= source
-            && self.coverage.as_ref().is_some_and(|coverage| coverage.before().is_none_or(|before| source < before))
+            && self.visit.is_some()
     }
 
     /// Ordinary admission persists until an event/lifecycle invalidation.
     /// Elevated certificates retain their existing freshness requirement.
     fn fresh(&self, now: SessionTimeUs) -> bool {
-        now >= self.observed && (self.coverage.is_none()
+        now >= self.observed && (self.visit.is_none()
             || now.0.saturating_sub(self.observed.0) <= ELEVATED_MAX_AGE_US)
     }
 
-    pub fn elevated_visit(&self) -> Option<VisitBinding> { self.coverage.as_ref().map(|coverage| coverage.visit) }
-
-    pub fn contains_video_frame(&self, frame: &FrameMetadata) -> bool {
-        frame.capture_source == crate::package::metadata::SelectedSourceKind::Elevated
-            && self.epoch == frame.admission && self.since <= frame.source_t_us
-            && self.elevated_visit().is_some_and(|visit| Some(visit) == frame.elevated_visit())
-            && frame.covered()
-    }
-
-    pub fn owns(&self, frame: &FrameMetadata) -> bool {
-        self.epoch == frame.admission && (self.coverage.is_none() || Some(self.generation) == frame.approval_generation)
-            && self.elevated_visit() == frame.elevated_visit()
-    }
+    pub fn elevated_visit(&self) -> Option<VisitBinding> { self.visit }
 
     #[cfg(test)]
     pub fn contains_source(&self, at: SessionTimeUs) -> bool {
-        self.since <= at && (self.coverage.is_none() || at <= self.observed) && self.certified_before.is_none_or(|before| at < before)
-            && self.coverage.as_ref().and_then(|coverage| coverage.before()).is_none_or(|before| at < before)
+        self.since <= at && (self.visit.is_none() || at <= self.observed) && self.certified_before.is_none_or(|before| at < before)
     }
 
 
@@ -852,15 +902,31 @@ mod tests {
     const BOUNDARY: AdmissionBoundary = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(0), time: SessionTimeUs(0) };
 
     #[test]
+    fn buffer_origin_belongs_to_one_attempt_and_preserves_early_ticks() {
+        let first = FramePolicy::default();
+        assert_eq!(first.origin(), None);
+        let clock = ClockOrigin { origin_qpc: QpcTick(80), qpc_frequency: QpcFrequency(NonZeroU64::new(2_000_000).unwrap()) };
+        let later = ClockOrigin { origin_qpc: QpcTick(180), ..clock };
+        first.bind_origin(clock);
+        first.bind_origin(later);
+        assert_eq!(first.origin().unwrap().time(QpcTick(40)).unwrap(), SessionTimeUs(-20));
+        let next = FramePolicy::default();
+        assert_eq!(next.origin(), None);
+        next.bind_origin(later);
+        assert_eq!(next.origin().unwrap().time(QpcTick(40)).unwrap(), SessionTimeUs(-70));
+    }
+
+    #[test]
     fn progress_is_bound_to_the_selected_monitor_and_lane_before_launch() {
         let pipeline = Arc::new(crate::platform::windows::pipeline::Pipeline::new([MonitorId(9), MonitorId(3)].into_iter()));
         let policy = FramePolicy::with_notifications(pipeline.notifier());
         assert!(policy.connect_monitor(MonitorId(1)).is_none());
-        let (capture, _video9) = policy.connect_monitor(MonitorId(9)).unwrap();
+        let (_capture, _video9) = policy.connect_monitor(MonitorId(9)).unwrap();
         let (_capture3, video) = policy.connect_monitor(MonitorId(3)).unwrap();
         let epoch = AdmissionEpoch(1);
-        video.media_progress(epoch, SessionTimeUs(40), &mut vec![]);
-        capture.media_progress(epoch, SessionTimeUs(10), &mut vec![]);
+        video.media_progress(epoch, SessionTimeUs(40), vec![]);
+        policy.still_progress(MonitorId(9), epoch, SessionTimeUs(10), |_| {});
+        policy.still_progress(MonitorId(9), epoch, SessionTimeUs(10), |_| panic!("unchanged source bounds"));
         drop(policy.write());
         let state = policy.read().unwrap().unwrap();
         let progress: Vec<_> = state.media.iter().map(|(_, lane)| lane.next).collect();
@@ -879,24 +945,29 @@ mod tests {
             for start in [10, 30, 50] {
                 Prohibition::insert(&mut state.foreground_bans, t(start), Some(t(start + 5)));
             }
-            state.ordinary_grants = vec![t(5), t(15), t(35), t(55)];
+            state.grants = vec![t(5), t(15), t(35), t(55)];
         }
         let point = |at| (epoch, Bounds { earliest: t(at), latest: t(at) });
         policy.fixture_with_write(|| {
-            video.media_progress(epoch, t(70), &mut vec![point(32)]);
-            video.media_progress(epoch, t(80), &mut vec![point(12)]);
+            video.media_progress(epoch, t(70), vec![point(32)]);
+            video.media_progress(epoch, t(80), vec![point(12)]);
         });
+        // Media owners publish asynchronously. Only a subsequent policy write consumes progress.
+        drop(policy.write());
         assert_eq!(policy.read().unwrap().unwrap().foreground_bans.len(), 3);
-        policy.fixture_with_write(|| capture.media_progress(epoch, t(80), &mut vec![point(52)]));
+        capture.media_progress(epoch, t(80), vec![point(52)]);
+        drop(policy.write());
         {
             let state = policy.read().unwrap().unwrap();
-            assert_eq!(state.foreground_bans.len(), 2);
-            assert_eq!(state.ordinary_grants, [t(5), t(35), t(55)]);
+            assert_eq!(state.foreground_bans.iter().map(|ban| ban.start).collect::<Vec<_>>(), [t(10), t(50)]);
+            assert_eq!(state.grants, [t(5), t(35), t(55)]);
         }
-        policy.fixture_with_write(|| video.media_progress(epoch, t(80), &mut vec![]));
-        assert!(!policy.ordinary_prohibited(epoch, point(12).1));
-        assert!(policy.ordinary_prohibited(epoch, point(52).1));
-        policy.fixture_with_write(|| capture.media_progress(epoch, t(80), &mut vec![]));
+        video.media_progress(epoch, t(80), vec![]);
+        drop(policy.write());
+        assert!(!policy.prohibited(epoch, point(12).1));
+        assert!(policy.prohibited(epoch, point(52).1));
+        capture.media_progress(epoch, t(80), vec![]);
+        drop(policy.write());
         assert!(policy.read().unwrap().unwrap().foreground_bans.is_empty());
     }
 
@@ -909,8 +980,12 @@ mod tests {
         drop(video);
         policy.publish(Some(window(1, 7)), SessionTimeUs(20), BOUNDARY, false);
         let point = |t| Bounds { earliest: SessionTimeUs(t), latest: SessionTimeUs(t) };
-        assert!(png.latest().ordinary_prohibited(BOUNDARY.epoch, point(19)));
-        assert!(!png.latest().ordinary_prohibited(BOUNDARY.epoch, point(20)));
+        assert!(png.latest().prohibited(BOUNDARY.epoch, point(19)));
+        assert!(!png.latest().prohibited(BOUNDARY.epoch, point(20)));
+        let late = policy.connect_bans(Default::default());
+        assert!(Arc::ptr_eq(png.snapshot(), late.snapshot()));
+        assert!(late.current().prohibited(BOUNDARY.epoch, point(19)));
+        drop(late);
         let revision = policy.event_revision();
         drop(png);
         drop(policy.write());
@@ -927,20 +1002,36 @@ mod tests {
         let mut png = policy.connect_bans(Default::default());
         let mut video = policy.connect_media(Default::default());
         let mut capture = policy.connect_bans(Default::default());
-        assert!(png.latest().ordinary_prohibited(BOUNDARY.epoch, point(10)));
+        assert!(png.latest().prohibited(BOUNDARY.epoch, point(10)));
         policy.publish(Some(window(1, 7)), SessionTimeUs(20), BOUNDARY, false);
         policy.foreground_unavailable_at(Some(SessionTimeUs(30)));
         policy.publish(Some(window(1, 7)), SessionTimeUs(40), BOUNDARY, false);
         policy.fixture_with_write(|| {
             for (at, expected) in [(9, false), (10, true), (19, true), (20, false),
                 (29, false), (30, true), (39, true), (40, false)] {
-                assert_eq!(video.latest().bans.ordinary_prohibited(BOUNDARY.epoch, point(at)), expected);
+                assert_eq!(video.latest().bans.prohibited(BOUNDARY.epoch, point(at)), expected);
                 for receiver in [&mut png, &mut capture] {
-                    assert_eq!(receiver.latest().ordinary_prohibited(BOUNDARY.epoch, point(at)), expected, "source {at}");
+                    assert_eq!(receiver.latest().prohibited(BOUNDARY.epoch, point(at)), expected, "source {at}");
                 }
             }
-            assert!(png.latest().ordinary_prohibited(BOUNDARY.epoch, Bounds { earliest: SessionTimeUs(29), latest: SessionTimeUs(30) }));
+            assert!(png.latest().prohibited(BOUNDARY.epoch, Bounds { earliest: SessionTimeUs(29), latest: SessionTimeUs(30) }));
         });
+    }
+
+    #[test]
+    fn recognized_action_uses_its_receipt_across_an_ordinary_switch() {
+        let policy = FramePolicy::default();
+        let mut input = policy.connect_media(Default::default());
+        let geometry = crate::protocol::GeometryId { monitor: MonitorId(1), epoch: crate::protocol::GeometryEpoch(1) };
+        let first = window(1, 7);
+        let proof = ForegroundAtReceipt { window: first.window, process: first.process, focus: None };
+        policy.publish(Some(first), SessionTimeUs(20), BOUNDARY, false);
+        policy.publish(Some(window(2, 8)), SessionTimeUs(50), BOUNDARY, false);
+        let action = |snapshot: &MediaSnapshot| snapshot.action_interval(geometry, crate::protocol::CaptureEpoch(1),
+            BOUNDARY.epoch, SessionTimeUs(40), proof, None);
+        assert!(action(input.latest()).is_some());
+        policy.foreground_unavailable_at(Some(SessionTimeUs(35)));
+        assert!(action(input.latest()).is_none());
     }
 
     #[test]
@@ -973,10 +1064,10 @@ mod tests {
         policy.publish(Some(window(2, 8)), SessionTimeUs(110), second, false);
         policy.foreground_unavailable_at(Some(SessionTimeUs(90)));
         let point = |t| Bounds { earliest: SessionTimeUs(t), latest: SessionTimeUs(t) };
-        assert!(!policy.ordinary_prohibited(BOUNDARY.epoch, point(89)));
-        assert!(policy.ordinary_prohibited(BOUNDARY.epoch, point(90)));
-        assert!(policy.ordinary_prohibited(second.epoch, point(109)));
-        assert!(!policy.ordinary_prohibited(second.epoch, point(110)));
+        assert!(!policy.prohibited(BOUNDARY.epoch, point(89)));
+        assert!(policy.prohibited(BOUNDARY.epoch, point(90)));
+        assert!(policy.prohibited(second.epoch, point(109)));
+        assert!(!policy.prohibited(second.epoch, point(110)));
         assert!(policy.try_current(second.epoch, SessionTimeUs(110)).unwrap().is_some());
     }
 
@@ -987,7 +1078,7 @@ mod tests {
             policy.publish(Some(window(1, pid)), SessionTimeUs(start), BOUNDARY, false);
         }
         policy.foreground_unavailable_at(Some(SessionTimeUs(25)));
-        let prohibited = |t| policy.ordinary_prohibited(BOUNDARY.epoch,
+        let prohibited = |t| policy.prohibited(BOUNDARY.epoch,
             Bounds { earliest: SessionTimeUs(t), latest: SessionTimeUs(t) });
         assert!(!prohibited(24));
         assert!(prohibited(25));
@@ -1012,8 +1103,8 @@ mod tests {
 
     /// An elevated approval of `visit` observed at 200 since 100.
     fn publish_elevated(policy: &FramePolicy, visit: VisitBinding) {
-        let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(NonZeroU64::MIN) };
-        policy.publish_elevated(visit, SessionTimeUs(100), SessionTimeUs(200), SessionTimeUs(200), BOUNDARY, clock);
+        let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(NonZeroU64::new(1_000_000).unwrap()) };
+        policy.publish_elevated(visit, QpcTick(100), QpcTick(200), SessionTimeUs(200), BOUNDARY, clock);
     }
 
     fn receipt(policy: &FramePolicy, proof: WindowProcess, visit: Option<VisitBinding>, at: i64) -> bool {
@@ -1124,6 +1215,117 @@ mod tests {
         policy.publish(Some(window(10, 7)), SessionTimeUs(100), BOUNDARY, false);
         assert!(!receipt(&policy, window(10, 8), None, 110));
         assert!(!receipt(&policy, window(11, 8), None, 110));
+    }
+
+    #[test]
+    fn same_visit_renewal_refreshes_capture_without_rotating_generation() {
+        let policy = FramePolicy::default();
+        let wake = std::sync::Arc::new(channel::Wake::default());
+        let mut capture = policy.connect_media(wake.clone());
+        let binding = visit(window(10, 7));
+        let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(NonZeroU64::new(1_000_000).unwrap()) };
+        let renew = |at| policy.publish_elevated(binding, QpcTick(0), QpcTick(at), SessionTimeUs(at), BOUNDARY, clock);
+        renew(0);
+        assert!(wake.take());
+        drop(policy.write());
+        assert!(!wake.take());
+        let first = capture.latest().elevated().unwrap().clone();
+        assert!(first.fresh(SessionTimeUs(50_000)));
+        assert!(!first.fresh(SessionTimeUs(50_001)));
+        let ban_wake = std::sync::Arc::new(channel::Wake::default());
+        let mut bans = policy.connect_bans(ban_wake.clone());
+        let _ = ban_wake.take();
+        renew(30_000);
+        renew(60_000);
+        assert!(wake.take());
+        assert!(!ban_wake.take());
+        let renewed = capture.latest().elevated().unwrap();
+        assert_eq!(renewed.generation, first.generation);
+        assert_eq!(renewed.observed, SessionTimeUs(60_000));
+        assert!(renewed.capture_visit_at(BOUNDARY.epoch, SessionTimeUs(60_000), SessionTimeUs(61_000)));
+        policy.restrict_elevated(binding, QpcTick(62_000));
+        assert!(capture.latest().elevated().is_none());
+        assert!(ban_wake.take());
+        let at = SessionTimeUs(62_000);
+        assert!(bans.latest().prohibited(BOUNDARY.epoch, Bounds { earliest: at, latest: at }));
+    }
+
+    #[test]
+    fn retired_visit_cannot_reopen_an_old_capture() {
+        let policy = FramePolicy::default();
+        let mut input = policy.connect_media(Default::default());
+        let first = visit(window(10, 7));
+        let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(NonZeroU64::new(1_000_000).unwrap()) };
+        let open = |binding| policy.publish_elevated(binding, QpcTick(100), QpcTick(200),
+            SessionTimeUs(200), BOUNDARY, clock);
+        open(first);
+        let held = input.latest().elevated().unwrap().clone();
+        assert!(held.capture_visit_at(BOUNDARY.epoch, SessionTimeUs(150), SessionTimeUs(200)));
+        policy.restrict_elevated(first, QpcTick(150));
+        policy.restrict_elevated(first, QpcTick(180));
+        open(first);
+        assert!(input.latest().elevated().is_none());
+        let next = visit(window(11, 7));
+        policy.publish_elevated(next, QpcTick(190), QpcTick(200), SessionTimeUs(200), BOUNDARY, clock);
+        open(first); // Late reply for the previous window.
+        assert_eq!(input.latest().elevated().unwrap().elevated_visit(), Some(next));
+        policy.restrict_elevated(first, QpcTick(145));
+        let current = input.latest();
+        assert_eq!(current.elevated().unwrap().elevated_visit(), Some(next));
+        let allowed = |t| !current.bans.prohibited(BOUNDARY.epoch, Bounds { earliest: SessionTimeUs(t), latest: SessionTimeUs(t) });
+        assert!(allowed(144) && !allowed(145) && !allowed(189) && allowed(190));
+        println!("PERF_PAUSE visit before={} at={} later={}", allowed(144), allowed(150), allowed(179));
+        assert!(allowed(144) && !allowed(150) && !allowed(179));
+    }
+
+    #[test]
+    fn late_action_cannot_borrow_a_new_elevated_visit_at_the_same_hwnd() {
+        let policy = FramePolicy::default();
+        let mut input = policy.connect_media(Default::default());
+        let target = window(10, 7);
+        let first = visit(target);
+        let next = VisitBinding { focus_generation: FocusGeneration(2), ..first };
+        let proof = ForegroundAtReceipt { window: target.window, process: target.process, focus: None };
+        let geometry = crate::protocol::GeometryId { monitor: MonitorId(1), epoch: crate::protocol::GeometryEpoch(1) };
+        let action = |snapshot: &MediaSnapshot, binding, time| snapshot.action_interval(
+            geometry, crate::protocol::CaptureEpoch(1), BOUNDARY.epoch, SessionTimeUs(time), proof, Some(binding),
+        ).is_some();
+        publish_elevated(&policy, first);
+        assert!(action(input.latest(), first, 140));
+        policy.restrict_elevated(first, QpcTick(150));
+        let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(NonZeroU64::new(1_000_000).unwrap()) };
+        policy.publish_elevated(next, QpcTick(190), QpcTick(210), SessionTimeUs(210), BOUNDARY, clock);
+        let current = input.latest();
+        assert!(!action(current, first, 140));
+        assert!(!action(current, first, 190));
+        assert!(!action(current, next, 189));
+        assert!(action(current, next, 190));
+    }
+
+    #[test]
+    fn closing_media_does_not_create_or_renew_a_binding_and_keeps_delivered_bans() {
+        let policy = FramePolicy::default();
+        let mut input = policy.connect_media(Default::default());
+        let mut bans = policy.connect_bans(Default::default());
+        let point = Bounds { earliest: SessionTimeUs(150), latest: SessionTimeUs(150) };
+        assert!(input.latest().elevated().is_none());
+        let visit = visit(window(10, 7));
+        publish_elevated(&policy, visit);
+        assert!(input.latest().elevated().is_some());
+        policy.restrict_elevated(visit, QpcTick(150));
+        drop(policy);
+        assert!(input.latest().bans.prohibited(BOUNDARY.epoch, point));
+        assert!(input.latest().elevated().is_none());
+        assert!(bans.latest().prohibited(BOUNDARY.epoch, point));
+        assert!(bans.latest().prohibited(BOUNDARY.epoch, point));
+        let policy = FramePolicy::default();
+        let mut pending = policy.connect_media(Default::default());
+        publish_elevated(&policy, visit);
+        drop(policy);
+        assert!(pending.latest().elevated().is_none());
+
+        let mut empty = FramePolicy::default().connect_media(Default::default());
+        assert!(empty.latest().elevated().is_none());
     }
 
     #[test]

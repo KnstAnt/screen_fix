@@ -1,4 +1,4 @@
-use std::{borrow::Cow, sync::mpsc::SyncSender, thread, time::{Duration, Instant}};
+use std::{borrow::Cow, thread, time::{Duration, Instant}};
 
 use windows::{
     Win32::{
@@ -64,7 +64,7 @@ pub(super) fn for_repair(size: [u32; 2], fps: u32) -> Result<Encoder, ProbeError
 /// that device's immediate context (VID-12).
 pub(super) struct Probe {
     pub encoding: gpu::Encoding,
-    pub reply: SyncSender<Result<encode::Input, ProbeError>>,
+    pub reply: super::pipeline::channel::Sender<Result<encode::Input, ProbeError>>,
 }
 
 impl Encoder {
@@ -423,8 +423,11 @@ impl ProbeInput {
     }
     pub fn poll(&mut self) -> Result<Option<encode::Input>, ProbeError> {
         if self.converter.ready(&self.sample)? {
-            if let Some(input) = self.converter.input(&self.sample)? { return Ok(Some(input)); }
-            if self.sample.copy_evicted.get() { return Err(unavailable("The encoder probe download was evicted")); }
+            match self.converter.input(&self.sample)? {
+                std::task::Poll::Ready(Some(input)) => return Ok(Some(input)),
+                std::task::Poll::Ready(None) => return Err(unavailable("The startup probe has no encoder input")),
+                std::task::Poll::Pending => {}
+            }
         }
         if Instant::now() >= self.deadline { return Err(unavailable("The startup encoder probe conversion timed out")); }
         Ok(None)
@@ -582,6 +585,7 @@ mod tests {
         println!("E5 encoder forced software size={:?} fps={} pictures={} encode_ms={}",
             format.encoded, format.fps, SELF_CHECK_PICTURES, started.elapsed().as_millis());
         software.finish().unwrap_or_else(|e| panic!("{e}"));
+        encode::check_delayed_sample_release();
     }
 
     #[test]

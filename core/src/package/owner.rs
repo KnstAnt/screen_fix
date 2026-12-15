@@ -351,6 +351,8 @@ impl MetadataOwner {
         } else {
             CaptureDisposition::StoppedBeforeFirstFrame
         };
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=inventory_begin qpc={:?}", crate::platform::windows::clock::qpc().ok());
         let validation = (|| -> PackageResult<()> {
             let check = || {
                 if deadline().is_some_and(|limit| Instant::now() >= limit) {
@@ -385,6 +387,8 @@ impl MetadataOwner {
             }
             Ok(())
         })();
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=inventory_end qpc={:?} ok={}", crate::platform::windows::clock::qpc().ok(), validation.is_ok());
         self.manifest.failed_step = failed_step.map(str::to_owned);
         if validation.is_err() {
             self.manifest.capture = CaptureDisposition::Failed;
@@ -457,6 +461,57 @@ mod final_cleanup_tests {
     }
 
     #[test]
+    fn denied_complete_never_replaces_the_prior_manifest() -> TestResult {
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::TimedOut] {
+            let (scratch, mut owner) = fixture("owner-denied-complete")?;
+            owner.publish(|| Ok(()))?;
+            let path = scratch.0.join("manifest.json");
+            let before = fs::read(&path)?;
+            let streams = std::mem::take(&mut owner.manifest.streams);
+            let video = std::mem::take(&mut owner.manifest.monitor_video);
+            let prepared = owner.prepare_recording(faults(None), streams, video, || None)?;
+            let result = prepared.publish(|| Err(io::Error::from(kind)));
+            assert!(matches!(result, Err(PackageError::Io {
+                operation: PackageOperation::PublishManifest, source
+            }) if source.kind() == kind));
+            assert_eq!(fs::read(path)?, before);
+        }
+        let done = PreparedRecording::Published(CaptureDisposition::StoppedBeforeFirstFrame);
+        assert_eq!(done.publish(|| panic!("already published"))?, CaptureDisposition::StoppedBeforeFirstFrame);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_replacement_after_authorization_preserves_incomplete_manifest() -> TestResult {
+        let (scratch, mut owner) = fixture("owner-authorized-replace-failure")?;
+        owner.publish(|| Ok(()))?;
+        let path = scratch.0.join("manifest.json");
+        let before = fs::read(&path)?;
+        assert_eq!(serde_json::from_slice::<AttemptManifest>(&before)?.state, PackageState::Incomplete);
+        let streams = std::mem::take(&mut owner.manifest.streams);
+        let video = std::mem::take(&mut owner.manifest.monitor_video);
+        let prepared = owner.prepare_recording(faults(None), streams, video, || None)?;
+        let pending = scratch.0.join("manifest.pending.json");
+        assert_eq!(serde_json::from_slice::<AttemptManifest>(&fs::read(&pending)?)?.state, PackageState::Complete);
+        let mut decisions = 0;
+        let result = prepared.publish(|| {
+            // Remove only the test's pending file before the real Windows replacement.
+            fs::remove_file(&pending)?;
+            decisions += 1;
+            Ok(())
+        });
+        assert_eq!(decisions, 1);
+        let Err(PackageError::Io { operation: PackageOperation::PublishManifest, source }) = result else {
+            panic!("a failed replacement cannot return Recorded");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::NotFound);
+        assert!(source.raw_os_error().is_some());
+        assert_eq!(fs::read(path)?, before);
+        assert!(!pending.exists());
+        Ok(())
+    }
+
+    #[test]
     fn final_owner_removes_only_unreferenced_video_before_complete() -> TestResult {
         let (scratch, mut owner) = fixture("owner-final-cleanup")?;
         let canonical = scratch.0.join("raw/video/m1/seg_000001.mp4");
@@ -466,7 +521,13 @@ mod final_cleanup_tests {
         fs::write(&orphan, &bytes)?; fs::write(&part, b"unfinished")?;
         let streams = std::mem::take(&mut owner.manifest.streams);
         let video = std::mem::take(&mut owner.manifest.monitor_video);
-        assert_eq!(owner.finish_recording(faults(None), streams, video, || None, || Ok(()))?, CaptureDisposition::Recorded);
+        let mut authorized = false;
+        let disposition = owner.finish_recording(faults(None), streams, video, || None, || {
+            authorized = true;
+            Ok(())
+        })?;
+        println!("PERF_STOP manifest authorized={authorized} disposition={disposition:?}");
+        assert_eq!(disposition, CaptureDisposition::Recorded);
         assert!(!orphan.exists() && !part.exists());
         assert_eq!(fs::read(canonical)?, bytes);
         PackageReader::open(&scratch.0)?.validate_gates()?;

@@ -3,13 +3,18 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering}},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use super::super::pipeline::channel as fifo;
+
+#[cfg(feature = "dev-log")]
+use crate::devlog::devlog;
 use crate::{
     CaptureError,
-    devlog::devlog,
     package::{diagnostics::FailureComponent, journal::{Flush, JournalFile, JournalGroup, StreamSummary}, metadata::{UndeliveredFrames, MonitorVideo}},
     protocol::{AdmissionEpoch, MonitorId, QpcFrequency, SessionTimeUs, StreamId},
     platform::windows::{
@@ -22,9 +27,13 @@ use crate::{
 
 use super::{segment::Verifying, IDR_ALLOWANCE_US, ROTATION_US, US_PER_SECOND, VERIFICATION_ALLOWANCE_US};
 
-/// Data and all associated rows move through the final lossy hop together.
-/// The already bounded Verifying entries provide the original media metadata.
+type Progress = (fifo::Sender<super::super::context::MediaProgress>, super::super::context::MediaProgress);
+
+/// Video sends a contiguous row prefix before PNG sends its completion.
 pub(super) struct Packet {
+    pub progress: Option<Progress>,
+    pub finished: Option<(crate::protocol::SegmentId, super::super::still_png::FinishResult,
+        Option<fifo::Sender<super::RecordingReport>>, fifo::Sender<encoder::Probe>)>,
     pub rows: Vec<slots::Row>,
     pub media: Vec<Verifying>,
     pub live: Option<crate::platform::windows::live_repair::Handle>,
@@ -42,17 +51,7 @@ fn mark_stall_us(requested_fps: u32) -> u64 {
         .saturating_add(VERIFICATION_ALLOWANCE_US).saturating_add(slot)
 }
 
-/// Rows of one monitor's frames lane: ceil(T × effective fps). Together with
-/// the worker's `staged_slots` staging, a monitor's rows can wait T for
-/// another monitor's mark without overflow (§6.5 capacity).
-fn lane_rows(requested_fps: u32) -> usize {
-    let rows = mark_stall_us(requested_fps).saturating_mul(u64::from(encoder::max_effective_fps(requested_fps)))
-        .div_ceil(US_PER_SECOND);
-    usize::try_from(rows).unwrap_or(usize::MAX)
-}
-
-
-/// The state a mark's tag word encodes.
+/// A complete progress snapshot is delivered after the corresponding rows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MarkTag {
     /// No worker has published a mark yet.
@@ -60,100 +59,42 @@ enum MarkTag {
     /// The worker's rows of this epoch below the mark's receipt are in its lane.
     Open(u64),
     /// Every row of this epoch is in the lane and the worker waits for a new opening.
-    Closed(u64),
+    Closed(u64, Option<AdmissionBoundary>),
     /// The worker has exited: it produces no further rows.
     Exited,
 }
 
-impl MarkTag {
-    const NONE: u64 = 0;
-    const EXITED: u64 = u64::MAX;
+type Position = (MarkTag, SessionTimeUs, u64);
+const INITIAL: Position = (MarkTag::None, SessionTimeUs(0), 0);
 
-    /// `epoch << 1`, with bit 0 set for a closed epoch.
-    fn encode(self) -> u64 {
-        match self {
-            Self::None => Self::NONE,
-            Self::Open(epoch) => epoch << 1,
-            Self::Closed(epoch) => epoch << 1 | 1,
-            Self::Exited => Self::EXITED,
-        }
-    }
-
-    fn decode(tag: u64) -> Self {
-        match tag {
-            Self::NONE => Self::None,
-            Self::EXITED => Self::Exited,
-            _ if tag & 1 == 1 => Self::Closed(tag >> 1),
-            _ => Self::Open(tag >> 1),
-        }
-    }
-}
-
-/// A video worker's progress mark (§6.5); the worker is its only writer.
-/// Every row below `receipt` has been offered to its bounded lane; survivors
-/// retain that order. The worker stores the other fields, then `receipt`, then `tag`.
-pub(super) struct Mark {
-    wake: Arc<crate::platform::windows::pipeline::Wake>,
-    /// A `MarkTag`, encoded.
-    tag: AtomicU64,
-    receipt: AtomicI64,
-    /// The first slot not yet in the lane.
-    slot: AtomicU64,
-}
+#[derive(Clone)]
+pub(super) struct Mark(fifo::Sender<Position>);
 
 impl Mark {
-    fn new(wake: Arc<crate::platform::windows::pipeline::Wake>) -> Self {
-        Self { wake, tag: AtomicU64::default(), receipt: AtomicI64::default(), slot: AtomicU64::default() }
+    fn new(wake: Arc<fifo::Wake>) -> (Self, fifo::Receiver<Position>) {
+        let (send, receive) = fifo::channel_with_capacity(wake, 1);
+        (Self(send), receive)
     }
 
     pub(super) fn publish(&self, epoch: AdmissionEpoch, receipt: SessionTimeUs, slot: u64) {
-        let tag = MarkTag::Open(epoch.0).encode();
-        let changed = self.tag.load(Ordering::Relaxed) != tag || self.receipt.load(Ordering::Relaxed) != receipt.0;
-        self.slot.store(slot, Ordering::Relaxed);
-        self.receipt.store(receipt.0, Ordering::Release);
-        self.tag.store(tag, Ordering::Release);
-        if changed { self.wake.publish(); }
+        self.0.send((MarkTag::Open(epoch.0), receipt, slot));
     }
-
-    pub(super) fn close(&self, epoch: AdmissionEpoch) {
-        self.tag.store(MarkTag::Closed(epoch.0).encode(), Ordering::Release);
-        self.wake.publish();
+    pub(super) fn close(&self, cut: AdmissionBoundary) {
+        self.0.send((MarkTag::Closed(cut.epoch.0, Some(cut)), SessionTimeUs(0), 0));
     }
-
-    pub(super) fn exit(&self) {
-        self.tag.store(MarkTag::Exited.encode(), Ordering::Release);
-        self.wake.publish();
-    }
-
-    fn tag(&self) -> MarkTag {
-        MarkTag::decode(self.tag.load(Ordering::Acquire))
-    }
+    pub(super) fn exit(&self) { self.0.send((MarkTag::Exited, SessionTimeUs(0), 0)); }
 }
 
-/// One monitor's bounded single-producer lane to the frames merge owner.
+/// One monitor's bounded video and PNG lane to the frames merge owner.
 #[derive(Clone)]
 pub(super) struct Lane {
     monitor: MonitorId,
     pub(super) rows: crate::platform::windows::pipeline::channel::Sender<Packet>,
-    pub(super) mark: Arc<Mark>,
+    pub(super) mark: Mark,
 }
 
 /// The merge order of a frames row: (`recv_t_us`, monitor, slot).
 type RowKey = (SessionTimeUs, MonitorId, u64);
-
-#[derive(Default)]
-struct MergeSignals {
-    wake: Arc<crate::platform::windows::pipeline::Wake>,
-    /// Every video worker has exited.
-    finish: AtomicBool,
-}
-
-impl MergeSignals {
-    fn request_finish(&self) {
-        self.finish.store(true, Ordering::Release);
-        self.wake.publish();
-    }
-}
 
 /// Keep the accepted media inventory even when a later journal write fails.
 pub(in crate::platform::windows) struct Output {
@@ -179,7 +120,6 @@ pub(in crate::platform::windows) enum FramesAdmission {
 pub(in crate::platform::windows) struct Frames {
     pub(super) rotation: super::super::pipeline::channel::Sender<()>,
     lanes: Vec<Lane>,
-    signals: Arc<MergeSignals>,
     pub(in crate::platform::windows) commands: crate::platform::windows::pipeline::channel::Sender<JournalCommand>,
     pub(in crate::platform::windows) corrections: super::super::pipeline::channel::Sender<super::super::live_repair::Prepared>,
     owner: Option<std::sync::mpsc::Receiver<Output>>,
@@ -190,12 +130,13 @@ impl Frames {
     pub(super) fn fixture(monitor: MonitorId) -> (Self, crate::platform::windows::pipeline::channel::Receiver<Packet>) {
         let (rows, received) = crate::platform::windows::pipeline::channel::channel(Arc::new(crate::platform::windows::pipeline::Wake::default()));
         let (flush, _) = crate::platform::windows::pipeline::channel::channel(Arc::new(crate::platform::windows::pipeline::Wake::default()));
-        (Self { rotation: super::super::pipeline::channel::channel(Default::default()).0, commands: flush, corrections: super::super::pipeline::channel::channel(Default::default()).0, lanes: vec![Lane { monitor, rows, mark: Arc::new(Mark::new(Default::default())) }],
-            signals: Arc::new(MergeSignals::default()), owner: None }, received)
+        (Self { rotation: super::super::pipeline::channel::channel(Default::default()).0, commands: flush, corrections: super::super::pipeline::channel::channel(Default::default()).0, lanes: vec![Lane { monitor, rows, mark: Mark::new(Default::default()).0 }],
+            owner: None }, received)
     }
 
     /// Start the merge owner and register its opening endpoint with the controller.
-    pub(in crate::platform::windows) fn spawn(worker: &WorkerSession, path: std::path::PathBuf, mut journals: JournalGroup) -> Result<Self, ProbeError> {
+    pub(in crate::platform::windows) fn spawn(worker: &WorkerSession, path: std::path::PathBuf, mut journals: JournalGroup,
+        policy: &super::super::context::FramePolicy) -> Result<Self, ProbeError> {
         let requested_fps = worker.config().profile().capture_pace().frames_per_second();
         let rotation = journals.connect_rotation();
         let wake = journals.wake.clone();
@@ -203,36 +144,45 @@ impl Frames {
         let mut merged = Vec::new();
         for selected in worker.config().monitors() {
             let (rows, taken) = crate::platform::windows::pipeline::channel::channel(wake.clone());
-            let mark = Arc::new(Mark::new(wake.clone()));
-            lanes.push(Lane { monitor: selected.id, rows, mark: Arc::clone(&mark) });
-            merged.push(MergeLane { monitor: selected.id, rows: taken, mark, current: VecDeque::new(), pending_rows: 0, row_limit: lane_rows(requested_fps).saturating_add(1), abandoned: false, watch: None, drain: 0, cutoff: None, released: None });
+            let (mark, updates) = Mark::new(wake.clone());
+            lanes.push(Lane { monitor: selected.id, rows, mark });
+            merged.push(MergeLane { monitor: selected.id, rows: taken, updates, mark: INITIAL, current: VecDeque::new(), pending_rows: 0, abandoned: false, watch: None, drain: 0, cutoff: None, released: None });
         }
         let (opening, openings) = crate::platform::windows::pipeline::channel::channel(wake.clone());
         let (flush, flushes) = crate::platform::windows::pipeline::channel::channel(wake.clone());
+        #[cfg(feature = "dev-log")]
+        {
+            opening.classify(&["Recording", "Closed", "Stopped"], |event| match event {
+                FramesAdmission::Recording(_) => 0, FramesAdmission::Closed(_) => 1, FramesAdmission::Stopped(..) => 2,
+            });
+            flush.classify(&["FlushWritten", "Withdrawal"], |command| match command {
+                JournalCommand::FlushWritten => 0, JournalCommand::Withdrawal { .. } => 1,
+            });
+        }
         let (corrections, prepared) = super::super::pipeline::channel::channel(wake.clone());
-        let signals = Arc::new(MergeSignals { wake, ..Default::default() });
-        let merge = Merge { published_prefix: None,
-            worker: worker.clone(), path, file: None, corrections: prepared, lanes: merged, openings, flushes, signals: Arc::clone(&signals),
+        let merge = Merge { withdrawals: Default::default(),
+            cleanup_at: Instant::now() + super::super::live_repair::CLEANUP_PERIOD, bans: Some(policy.connect_bans(wake.clone())), power: Default::default(), published_prefix: None,
+            worker: worker.clone(), path, file: None, corrections: prepared, lanes: merged, openings, flushes, wake,
             buffered: Instant::now(), disk: Instant::now(),
             opened: None, recording: false, limits: Default::default(), stall: Duration::from_micros(mark_stall_us(requested_fps)),
             published: worker.config().monitors().iter().map(|selected| super::empty_summary(selected.id, requested_fps, false)).collect(), live: None,
         };
         let (finished, owner) = std::sync::mpsc::sync_channel(1);
-        worker.start_package_owner("journals", move || {
+        worker.start_package_owner("journals", FailureComponent::Journal, move || {
             merge.worker.bind_correction_input(super::super::controller::CorrectionOwner::History);
             let output = merge.run(&mut journals);
             let _ = finished.send(output);
             journals.finish();
         })
             .map_err(|error| io_error("Start the frames merge owner", error))?;
-        let frames = Self { rotation, lanes, signals, commands: flush, corrections, owner: Some(owner) };
+        let frames = Self { rotation, lanes, commands: flush, corrections, owner: Some(owner) };
         worker.register_frames(opening)?;
         Ok(frames)
     }
 
     pub(in crate::platform::windows) fn producer(&self, monitor: MonitorId) -> Result<Self, ProbeError> {
         Ok(Self { rotation: self.rotation.clone(), lanes: vec![self.lane(monitor)?.clone()],
-            signals: self.signals.clone(), commands: self.commands.clone(), corrections: self.corrections.clone(), owner: None })
+            commands: self.commands.clone(), corrections: self.corrections.clone(), owner: None })
     }
 
     pub(super) fn lane(&self, monitor: MonitorId) -> Result<&Lane, ProbeError> {
@@ -251,7 +201,7 @@ impl Frames {
     /// Called after every video worker has exited: the remaining lane rows
     /// are released and the frames ingress closes.
     pub(in crate::platform::windows) fn finish(mut self) -> Result<Output, ProbeError> {
-        self.signals.request_finish();
+        for lane in &self.lanes { lane.rows.close(); }
         let owner = self.owner.take().ok_or_else(|| unavailable("The frames merge owner is unavailable"))?;
         owner.recv().map_err(|_| unavailable("The frames merge owner terminated unexpectedly"))
     }
@@ -260,7 +210,7 @@ impl Frames {
 impl Drop for Frames {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.take() {
-            self.signals.request_finish();
+            for lane in &self.lanes { lane.rows.close(); }
             let _ = owner.recv();
         }
     }
@@ -277,12 +227,12 @@ struct Watch {
 struct MergeLane {
     monitor: MonitorId,
     rows: crate::platform::windows::pipeline::channel::Receiver<Packet>,
-    mark: Arc<Mark>,
+    updates: fifo::Receiver<Position>,
+    mark: Position,
     /// Rows taken from the lane in slot order: the head, or after a row-21
     /// report the rows the lane held then.
     current: VecDeque<AdmittedPacket>,
     pending_rows: usize,
-    row_limit: usize,
     drain: usize,
     cutoff: Option<u64>,
     released: Option<RowKey>,
@@ -292,6 +242,8 @@ struct MergeLane {
 }
 
 struct AdmittedPacket {
+    progress: Option<Progress>,
+    waiting: bool,
     rows: std::vec::IntoIter<slots::Row>,
     media: Vec<Verifying>,
     live: Option<crate::platform::windows::live_repair::Handle>,
@@ -306,12 +258,8 @@ impl MergeLane {
         let synced = row.flush_after;
         self.pending_rows -= 1;
         if row.encoded && let Some(media) = packet.media.iter_mut().find(|media| row.segment == Some(media.summary.segment)) {
-            let picture = row.frame_in_segment.and_then(|number| usize::try_from(number).ok())
-                .and_then(|index| media.index.get_mut(index))
-                .filter(|expected| expected.slot == row.slot)
-                .ok_or_else(|| unavailable("The written frame does not match the verified picture"))?;
-            // Carry exactly what the merge accepted, including its final late and timing fields.
-            *picture = row;
+            // Only already written rows belong to the correction index.
+            media.index.push(row);
         }
         if packet.rows.len() == 0 {
             let packet = self.current.pop_front().expect("the admitted packet is current");
@@ -321,9 +269,17 @@ impl MergeLane {
                 if published.is_some_and(|prior| prior.rows > prefix.rows || prior.bytes > prefix.bytes) {
                     return Err(unavailable("The published Frames prefix regressed"));
                 }
+                #[cfg(feature = "dev-log")]
+                let registration = Instant::now();
                 live.register_written_video(segments, file.rewrite_version(), prefix)?;
+                #[cfg(feature = "dev-log")]
+                for media in &packet.media {
+                    crate::devlog::devlog!("mp4", "phase=prefix_registered monitor={} segment={} rows={} bytes={} synced={} packet_registration_us={}",
+                        media.summary.monitor.0, media.summary.segment.0, prefix.rows, prefix.bytes, synced, registration.elapsed().as_micros());
+                }
                 *published = Some(prefix);
             }
+            if let Some((owner, progress)) = packet.progress { owner.send(progress); }
         }
         Ok(())
     }
@@ -352,6 +308,12 @@ impl Constraint {
 }
 
 struct Merge {
+    // Commands and packets arrive on distinct FIFOs. A source may be reused
+    // across rotations, so consuming its first packet cannot retire the mark.
+    withdrawals: super::super::live_repair::Withdrawals,
+    cleanup_at: Instant,
+    bans: Option<super::super::context::MediaBans>,
+    power: super::super::controller::PowerState,
     published_prefix: Option<crate::package::journal::ReadablePrefix>,
     worker: WorkerSession,
     path: std::path::PathBuf,
@@ -362,7 +324,7 @@ struct Merge {
     lanes: Vec<MergeLane>,
     openings: crate::platform::windows::pipeline::channel::Receiver<FramesAdmission>,
     flushes: crate::platform::windows::pipeline::channel::Receiver<JournalCommand>,
-    signals: Arc<MergeSignals>,
+    wake: Arc<fifo::Wake>,
     /// The latest Opening(e, R).
     opened: Option<AdmissionBoundary>,
     recording: bool,
@@ -374,7 +336,7 @@ struct Merge {
 
 impl Merge {
     fn run(mut self, journals: &mut JournalGroup) -> Output {
-        self.signals.wake.bind();
+        self.wake.bind();
         let result = (|| {
             self.file = Some(JournalFile::create(StreamId::Frames, self.path.clone())?);
             self.merge(journals)?;
@@ -396,10 +358,15 @@ impl Merge {
         if let Some(file) = self.file.take() { file.abandon_buffer(); }
         for monitor in &mut self.published { monitor.close_interval(); }
         let undelivered = self.undelivered_frames();
-        devlog!("frames", "transport openings={:?} flushes={:?}", self.openings.counts(), self.flushes.counts());
-        devlog!("frames", "transport corrections={:?}", self.corrections.counts());
-        for lane in &self.lanes {
-            devlog!("frames", "transport monitor={} packets={:?} last_written={:?}", lane.monitor.0, lane.rows.counts(), lane.released);
+        #[cfg(feature = "dev-log")]
+        {
+            devlog!("frames", "transport openings={:?} flushes={:?}", self.openings.counts(), self.flushes.counts());
+            for op in self.openings.operation_counts() { devlog!("fifo", "frames_admission={op:?}"); }
+            for op in self.flushes.operation_counts() { devlog!("fifo", "frames_command={op:?}"); }
+            devlog!("frames", "transport corrections={:?}", self.corrections.counts());
+            for lane in &self.lanes {
+                devlog!("frames", "transport monitor={} packets={:?} last_written={:?}", lane.monitor.0, lane.rows.counts(), lane.released);
+            }
         }
         Output { undelivered, stream: result, video: self.published }
     }
@@ -417,12 +384,11 @@ impl Merge {
         let mut watched = Instant::now();
         let mut constraints = Vec::with_capacity(self.lanes.len());
         loop {
-            self.signals.wake.take();
+            self.wake.take();
             let journal_deadline = journals.service();
             // Control precedes rows in this owner. An enqueue is not an ACK.
             self.receive_admission();
-            let finishing = self.signals.finish.load(Ordering::Acquire);
-            self.receive_packets()?;
+            let finishing = self.lanes.iter().all(|lane| lane.rows.is_closed());
             if let Ok(job) = self.corrections.try_recv() {
                 let file = self.file.take().ok_or_else(|| unavailable("The frames writer is unavailable"))?;
                 let (file, prefix) = job.apply(file, &mut self.published)
@@ -431,12 +397,12 @@ impl Merge {
                 self.published_prefix = Some(prefix);
             }
             // Empty segments sync the prefix already written, before the next row.
-            self.service_commands(finishing)?;
+            self.receive_packets(finishing)?;
             // Marks bound future production; they do not certify packet survival.
             constraints.clear();
             constraints.extend(self.lanes.iter().map(|lane| self.constraint(lane, finishing)));
             let written = self.release(&constraints)?;
-            if finishing && written && self.lanes.iter().all(|lane| lane.head().is_none() && lane.rows.counts().depth == 0) {
+            if finishing && written && self.lanes.iter().all(|lane| lane.head().is_none() && lane.rows.depth() == 0) {
                 // All producers have exited. JournalFile::finish syncs the surviving prefix.
                 return Ok(());
             }
@@ -454,77 +420,184 @@ impl Merge {
                 let deadline = (watched + WATCHDOG_INTERVAL)
                     .min(self.disk + Duration::from_secs(10))
                     .min(self.buffered + Duration::from_secs(1));
-                self.signals.wake.wait(Some(journal_deadline.map_or(deadline, |other| deadline.min(other))));
+                self.wake.wait(Some(journal_deadline.map_or(deadline, |other| deadline.min(other))));
             }
         }
     }
 
-    fn receive_packets(&mut self) -> Result<(), ProbeError> {
-        let mut admitted = Vec::new();
-        for (index, lane) in self.lanes.iter_mut().enumerate() {
-            let mut available = lane.row_limit.saturating_sub(lane.pending_rows);
-            for _ in 0..crate::platform::windows::pipeline::channel::CAPACITY {
-                let Ok(packet) = lane.rows.try_recv() else { break; };
-                if lane.abandoned && lane.drain == 0 { continue; }
+    fn receive_packets(&mut self, finishing: bool) -> Result<(), ProbeError> {
+        // Sample before consuming the lane. A newer mark cannot release another
+        // monitor past a packet which was not yet visible to this pass.
+        for lane in &mut self.lanes {
+            if let Ok(position) = lane.updates.try_recv() { lane.mark = position; }
+        }
+        self.service_commands(finishing)?;
+        for index in 0..self.lanes.len() {
+            for _ in 0..fifo::CAPACITY {
+                let lane = &mut self.lanes[index];
+                let Ok(mut packet) = lane.rows.try_recv() else { break };
                 if lane.abandoned {
+                    if lane.drain == 0 { continue; }
                     lane.drain -= 1;
                     if packet.rows.iter().any(|row| lane.cutoff.is_some_and(|cutoff| row.slot >= cutoff)) { continue; }
                 }
-                if packet.rows.len() > available {
-                    return Err(unavailable(super::STAGING_OVERFLOW)
-                        .with_kind(crate::platform::windows::ProbeKind::StagingOverflow));
-                }
-                available -= packet.rows.len();
-                admitted.push((index, packet));
-            }
-        }
-        for (index, mut packet) in admitted {
-            let id = self.lanes[index].monitor;
-            if packet.rows.is_empty() { return Err(unavailable("The frames packet contains no rows")); }
-            for media in &packet.media {
-                if media.verified.is_none() { return Err(unavailable("The frames packet has unverified media")); }
-                // A received packet is the final lossy hop. No earlier/later packet
-                // can be used as evidence that this segment's mapping was handled.
-                let mapped = packet.rows.iter().filter(|row| row.segment == Some(media.summary.segment));
-                if media.index.is_empty() || media.index.len() as u64 != media.summary.frame_count
-                    || !mapped.map(|row| (row.slot, row.monitor, row.encoded, row.frame_in_segment, row.frame_id))
-                        .eq(media.index.iter().enumerate().map(|(index, row)|
-                            (row.slot, id, true, Some(index as u64), row.frame_id))) {
-                    return Err(unavailable("The frames packet is missing a verified segment mapping"));
-                }
-            }
-            let mut committed = Vec::new();
-            for mut media in packet.media {
-                let prepared = media.verified.take().expect("all packet segments were verified before publication");
-                let monitor = self.published.iter().position(|monitor| monitor.monitor == id)
-                    .ok_or_else(|| unavailable("The frames monitor summary is unavailable"))?;
-                let at = self.published[monitor].segments.binary_search_by_key(&media.summary.segment, |item| item.segment)
-                    .err().ok_or_else(|| unavailable("The frames segment was already published"))?;
-                match prepared.publish(|| self.segment_deadline())? {
-                    Some(_) => {
-                        self.published[monitor].segments.insert(at, media.summary.clone());
-                        if let Some(live) = &packet.live {
-                            self.live.get_or_insert_with(|| live.clone());
-                            live.record_segment(media.summary.clone()).map_err(|error| io_error("Account the published segment", error))?;
+                if let Some((segment, result, reports, probes)) = packet.finished.take() {
+                    let Some((pos, at)) = lane.current.iter().enumerate()
+                        .filter(|(_, packet)| packet.waiting)
+                        .find_map(|(pos, packet)| packet.media.iter()
+                            .position(|m| m.summary.segment == segment).map(|at| (pos, at)))
+                    else { continue };
+                    let mut packet = lane.current.remove(pos).unwrap();
+                    let id = lane.monitor;
+                    let result = match result {
+                        Ok(Some(part)) => part.for_recording(|| self.segment_deadline()),
+                        Ok(None) => Ok(None),
+                        Err(error) => Err(error),
+                    };
+                    let mapped = packet.rows.as_mut_slice().iter_mut().filter(|row| row.segment == Some(segment));
+                    match result {
+                        Ok(Some(verified)) => {
+                            let media = &mut packet.media[at];
+                            for (row, &(pts, duration)) in mapped.zip(&verified.timing.timing) {
+                                row.container_timing(media.summary.common_start_us, pts, duration)
+                                    .map_err(|e| io_error("Read segment interval", e))?;
+                            }
+                            media.summary.local_end_100ns = verified.timing.local_end_100ns;
+                            media.summary.published_bytes = Some(verified.timing.bytes);
+                            media.verified = Some(verified);
                         }
-                        if packet.live.is_some() && media.index.iter().any(|row|
-                            row.capture_source != Some(crate::package::metadata::SelectedSourceKind::Elevated)) {
-                            committed.push(media);
-                        }
-                    }
-                    None => {
-                        let before = media.coverage.as_ref().and_then(|coverage| coverage.before())
-                            .ok_or_else(|| unavailable("Revoked video media has no coverage cutoff"))?;
-                        let segment = media.summary.segment;
-                        for row in packet.rows.iter_mut().filter(|row| row.segment == Some(segment)) {
-                            super::segment::withdraw_revoked(std::slice::from_mut(row), before);
+                        outcome => {
+                            packet.media.remove(at);
+                            for row in mapped {
+                                row.withdraw(if outcome.is_err() { slots::Missing::SegmentUnverified }
+                                    else { slots::Missing::ApprovalSuppressed });
+                            }
+                            if let Err(error) = outcome {
+                                probes.close();
+                                if error.kind() == super::ProbeKind::PublicationDeadline ||
+                                    self.segment_deadline().is_some_and(|end| Instant::now() >= end) {
+                                    self.worker.report_fault(FaultReport::attempt(&error.to_error(FailureComponent::Video)));
+                                }
+                                if let Some(summary) = self.published.iter_mut().find(|m| m.monitor == id && !m.unavailable) {
+                                    summary.unavailable = true;
+                                    let failure = super::Failure::new(FailureComponent::Video, error.stage,
+                                        error.source.as_ref().map(|source| source.code().0));
+                                    let entry = self.worker.video_failure(id, failure, None);
+                                    super::RecordingReport::Video(entry).submit(&self.worker, reports.as_ref());
+                                }
+                            }
                         }
                     }
+                    self.publish_media(index, &mut packet, finishing)?;
+                    self.lanes[index].current.insert(pos, packet);
+                } else {
+                    if packet.rows.is_empty() { return Err(unavailable("The frames packet contains no rows")); }
+                    let mut packet = AdmittedPacket { rows: packet.rows.into_iter(), media: packet.media,
+                        live: packet.live, progress: packet.progress, waiting: false };
+                    self.publish_media(index, &mut packet, finishing)?;
+                    let lane = &mut self.lanes[index];
+                    if lane.current.len() == fifo::CAPACITY {
+                        if let Some(old) = lane.current.pop_front() { lane.pending_rows -= old.rows.len(); }
+                    }
+                    lane.pending_rows += packet.rows.len();
+                    lane.current.push_back(packet);
                 }
             }
             let lane = &mut self.lanes[index];
-            lane.pending_rows += packet.rows.len();
-            lane.current.push_back(AdmittedPacket { rows: packet.rows.into_iter(), media: committed, live: packet.live });
+            // Closing is sampled before rows. A closure cannot overtake the
+            // last segment's publication, even if PNG is slower than video.
+            if lane.rows.is_empty() && (finishing || matches!(lane.mark.0, MarkTag::Closed(_, Some(_)))) {
+                if lane.current.iter().any(|p| p.waiting) {
+                    if finishing { return Err(unavailable("The MP4 owner closed without a segment result")); }
+                } else if let MarkTag::Closed(_, cut) = &mut lane.mark.0 && let Some(boundary) = cut.take() {
+                    self.worker.segment_closed_at_pause(boundary, lane.monitor, Instant::now());
+                    self.worker.finish_pause(boundary, super::super::controller::PauseProducer::Video(lane.monitor));
+                }
+            }
+        }
+        if Instant::now() >= self.cleanup_at {
+            let period = super::super::live_repair::CLEANUP_PERIOD;
+            if let Some(origin) = self.worker.attempt_origin() {
+                let now = origin.time(clock::qpc()?)?;
+                self.withdrawals.expire(SessionTimeUs(now.0.saturating_sub(period.as_micros() as i64)));
+            }
+            self.cleanup_at = Instant::now() + period;
+        }
+        self.service_commands(finishing)
+    }
+
+    fn publish_media(&mut self, index: usize, packet: &mut AdmittedPacket, finishing: bool) -> Result<(), ProbeError> {
+        let id = self.lanes[index].monitor;
+        packet.waiting = packet.media.iter().any(|m| m.verified.is_none());
+        for row in packet.rows.as_mut_slice() {
+            if !row.encoded || packet.waiting {
+                row.withdrawn_for_repair |= row.frame_id.is_some_and(|id| self.withdrawals.contains(id));
+            }
+        }
+        if packet.waiting { return Ok(()); }
+        for media in &packet.media {
+            // A received packet is the final lossy hop. No earlier/later packet
+            // can be used as evidence that this segment's mapping was handled.
+            let mapped = packet.rows.as_slice().iter().filter(|row| row.segment == Some(media.summary.segment));
+            if media.summary.frame_count == 0
+                || media.verified.as_ref().is_none_or(|v| v.timing.timing.len() as u64 != media.summary.frame_count)
+                || !mapped.map(|row| (row.monitor, row.encoded, row.frame_in_segment))
+                .eq((0..media.summary.frame_count).map(|index| (id, true, Some(index)))) {
+                return Err(unavailable("The frames packet is missing a verified segment mapping"));
+            }
+        }
+        for mut media in std::mem::take(&mut packet.media) {
+            let prepared = media.verified.take().expect("all packet segments were verified before publication");
+            let monitor = self.published.iter().position(|monitor| monitor.monitor == id)
+                .ok_or_else(|| unavailable("The frames monitor summary is unavailable"))?;
+            let at = self.published[monitor].segments.binary_search_by_key(&media.summary.segment, |item| item.segment)
+                .err().ok_or_else(|| unavailable("The frames segment was already published"))?;
+            #[cfg(feature = "dev-log")]
+            let publication = Instant::now();
+            self.service_commands(finishing)?;
+            let mut any = false;
+            let mut all = true;
+            let bans = self.bans.as_mut().map(|policy| policy.latest());
+            for row in packet.rows.as_mut_slice().iter_mut().filter(|row| row.segment == Some(media.summary.segment)) {
+                if let Some(bans) = bans {
+                    row.prohibited_use |= row.prohibited(bans).map_err(|e| io_error("Check MP4 interval", e))?;
+                }
+                row.withdrawn_for_repair |= row.frame_id.is_some_and(|id| self.withdrawals.contains(id));
+                let rejected = row.withdrawn_for_repair || row.prohibited_use;
+                any |= rejected;
+                all &= rejected;
+            }
+            let result = if all {
+                prepared.discard()
+            } else if any {
+                // Keep the verified part as input to the existing correction owner.
+                media.summary.published_bytes = None;
+                Ok(Some(prepared.timing))
+            } else {
+                prepared.publish(|| self.segment_deadline())
+            };
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("mp4", "phase=publication monitor={} segment={} epoch={:?} elapsed_us={} result={}",
+                id.0, media.summary.segment.0, media.summary.encoding.as_ref().map(|codec| codec.admission_epoch.0),
+                publication.elapsed().as_micros(), match &result { Ok(Some(_)) if media.summary.published_bytes.is_none() => "pending_repair", Ok(Some(_)) => "published", Ok(None) => "revoked", Err(error) => error.stage });
+            match result? {
+                Some(_) => {
+                    self.published[monitor].segments.insert(at, media.summary.clone());
+                    if let Some(live) = &packet.live {
+                        self.live.get_or_insert_with(|| live.clone());
+                        live.record_segment(media.summary.clone()).map_err(|error| io_error("Account the published segment", error))?;
+                    }
+                    if packet.live.is_some() {
+                        packet.media.push(media);
+                    }
+                }
+                None => {
+                    let segment = media.summary.segment;
+                    for row in packet.rows.as_mut_slice().iter_mut().filter(|row| row.segment == Some(segment)) {
+                        super::segment::withdraw_revoked(std::slice::from_mut(row));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -542,8 +615,7 @@ impl Merge {
                     }
                 }
                 JournalCommand::Withdrawal { id, captured } => {
-                    // Include packets already queued before this delivery.
-                    self.receive_packets()?;
+                    self.withdrawals.insert(id, captured);
                     for lane in self.lanes.iter_mut().filter(|lane| lane.monitor == id.monitor) {
                         for packet in &mut lane.current {
                             for row in packet.rows.as_mut_slice().iter_mut()
@@ -590,15 +662,14 @@ impl Merge {
     }
 
     fn constraint(&self, lane: &MergeLane, finishing: bool) -> Constraint {
-        let tag = lane.mark.tag();
-        let receipt = SessionTimeUs(lane.mark.receipt.load(Ordering::Acquire));
+        let (tag, receipt, _) = lane.mark;
         // A closed epoch stops constraining until a newer opening: the
         // worker's next row then follows that opening's floor.
         match tag {
             _ if finishing || lane.abandoned => Constraint::Free,
             MarkTag::Exited => Constraint::Free,
             MarkTag::None => Constraint::Floor(self.opened.map_or(SessionTimeUs(i64::MIN), |opened| opened.time)),
-            MarkTag::Closed(epoch) => match self.opened {
+            MarkTag::Closed(epoch, _) => match self.opened {
                 Some(opened) if opened.epoch.0 > epoch => Constraint::Floor(opened.time),
                 _ => Constraint::ClosedThrough(epoch),
             },
@@ -633,12 +704,12 @@ impl Merge {
                 lane.head().is_some() || bound.admits(lane.monitor, receipt, monitor, epoch)) {
                 return Ok(true);
             }
+            // A pending head still bounds the other monitors in receipt order.
+            if self.lanes[index].current.front().is_some_and(|p| p.waiting) { return Ok(true); }
             let row = self.lanes[index].current.front_mut().and_then(|packet| packet.rows.as_mut_slice().first_mut())
                 .ok_or_else(|| unavailable("The frames lane head is unavailable"))?;
-            // A missing picture may wait behind another monitor's release mark.
-            // Encoded rows remain bound to the media already published as a unit.
-            if !row.encoded && row.revoked() {
-                row.withdraw(slots::Missing::ApprovalSuppressed);
+            if row.published_t_us.is_none() && let Some(origin) = self.worker.attempt_origin() {
+                row.published_t_us = Some(origin.time(clock::qpc()?)?);
             }
             let flush_after = row.flush_after;
             let mut value = serde_json::to_value(&*row).map_err(|error| io_error("Encode the frame index row", error.into()))?;
@@ -653,7 +724,7 @@ impl Merge {
             self.lanes[index].written(self.file.as_mut().ok_or_else(|| unavailable("The frames writer is unavailable"))?, &mut self.published_prefix)?;
             remaining -= 1;
         }
-        Ok(self.lanes.iter().all(|lane| lane.current.is_empty() && lane.rows.counts().depth == 0))
+        Ok(self.lanes.iter().all(|lane| lane.current.is_empty() && lane.rows.depth() == 0))
     }
 
     /// §6.2 row 21: a worker whose mark of the current epoch does not advance
@@ -663,13 +734,13 @@ impl Merge {
     /// it, and it never touches the worker's staging.
     fn watch(&mut self, frequency: QpcFrequency) -> Result<(), ProbeError> {
         let now = clock::qpc()?;
-        let marks = self.worker.suspend_marks();
+        let marks = self.worker.power().frames.receive(&mut self.power);
         self.receive_admission();
         let recording = self.opened.filter(|_| self.recording);
         for index in 0..self.lanes.len() {
             let lane = &mut self.lanes[index];
-            let tag = lane.mark.tag();
-            let progress = (tag, SessionTimeUs(lane.mark.receipt.load(Ordering::Acquire)), lane.mark.slot.load(Ordering::Acquire));
+            let progress = lane.mark;
+            let tag = progress.0;
             // Nonblocking transport never leaves this producer waiting for
             // lane capacity. A backlog does not excuse a stalled progress mark.
             // An older epoch's mark that was never closed (rows awaited
@@ -697,9 +768,9 @@ impl Merge {
     fn abandon(&mut self, index: usize) {
         let lane = &mut self.lanes[index];
         lane.abandoned = true;
-        self.signals.wake.publish();
-        lane.cutoff = Some(lane.mark.slot.load(Ordering::Acquire));
-        lane.drain = lane.rows.counts().depth.min(crate::platform::windows::pipeline::channel::CAPACITY);
+        self.wake.publish();
+        lane.cutoff = Some(lane.mark.2);
+        lane.drain = lane.rows.depth().min(crate::platform::windows::pipeline::channel::CAPACITY);
         let message = format!(
             "monitor={} mark_stall_s={} cutoff_slot={} last_written_slot={:?}; draining bounded survivors",
             lane.monitor.0, self.stall.as_secs(), lane.cutoff.unwrap_or(0), lane.released.map(|key| key.2),
@@ -744,12 +815,13 @@ mod packet_contract_tests {
             let (send, rows) = channel::channel(wake.clone());
             senders.push(send);
             published.push(super::super::empty_summary(monitor, 30, false));
-            lanes.push(MergeLane { monitor, rows, mark: Arc::new(Mark::new(wake.clone())), current: VecDeque::new(), pending_rows: 0, row_limit: lane_rows(30).saturating_add(1),
+            lanes.push(MergeLane { monitor, rows, updates: Mark::new(wake.clone()).1, mark: INITIAL, current: VecDeque::new(), pending_rows: 0,
                 drain: 0, cutoff: None, released: None, abandoned: false, watch: None });
         }
-        let merge = Merge { published_prefix: None, corrections: channel::channel(Default::default()).1, worker: WorkerSession::still_fixture(directory.0.clone()), file: Some(JournalFile::create(StreamId::Frames, path.clone())?),
+        let merge = Merge { withdrawals: Default::default(),
+            cleanup_at: Instant::now() + crate::platform::windows::live_repair::CLEANUP_PERIOD, bans: None, power: Default::default(), published_prefix: None, corrections: channel::channel(Default::default()).1, worker: WorkerSession::still_fixture(directory.0.clone()), file: Some(JournalFile::create(StreamId::Frames, path.clone())?),
             path, buffered: Instant::now(), disk: Instant::now(), lanes, openings, flushes, 
-            signals: Arc::new(MergeSignals { wake, ..Default::default() }), recording: false, limits: Default::default(), opened: Some(AdmissionBoundary {
+            wake, recording: false, limits: Default::default(), opened: Some(AdmissionBoundary {
                 epoch: AdmissionEpoch(1), qpc: QpcTick(0), time: SessionTimeUs(0) }),
             stall: Duration::from_secs(10), published, live: None };
         Ok((directory, merge, senders))
@@ -758,7 +830,7 @@ mod packet_contract_tests {
     pub(in crate::platform::windows) fn publish_fixture_rotation(
         writer: JournalFile, video: &mut Vec<MonitorVideo>, root: &std::path::Path,
         live: &crate::platform::windows::live_repair::Handle,
-        original: &std::path::Path, summary: crate::package::metadata::SegmentSummary, rows: Vec<slots::Row>,
+        original: &std::path::Path, summary: crate::package::metadata::SegmentSummary, rows: Vec<slots::Row>, pending: bool,
     ) -> JournalFile {
         use crate::package::ArtifactKind;
         use crate::platform::windows::mp4;
@@ -772,19 +844,55 @@ mod packet_contract_tests {
         let packet = |source: &std::path::Path| {
             let timing = rows.iter().map(|row| (row.pts_100ns.unwrap(), row.duration_100ns.unwrap())).collect();
             let verified = mp4::verified_copy(source, path.clone(), summary.segment, timing, summary.geometry.video_size);
-            let media = Verifying { summary: summary.clone(), index: rows.clone(), coverage: None, verified: Some(verified) };
-            Packet { rows: rows.clone(), media: vec![media], live: Some(live.clone()) }
+            let media = Verifying { summary: summary.clone(), index: Vec::new(), verified: Some(verified) };
+            Packet { progress: None, finished: None, rows: rows.clone(), media: vec![media], live: Some(live.clone()) }
         };
         merge.file = Some(writer);
         std::mem::swap(&mut merge.published, video);
-        send[0].send(packet(original));
+        // Two unresolved rotations must leave the journal and files untouched.
+        let (_dir, mut blocked, send_pending) = fixture("pending-rotations", 1).unwrap_or_else(|e| panic!("{e}"));
+        for number in [1, 2] {
+            let mut description = summary.clone();
+            description.segment = crate::protocol::SegmentId(number);
+            let mut mapping = rows.clone();
+            for row in &mut mapping { row.segment = Some(description.segment); }
+            send_pending[0].send(Packet { progress: None, finished: None, rows: mapping,
+                media: vec![Verifying { summary: description, index: Vec::new(), verified: None }], live: None });
+        }
+        assert!(receive_and_release(&mut blocked, &[Constraint::Free]).unwrap_or_else(|e| panic!("{e}")));
+        assert_eq!(blocked.lanes[0].current.len(), 2);
+        let boundary = blocked.opened.unwrap();
+        blocked.lanes[0].mark.0 = MarkTag::Closed(boundary.epoch.0, Some(boundary));
+        blocked.receive_packets(false).unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(blocked.lanes[0].mark.0, MarkTag::Closed(_, Some(_))));
+        assert!(blocked.published.iter().all(|m| m.segments.is_empty()));
+        let count = blocked.lanes[0].pending_rows;
+        let (probes, _input) = channel::channel(Default::default());
+        send_pending[0].send(Packet { progress: None, finished: Some((crate::protocol::SegmentId(2),
+            Ok(None), None, probes)), rows: Vec::new(), media: Vec::new(), live: None });
+        blocked.receive_packets(false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(blocked.lanes[0].pending_rows, count);
+        assert!(blocked.lanes[0].current[0].waiting);
+        assert_eq!(blocked.lanes[0].current[0].media[0].summary.segment, crate::protocol::SegmentId(1));
+        assert!(!blocked.lanes[0].current[1].waiting);
+        assert!(blocked.lanes[0].current[1].media.is_empty());
+        assert!(blocked.lanes[0].current[1].rows.as_slice().iter().all(|row| !row.encoded));
+        drop(send_pending);
+        assert!(blocked.receive_packets(true).is_err());
+        let first = packet(original);
+        assert!(first.media[0].index.is_empty());
+        send[0].send(first);
         assert!(receive_and_release(&mut merge, &[Constraint::Free]).unwrap_or_else(|error| panic!("{error}")));
 
         let other = root.join(ArtifactKind::VideoSegment { monitor: summary.monitor, segment: crate::protocol::SegmentId(2) }.relative_uri());
         let published = std::fs::read(&path).unwrap();
+        let identical = published == std::fs::read(original).unwrap();
+        println!("PERF_LAST phase=mp4_rotation fps={} segment={} pending={pending} expected_identical=true actual_identical={identical}",
+            summary.encoding.as_ref().unwrap().fps, summary.segment.0);
+        assert!(identical);
         assert_ne!(std::fs::read(&other).unwrap(), published);
         send[0].send(packet(&other));
-        let error = merge.receive_packets().err().expect("duplicate segment must fail before publication");
+        let error = merge.receive_packets(false).err().expect("duplicate segment must fail before publication");
         assert!(error.to_string().contains("already published"));
         assert_eq!(std::fs::read(&path).unwrap(), published);
         std::mem::swap(&mut merge.published, video);
@@ -805,12 +913,74 @@ mod packet_contract_tests {
         row.miss(slots::Missing::MonitorMissing);
         row.published_t_us = Some(SessionTimeUs(receipt));
         row.decision_grace_us = Some(0);
-        Ok(Packet { rows: vec![row], media: Vec::new(), live: None })
+        Ok(Packet { progress: None, finished: None, rows: vec![row], media: Vec::new(), live: None })
     }
 
     fn receive_and_release(merge: &mut Merge, constraints: &[Constraint]) -> Result<bool, ProbeError> {
-        merge.receive_packets()?;
+        merge.receive_packets(false)?;
         merge.release(constraints)
+    }
+
+    #[test]
+    fn latest_mark_keeps_receipt_slot_and_epoch_together() {
+        let (mark, mut input) = Mark::new(Default::default());
+        mark.publish(AdmissionEpoch(1), SessionTimeUs(20), 8);
+        mark.close(AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(20), time: SessionTimeUs(20) });
+        mark.publish(AdmissionEpoch(2), SessionTimeUs(30), 0);
+        assert!(matches!(input.try_recv(), Ok((MarkTag::Open(2), SessionTimeUs(30), 0))));
+        mark.exit();
+        assert!(matches!(input.try_recv(), Ok((MarkTag::Exited, _, _))));
+    }
+
+    #[test]
+    fn queued_repeat_across_rotation_is_withdrawn_in_both_segments() {
+        use crate::protocol::SegmentId;
+        let (_directory, mut merge, send) = fixture("repeat-withdrawal", 1).unwrap_or_else(|e| panic!("{e}"));
+        let (commands, receiver) = channel::channel(Default::default());
+        merge.flushes = receiver;
+        let source = crate::platform::windows::live_repair::tests::frame(1, 0);
+        let next = crate::platform::windows::live_repair::tests::frame(2, 66_666);
+        let timeline = slots::Timeline::new(SessionTimeUs(0), 30).unwrap_or_else(|e| panic!("{e}"));
+        // The withdrawal can precede both packets, including the repeat.
+        commands.send(JournalCommand::Withdrawal { id: source.id, captured: source.source_t_us });
+        merge.receive_packets(false).unwrap_or_else(|e| panic!("{e}"));
+        assert!(merge.lanes[0].current.is_empty());
+        merge.cleanup_at = Instant::now();
+        // Each closed part supplies its own complete mapping before MP4 verification.
+        for (segment, range) in [(SegmentId(1), 0..1), (SegmentId(2), 1..3)] {
+            let mut rows = Vec::new();
+            for (local, index) in range.enumerate() {
+                let metadata = if index == 2 { &next } else { &source };
+                let slot = timeline.slot(index).unwrap_or_else(|e| panic!("{e}"));
+                let mut row = slots::Row::pending(MonitorId(1), AdmissionEpoch(1), slot, slot.end, slot.end,
+                    Some(slots::Source { metadata, change: Some(1.0), repeated: index == 1 }), Some(false));
+                row.verified(segment, local as u64, local as i64 * 333_333, 333_333);
+                rows.push(row);
+            }
+            let mut summary = crate::platform::windows::live_repair::tests::handoff_summary(&source, segment);
+            summary.frame_count = rows.len() as u64;
+            summary.common_start_us = rows[0].pts_us;
+            summary.local_end_100ns = 0;
+            summary.published_bytes = None;
+            let encoding = summary.encoding.as_mut().unwrap();
+            encoding.fps = 30;
+            encoding.capacity.segment_pictures = 2;
+            encoding.capacity.staged_slots = 3;
+            send[0].send(Packet { progress: None, finished: None, rows,
+                media: vec![Verifying { summary, index: Vec::new(), verified: None }], live: None });
+        }
+        merge.receive_packets(false).unwrap_or_else(|e| panic!("{e}"));
+        let packets = &merge.lanes[0].current;
+        assert_eq!(packets.len(), 2);
+        let rows: Vec<_> = packets.iter().flat_map(|packet| packet.rows.as_slice()).collect();
+        assert_eq!(rows.len(), 3);
+        for (index, row) in rows.iter().enumerate() {
+            println!("PERF_LAST phase=rotation_repeat slot={index} expected={} actual={}", index < 2, row.withdrawn_for_repair);
+            assert_eq!(row.segment, Some(SegmentId(if index == 0 { 1 } else { 2 })));
+            assert_eq!(row.repeated, Some(index == 1));
+            assert_eq!(row.withdrawn_for_repair, index < 2);
+            assert_eq!(row.frame_id, Some(if index < 2 { source.id } else { next.id }));
+        }
     }
 
     #[test]
@@ -820,7 +990,7 @@ mod packet_contract_tests {
         let mut batch = packet(1, 0, 10).unwrap_or_else(|e| panic!("{e}"));
         frames.mark_segment_end(batch.rows.iter_mut());
         send[0].send(batch);
-        merge.receive_packets().unwrap_or_else(|e| panic!("{e}"));
+        merge.receive_packets(false).unwrap_or_else(|e| panic!("{e}"));
         merge.published.clear();
         assert!(merge.release(&[Constraint::Free]).is_err());
         let summary = merge.file.as_ref().unwrap().summary();
@@ -833,7 +1003,7 @@ mod packet_contract_tests {
         for (name, finishing) in [("empty-flush-order", false), ("empty-flush-stop", true)] {
             let (_directory, mut merge, send) = fixture(name, 1).unwrap_or_else(|e| panic!("{e}"));
             let (mut frames, _input) = Frames::fixture(MonitorId(1));
-            let (commands, receiver) = channel::channel(merge.signals.wake.clone());
+            let (commands, receiver) = channel::channel(merge.wake.clone());
             frames.commands = commands;
             merge.flushes = receiver;
             send[0].send(packet(1, 0, 10).unwrap_or_else(|e| panic!("{e}")));
@@ -842,7 +1012,7 @@ mod packet_contract_tests {
             frames.mark_segment_end(std::iter::empty());
             send[0].send(packet(1, 1, 20).unwrap_or_else(|e| panic!("{e}")));
             // Fail accounting on the next append, before the loop can park or finish.
-            if finishing { merge.signals.request_finish(); }
+            if finishing { send[0].close(); }
             merge.published.clear();
             assert!(merge.merge(&mut JournalGroup::default()).is_err());
             let summary = merge.file.as_ref().unwrap().summary();
@@ -866,7 +1036,7 @@ mod packet_contract_tests {
         let mut suppressed = packet(1, 2, 20).unwrap_or_else(|e| panic!("{e}")).rows.pop();
         suppressed.as_mut().unwrap().withdraw(slots::Missing::ApprovalSuppressed);
         frames.mark_segment_end(second.rows.iter_mut().chain(suppressed.iter_mut()));
-        super::super::segment::withdraw_revoked(&mut second.rows, SessionTimeUs(0));
+        super::super::segment::withdraw_revoked(&mut second.rows);
         assert!(!second.rows[0].flush_after);
         assert!(suppressed.as_ref().unwrap().flush_after);
         batch.rows.extend(second.rows);
@@ -889,7 +1059,7 @@ mod packet_contract_tests {
         frames.commands = commands;
         merge.flushes = receiver;
         frames.mark_segment_end(std::iter::empty());
-        merge.service_commands(false).unwrap_or_else(|e| panic!("{e}"));
+        merge.receive_packets(false).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(count(&merge), before + 3);
         let (limited, input) = channel::channel_with_capacity(Default::default(), 1);
         merge.lanes[0].rows = input;
@@ -898,10 +1068,12 @@ mod packet_contract_tests {
         limited.send(lost);
         limited.send(packet(1, 4, 40).unwrap_or_else(|e| panic!("{e}")));
         receive_and_release(&mut merge, &[Constraint::Free; 2]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(merge.lanes[0].rows.depth(), 0);
+        #[cfg(feature = "dev-log")]
         assert_eq!(merge.lanes[0].rows.counts().evicted, 1);
         assert_eq!(count(&merge), before + 3);
         frames.mark_segment_end(std::iter::empty());
-        merge.service_commands(true).unwrap_or_else(|e| panic!("{e}"));
+        merge.receive_packets(true).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(count(&merge), before + 3);
         let closed = merge.file.take().unwrap().finish().unwrap();
         assert_eq!(closed.os_flushes, before + 4);
@@ -936,8 +1108,8 @@ mod packet_contract_tests {
             let mut later = packet(2, 0, 20)?;
             later.rows[0].admission_epoch = AdmissionEpoch(2);
             send[1].send(later);
-            merge.lanes[0].mark.close(AdmissionEpoch(1));
-            merge.receive_packets()?;
+            merge.lanes[0].mark = (MarkTag::Closed(1, None), SessionTimeUs(0), 0);
+            merge.receive_packets(false)?;
             let bounds: Vec<_> = merge.lanes.iter().map(|lane| merge.constraint(lane, false)).collect();
             merge.release(&bounds)?;
             assert!(merge.lanes.iter().filter_map(|lane| lane.released).max().is_none());
@@ -945,8 +1117,8 @@ mod packet_contract_tests {
             let mut earlier = packet(1, 0, 20)?;
             earlier.rows[0].admission_epoch = AdmissionEpoch(2);
             send[0].send(earlier);
-            merge.lanes[0].mark.publish(AdmissionEpoch(2), SessionTimeUs(21), 1);
-            merge.receive_packets()?;
+            merge.lanes[0].mark = (MarkTag::Open(AdmissionEpoch(2).0), SessionTimeUs(21), 1);
+            merge.receive_packets(false)?;
             let bounds: Vec<_> = merge.lanes.iter().map(|lane| merge.constraint(lane, false)).collect();
             merge.release(&bounds)?;
             assert_eq!(merge.lanes[0].released, Some((SessionTimeUs(20), MonitorId(1), 0)));
@@ -982,7 +1154,7 @@ mod packet_contract_tests {
             let (_directory, mut merge, send) = fixture("abandon-cutoff", 1)?;
             send[0].send(packet(1, 0, 10)?);
             send[0].send(packet(1, 1, 20)?);
-            merge.lanes[0].mark.publish(AdmissionEpoch(1), SessionTimeUs(30), 2);
+            merge.lanes[0].mark = (MarkTag::Open(AdmissionEpoch(1).0), SessionTimeUs(30), 2);
             merge.abandon(0);
             send[0].send(packet(1, 2, 30)?);
             for _ in 0..4 { if receive_and_release(&mut merge, &[Constraint::Free])? { break; } }
@@ -1003,7 +1175,7 @@ mod packet_contract_tests {
             let mut first = packet(1, 0, 10)?;
             first.rows.extend(packet(1, 1, 30)?.rows);
             send[0].send(first);
-            merge.receive_packets()?;
+            merge.receive_packets(false)?;
             merge.release(&[Constraint::Free, Constraint::Floor(SessionTimeUs(20))])?;
             assert_eq!(merge.published[0].slots, 1);
             assert_eq!(merge.lanes[0].pending_rows, 1);
@@ -1018,19 +1190,19 @@ mod packet_contract_tests {
     }
 
     #[test]
-    fn blocked_release_drains_input_and_respects_the_row_budget() {
+    fn blocked_release_evicts_only_the_oldest_packet() {
         let check = || -> Result<(), ProbeError> {
             let (_directory, mut merge, send) = fixture("bounded-pass", 2)?;
             for slot in 0..channel::CAPACITY { send[0].send(packet(1, slot as u64, slot as i64)?); }
-            merge.lanes[0].row_limit = channel::CAPACITY;
             let bounds = [Constraint::Free, Constraint::Floor(SessionTimeUs(-1))];
             receive_and_release(&mut merge, &bounds)?;
             assert_eq!(merge.published[0].slots, 0);
             assert_eq!(merge.lanes[0].rows.counts().depth, 0);
             assert_eq!(merge.lanes[0].pending_rows, channel::CAPACITY);
             send[0].send(packet(1, channel::CAPACITY as u64, 20)?);
-            let error = receive_and_release(&mut merge, &bounds).expect_err("local row overflow");
-            assert!(matches!(error.kind(), crate::platform::windows::ProbeKind::StagingOverflow));
+            receive_and_release(&mut merge, &bounds)?;
+            assert_eq!(merge.lanes[0].head().unwrap().slot, 1);
+            assert_eq!(merge.lanes[0].current.back().unwrap().rows.as_slice()[0].slot, channel::CAPACITY as u64);
             assert_eq!(merge.lanes[0].pending_rows, channel::CAPACITY);
             Ok(())
         };
@@ -1057,7 +1229,7 @@ mod packet_contract_tests {
     fn stop_during_publication_limits_the_next_rename_attempt() {
         let check = || -> Result<(), ProbeError> {
             let (_directory, mut merge, _send) = fixture("rename-stop", 1)?;
-            let (events, receive) = channel::channel(merge.signals.wake.clone());
+            let (events, receive) = channel::channel(merge.wake.clone());
             merge.openings = receive;
             let opening = merge.opened.unwrap();
             events.send(FramesAdmission::Closed(opening));
@@ -1080,14 +1252,14 @@ mod packet_contract_tests {
             let (_directory, mut merge, send) = fixture("stall-with-backlog", 1)?;
             let frequency = clock::frequency()?;
             let opening = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: clock::qpc()?, time: SessionTimeUs(0) };
-            let (events, receive) = channel::channel(merge.signals.wake.clone());
+            let (events, receive) = channel::channel(merge.wake.clone());
             merge.openings = receive;
             events.send(FramesAdmission::Recording(opening));
             merge.stall = Duration::ZERO;
             send[0].send(packet(1, 0, 10)?);
-            merge.lanes[0].mark.publish(opening.epoch, SessionTimeUs(20), 1);
+            merge.lanes[0].mark = (MarkTag::Open(opening.epoch.0), SessionTimeUs(20), 1);
             merge.watch(frequency)?;
-            merge.lanes[0].mark.publish(opening.epoch, SessionTimeUs(25), 1);
+            merge.lanes[0].mark = (MarkTag::Open(opening.epoch.0), SessionTimeUs(25), 1);
             merge.watch(frequency)?;
             assert!(!merge.lanes[0].abandoned, "an advancing receipt releases other lanes even with the same slot");
             events.send(FramesAdmission::Closed(opening));

@@ -2,10 +2,9 @@
 //! MTA owner. An unresponsive provider cannot block the context or input gate.
 
 use std::{
-    collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release}},
+        atomic::{AtomicU64, Ordering::{Acquire, Release}},
     },
     thread,
     time::{Duration, Instant},
@@ -24,9 +23,8 @@ use crate::{
 };
 
 use super::{Visit, identity::{MetadataScrubber, WindowProcess}};
-use super::super::{ProbeError, clock, io_error, pipeline::channel};
+use super::super::{ProbeError, io_error, pipeline::channel};
 
-const QUEUE: usize = 8;
 pub(super) const DEADLINE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy)]
@@ -73,9 +71,7 @@ impl Read {
         Self { request, started: None, completed, status: Err(status), target: TextTarget::PossiblySensitive, element: None, scoped_dpi: None }
     }
 
-    fn outcome(request: Request, started: Option<QpcTick>, reason: ReadUnavailable) -> Self {
-        Self { started, ..Self::unavailable(request, clock::qpc().ok(), reason) }
-    }
+
 }
 
 pub(in crate::platform::windows) struct FocusGuard {
@@ -86,6 +82,13 @@ pub(in crate::platform::windows) struct FocusGuard {
 }
 
 impl FocusGuard {
+    #[cfg(test)]
+    pub fn fixture(generation: FocusGeneration) -> Self {
+        let gate = Gate::default();
+        gate.desired.store(generation.0, Release);
+        Self { generation, expected_revision: 0, desired: gate.desired, revision: gate.revision }
+    }
+
     pub fn current(&self) -> bool {
         self.desired.load(Acquire) == self.generation.0
             && self.revision.load(Acquire) == self.expected_revision
@@ -94,19 +97,15 @@ impl FocusGuard {
 
 #[derive(Default)]
 struct Gate {
+    wake: Arc<channel::Wake>,
     desired: Arc<AtomicU64>,
     revision: Arc<AtomicU64>,
-    pointer_id: AtomicU64,
-    /// The client failed to open; every request resolves as unavailable.
-    unopened: AtomicBool,
-
 }
 
 impl Gate {
     fn invalid(&self, request: NativeRequest) -> Option<ReadUnavailable> {
         if request.generation.0 != self.desired.load(Acquire)
             || request.focus_revision != self.revision.load(Acquire)
-            || (matches!(request.query, NativeQuery::Pointer { .. }) && request.id.0 != self.pointer_id.load(Acquire))
         {
             Some(ReadUnavailable::Stale)
         } else {
@@ -119,74 +118,70 @@ pub(super) struct Worker {
     requests: channel::Sender<Request>,
     results: channel::Receiver<Read>,
     gate: Arc<Gate>,
-    thread: thread::JoinHandle<()>,
     commits: Arc<CommitQueue>,
+}
+
+#[cfg(feature = "dev-log")]
+fn classify(requests: &channel::Sender<Request>) {
+    requests.classify(&["Focus", "Pointer"], |request| match request.query { Query::Focus(_) => 0, Query::Pointer { .. } => 1 });
 }
 
 impl Worker {
     pub fn start(scrubber: MetadataScrubber) -> Result<Self, ProbeError> {
-        let (requests, mut queued) = channel::channel::<Request>(Default::default());
-        let (completed, results) = channel::channel(Default::default());
         let gate = Arc::new(Gate::default());
+        let (requests, mut queued) = channel::channel::<Request>(gate.wake.clone());
+        #[cfg(feature = "dev-log")]
+        classify(&requests);
+        let (completed, results) = channel::channel(Default::default());
         let commits = Arc::new(CommitQueue::new());
         let worker_commits = Arc::clone(&commits);
         let worker_gate = Arc::clone(&gate);
-        let thread = thread::Builder::new().name("context-uia-mta".into()).spawn(crate::devlog::inherit(move || {
-            let mut client = Client::open(Arc::clone(&worker_gate.revision)).ok();
-            worker_gate.unopened.store(client.is_none(), Release);
+        thread::Builder::new().name("context-uia-mta".into()).spawn(crate::devlog::inherit(move || {
+            let Ok(mut client) = Client::open(Arc::clone(&worker_gate.revision), worker_gate.wake.clone()) else {
+                // Closing results also resolves outstanding requests in Queries.
+                return;
+            };
             let invalid = |request| worker_gate.invalid(request);
             queued.bind();
-            let mut pending = VecDeque::with_capacity(QUEUE);
             loop {
-                let next = super::next_read(&mut queued, &mut pending, QUEUE, |old| {
-                    completed.send(Read::outcome(old, None, ReadUnavailable::Unavailable));
-                });
+                let next = queued.try_recv().ok();
                 if next.is_none() {
                     if queued.is_closed() && queued.is_empty() { break; }
-                    queued.wait(Some(Instant::now() + Duration::from_millis(50)));
+                    queued.wait(None);
                     if !queued.is_empty() || queued.is_closed() { continue; }
                 }
-                if let Some(client) = &mut client {
-                    client.remove_stale_subscription(&invalid);
-                }
+                client.remove_stale_subscription(&invalid);
                 let Some(request) = next else { continue; };
                 let native = request.native();
                 if invalid(native).is_some() {
                     continue;
                 }
-                let read = if let Some(client) = &mut client {
-                    Read::observed(request, client.read(native, &scrubber, &invalid))
-                } else {
-                    Read::outcome(request, None, ReadUnavailable::Unavailable)
-                };
+                let read = Read::observed(request, client.read(native, &scrubber, &invalid));
                 let returned = !matches!(completed.send_counted(read, |_| ()), channel::Delivery::Closed);
-                if let Some(client) = &mut client {
-                    client.finish_read(returned, &invalid, &worker_gate.desired, &worker_gate.revision, &worker_commits);
-                }
+                client.finish_read(returned, &invalid, &worker_gate.desired, &worker_gate.revision, &worker_commits);
             }
+            #[cfg(feature = "dev-log")]
+            for op in queued.operation_counts() { crate::devlog::devlog!("fifo", "uia_request={op:?}"); }
         })).map_err(|error| io_error("Start the UI Automation MTA worker", error))?;
-        Ok(Self { requests, results, gate, thread, commits })
+        Ok(Self { requests, results, gate, commits })
     }
 
     pub fn retain_generation(&self, generation: FocusGeneration) {
-        self.gate.desired.store(generation.0, Release);
-        self.retain_pointer(None);
+        if self.gate.desired.swap(generation.0, std::sync::atomic::Ordering::AcqRel) != generation.0 {
+            self.gate.wake.publish();
+        }
     }
 
     pub fn focus_revision(&self) -> u64 {
         self.gate.revision.load(Acquire)
     }
 
-    pub fn retain_pointer(&self, request: Option<RequestId>) {
-        self.gate.pointer_id.store(request.map_or(0, |id| id.0), Release);
-    }
-
     pub fn submit(&self, request: Request) -> bool {
         !matches!(self.requests.send_counted(request, |_| ()), channel::Delivery::Closed)
     }
 
-    pub fn results(&mut self) -> impl Iterator<Item = Read> + '_ {
-        std::iter::from_fn(|| self.results.try_recv().ok()).take(channel::CAPACITY)
+    pub fn try_result(&mut self) -> Option<Read> {
+        self.results.try_recv().ok()
     }
 
     pub fn focus_guard(&self, generation: FocusGeneration, expected_revision: u64) -> FocusGuard {
@@ -204,17 +199,19 @@ impl Worker {
     }
 
     pub fn running(&self) -> bool {
-        !self.thread.is_finished()
+        !self.results.is_closed()
     }
 
     pub fn failure(&self) -> Option<&'static str> {
-        self.gate.unopened.load(Acquire).then_some("UI Automation client open")
+        self.results.is_closed().then_some("UI Automation worker")
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.gate.desired.store(0, Release);
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("fifo", "uia_requests={:?} uia_results={:?} uia_commits={:?}", self.requests.counts(), self.results.counts(), self.commits.counts());
     }
 }
 
@@ -241,6 +238,8 @@ impl Request {
 #[test]
 fn stale_focus_burst_leaves_the_current_request_eligible() {
     let (requests, mut queued) = channel::channel(Default::default());
+    #[cfg(feature = "dev-log")]
+    classify(&requests);
     let gate = Gate::default();
     let expires = Instant::now() + DEADLINE;
     for id in 1..=channel::CAPACITY as u64 + 1 {
@@ -249,17 +248,28 @@ fn stale_focus_burst_leaves_the_current_request_eligible() {
         requests.send(Request { id: RequestId(id), generation: visit.generation, focus_revision: 0,
             requested: QpcTick(1), expires, query: Query::Focus(visit) });
     }
+    #[cfg(feature = "dev-log")]
+    {
+        let counts = queued.counts();
+        let focus = queued.operation_counts()[0];
+        println!("PERF_FIFO uia capacity={} initial={} depth={} peak={} operation={} attempts={} accepted={} received={} replaced={} merged={} closed={} replaced_max_us={:?}",
+            counts.capacity, counts.traffic.initial_depth, counts.depth, counts.observed_peak, focus.kind, focus.attempts,
+            focus.traffic.accepted, focus.received, focus.traffic.replaced, focus.traffic.merged, focus.traffic.rejected_closed,
+            focus.traffic.replaced_max_us);
+        assert_eq!(focus.traffic.replaced, 1);
+    }
+    assert_eq!(queued.depth(), channel::CAPACITY);
+    #[cfg(feature = "dev-log")]
     assert_eq!(queued.counts().evicted, 1);
     let mut eligible = Vec::new();
-    let mut pending = VecDeque::new();
-    let mut displaced = Vec::new();
-    while let Some(request) = super::next_read(&mut queued, &mut pending, QUEUE, |old| displaced.push(old.id)) {
+    while let Ok(request) = queued.try_recv() {
         let native = request.native();
+        assert_eq!(native.expires, expires);
         if gate.invalid(native).is_none() {
-            assert_eq!(native.expires, expires);
+            gate.revision.store(native.focus_revision + 1, Release);
+            assert!(gate.invalid(native).is_some());
             eligible.push(request.id);
         }
     }
-    assert_eq!(displaced, [RequestId(3)]);
     assert_eq!(eligible, [RequestId(channel::CAPACITY as u64 + 1)]);
 }

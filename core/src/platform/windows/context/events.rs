@@ -1,32 +1,16 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc};
+use std::sync::{Arc, mpsc};
 use screen_fix_native_observation::events::{self, StartError};
 
 pub(super) use events::{DISPLAY_CHANGE, Notice, SETTINGS_CHANGE};
-/// Context returns its receiving end even when initialization or input processing fails.
-pub(in crate::platform::windows) struct ForegroundInbox {
-    input: Option<events::ForegroundInbox>,
-    returned: mpsc::SyncSender<events::ForegroundInbox>,
-}
-
-impl Drop for ForegroundInbox {
-    fn drop(&mut self) {
-        if let Some(input) = self.input.take() { let _ = self.returned.try_send(input); }
-    }
-}
-
-impl std::ops::Deref for ForegroundInbox {
-    type Target = events::ForegroundInbox;
-    fn deref(&self) -> &Self::Target { self.input.as_ref().expect("active foreground inbox") }
-}
+pub(in crate::platform::windows) use events::ForegroundInbox;
 
 use super::super::{ProbeError, io_error, unavailable};
 
 /// The recording worker owns this subscription across input/capture teardown.
 /// Context owns only a receipt inbox and its separate enrichment subscriptions.
 pub(in crate::platform::windows) struct Foreground {
-    returned: mpsc::Receiver<events::ForegroundInbox>,
-    stop: Arc<AtomicBool>,
+    requests: mpsc::SyncSender<Option<super::super::controller::BufferRequest>>,
     wake: Arc<screen_fix_native_observation::wake::WakeEvent>,
     done: Option<mpsc::Receiver<()>>,
 }
@@ -51,44 +35,35 @@ impl Foreground {
         });
         let (ready, initialized) = mpsc::sync_channel(1);
         let (done, finished) = mpsc::sync_channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        endpoint.requests.try_send(super::super::controller::BufferRequest {
-            service, ready, stop: stop.clone(), done,
-        }).map_err(|_| unavailable("The CPU buffer cannot accept the recording session"))?;
+        endpoint.requests.try_send(Some(super::super::controller::BufferRequest { service, ready, done }))
+            .map_err(|_| unavailable("The CPU buffer cannot accept the recording session"))?;
         let _ = wake.set();
+        let owner = Self { requests: endpoint.requests.clone(), wake, done: Some(finished) };
         let inbox = match initialized.recv_timeout(screen_fix_native_observation::owner::STARTUP_WAIT) {
             Ok(result) => result.map_err(start_error)?,
             Err(_) => {
-                stop.store(true, Ordering::Release);
-                let _ = wake.set();
+                drop(initialized);
                 return Err(start_error(StartError::StartupTimeout));
             }
         };
-        let (give_back, returned) = mpsc::sync_channel(1);
-        Ok((Self { returned, stop, wake, done: Some(finished) },
-            ForegroundInbox { input: Some(inbox), returned: give_back }, inputs, input))
+        Ok((owner, inbox, inputs, input))
     }
 
     pub fn finish(&mut self) -> Result<(), ProbeError> {
-        if self.done.is_none() { return Ok(()); }
-        self.stop.store(true, Ordering::Release);
+        let Some(done) = self.done.take() else { return Ok(()) };
+        self.requests.try_send(None).map_err(|_| unavailable("The CPU buffer cannot close foreground delivery"))?;
         let _ = self.wake.set();
-        if self.done.as_ref().is_some_and(|done| done.recv().is_err()) {
-            return Err(unavailable("The CPU buffer exited before closing the foreground subscription"));
-        }
-        let inbox = self.returned.try_recv().map_err(|_| unavailable("Foreground receiver did not return after buffer shutdown"))?;
-        self.done = None;
-        let accepted = inbox.drain().len();
-        let lost = inbox.take_loss().map_or(0, |span| span.count);
-        crate::devlog::devlog!("approval_observer", "action=closed accepted_tail={} lost_tail={}", accepted, lost);
-        Ok(())
+        // Final repair needs the history through the last callback.
+        done.recv().map_err(|_| unavailable("The CPU buffer exited before closing the foreground subscription"))
     }
 }
 
 impl Drop for Foreground {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = self.wake.set();
+        if self.done.is_some() {
+            let _ = self.requests.try_send(None);
+            let _ = self.wake.set();
+        }
     }
 }
 

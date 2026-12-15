@@ -9,7 +9,10 @@ use crate::protocol::MonitorId;
 pub(super) mod channel;
 
 #[derive(Clone, Copy)]
-pub(super) enum Event { Control = 1, Policy = 2, Input = 4, Topology = 8, Video = 16, Wgc = 64, Gpu = 128, Png = 256 }
+pub(super) enum Event {
+    Control = 1,
+    Topology = 8, Video = 16, Wgc = 64, Gpu = 128, Png = 256,
+}
 #[cfg(test)]
 const DEADLINE: u32 = 32;
 #[cfg(test)]
@@ -43,6 +46,9 @@ pub(super) struct DrainLimits {
 /// Retain independent facts when input completion races with a lifecycle transition.
 #[derive(Clone, Default)]
 pub(super) struct Boundaries {
+    // Only an accepted Start supplies this pair. The owner keeps it in
+    // its local prefix across later openings and cutoffs.
+    pub origin: Option<crate::protocol::ClockOrigin>,
     pub source_change: Option<super::controller::SourceChange>,
     pub preparation: Option<Arc<super::controller::SourcePreparation>>,
     pub cancelled_preparation: Option<crate::protocol::AdmissionEpoch>,
@@ -59,13 +65,9 @@ pub(super) struct Boundaries {
 }
 
 impl Boundaries {
-    // Each consumer already folds unread boundary facts before acting on them.
-    // Preserve the same facts when the single pending slot is occupied.
+    // The receiving owner folds surviving events in FIFO order in refresh().
     fn publish(self, sender: &channel::Sender<Self>) {
-        sender.send_merged(self, |new, mut old| {
-            old.merge(std::mem::take(new));
-            *new = old;
-        });
+        sender.send(self);
     }
 
     fn merge(&mut self, other: Self) {
@@ -79,6 +81,7 @@ impl Boundaries {
         self.preparation = self.preparation.take().into_iter().chain(other.preparation)
             .max_by_key(|pending| pending.epoch.0)
             .filter(|pending| self.cancelled_preparation.is_none_or(|epoch| epoch.0 < pending.epoch.0));
+        self.origin = self.origin.or(other.origin);
         self.input_opening = self.input_opening.into_iter().chain(other.input_opening)
             .max_by_key(|r| (r.boundary.epoch.0, r.tick_anchor.map(|a| a.qpc)));
         if other.drain_limits.is_some() { self.drain_limits = other.drain_limits; }
@@ -117,12 +120,14 @@ impl InputPrefix {
         Ok(self.latest.stopped.is_some())
     }
 
-    pub fn wait_for_start(&mut self, origin: impl Fn() -> Option<crate::protocol::ClockOrigin>)
+    pub fn origin(&self) -> Option<crate::protocol::ClockOrigin> { self.latest.origin }
+
+    pub fn wait_for_start(&mut self)
         -> Result<Option<super::controller::RecordingStart>, super::ProbeError> {
         loop {
             let stopped = self.stopped()?;
             if let Some(open) = self.latest.input_opening {
-                let clock = origin().ok_or_else(|| super::unavailable("Missing attempt clock at Start"))?;
+                let clock = self.origin().ok_or_else(|| super::unavailable("Missing attempt clock at Start"))?;
                 return Ok(Some(super::controller::RecordingStart { clock, boundary: open.boundary, elevated: open.elevated }));
             }
             if stopped { return Ok(None); }
@@ -175,7 +180,11 @@ impl InputPrefix {
     pub fn refresh(&mut self) {
         loop {
             match self.receive.try_recv() {
-                Ok(value) => self.latest.merge(value),
+                Ok(value) => {
+                    #[cfg(feature = "dev-log")]
+                    if let Some(clock) = value.origin { crate::devlog::bind_clock(clock); }
+                    self.latest.merge(value);
+                }
                 Err(concurrent_queue::PopError::Empty) => return,
                 Err(concurrent_queue::PopError::Closed) => {
                     // The FIFO is drained. Without a terminal boundary the lifecycle producer failed.
@@ -186,7 +195,7 @@ impl InputPrefix {
         }
     }
 
-    pub fn admission(&mut self, at: crate::protocol::QpcTick, origin: impl FnOnce() -> Option<crate::protocol::ClockOrigin>) -> Result<super::controller::Admission, super::ProbeError> {
+    pub fn admission(&mut self, at: crate::protocol::QpcTick) -> Result<super::controller::Admission, super::ProbeError> {
         use super::controller::Admission;
         self.refresh();
         if self.latest.stopped == Some(true) { return Err(super::unavailable("The session clock or lifecycle controller failed")); }
@@ -196,7 +205,7 @@ impl InputPrefix {
         }
         Ok(match self.latest.input_opening {
             Some(open) => Admission::Open(super::controller::Receipt { qpc: at, boundary: open.boundary, tick_anchor: open.tick_anchor,
-                clock: origin().ok_or_else(|| super::unavailable("Missing attempt clock for open input"))? }),
+                clock: self.origin().ok_or_else(|| super::unavailable("Missing attempt clock for open input"))? }),
             None => Admission::Starting,
         })
     }
@@ -205,7 +214,7 @@ impl InputPrefix {
         -> Result<std::ops::ControlFlow<Option<crate::session::AdmissionBoundary>, super::controller::Receipt>, super::ProbeError> {
         use super::controller::Admission;
         use std::ops::ControlFlow;
-        match self.admission(now, || Some(previous.clock))? {
+        match self.admission(now)? {
             Admission::Open(current) if current.boundary == previous.boundary => Ok(ControlFlow::Continue(current)),
             Admission::Closed(cutoff) => Ok(ControlFlow::Break(cutoff)),
             _ => Err(super::unavailable("Input admission changed while servicing the source")),
@@ -234,13 +243,13 @@ impl InputPrefix {
         Ok(None)
     }
 
-    pub fn closing_receipt(&mut self, cutoff: crate::session::AdmissionBoundary, origin: Option<crate::protocol::ClockOrigin>) -> Result<super::controller::Receipt, super::ProbeError> {
+    pub fn closing_receipt(&mut self, cutoff: crate::session::AdmissionBoundary) -> Result<super::controller::Receipt, super::ProbeError> {
         self.refresh();
         if self.latest.stopped == Some(true) { return Err(super::unavailable("The session clock or lifecycle controller failed")); }
         let (_, open) = self.latest.cutoff.filter(|(cut, open)| *cut == cutoff && open.boundary.epoch == cut.epoch
             && open.boundary.qpc <= cut.qpc).ok_or_else(|| super::unavailable("The foreground prefix does not match the closed epoch"))?;
         Ok(super::controller::Receipt { qpc: cutoff.qpc, boundary: open.boundary, tick_anchor: open.tick_anchor,
-            clock: origin.ok_or_else(|| super::unavailable("Missing attempt clock for closed input"))? })
+            clock: self.origin().ok_or_else(|| super::unavailable("Missing attempt clock for closed input"))? })
     }
 
     pub fn withdrawal_cutoff(&mut self, epoch: crate::protocol::AdmissionEpoch, observed: crate::protocol::QpcTick) -> crate::protocol::QpcTick {
@@ -252,26 +261,19 @@ impl InputPrefix {
             .fold(observed, |earliest, cut| earliest.min(cut.qpc))
     }
 
-    pub fn input_processed(&mut self, boundary: crate::session::AdmissionBoundary) -> Result<bool, super::ProbeError> {
+    #[cfg(test)]
+    pub fn processed_boundary(&mut self) -> Option<crate::session::AdmissionBoundary> {
         self.refresh();
-        if self.latest.processed == Some(boundary) { return Ok(true); }
-        if self.receive.is_closed() && self.receive.is_empty() {
-            return Err(super::unavailable("The admission input closed before Input finished its prefix"));
-        }
-        if self.latest.stopped == Some(true) { return Err(super::unavailable("The session clock or lifecycle controller failed")); }
-        Ok(false)
+        self.latest.processed
     }
 
     pub fn latest_limits(&mut self) -> DrainLimits {
         self.refresh();
-        self.latest.drain_limits.unwrap_or_default()
+        self.received_limits()
     }
 
-    pub fn drain_state(&mut self, cutoff: crate::session::AdmissionBoundary)
-        -> Result<(bool, DrainLimits), super::ProbeError>
-    {
-        let processed = self.input_processed(cutoff)?;
-        Ok((processed, self.latest.drain_limits.unwrap_or_default()))
+    pub fn received_limits(&self) -> DrainLimits {
+        self.latest.drain_limits.unwrap_or_default()
     }
 
     pub fn stop_receipt(&mut self) -> Option<crate::session::AdmissionBoundary> {
@@ -440,7 +442,8 @@ impl Notify {
     }
     pub fn publish(&self, event: Event) {
         if let Some(pipeline) = &self.0 {
-            pipeline.capture.publish();
+            if matches!(event, Event::Png) { self.wake_buffer(); }
+            else { pipeline.capture.publish(); }
             #[cfg(test)]
             {
                 pipeline.pending.offer(event as u32);
@@ -450,8 +453,6 @@ impl Notify {
                 for slot in &pipeline.slots { slot.video.publish(); }
                 if let Some(wake) = pipeline.buffer.get().and_then(Weak::upgrade) { wake.publish(); }
                 if let Some(wake) = pipeline.repair.get().and_then(Weak::upgrade) { wake.publish(); }
-            }
-            if matches!(event, Event::Control | Event::Policy | Event::Input) {
                 if let Some(wake) = pipeline.png.get().and_then(Weak::upgrade) { wake.publish(); }
             }
         }
@@ -508,7 +509,7 @@ struct BoundaryInbox {
 
 impl BoundaryInbox {
     fn new(wake: Arc<Wake>) -> Self {
-        let (send, receive) = channel::channel_with_capacity(wake, 1);
+        let (send, receive) = channel::channel(wake);
         let receiver = concurrent_queue::ConcurrentQueue::bounded(1);
         assert!(receiver.push(receive).is_ok());
         Self { send, receiver }
@@ -636,10 +637,6 @@ impl Metrics {
 }
 #[cfg(test)]
 impl Owner {
-    #[cfg(test)]
-    pub fn ready_bits(&self) -> u32 {
-        self.pipeline.slots[self.index].mailbox.lock().unwrap_or_else(PoisonError::into_inner).bits
-    }
     pub fn has_events(&self) -> bool {
         self.pipeline.slots[self.index].mailbox.lock().unwrap_or_else(PoisonError::into_inner).bits != 0
     }
@@ -679,25 +676,18 @@ impl Owner {
     }
     #[cfg(test)]
     pub fn wait_reasons(&self, required: u32, deadline: Instant) -> Result<u32, ()> {
-        self.wait_reasons_with(required, deadline, Instant::now, thread::park_timeout)
-    }
-    #[cfg(test)]
-    fn wait_reasons_with(
-        &self, required: u32, deadline: Instant,
-        mut now: impl FnMut() -> Instant, mut park: impl FnMut(std::time::Duration),
-    ) -> Result<u32, ()> {
         let mut seen = 0;
         loop {
             // Check before accepting readiness, including after a timed-out park.
-            if now() >= deadline { return Err(()); }
+            if Instant::now() >= deadline { return Err(()); }
             seen |= self.consume();
-            if now() >= deadline { return Err(()); }
+            if Instant::now() >= deadline { return Err(()); }
             if seen & required == required { return Ok(seen); }
-            let left = deadline.saturating_duration_since(now());
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err(()); }
             // Every reason was consumed. A later offer either leaves an unpark
             // token before this park, or wakes it; unrelated bits cannot mask it.
-            park(left);
+            thread::park_timeout(left);
         }
     }
     pub fn deadline(&self, at: Option<Instant>) {
@@ -729,22 +719,15 @@ pub(super) struct Dispatcher { pub pipeline: Arc<Pipeline>, thread: Option<JoinH
 #[cfg(test)]
 impl Dispatcher {
     pub fn start(ids: impl Iterator<Item = MonitorId>) -> io::Result<Self> {
-        Self::start_inner(ids, #[cfg(test)] TestHooks::default())
-    }
-    fn start_inner(ids: impl Iterator<Item = MonitorId>, #[cfg(test)] mut hooks: TestHooks) -> io::Result<Self> {
         let pipeline = Arc::new(Pipeline::new(ids));
         let owned = pipeline.clone();
         let thread = thread::Builder::new().name("recording-pipeline-dispatcher".into()).spawn(crate::devlog::inherit(move || {
             let _ = owned.dispatcher.set(thread::current());
-            #[cfg(test)]
-            if let Some(gate) = hooks.before_dispatch.take() { gate.wait(); }
             let mut cursor = 0;
             while !owned.stopping.load(Ordering::Acquire) {
                 let next = owned.dispatch(Instant::now(), &mut cursor);
                 if owned.pending.bits() != 0 { continue; }
                 if owned.stopping.load(Ordering::Acquire) { break; }
-                #[cfg(test)]
-                if let Some(gate) = hooks.before_wait.take() { gate.wait(); }
                 match next {
                     Some(at) => thread::park_timeout(at.saturating_duration_since(Instant::now())),
                     None => thread::park(),
@@ -765,39 +748,8 @@ impl Drop for Dispatcher {
 }
 
 #[cfg(test)]
-#[derive(Default)]
-struct TestHooks { before_dispatch: Option<TestGate>, before_wait: Option<TestGate> }
-#[cfg(test)]
-struct TestGate { arrived: std::sync::mpsc::SyncSender<()>, resume: Arc<TestResume> }
-#[cfg(test)]
-#[derive(Default)]
-struct TestResume { released: Mutex<bool>, changed: std::sync::Condvar }
-#[cfg(test)]
-impl TestResume {
-    fn release(&self) {
-        *self.released.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.changed.notify_one();
-    }
-    fn wait(&self) {
-        let released = self.released.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(self.changed.wait_while(released, |released| !*released)
-            .unwrap_or_else(PoisonError::into_inner));
-    }
-}
-#[cfg(test)]
-impl TestGate {
-    fn wait(self) {
-        // Never recv/park here: a channel wait can consume the production
-        // dispatcher's unpark token. Windows Condvar uses a separate OS wait.
-        let _ = self.arrived.try_send(());
-        self.resume.wait();
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     #[test]
     fn capture_keeps_notifications_before_binding_and_during_service() {
         let pipeline = Arc::new(Pipeline::new([MonitorId(1), MonitorId(2)].into_iter()));
@@ -812,203 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn event_router_wgc_bit_does_not_overlap_diagnostic_stamp() {
-        let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
-        let owner = pipeline.register(MonitorId(1)).unwrap();
-        pipeline.notifier().publish(Event::Wgc);
-        assert_eq!(pipeline.pending.bits(), Event::Control as u32 | Event::Wgc as u32);
-        pipeline.dispatch(Instant::now(), &mut 0);
-        assert_eq!(owner.ready_bits(), Event::Control as u32 | Event::Wgc as u32);
-        owner.service();
-        assert_eq!(pipeline.pending.bits(), 0);
-    }
-    #[test]
-    fn event_router_coalesces_without_consuming_control() {
-        let pipeline = Arc::new(Pipeline::new([MonitorId(1), MonitorId(2)].into_iter()));
-        let first = pipeline.register(MonitorId(1)).unwrap();
-        let second = pipeline.register(MonitorId(2)).unwrap();
-        for _ in 0..100 { pipeline.notifier().publish(Event::Input); }
-        pipeline.notifier().publish(Event::Control);
-        let mut cursor = 0;
-        pipeline.dispatch(Instant::now(), &mut cursor);
-        assert_eq!(cursor, 1);
-        for slot in &pipeline.slots {
-            assert_eq!(slot.mailbox.lock().unwrap().bits, Event::Control as u32 | Event::Input as u32);
-        }
-        first.service(); second.service();
-        pipeline.dispatch(Instant::now(), &mut cursor);
-        assert_eq!(cursor, 0);
-        assert!(pipeline.slots.iter().all(|slot| slot.mailbox.lock().unwrap().bits == 0));
-    }
-    #[test]
-    fn event_router_deadline_is_absolute_replaced_and_fires_once() {
-        let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
-        let owner = pipeline.register(MonitorId(1)).unwrap();
-        let now = Instant::now(); let due = now + Duration::from_secs(2);
-        let mut cursor = 0;
-        pipeline.dispatch(now, &mut cursor); owner.service();
-        owner.deadline(Some(now + Duration::from_secs(1)));
-        owner.deadline(Some(due));
-        assert_eq!(pipeline.dispatch(now + Duration::from_secs(1), &mut cursor), Some(due));
-        assert_eq!(pipeline.slots[0].mailbox.lock().unwrap().bits, 0);
-        assert_eq!(pipeline.dispatch(due, &mut cursor), None);
-        assert_eq!(pipeline.slots[0].mailbox.lock().unwrap().bits, DEADLINE);
-        owner.service();
-        pipeline.dispatch(due + Duration::from_secs(10), &mut cursor);
-        assert_eq!(pipeline.slots[0].mailbox.lock().unwrap().bits, 0);
-        owner.deadline(Some(due)); owner.deadline(None);
-        assert_eq!(pipeline.dispatch(due, &mut cursor), None);
-    }
-    #[test]
-    fn event_router_publication_after_drain_is_not_erased() {
-        let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
-        let owner = pipeline.register(MonitorId(1)).unwrap(); let mut cursor = 0;
-        pipeline.dispatch(Instant::now(), &mut cursor); owner.service();
-        pipeline.notifier().publish(Event::Policy); // between drain and wait
-        assert_ne!(pipeline.pending.bits(), 0);
-        pipeline.dispatch(Instant::now(), &mut cursor);
-        assert_eq!(pipeline.slots[0].mailbox.lock().unwrap().bits, Event::Policy as u32);
-        drop(owner);
-        assert!(pipeline.register(MonitorId(1)).is_ok());
-        assert!(pipeline.register(MonitorId(99)).is_err());
-    }
-    #[test]
-    fn event_router_wait_consumes_control_before_later_video() {
-        let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
-        let owner = pipeline.register(MonitorId(1)).unwrap();
-        pipeline.dispatch(Instant::now(), &mut 0); // Control already occupies mailbox.
-        let now = Instant::now();
-        let mut parks = 0;
-        let seen = owner.wait_reasons_with(Event::Video as u32, now + Duration::from_secs(1), || now, |_| {
-            parks += 1;
-            assert_eq!(parks, 1, "Video required a second wait");
-            assert_eq!(owner.ready_bits(), 0, "Control was left in mailbox before parking");
-            // Exact consume-to-park boundary, no scheduler timing assumptions.
-            pipeline.notifier().publish(Event::Video);
-            pipeline.dispatch(now, &mut 0);
-        }).unwrap();
-        assert_eq!(parks, 1);
-        assert_eq!(seen, Event::Control as u32 | Event::Video as u32);
-        assert_eq!(owner.ready_bits(), 0);
-    }
-
-    #[test]
-    fn event_router_wait_keeps_coalesced_reasons_without_parking() {
-        let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
-        let owner = pipeline.register(MonitorId(1)).unwrap();
-        pipeline.notifier().publish(Event::Video);
-        let now = Instant::now();
-        pipeline.dispatch(now, &mut 0);
-        let seen = owner.wait_reasons_with(Event::Video as u32, now + Duration::from_secs(1), || now,
-            |_| panic!("already coalesced Video must not park")).unwrap();
-        assert_eq!(seen, Event::Control as u32 | Event::Video as u32);
-        assert_eq!(owner.ready_bits(), 0);
-    }
-
-    #[test]
-    fn event_router_wait_rejects_ready_bits_at_timeout() {
-        let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
-        let owner = pipeline.register(MonitorId(1)).unwrap();
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(1);
-        let clock = std::cell::Cell::new(start);
-        pipeline.dispatch(start, &mut 0);
-        let result = owner.wait_reasons_with(Event::Video as u32, deadline, || clock.get(), |_| {
-            // Reproduce the old false green: Video exists when timeout returns.
-            pipeline.notifier().publish(Event::Video);
-            pipeline.dispatch(start, &mut 0);
-            clock.set(deadline);
-        });
-        assert!(result.is_err(), "late Video hid the expired deadline");
-        assert_eq!(owner.ready_bits(), Event::Video as u32);
-        assert!(owner.wait_reasons_with(Event::Video as u32, deadline, || deadline,
-            |_| panic!("expired wait must not park")).is_err());
-    }
-
-    struct ReleaseGate(Arc<TestResume>);
-    impl Drop for ReleaseGate {
-        fn drop(&mut self) {
-            // Declared after Dispatcher: unblock its test hook before join on unwind.
-            self.0.release();
-        }
-    }
-    fn gate() -> (TestGate, std::sync::mpsc::Receiver<()>, Arc<TestResume>) {
-        let (arrived, wait) = std::sync::mpsc::sync_channel(1);
-        let resume = Arc::new(TestResume::default());
-        (TestGate { arrived, resume: resume.clone() }, wait, resume)
-    }
-    fn await_bits(owner: &Owner, required: u32) -> u32 {
-        owner.wait_reasons(required, Instant::now() + Duration::from_secs(3))
-            .expect("dispatcher did not route readiness before the deadline")
-    }
-
-    #[test]
-    fn event_router_real_publish_between_drain_and_park() {
-        let (hook, arrived, resume) = gate();
-        let dispatcher = Dispatcher::start_inner([MonitorId(1)].into_iter(),
-            TestHooks { before_wait: Some(hook), ..Default::default() }).unwrap();
-        let resume = ReleaseGate(resume);
-        arrived.recv_timeout(Duration::from_secs(3)).unwrap();
-        let owner = dispatcher.pipeline.register(MonitorId(1)).unwrap();
-        dispatcher.pipeline.notifier().publish(Event::Policy);
-        resume.0.release();
-        await_bits(&owner, Event::Control as u32 | Event::Policy as u32);
-        drop(owner); drop(dispatcher);
-    }
-    #[test]
-    fn event_router_real_deadline_change_before_sleep_and_stop() {
-        let (hook, arrived, resume) = gate();
-        let dispatcher = Dispatcher::start_inner([MonitorId(1)].into_iter(),
-            TestHooks { before_wait: Some(hook), ..Default::default() }).unwrap();
-        let resume = ReleaseGate(resume);
-        arrived.recv_timeout(Duration::from_secs(3)).unwrap();
-        let owner = dispatcher.pipeline.register(MonitorId(1)).unwrap();
-        owner.deadline(Some(Instant::now() + Duration::from_secs(3600)));
-        owner.deadline(Some(Instant::now()));
-        resume.0.release();
-        await_bits(&owner, DEADLINE);
-        assert!(dispatcher.pipeline.slots[0].deadline.lock().unwrap().is_none());
-        drop(owner); drop(dispatcher); // must wake an otherwise idle dispatcher
-    }
-    #[test]
-    fn event_router_real_startup_and_reregistration() {
-        let (hook, arrived, resume) = gate();
-        let dispatcher = Dispatcher::start_inner([MonitorId(1)].into_iter(),
-            TestHooks { before_dispatch: Some(hook), ..Default::default() }).unwrap();
-        let resume = ReleaseGate(resume);
-        arrived.recv_timeout(Duration::from_secs(3)).unwrap();
-        let old = dispatcher.pipeline.register(MonitorId(1)).unwrap();
-        assert!(dispatcher.pipeline.register(MonitorId(1)).is_err());
-        old.deadline(Some(Instant::now()));
-        drop(old);
-        let owner = dispatcher.pipeline.register(MonitorId(1)).unwrap();
-        dispatcher.pipeline.notifier().publish(Event::Input);
-        resume.0.release();
-        let seen = await_bits(&owner, Event::Control as u32 | Event::Input as u32);
-        assert_eq!(seen & DEADLINE, 0, "stale deadline was delivered to the new registration");
-        drop(owner); drop(dispatcher);
-    }
-
-    #[test]
-    fn event_router_gate_releases_before_join_on_test_panic() {
-        let failed = std::panic::catch_unwind(|| {
-            let (hook, arrived, resume) = gate();
-            let _dispatcher = Dispatcher::start_inner([MonitorId(1)].into_iter(),
-                TestHooks { before_wait: Some(hook), ..Default::default() }).unwrap();
-            let _release = ReleaseGate(resume);
-            arrived.recv_timeout(Duration::from_secs(3)).unwrap();
-            panic!("injected test failure before gate release");
-        });
-        assert!(failed.is_err()); // catch returns only after Dispatcher::drop joined
-    }
-
-}
-
-#[cfg(test)]
-mod event_wait_tests {
-    use super::*;
-    #[test]
-    fn event_router_png_latch_survives_consumed_park_token() {
+    fn owner_wake_survives_consumed_park_token() {
         let wake = Wake::default();
         wake.publish(); // publication before binding is retained
         wake.bind();
@@ -1022,26 +778,24 @@ mod event_wait_tests {
         assert!(!wake.take());
     }
     #[test]
-    fn event_router_png_and_gpu_reasons_do_not_overlap_stamp() {
-        let pending = Pending::new();
-        pending.offer(Event::Gpu as u32);
-        pending.offer(Event::Png as u32);
-        assert_eq!(pending.bits(), Event::Gpu as u32 | Event::Png as u32);
-    }
-    #[test]
-    fn event_router_control_wakes_connected_png_owner() {
+    fn png_completion_wakes_the_buffer_and_not_the_encoder_or_capture() {
         let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
-        let wake = Arc::new(Wake::default());
         let notify = pipeline.notifier();
-        notify.connect_png(&wake);
-        assert!(wake.take());
-        for event in [Event::Control, Event::Policy, Event::Input] {
-            notify.publish(event);
-            assert!(wake.take());
-        }
+        let buffer = Arc::new(Wake::default());
+        let png = Arc::new(Wake::default());
+        let capture = notify.bind_capture().unwrap();
+        let video = notify.video_wake(MonitorId(1)).unwrap();
+        notify.connect_buffer(&buffer);
+        notify.connect_png(&png);
+        assert!(png.take());
+        notify.publish(Event::Png);
+        assert!(buffer.take());
+        assert!(!capture.take() && !video.take() && !png.take());
         notify.publish(Event::Gpu);
-        assert!(!wake.take());
+        assert!(capture.take());
+        assert!(!buffer.take() && !video.take() && !png.take());
     }
+
     #[test]
     fn capture_limits_follow_suspend_release_and_survive_input_completion() {
         let pipeline = Arc::new(Pipeline::new([MonitorId(1), MonitorId(2)].into_iter()));
@@ -1056,12 +810,17 @@ mod event_wait_tests {
         let mut input = notify.connect_buffer_boundaries().unwrap();
         assert_eq!(input.latest_limits(), suspend);
         let mut first = notify.connect_capture_prefix(MonitorId(1)).unwrap();
-        assert_eq!(first.drain_state(cutoff).ok(), Some((false, suspend)));
+        assert_eq!(first.latest_limits(), suspend);
+        assert_eq!(first.processed_boundary(), None);
         notify.publish_suspend_limits(DrainLimits::default());
+        assert_eq!(input.received_limits(), suspend);
         assert_eq!(input.latest_limits(), DrainLimits::default());
+        assert_eq!(input.received_limits(), DrainLimits::default());
         let mut second = notify.connect_capture_prefix(MonitorId(2)).unwrap();
-        assert_eq!(first.drain_state(cutoff).ok(), Some((false, DrainLimits::default())));
-        assert_eq!(second.drain_state(cutoff).ok(), Some((false, DrainLimits::default())));
+        assert_eq!(first.latest_limits(), DrainLimits::default());
+        assert_eq!(second.latest_limits(), DrainLimits::default());
+        assert_eq!(first.processed_boundary(), None);
+        assert_eq!(second.processed_boundary(), None);
 
         let stop = DrainLimits { stop: Some(now), segment: Some(now), finalization: Some(now), forced: None };
         notify.publish_boundaries(Boundaries {
@@ -1072,7 +831,7 @@ mod event_wait_tests {
         assert_eq!(input.latest_limits(), stop);
         for id in [MonitorId(1), MonitorId(2)] {
             let mut video = notify.connect_video_prefix(id).unwrap();
-            assert!(matches!(video.input_processed(cutoff), Ok(true)));
+            assert_eq!(video.processed_boundary(), Some(cutoff));
             assert_eq!(video.latest_limits().segment, stop.segment);
         }
         assert_eq!(input.stop_receipt(), Some(cutoff));
@@ -1086,9 +845,9 @@ mod event_wait_tests {
         assert_eq!(stills.latest_limits(), extended);
         assert_eq!(stills.stop_receipt(), Some(cutoff));
         for prefix in [&mut first, &mut second] {
-            assert!(matches!(prefix.input_processed(cutoff), Ok(true)));
+            assert_eq!(prefix.processed_boundary(), Some(cutoff));
             assert_eq!(prefix.stop_receipt(), Some(cutoff));
-            assert_eq!(prefix.drain_state(cutoff).ok(), Some((true, extended)));
+            assert_eq!(prefix.latest_limits(), extended);
         }
     }
 
@@ -1106,23 +865,23 @@ mod event_wait_tests {
         let clock = crate::protocol::ClockOrigin { origin_qpc: opening.qpc,
             qpc_frequency: crate::protocol::QpcFrequency(std::num::NonZeroU64::MIN) };
         let receipt = super::super::controller::Receipt { boundary: opening, clock, qpc: cutoff.qpc, tick_anchor: None };
-        notify.publish_boundaries(Boundaries { input_opening: Some(receipt.into()), ..Default::default() });
+        notify.publish_boundaries(Boundaries { origin: Some(clock), input_opening: Some(receipt.into()), ..Default::default() });
         notify.publish_boundaries(Boundaries { cutoff: Some((cutoff, receipt.into())), stop_receipt: Some(stopped), stopped: Some(false), ..Default::default() });
         for prefix in [&mut video, &mut capture] {
-            let start = prefix.wait_for_start(|| Some(clock)).ok().flatten().unwrap();
+            let start = prefix.wait_for_start().ok().flatten().unwrap();
             assert_eq!((start.boundary, start.clock), (opening, clock));
         }
         assert_eq!(video.epoch_cutoff(opening, "missing cutoff").ok(), Some(Some(cutoff)));
-        let closing = capture.closing_receipt(cutoff, Some(clock)).ok().unwrap();
+        let closing = capture.closing_receipt(cutoff).ok().unwrap();
         assert_eq!((closing.boundary, closing.qpc, closing.clock), (opening, cutoff.qpc, clock));
-        assert!(capture.closing_receipt(stopped, Some(clock)).is_err());
+        assert!(capture.closing_receipt(stopped).is_err());
         assert_eq!(capture.stop_receipt(), Some(stopped));
         assert_eq!(capture.epoch_cutoff(opening, "missing cutoff").ok(), Some(Some(cutoff)));
         assert_eq!(video.stop_receipt(), Some(stopped));
         assert_ne!(video.stop_receipt(), Some(cutoff));
-        assert!(matches!(video.input_processed(cutoff), Ok(false)));
+        assert_eq!(video.processed_boundary(), None);
         notify.input_processed(cutoff);
-        assert!(matches!(video.input_processed(cutoff), Ok(true)));
+        assert_eq!(video.processed_boundary(), Some(cutoff));
     }
 
     #[test]
@@ -1177,43 +936,49 @@ mod event_wait_tests {
         use crate::session::AdmissionBoundary;
         let cut = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(20), time: SessionTimeUs(10) };
         let clock = ClockOrigin { origin_qpc: QpcTick(10), qpc_frequency: QpcFrequency(std::num::NonZeroU64::MIN) };
-        for terminal in [None, Some(false), Some(true)] {
-            let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
-            let notify = pipeline.notifier();
-            let mut video = notify.connect_video_prefix(MonitorId(1)).unwrap();
-            let mut capture = notify.connect_capture_prefix(MonitorId(1)).unwrap();
-            // Pause followed by Input completion. Close the full inbox before the owners read it.
-            let open = InputOpening { boundary: AdmissionBoundary { qpc: clock.origin_qpc, time: SessionTimeUs(0), ..cut },
-                tick_anchor: None, elevated: false };
-            notify.publish_boundaries(Boundaries { input_opening: Some(open), ..Default::default() });
-            notify.publish_boundaries(Boundaries { cutoff: Some((cut, open)), ..Default::default() });
-            // Repeat completion beyond the old six-message inbox before either reader runs.
-            for _ in 0..8 { notify.input_processed(cut); }
-            if let Some(stopped) = terminal {
-                notify.publish_boundaries(Boundaries { stopped: Some(stopped), stop_receipt: Some(cut), ..Default::default() });
-            } else {
-                notify.input_processed(cut);
-            }
-            drop(notify);
-            drop(pipeline);
-            for prefix in [&mut video, &mut capture] {
-                assert!(matches!(prefix.input_processed(cut), Ok(true)));
-                if terminal == Some(false) {
-                    assert!(matches!(prefix.try_reopen(cut, clock), Ok(Some(None))));
-                    assert_eq!(prefix.stop_receipt(), Some(cut));
-                    let start = prefix.wait_for_start(|| Some(clock)).unwrap_or_else(|e| panic!("{e}")).unwrap();
-                    assert_eq!(start.boundary, open.boundary);
-                    assert_eq!(prefix.epoch_cutoff(open.boundary, "missing cutoff").ok(), Some(Some(cut)));
+        for packets in [10, 11] {
+            for terminal in [None, Some(false), Some(true)] {
+                let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
+                let notify = pipeline.notifier();
+                let mut video = notify.connect_video_prefix(MonitorId(1)).unwrap();
+                let mut capture = notify.connect_capture_prefix(MonitorId(1)).unwrap();
+                // Pause followed by Input completion. Close the full inbox before the owners read it.
+                let open = InputOpening { boundary: AdmissionBoundary { qpc: clock.origin_qpc, time: SessionTimeUs(0), ..cut },
+                    tick_anchor: None, elevated: false };
+                notify.publish_boundaries(Boundaries { origin: Some(clock), input_opening: Some(open), ..Default::default() });
+                notify.publish_boundaries(Boundaries { cutoff: Some((cut, open)), ..Default::default() });
+                // Start, Pause, repeated input completion and the final event.
+                // At eleven only Start is displaced, with no recovery or retry.
+                for _ in 0..packets - 3 { notify.input_processed(cut); }
+                if let Some(stopped) = terminal {
+                    notify.publish_boundaries(Boundaries { stopped: Some(stopped), stop_receipt: Some(cut), ..Default::default() });
                 } else {
-                    assert!(prefix.try_reopen(cut, clock).is_err());
-                    assert!(prefix.admission(cut.qpc, || Some(clock)).is_err());
+                    notify.input_processed(cut);
+                }
+                drop(notify);
+                drop(pipeline);
+                for prefix in [&mut video, &mut capture] {
+                    assert_eq!(prefix.receive.depth(), 10);
+                    assert_eq!(prefix.processed_boundary(), Some(cut));
+                    assert_eq!(prefix.origin(), (packets == 10).then_some(clock));
+                    assert_eq!(prefix.latest.cutoff.map(|(at, _)| at), Some(cut));
+                    if terminal == Some(false) {
+                        assert!(matches!(prefix.try_reopen(cut, clock), Ok(Some(None))));
+                        assert_eq!(prefix.stop_receipt(), Some(cut));
+                        let start = prefix.wait_for_start().unwrap_or_else(|e| panic!("{e}"));
+                        assert_eq!(start.map(|value| value.boundary), (packets == 10).then_some(open.boundary));
+                        assert_eq!(prefix.epoch_cutoff(open.boundary, "missing cutoff").ok(), Some(Some(cut)));
+                    } else {
+                        assert!(prefix.try_reopen(cut, clock).is_err());
+                        assert!(prefix.admission(cut.qpc).is_err());
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn stop_waits_for_input_only_while_its_sender_can_still_publish() {
+    fn stop_without_input_completion_retains_receipt_and_reports_controller_failure() {
         use crate::protocol::{AdmissionEpoch, QpcTick, SessionTimeUs};
         let boundary = crate::session::AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(20), time: SessionTimeUs(10) };
         for clock_failed in [false, true] {
@@ -1223,19 +988,65 @@ mod event_wait_tests {
             let mut capture = notify.connect_capture_prefix(MonitorId(1)).unwrap();
             notify.publish_boundaries(Boundaries { stopped: Some(false), stop_receipt: Some(boundary), ..Default::default() });
             for prefix in [&mut video, &mut capture] {
-                assert!(matches!(prefix.input_processed(boundary), Ok(false)));
+                assert!(matches!(prefix.stopped(), Ok(true)));
+                assert_eq!(prefix.stop_receipt(), Some(boundary));
+                assert_eq!(prefix.processed_boundary(), None);
             }
             if clock_failed {
                 notify.publish_boundaries(Boundaries { stopped: Some(true), ..Default::default() });
-                for prefix in [&mut video, &mut capture] {
-                    assert!(prefix.input_processed(boundary).is_err());
-                }
             }
             drop(notify);
             drop(pipeline);
             for prefix in [&mut video, &mut capture] {
-                assert!(prefix.input_processed(boundary).is_err());
+                if clock_failed {
+                    assert!(prefix.stopped().is_err());
+                } else {
+                    assert!(matches!(prefix.stopped(), Ok(true)));
+                }
+                assert_eq!(prefix.processed_boundary(), None);
                 assert_eq!(prefix.stop_receipt(), Some(boundary));
+            }
+        }
+    }
+
+    #[test]
+    fn late_prefixes_keep_the_first_clock_across_unread_resumes() {
+        use crate::protocol::{AdmissionEpoch, ClockOrigin, QpcFrequency, QpcTick, SessionTimeUs};
+        use crate::session::AdmissionBoundary;
+        use super::super::controller::{Admission, Receipt};
+        for hz in [3_579_545u64, 10_000_000] {
+            let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
+            let notify = pipeline.notifier();
+            let origin_qpc = QpcTick(hz as i64 * 1_000_000_000);
+            let clock = ClockOrigin { origin_qpc, qpc_frequency: QpcFrequency(std::num::NonZeroU64::new(hz).unwrap()) };
+            let mut opening = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: origin_qpc, time: SessionTimeUs(0) };
+            let receipt = Receipt { clock, boundary: opening, qpc: origin_qpc, tick_anchor: None };
+            notify.publish_boundaries(Boundaries { origin: Some(clock), input_opening: Some(receipt.into()), ..Default::default() });
+            for epoch in 2..=4 {
+                let at = QpcTick(opening.qpc.0 + 1);
+                let cut = AdmissionBoundary { qpc: at, time: clock.time(at).unwrap(), ..opening };
+                notify.publish_boundaries(Boundaries { cutoff: Some((cut, Receipt { boundary: opening, qpc: at, ..receipt }.into())), ..Default::default() });
+                let qpc = QpcTick(at.0 + hz as i64 * 3600);
+                opening = AdmissionBoundary { epoch: AdmissionEpoch(epoch), qpc, time: clock.time(qpc).unwrap() };
+                notify.publish_boundaries(Boundaries { reopened: Some((cut, opening)),
+                    input_opening: Some(InputOpening { boundary: opening, elevated: epoch == 4, tick_anchor: None }), ..Default::default() });
+            }
+            let delayed = QpcTick(opening.qpc.0 + 23);
+            for mut prefix in [notify.connect_video_prefix(MonitorId(1)).unwrap(),
+                notify.connect_capture_prefix(MonitorId(1)).unwrap(), notify.connect_buffer_boundaries().unwrap(),
+                notify.connect_still_boundaries().unwrap()] {
+                assert!(prefix.origin().is_none());
+                let start = prefix.wait_for_start().unwrap_or_else(|e| panic!("{e}")).unwrap();
+                assert_eq!((start.clock, start.boundary, start.elevated), (clock, opening, true));
+                let Ok(Admission::Open(actual)) = prefix.admission(delayed) else { panic!("missing late admission") };
+                assert_eq!(actual.qpc, delayed);
+                for qpc in [QpcTick(origin_qpc.0 - 1), origin_qpc, delayed] {
+                    let us = actual.clock.time(qpc).unwrap();
+                    assert_eq!(us, clock.time(qpc).unwrap());
+                    assert_eq!(us.0, actual.clock.offset_100ns(qpc).unwrap().div_euclid(10));
+                }
+                assert_eq!(actual.clock.time(QpcTick(origin_qpc.0 - 1)).unwrap(), SessionTimeUs(-1));
+                assert_eq!(actual.clock.wgc_time(10_000_000_000_000_000 - 1).unwrap(), SessionTimeUs(-1));
             }
         }
     }
@@ -1250,7 +1061,7 @@ mod event_wait_tests {
             let notify = pipeline.notifier();
             let mut video = notify.connect_video_prefix(MonitorId(1)).unwrap();
             let mut capture = notify.connect_capture_prefix(MonitorId(1)).unwrap();
-            // Occupy both single-slot inboxes before Stop or unexpected closure.
+            // Queue a preparation cancellation before Stop or unexpected closure.
             let epoch = crate::protocol::AdmissionEpoch(1);
             notify.publish_boundaries(Boundaries { cancelled_preparation: Some(epoch), ..Default::default() });
             if terminal.is_some() {
@@ -1261,7 +1072,8 @@ mod event_wait_tests {
                 drop(pipeline);
             }
             for prefix in [&mut video, &mut capture] {
-                let result = prefix.wait_for_start(|| panic!("no origin before Start"));
+                let result = prefix.wait_for_start();
+                assert!(prefix.origin().is_none());
                 assert_eq!(prefix.latest.cancelled_preparation, Some(epoch));
                 if terminal == Some(false) {
                     assert!(matches!(result, Ok(None)));
@@ -1288,7 +1100,7 @@ mod event_wait_tests {
         let clock = ClockOrigin { origin_qpc: opening.qpc, qpc_frequency: QpcFrequency(std::num::NonZeroU64::MIN) };
         let anchor = MessageTickAnchor { qpc: opening.qpc, tick64_ms: 10, qpc_bracket_ticks: 1 };
         let receipt = Receipt { clock, qpc: cut.qpc, boundary: opening, tick_anchor: Some(anchor) };
-        notify.publish_boundaries(Boundaries { input_opening: Some(Receipt { qpc: opening.qpc, ..receipt }.into()), ..Default::default() });
+        notify.publish_boundaries(Boundaries { origin: Some(clock), input_opening: Some(Receipt { qpc: opening.qpc, ..receipt }.into()), ..Default::default() });
         stills.refresh();
         assert_eq!(stills.pending_pause(), None);
         notify.publish_boundaries(Boundaries { cutoff: Some((cut, receipt.into())), ..Default::default() });
@@ -1297,7 +1109,7 @@ mod event_wait_tests {
         notify.publish_boundaries(Boundaries { cutoff: Some((cut, Receipt { tick_anchor: Some(later), ..receipt }.into())),
             stopped: Some(false), ..Default::default() });
         assert_eq!(stills.pending_pause(), None);
-        assert_eq!(prefix.closing_receipt(cut, Some(clock)).ok().unwrap().tick_anchor, Some(anchor));
+        assert_eq!(prefix.closing_receipt(cut).ok().unwrap().tick_anchor, Some(anchor));
     }
 
     #[test]
@@ -1311,26 +1123,26 @@ mod event_wait_tests {
         notify.connect_buffer(&wake);
         let mut input = notify.connect_buffer_boundaries().unwrap();
         let at = QpcTick(100);
-        assert!(matches!(input.admission(at, || None), Ok(Admission::Starting)));
+        assert!(matches!(input.admission(at), Ok(Admission::Starting)));
         assert!(input.starting());
         let boundary = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(10), time: SessionTimeUs(0) };
         let clock = ClockOrigin { origin_qpc: boundary.qpc, qpc_frequency: QpcFrequency(std::num::NonZeroU64::MIN) };
         let receipt = Receipt { clock, boundary, qpc: boundary.qpc, tick_anchor: None };
-        notify.publish_input_boundary(Boundaries { input_opening: Some(receipt.into()), ..Default::default() });
+        notify.publish_input_boundary(Boundaries { origin: Some(clock), input_opening: Some(receipt.into()), ..Default::default() });
         assert!(!input.starting());
         let anchor = MessageTickAnchor { qpc: QpcTick(15), tick64_ms: 15, qpc_bracket_ticks: 1 };
         let updated = Receipt { tick_anchor: Some(anchor), ..receipt };
         notify.publish_input_boundary(Boundaries { input_opening: Some(updated.into()), ..Default::default() });
-        assert!(matches!(input.admission(at, || Some(clock)), Ok(Admission::Open(r)) if r.qpc == at && r.clock == clock && r.tick_anchor == Some(anchor)));
+        assert!(matches!(input.admission(at), Ok(Admission::Open(r)) if r.qpc == at && r.clock == clock && r.tick_anchor == Some(anchor)));
         let cut = AdmissionBoundary { qpc: QpcTick(20), ..boundary };
         notify.publish_boundaries(Boundaries { cutoff: Some((cut, Receipt { qpc: cut.qpc, ..updated }.into())), ..Default::default() });
-        assert!(matches!(input.admission(at, || Some(clock)), Ok(Admission::Closed(Some(c))) if c == cut));
+        assert!(matches!(input.admission(at), Ok(Admission::Closed(Some(c))) if c == cut));
         assert!(matches!(input.after_source_service(updated, at), Ok(std::ops::ControlFlow::Break(Some(c))) if c == cut));
         assert!(input.pending(cut));
         let next = AdmissionBoundary { epoch: AdmissionEpoch(2), qpc: QpcTick(30), ..boundary };
         notify.publish_boundaries(Boundaries { input_opening: Some(InputOpening { elevated: true, ..Receipt { boundary: next, ..updated }.into() }),
             reopened: Some((cut, next)), ..Default::default() });
-        assert!(matches!(input.admission(at, || Some(clock)), Ok(Admission::Open(r)) if r.boundary == next));
+        assert!(matches!(input.admission(at), Ok(Admission::Open(r)) if r.boundary == next));
         assert!(!input.pending(cut));
         let next_cut = AdmissionBoundary { qpc: QpcTick(45), ..next };
         notify.publish_boundaries(Boundaries { cutoff: Some((next_cut, Receipt { qpc: next_cut.qpc, boundary: next, ..updated }.into())), ..Default::default() });
@@ -1346,7 +1158,7 @@ mod event_wait_tests {
         assert_eq!(input.withdrawal_cutoff(AdmissionEpoch(3), at), at);
         notify.publish_input_boundary(Boundaries { input_opening: Some(updated.into()), ..Default::default() });
         notify.publish_boundaries(Boundaries { stopped: Some(true), ..Default::default() });
-        assert!(input.admission(at, || Some(clock)).is_err());
+        assert!(input.admission(at).is_err());
     }
 
     #[test]
@@ -1421,7 +1233,7 @@ mod event_wait_tests {
         notify.connect_buffer(&wake);
         let mut input = notify.connect_buffer_boundaries().unwrap();
         assert!(notify.connect_buffer_boundaries().is_none());
-        assert!(matches!(input.admission(QpcTick(40), || worker.attempt_origin()), Ok(Admission::Closed(Some(c))) if c == cut));
+        assert!(matches!(input.admission(QpcTick(40)), Ok(Admission::Closed(Some(c))) if c == cut));
         assert_eq!(input.stop_receipt(), Some(stop));
         let mut stills = notify.connect_still_boundaries().unwrap();
         assert_eq!(stills.stop_receipt(), Some(stop));
@@ -1430,14 +1242,14 @@ mod event_wait_tests {
         assert!(notify.connect_still_boundaries().is_none());
         let mut video = notify.connect_video_prefix(MonitorId(1)).unwrap();
         let mut capture = notify.connect_capture_prefix(MonitorId(1)).unwrap();
-        assert!(matches!(video.input_processed(cut), Ok(true)));
-        assert!(matches!(capture.input_processed(cut), Ok(true)));
+        assert_eq!(video.processed_boundary(), Some(cut));
+        assert_eq!(capture.processed_boundary(), Some(cut));
         assert!(notify.connect_video_prefix(MonitorId(1)).is_none());
         assert!(notify.connect_capture_prefix(MonitorId(1)).is_none());
-        let start = video.wait_for_start(|| worker.attempt_origin()).ok().flatten().unwrap();
+        let start = video.wait_for_start().ok().flatten().unwrap();
         assert_eq!((start.clock, start.boundary), (clock, opening));
         assert_eq!(video.stop_receipt(), Some(stop));
-        let closed = input.closing_receipt(cut, Some(clock)).unwrap_or_else(|e| panic!("{e}"));
+        let closed = input.closing_receipt(cut).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((closed.boundary, closed.tick_anchor), (opening, Some(closing_anchor)));
     }
 
@@ -1446,35 +1258,32 @@ mod event_wait_tests {
         let pipeline = Arc::new(Pipeline::new([MonitorId(1), MonitorId(2)].into_iter()));
         let notify = pipeline.notifier();
         let endpoints = [notify.video_wake(MonitorId(1)).unwrap(), notify.video_wake(MonitorId(2)).unwrap()];
-        notify.publish(Event::Input);
+        notify.publish(Event::Wgc);
         assert!(endpoints.iter().all(|wake| !wake.take()));
         notify.publish(Event::Control);
         for wake in endpoints { assert!(wake.take()); }
     }
 
     #[test]
-    fn correction_notifications_retain_state_and_do_not_route_input_to_video() {
+    fn correction_wakes_only_connected_correction_owners() {
         let pipeline = Arc::new(Pipeline::new([MonitorId(1)].into_iter()));
+        let notify = pipeline.notifier();
         let png = Arc::new(Wake::default());
         let repair = Arc::new(Wake::default());
-        let notify = pipeline.notifier();
-        notify.publish(Event::Policy); // registration itself must prompt a state read
+        let buffer = Arc::new(Wake::default());
+        let video = notify.video_wake(MonitorId(1)).unwrap();
+        let capture = notify.bind_capture().unwrap();
+        notify.connect_buffer(&buffer);
+        notify.correction_changed();
         notify.connect_png(&png);
         notify.connect_repair(&repair);
-        assert!(png.take()); assert!(repair.take());
-        notify.publish(Event::Control);
-        assert!(png.take()); assert!(repair.take());
-        for event in [Event::Policy, Event::Input] {
-            notify.publish(event);
-            assert!(png.take()); assert!(!repair.take());
-        }
-        let pending = pipeline.pending.bits();
-        assert!(pipeline.slots.iter().all(|slot| slot.mailbox.lock().unwrap().bits == 0));
+        assert!(png.take() && repair.take(), "registration must prompt the initial state read");
         notify.correction_changed();
-        assert_eq!(pipeline.pending.bits(), pending, "correction-only wake must not enqueue capture work");
-        assert!(pipeline.slots.iter().all(|slot| slot.mailbox.lock().unwrap().bits == 0));
-        assert!(png.take()); assert!(repair.take());
-        assert!(!png.take()); assert!(!repair.take());
+        assert!(png.take() && repair.take());
+        assert!(!capture.take() && !video.take() && !buffer.take());
+        notify.publish(Event::Control);
+        assert!(capture.take() && video.take() && buffer.take());
+        assert!(png.take() && repair.take());
     }
 
 }

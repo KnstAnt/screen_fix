@@ -2,7 +2,7 @@
 //! that resets each group.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     time::Instant,
 };
 
@@ -25,7 +25,9 @@ use super::{
     worker::PauseProducer,
 };
 
-const MAX_CONTROL_NOTICES: usize = 32;
+// One producer. A full native turn can supply 32 activations. Two such
+// turns may reach Input together. Only the terminal publication can use +1.
+const MAX_CONTROL_NOTICES: usize = 2 * super::NATIVE_TURN;
 
 /// The controller's lifecycle state machine. `status.phase` is the state; the
 /// groups below are its associated data. Only the controller thread changes
@@ -58,7 +60,7 @@ const MAX_CONTROL_NOTICES: usize = 32;
 /// - `complete_publication`: `Awaiting` → `Authorized` or `Expired`; one-way.
 /// - `bounds.closed` / `bounds.opened`: the current closing and opening boundaries.
 /// - `pause.suspend`, `segment_deadline`: suspend and Stop bounds on video
-///   finalization (D-5 A); suspend data is read only through `suspend_marks`.
+///   finalization (D-5 A); suspend marks are local to the controller.
 /// - `reports.faults`: the fault log; its first attempt failure decides the
 ///   outcome (§6.2).
 #[derive(Default)]
@@ -104,6 +106,7 @@ pub(super) struct Boundaries {
 /// Clock samples for the attempt's manifest clock.
 #[derive(Default)]
 pub(super) struct ClockFacts {
+    pub(super) power: super::PowerState,
     pub(super) utc_anchors: Vec<ClockAnchor>,
     pub(super) tick_anchor: Option<MessageTickAnchor>,
     pub(super) failed: bool,
@@ -235,68 +238,100 @@ pub(super) enum CompletePublication {
 }
 
 #[derive(Default)]
-pub(in crate::platform::windows) struct ControlPrefix {
-    notices: VecDeque<ControlNotice>,
-    stop: Option<ControlNotice>,
-    pub before: Option<QpcTick>,
+pub(in crate::platform::windows) struct ControlRecord {
+    pub notice: Option<ControlNotice>,
     pub loss: Option<ControlLoss>,
-    pub failed: bool,
+    pub stall: Option<ControlLoss>,
+    before: Option<QpcTick>,
 }
 
+type ControlQueue = std::sync::Arc<concurrent_queue::ConcurrentQueue<ControlRecord>>;
+
+pub(super) struct ControlSender {
+    send: ControlQueue,
+    loss: Option<ControlLoss>,
+    stall: Option<ControlLoss>,
+}
+
+pub(in crate::platform::windows) struct ControlInbox {
+    receive: ControlQueue,
+    before: Option<QpcTick>,
+}
+
+impl Drop for ControlInbox {
+    fn drop(&mut self) { self.receive.close(); }
+}
+
+impl ControlSender {
+    pub(super) fn channel() -> (Self, ControlInbox) {
+        let send = std::sync::Arc::new(concurrent_queue::ConcurrentQueue::bounded(MAX_CONTROL_NOTICES + 1));
+        let input = ControlInbox { receive: send.clone(), before: None };
+        (Self { send, loss: None, stall: None }, input)
+    }
+
+    pub(super) fn stall(&mut self, first: QpcTick, last: QpcTick) {
+        ControlLoss::merge(&mut self.stall, ControlLoss { first, last, count: None });
+    }
+
+    pub(super) fn publish(&mut self, notice: Option<ControlNotice>, before: Option<QpcTick>)
+        -> Result<(), crate::CaptureError>
+    {
+        if notice.is_none() && before.is_none() && self.loss.is_none() && self.stall.is_none() {
+            return Ok(());
+        }
+        let closed = || super::failure("Publish recorder controls", "The input owner closed the recorder control channel.");
+        // A Stop key also closes dispatch when another source requested Stop
+        // first. An empty notice without progress is the final loss-only tail.
+        let terminal = match notice {
+            Some(control) => control.activation.action == RecorderAction::Stop,
+            None => before.is_none(),
+        };
+        // Only Input can remove a record between len and push. It cannot consume capacity.
+        if !terminal && self.send.len() >= MAX_CONTROL_NOTICES {
+            if self.send.is_closed() { return Err(closed()); }
+            if let Some(notice) = notice { ControlLoss::record(&mut self.loss, notice.activation.at); }
+            return Ok(());
+        }
+        let record = ControlRecord { notice, before, loss: self.loss, stall: self.stall };
+        self.send.push(record).map_err(|_| closed())?;
+        self.loss = None;
+        self.stall = None;
+        Ok(())
+    }
+}
+
+// Input uses this receipt prefix for chord matching before source processing,
+// then for journal publication after that processing (including a paused tail).
+#[derive(Default)]
+pub(in crate::platform::windows) struct ControlPrefix {
+    pub records: Vec<ControlRecord>,
+    pub before: Option<QpcTick>,
+}
+
+#[cfg(test)]
 impl From<ControlNotice> for ControlPrefix {
     fn from(notice: ControlNotice) -> Self {
-        let mut batch = Self::default();
-        batch.push(notice);
-        batch
+        Self { records: vec![ControlRecord { notice: Some(notice), ..Default::default() }], before: None }
     }
 }
 
 impl ControlPrefix {
-    pub(super) fn push(&mut self, notice: ControlNotice) {
-        if self.notices.len() < MAX_CONTROL_NOTICES {
-            self.notices.push_back(notice);
-        } else if notice.activation.action == RecorderAction::Stop && self.stop.is_none() {
-            self.stop = Some(notice);
-        } else {
-            ControlLoss::record(&mut self.loss, notice.activation.at);
-        }
-    }
-
-    pub(super) fn publish(self, sender: &super::super::pipeline::channel::Sender<Self>) {
-        sender.send_merged(self, |new, mut old| {
-            let recent = std::mem::take(new);
-            old.before = recent.before.or(old.before);
-            old.failed |= recent.failed;
-            if let Some(loss) = recent.loss { ControlLoss::merge(&mut old.loss, loss); }
-            for notice in recent.notices.into_iter().chain(recent.stop) { old.push(notice); }
-            *new = old;
-        });
-    }
-
     pub fn notices(&self) -> impl Iterator<Item = ControlNotice> + '_ {
-        self.notices.iter().copied().chain(self.stop)
+        self.records.iter().filter_map(|record| record.notice)
     }
-
-}
-
-pub(in crate::platform::windows) struct ControlInbox {
-    receive: super::super::pipeline::channel::Receiver<ControlPrefix>,
-    before: Option<QpcTick>,
-    failed: bool,
 }
 
 impl ControlInbox {
-    pub(super) fn new(receive: super::super::pipeline::channel::Receiver<ControlPrefix>) -> Self {
-        Self { receive, before: None, failed: false }
-    }
-
     pub fn take(&mut self) -> ControlPrefix {
-        let mut batch = self.receive.try_recv().unwrap_or_default();
-        self.before = batch.before.or(self.before);
-        self.failed |= batch.failed;
-        batch.before = self.before;
-        batch.failed = self.failed;
-        batch
+        let mut records = Vec::new();
+        for _ in 0..self.receive.len() {
+            let Ok(record) = self.receive.pop() else { break };
+            self.before = record.before.or(self.before);
+            if record.notice.is_some() || record.loss.is_some() || record.stall.is_some() {
+                records.push(record);
+            }
+        }
+        ControlPrefix { records, before: self.before }
     }
 }
 
@@ -305,56 +340,117 @@ mod control_delivery_tests {
     use super::*;
     use crate::{protocol::MessageTickMs, session::hotkey::{ControlOutcome, HotkeyActivation}};
 
-    #[test]
-    fn closing_input_takes_pending_hotkey_outcomes_once_in_receipt_order() {
-        let (send, receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
-        let mut inbox = ControlInbox::new(receive);
-        let outcomes = [
-            (RecorderAction::Checkpoint, ControlOutcome::CheckpointRequested),
-            (RecorderAction::Stop, ControlOutcome::StopRequested),
-            (RecorderAction::Checkpoint, ControlOutcome::AlreadyStopping),
-        ];
-        for (i, (action, outcome)) in outcomes.into_iter().enumerate() {
-            ControlPrefix::from(ControlNotice { activation: HotkeyActivation { action, sequence: i as u64,
-                at: QpcTick(10 + i as i64), message_tick: MessageTickMs(i as u32), virtual_key: 0 }, outcome }).publish(&send);
-        }
-        let batch = inbox.take();
-        assert_eq!(batch.notices().map(|n| (n.activation.action, n.outcome)).collect::<Vec<_>>(), outcomes);
-        assert_eq!(batch.notices().map(|n| n.activation.at.0).collect::<Vec<_>>(), [10, 11, 12]);
-        assert!(inbox.take().notices().next().is_none());
+    fn event(sequence: usize, stop: bool) -> ControlNotice {
+        let action = if stop { RecorderAction::Stop } else { RecorderAction::Start };
+        let outcome = if stop { ControlOutcome::StopRequested } else { ControlOutcome::AlreadyStartingOrRecording };
+        ControlNotice { activation: HotkeyActivation { action, sequence: sequence as u64,
+            at: QpcTick(sequence as i64), message_tick: MessageTickMs(sequence as u32), virtual_key: 0 }, outcome }
     }
 
     #[test]
-    fn repeated_start_and_reserved_stop_reach_context_in_order() {
-        let (send, receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
-        let mut inbox = ControlInbox::new(receive);
-        for sequence in 0..MAX_CONTROL_NOTICES as u64 + 2 {
-            let stop = sequence == MAX_CONTROL_NOTICES as u64 + 1;
-            let action = if stop { RecorderAction::Stop } else { RecorderAction::Start };
-            let outcome = if stop { ControlOutcome::StopRequested } else { ControlOutcome::AlreadyStartingOrRecording };
-            let mut prefix = ControlPrefix::default();
-            prefix.push(ControlNotice { activation: HotkeyActivation { action, sequence, at: QpcTick(sequence as i64),
-                message_tick: MessageTickMs(sequence as u32), virtual_key: 0 }, outcome });
-            prefix.publish(&send);
+    fn closing_input_takes_pending_hotkey_outcomes_once_in_receipt_order() {
+        let (mut send, mut input) = ControlSender::channel();
+        for count in [MAX_CONTROL_NOTICES - 1, MAX_CONTROL_NOTICES, MAX_CONTROL_NOTICES + 1, MAX_CONTROL_NOTICES + 3] {
+            for i in 0..count { send.publish(Some(event(i, false)), None).unwrap(); }
+            send.stall(QpcTick(1), QpcTick(2));
+            send.publish(Some(event(count, true)), None).unwrap();
+            // coordinate flushes the tail again after route_hotkeys latched Stop.
+            send.publish(None, None).unwrap();
+            let prefix = input.take();
+            let kept = count.min(MAX_CONTROL_NOTICES);
+            assert_eq!(prefix.records.len(), kept + 1);
+            for (i, notice) in prefix.notices().take(kept).enumerate() {
+                assert_eq!(notice.activation.sequence, i as u64);
+            }
+            let end = prefix.records.last().unwrap();
+            assert_eq!(end.notice.unwrap().outcome, ControlOutcome::StopRequested);
+            assert_eq!(end.stall.unwrap().count, None);
+            if count > kept {
+                let loss = end.loss.unwrap();
+                assert_eq!(loss.count, Some((count - kept) as u64));
+                assert_eq!((loss.first.0, loss.last.0), (kept as i64, count as i64 - 1));
+            } else { assert!(end.loss.is_none()); }
+            assert!(input.take().records.is_empty());
         }
-        let mut status = ControlPrefix::default();
-        status.before = Some(QpcTick(100));
-        status.failed = true;
-        status.publish(&send);
-        let batch = inbox.take();
-        let loss = batch.loss.unwrap();
-        assert_eq!((loss.first, loss.last, loss.count), (QpcTick(32), QpcTick(32), Some(1)));
-        let notices: Vec<_> = batch.notices().collect();
-        assert_eq!(notices.len(), MAX_CONTROL_NOTICES + 1);
-        for (i, notice) in notices[..MAX_CONTROL_NOTICES].iter().enumerate() {
-            assert_eq!(notice.outcome, ControlOutcome::AlreadyStartingOrRecording);
-            assert_eq!(notice.activation.sequence, i as u64);
-            assert_eq!(notice.activation.at, QpcTick(i as i64));
+    }
+
+    #[test]
+    fn stop_after_an_external_request_still_owns_the_final_position() {
+        let (mut send, mut input) = ControlSender::channel();
+        for i in 0..MAX_CONTROL_NOTICES { send.publish(Some(event(i, false)), None).unwrap(); }
+        let ordinary = event(MAX_CONTROL_NOTICES, false);
+        send.publish(Some(ordinary), None).unwrap();
+        let mut stop = event(MAX_CONTROL_NOTICES + 1, true);
+        stop.outcome = ControlOutcome::AlreadyStopping;
+        send.publish(Some(stop), None).unwrap();
+        send.publish(None, None).unwrap();
+        let prefix = input.take();
+        assert_eq!(prefix.records.len(), MAX_CONTROL_NOTICES + 1);
+        let last = prefix.records.last().unwrap();
+        let loss = last.loss.unwrap();
+        assert_eq!(loss.count, Some(1));
+        assert_eq!((loss.first, loss.last), (ordinary.activation.at, ordinary.activation.at));
+        let retained = last.notice.unwrap();
+        assert_eq!(retained.activation, stop.activation);
+        assert_eq!(retained.outcome, ControlOutcome::AlreadyStopping);
+        assert!(input.take().records.is_empty());
+    }
+
+    #[test]
+    fn admitted_outcomes_separate_two_intervals_of_overflow() {
+        let (mut send, mut input) = ControlSender::channel();
+        for start in [0, 100] {
+            for i in start..start + MAX_CONTROL_NOTICES + 2 {
+                send.publish(Some(event(i, false)), None).unwrap();
+            }
+            let prefix = input.take();
+            assert_eq!(prefix.records.len(), MAX_CONTROL_NOTICES);
+            let first = &prefix.records[0];
+            assert_eq!(first.notice.unwrap().activation.sequence, start as u64);
+            if start == 0 { assert!(first.loss.is_none()); }
+            else { assert_eq!(first.loss.unwrap().count, Some(2)); }
+            assert!(prefix.records[1..].iter().all(|record| record.loss.is_none()));
         }
-        assert_eq!(notices[MAX_CONTROL_NOTICES].outcome, ControlOutcome::StopRequested);
-        let next = inbox.take();
-        assert_eq!(next.before, Some(QpcTick(100)));
-        assert!(next.failed && next.loss.is_none() && next.notices().next().is_none());
+        send.publish(None, None).unwrap();
+        let tail = input.take();
+        assert_eq!(tail.records.len(), 1);
+        let loss = tail.records[0].loss.unwrap();
+        assert_eq!(loss.count, Some(2));
+        assert_eq!(loss.first.0, 100 + MAX_CONTROL_NOTICES as i64);
+        assert_eq!(loss.last.0, loss.first.0 + 1);
+        assert!(input.take().records.is_empty());
+    }
+
+    #[test]
+    fn closing_a_full_inbox_does_not_turn_a_failure_into_another_loss() {
+        let (mut send, input) = ControlSender::channel();
+        for i in 0..=MAX_CONTROL_NOTICES { send.publish(Some(event(i, false)), None).unwrap(); }
+        drop(input);
+        assert!(send.publish(Some(event(MAX_CONTROL_NOTICES + 1, false)), None).is_err());
+        assert!(send.publish(None, Some(QpcTick(MAX_CONTROL_NOTICES as i64 + 2))).is_err());
+        assert!(send.publish(Some(event(MAX_CONTROL_NOTICES + 3, true)), None).is_err());
+        assert!(send.publish(None, None).is_err());
+        let lost = send.loss.unwrap();
+        assert_eq!(lost.count, Some(1));
+        assert_eq!(lost.first, QpcTick(MAX_CONTROL_NOTICES as i64));
+        assert_eq!(lost.first, lost.last);
+    }
+
+    #[test]
+    fn loss_reaches_existing_progress_or_final_tail_without_another_key() {
+        for terminal in [false, true] {
+            let (mut send, mut input) = ControlSender::channel();
+            for i in 0..=MAX_CONTROL_NOTICES { send.publish(Some(event(i, false)), None).unwrap(); }
+            send.publish(None, Some(QpcTick(90))).unwrap();
+            if !terminal { assert_eq!(input.take().records.len(), MAX_CONTROL_NOTICES); }
+            send.publish(None, (!terminal).then_some(QpcTick(91))).unwrap();
+            let prefix = input.take();
+            assert_eq!(prefix.records.last().unwrap().loss.unwrap().count, Some(1));
+            assert_eq!(input.take().before, (!terminal).then_some(QpcTick(91)));
+            assert!(input.take().records.is_empty());
+            drop(input);
+            assert!(send.publish(Some(event(93, false)), None).is_err());
+        }
     }
 }
 

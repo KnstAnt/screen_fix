@@ -1,15 +1,4 @@
-# E4/E5 Windows acceptance — 2026-12-03
-
-> Current status, 2026-12-04: the user-run 02:41 Windows matrix passed all 31 stages,
-> and the latest supplied recording completed with package validation. See
-> [current validation and accepted seen behavior](SCREEN_FIX_VALIDATION_20261204.md) for exact coverage and remaining limits.
-> Earlier execution-pending/failure statements below are dated historical checkpoints
-> and are superseded only for the checks explicitly confirmed in that report.
-
-The implementation is delivered for Windows validation. No author/critic build,
-test or application execution is claimed. Earlier user logs validate E1/E3, the
-entry E4 API probe, routing and the preceding scheduling slice; they are not runs
-of this new implementation. The original PDF is unchanged.
+# Windows acceptance for the event pipeline
 
 From the project directory, on an interactive Windows desktop:
 
@@ -17,11 +6,22 @@ From the project directory, on an interactive Windows desktop:
 .\tools\test-event-pipeline.ps1
 ```
 
-This runs ordinary core tests both without and with dev-log, builds the recorder,
-then runs ignored e4_ and e5_ tests and the selective-event regression serially.
-It stops on the first failure and retains an event-pipeline-*.log file beside
-Cargo.toml, explicitly capturing native stdout/stderr with stage/exit markers. The optional -Stress
-switch additionally runs the existing large-frame sustained/peak measurement.
+The runner discovers and runs the release workspace with dev-log disabled and
+enabled, builds the recorder with dev-log and runs ignored core and native
+observation cases individually. FIFO measurements run in both modes. Use
+`-Stress` to include large frames, history, registration dependencies, PNG
+correction and joint capture. History then runs in both modes as well.
+
+Independent stages continue after a failure. The project root contains the
+`event-pipeline-*.log` summary and a matching directory of filtered stage logs.
+Check FAILED, BLOCKED, SKIP and telemetry gaps separately. A blocked group is
+missing coverage. A successful process exit alone does not establish that the
+expected test ran or that its measurements were complete.
+
+The notification tests exercise the capture, buffer, video, PNG and repair
+wake endpoints. The test-only dispatcher assists native probes. Its mailbox
+bits and dispatch order are not recorder acceptance criteria. Stop and clock
+failure are observable independently of the Input completion message.
 No test is run by creating or unpacking this archive.
 
 ## Evidence produced
@@ -32,7 +32,7 @@ No test is run by creating or unpacking this archive.
 | e4_gpu_notification_lifetime | Native wait/callback API cases and actual pixels | Entry probe, not the capture loop |
 | e4_production_completion_slots_and_pixels | Production 1/3/1 owner, cancellation, real GPU wake and pixels | No physical driver hang injected |
 | e5_wgc_gpu_events_pixels_and_resize | Real WGC intake/return, destination event, 16 controlled images, two real sizes | Small window; no OS privacy input classification |
-| e5_event_burst_twenty_real_png_worker_and_journal | Three full resolutions;20 images in1s, at most5s further writing; actual PNG/journal threads; timestamps and decoded pixels | Frames admitted synthetically; does not instantiate the entire CaptureOwner |
+| e5_event_burst_twenty_real_png_worker_and_journal | Three full resolutions, 20 images in 1 s, up to 5 s for drain, PNG and journal threads, timestamps and decoded pixels | Frames admitted synthetically; does not instantiate the entire CaptureOwner |
 
 ## Complete recorder lifecycle gate
 
@@ -46,46 +46,27 @@ contract behaviors, not permission to change privacy, frame counts or source tim
 
 Check that capture/PNG waits wake from their recorded reasons, old-generation
 completions never authorize publication, pause/stop finish or report their existing
-failure result, no old/new raw pools overlap, and there is no busy readiness loop.
-Compare WGC Close intervals with continued GPU service using the existing intake,
-return and GPU diagnostics; do not infer actual driver overlap solely from thread
-separation. No real device-removal/driver-hang recovery is claimed by synthetic
-failure probes.
+failure result, and there is no busy readiness loop. A held allocation from the old size may outlive replacement. Verify that idle old storage is released, capture continues before the last PNG completes, and every old allocation is released when its user finishes. Observe WGC Close and GPU service on the shared capture owner. Synthetic failure probes do not demonstrate recovery from an actual driver hang.
 
 E4/E5 runtime closure requires these Windows results. A green synthetic burst or
 successful compilation alone does not close the complete lifecycle gate.
 
-## Observed Windows evidence and new preparation
+## Additional checks
 
-The user supplied successful 2026-12-03 runs: 132 ordinary tests without dev-log,
-137 with dev-log, recorder release build, both earlier E4 tests, both earlier E5
-tests, and all nine 20-frame peak cases in the stress matrix. Those results include
-the Map retry correction. The old Start-Transcript output was incomplete; the
-console copy supplies this evidence. The revised runner captures native output.
-
-A subsequent readiness audit identified missing controlled integration coverage.
-See SCREEN_FIX_SYNTHETIC_COMPLETION_PLAN.md for the new scenario/method matrix.
-New ignored E4/E5 checks are selected by the same runner filters. Their Windows
-results are pending; the earlier counts must not be presented as their validation.
-
-## Audit remediation delta
-
-The completion plan records independent static acceptance item by item. The new
+The lifecycle
 checks use the production capture service, video submission/delivery, completion
 owner, source return and lifecycle drain methods. A controlled PNG gate prevents
 early pause acknowledgement; suspend/resume is injected while the drain remains
 pending. Real WGC leases exercise admission cancellation. Automatic encoder
 selection and forced software reuse the existing 30-picture H.264 self-check.
 
-Run the same command above after applying this delta. New tests are ignored by
-default and selected by its E4/E5 stages. A successful old stress CSV does not
-substitute for these new results. New builds and tests have not been run by the
-author or critic; inspect RESULT PASS and every stage END exit=0 in the new log
-before moving to manual lifecycle acceptance. The optional stress matrix was
-not changed by this delta.
+Check the current run log for RESULT PASS and every stage END exit=0. Prior stress runs do not establish lifecycle acceptance.
 
-The unavailable-video regression exposed an ordering defect: release_waiting
-could send an already-ready conversion before service_ready discarded an
-unavailable target. The availability check now precedes that first route. The
-test explicitly primes a readable result before changing availability, avoiding
-a pass that depends on GPU/Map timing. Other still/thumbnail service continues.
+## Native MP4 ownership qualification
+
+Use Windows release builds with and without dev-log. Run the exact ignored test `consecutive_finish_jobs_on_one_monitor` first on the affected machine. Require two ordered results, eight independently decoded pictures per file, matching PTS, durations, byte counts and EOF. Any proxy registration error is a failure. Include both additional native tests in the full stress inventory.
+
+- `finish_release_on_both_mta_owners` holds PNG until the FIFO overflows, then exercises deadline failure, close, late send and unwind. Require the exact sequence of owner IDs and MTA observations. The witness records Rust ownership teardown and does not measure internal COM reference counts.
+- `same_segment_numbers_on_two_monitors` queues both segments from each producer before PNG service. Check monitor-specific decoded patterns and per-route order. Cross-monitor ordering is unspecified.
+- Check controller delivery of system events during delayed PNG startup, thread creation failure, retry after owner exit, Stop between Video launches and no false recording admission. Check failure of Frames submission, Finalize, flush and rename separately. Verify no false publication or damage to adjacent files.
+- On actual capture verify Frames rows, rotation beyond 60 seconds, Pause before Resume, suspend, delayed PNG, final partial Stop, and late withdrawal. Check IDR and headers on new parts, bounded shutdown, and disposal of temporary files under existing rules. Run the complete stress matrix with no blocked groups, skipped cases or incomplete telemetry.

@@ -3,7 +3,7 @@
 use crate::{
     capture::frame::FrameMetadata,
     config::DeviceCalibration,
-    protocol::{AdmissionEpoch, CaptureEpoch, GeometryId, SessionTimeUs},
+    protocol::{AdmissionEpoch, CaptureEpoch, GeometryId, RecordTime, SessionTimeUs},
 };
 
 use super::native::{NativeFrame, FrameHistory};
@@ -13,14 +13,14 @@ pub(super) struct Interval {
     pub geometry: GeometryId,
     pub capture: CaptureEpoch,
     pub admission: AdmissionEpoch,
-    pub elevated_visit: Option<screen_fix_protocol::ipc::elevated::VisitBinding>,
+    pub elevated: bool,
 }
 
 impl Interval {
     pub fn contains(self, frame: &FrameMetadata) -> bool {
         frame.geometry.id == self.geometry && frame.id.epoch == self.capture
             && frame.admission == self.admission
-            && frame.elevated_visit() == self.elevated_visit && frame.covered()
+            && (frame.capture_source == crate::package::metadata::SelectedSourceKind::Elevated) == self.elevated
     }
 }
 
@@ -42,6 +42,19 @@ pub(super) struct Adjustment {
 }
 
 impl Adjustment {
+    pub fn provider(boundary: SessionTimeUs) -> Self {
+        Self { boundary, measured_delay_us: None, uncertainty: None, calibration_revision: None }
+    }
+
+    /// CLK-2 leaves source_t_us empty for coarse Windows message ticks.
+    /// IMG-2 corrects the receipt only in the absence of a provider time.
+    pub fn for_event(time: RecordTime, calibration: impl FnOnce() -> Option<DeviceCalibration>) -> Result<Self, Missing> {
+        if let Some(boundary) = time.source_t_us {
+            return Ok(Self::provider(boundary));
+        }
+        Self::from_receipt(time.recv_t_us, calibration())
+    }
+
     pub fn from_receipt(receipt: SessionTimeUs, calibration: Option<DeviceCalibration>) -> Result<Self, Missing> {
         match calibration {
             Some(calibration) => {
@@ -84,7 +97,7 @@ fn matching_position<'a>(
 
 impl FrameHistory {
     fn timeline(&self) -> impl DoubleEndedIterator<Item = (usize, &FrameMetadata)> {
-        self.records.iter().map(|frame| &frame.metadata).enumerate()
+        self.records.iter().map(|frame| frame.metadata.as_ref()).enumerate()
     }
 
     pub fn first_matching(&self, eligible: impl Fn(&FrameMetadata) -> bool) -> Option<&NativeFrame> {
@@ -121,7 +134,7 @@ pub(super) fn preceding_records<'a, T: Copy>(
 pub(super) fn preceding(
     history: &FrameHistory, interval: Interval, adjustment: Adjustment, refresh: (u32, u32),
 ) -> BeforeSeen<&NativeFrame> {
-    let pair = preceding_records(history.records.iter().rev().map(|frame| (frame, &frame.metadata)),
+    let pair = preceding_records(history.records.iter().rev().map(|frame| (frame, frame.metadata.as_ref())),
         history.last_evicted.is_some(), interval, adjustment, refresh);
     #[cfg(feature = "dev-log")]
     {
@@ -140,23 +153,23 @@ pub(super) fn preceding(
 fn trace_selection(history: &FrameHistory, interval: Interval, selector: &str,
     eligible: &dyn Fn(SessionTimeUs) -> bool, selected: Option<&NativeFrame>, missing: Option<Missing>) {
     let records = &history.records;
-    let mut rejected = [0usize; 6];
+    let mut rejected = [0usize; 5];
     let mut same_interval = 0;
     let mut same_time = 0;
     for frame in records {
         let m = &frame.metadata;
         let checks = [m.geometry.id == interval.geometry, m.id.epoch == interval.capture,
             m.admission == interval.admission,
-            m.elevated_visit() == interval.elevated_visit, m.covered(), eligible(m.source_t_us)];
+            (m.capture_source == crate::package::metadata::SelectedSourceKind::Elevated) == interval.elevated, eligible(m.source_t_us)];
         for (count, check) in rejected.iter_mut().zip(checks) { *count += usize::from(!check); }
         same_interval += usize::from(interval.contains(m));
         same_time += usize::from(eligible(m.source_t_us));
     }
     let evicted = history.last_evicted.as_ref();
     crate::devlog::devlog!("still_selection",
-        "selector={} result={:?} selection_performed={} candidate={} candidate_native={} records={} metadata_compactions={} interval_matches={} time_matches={} reject_geometry={} reject_capture={} reject_admission={} reject_visit={} reject_coverage={} reject_time={} prior_metadata_eviction={} evicted_matches_interval={} evicted_matches_time={} history_lost_is_conservative={}",
-        selector, missing, selector != "next", selected.is_some(), selected.is_some_and(NativeFrame::native_pending), records.len(), history.metadata_compactions,
-        same_interval, same_time, rejected[0], rejected[1], rejected[2], rejected[3], rejected[4], rejected[5],
+        "selector={} result={:?} selection_performed={} candidate={} records={} metadata_compactions={} interval_matches={} time_matches={} reject_geometry={} reject_capture={} reject_admission={} reject_source={} reject_time={} prior_metadata_eviction={} evicted_matches_interval={} evicted_matches_time={} history_lost_is_conservative={}",
+        selector, missing, selector != "next", selected.is_some(), records.len(), history.metadata_compactions,
+        same_interval, same_time, rejected[0], rejected[1], rejected[2], rejected[3], rejected[4],
         evicted.is_some(), evicted.is_some_and(|m| interval.contains(m)),
         evicted.is_some_and(|m| eligible(m.source_t_us)), matches!(missing, Some(Missing::HistoryLost)) && selected.is_none());
 }
@@ -195,13 +208,15 @@ mod tests {
         let sample = super::super::readback::fixture_pixels(1);
         let mut metadata = sample.metadata.clone();
         let interval = Interval { geometry: metadata.geometry.id, capture: metadata.id.epoch,
-            admission: metadata.admission, elevated_visit: None };
+            admission: metadata.admission, elevated: false };
         let mut records = Vec::new();
         for time in [80_000, 90_000, 99_999, 100_000] {
             metadata.source_t_us = SessionTimeUs(time);
             records.push(metadata.clone());
         }
-        let adjustment = Adjustment::from_receipt(SessionTimeUs(100_000), None).unwrap();
+        let event = RecordTime { recv_t_us: SessionTimeUs(110_000), source_t_us: Some(SessionTimeUs(100_000)),
+            source_uncertainty_us: None, coarse: None };
+        let adjustment = Adjustment::for_event(event, || calibration(12_000)).unwrap();
         let pair = preceding_records(records.iter().rev().map(|m| (m.source_t_us, m)),
             false, interval, adjustment, (100, 1));
         assert_eq!(pair.before.unwrap(), SessionTimeUs(99_999));
@@ -213,12 +228,43 @@ mod tests {
     }
 
     #[test]
+    fn repeated_source_uses_the_same_adjustment_across_refresh_changes() {
+        let sample = super::super::readback::fixture_pixels(1);
+        let mut frame = sample.metadata.clone();
+        let interval = Interval { geometry: frame.geometry.id, capture: frame.id.epoch,
+            admission: frame.admission, elevated: false };
+        frame.source_t_us = SessionTimeUs(90_000);
+        let time = RecordTime { recv_t_us: SessionTimeUs(102_500), source_t_us: None,
+            source_uncertainty_us: None, coarse: None };
+        let adjustment = Adjustment::for_event(time, || calibration(2_500)).unwrap();
+        let choose = |hz, scope| preceding_records([(2, &frame), (1, &frame)].into_iter(),
+            false, scope, adjustment, (hz, 1));
+        let slow = choose(60, interval);
+        assert_eq!(slow.before.unwrap(), 2);
+        assert!(matches!(slow.seen, Err(Missing::NoEligibleFrame)));
+        let fast = choose(100, interval);
+        assert_eq!(fast.before.unwrap(), 2);
+        assert_eq!(fast.seen.unwrap(), 2);
+        let switched = choose(100, Interval { elevated: true, ..interval });
+        assert!(matches!(switched.before, Err(Missing::NoEligibleFrame)));
+        assert!(matches!(switched.seen, Err(Missing::NoEligibleFrame)));
+    }
+
+    #[test]
     fn adjustment_boundaries() {
-        let adjusted = Adjustment::from_receipt(SessionTimeUs(10_000), calibration(2_500)).expect("an adjustment");
+        let event = RecordTime { recv_t_us: SessionTimeUs(10_000), source_t_us: Some(SessionTimeUs(8_000)),
+            source_uncertainty_us: None, coarse: None };
+        let precise = Adjustment::for_event(event, || panic!("source time requires no receipt calibration")).unwrap();
+        assert_eq!(precise.boundary, SessionTimeUs(8_000));
+        assert_eq!((precise.measured_delay_us, precise.calibration_revision), (None, None));
+        assert!(precise.uncertainty.is_none());
+        let fallback = RecordTime { source_t_us: None,
+            coarse: Some(crate::protocol::CoarseTime::windows_message(crate::protocol::MessageTickMs(12))), ..event };
+        let adjusted = Adjustment::for_event(fallback, || calibration(2_500)).expect("an adjustment");
         assert_eq!(adjusted.boundary, SessionTimeUs(7_500));
         assert_eq!((adjusted.measured_delay_us, adjusted.calibration_revision), (Some(2_500), Some(3)));
         assert!(adjusted.uncertainty.is_none());
-        let uncalibrated = Adjustment::from_receipt(SessionTimeUs(10_000), None).expect("an adjustment");
+        let uncalibrated = Adjustment::for_event(fallback, || None).expect("an adjustment");
         assert_eq!(uncalibrated.boundary, SessionTimeUs(10_000));
         assert!(matches!(uncalibrated.uncertainty, Some(UnavailableReason::MissingCalibration)));
         assert!(matches!(Adjustment::from_receipt(SessionTimeUs(i64::MIN), calibration(1)), Err(Missing::OutsideTimeline)));

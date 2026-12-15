@@ -179,11 +179,60 @@ impl SelectedInterval {
 #[derive(Default)]
 pub(in crate::platform::windows) struct VisitCoverage {
     rows: std::cell::RefCell<Vec<SelectedInterval>>,
+    // The exported trace may be truncated and is transferred at each pause.
+    // Keep only time bounds here, never a copy of the input or its payload.
+    input: std::cell::RefCell<Vec<DeliveredInput>>,
     delivered: Option<AdmissionEpoch>,
     truncated: bool,
 }
 
+struct DeliveredInput {
+    visit: VisitBinding,
+    start: QpcTick,
+    end: QpcTick,
+    cut: Option<QpcTick>,
+}
+
 impl VisitCoverage {
+    pub(in crate::platform::windows) fn delivered_input(&mut self, visit: VisitBinding, start: QpcTick, end: QpcTick) {
+        if start >= end { return; }
+        let history = self.input.get_mut();
+        if let Some(last) = history.last_mut() {
+            if last.visit == visit {
+                last.end = last.end.max(end);
+                return;
+            }
+            // The new opening owns its first tick even if the old proof extended past it.
+            last.end = last.end.min(start);
+        }
+        history.push(DeliveredInput { visit, start, end, cut: None });
+    }
+
+    pub(in crate::platform::windows) fn restrict_input(&self, visit: VisitBinding, before: QpcTick) {
+        if let Some(span) = self.input.borrow_mut().iter_mut().rev().find(|span| span.visit == visit) {
+            keep_earlier(&mut span.cut, before);
+        }
+    }
+
+    pub(in crate::platform::windows) fn take_input_cuts(&mut self, clock: crate::protocol::ClockOrigin)
+        -> Result<Vec<crate::package::journal::InputRange>, crate::protocol::ClockRangeError>
+    {
+        let mut cuts = Vec::new();
+        for span in self.input.get_mut().drain(..) {
+            let Some(cut) = span.cut else { continue };
+            let first = cut.max(span.start);
+            if first >= span.end { continue; }
+            // Each stored receipt k covers [k,k+1) us. Include the bucket
+            // of the last covered tick, not the bucket of the exclusive end.
+            let last = clock.time(QpcTick(span.end.0 - 1))?;
+            let end = last.0.checked_add(1).ok_or(crate::protocol::ClockRangeError::OutOfRange)?;
+            cuts.push(crate::package::journal::InputRange {
+                epoch: span.visit.epoch, start: clock.time(first)?, end: SessionTimeUs(end),
+            });
+        }
+        Ok(cuts)
+    }
+
     pub(in crate::platform::windows) fn record(&mut self, visit: VisitBinding, start: SessionTimeUs, before: SessionTimeUs) {
         if start >= before { return; }
         let rows = self.rows.get_mut();
@@ -395,11 +444,6 @@ impl WorkerSession {
 
     pub(in crate::platform::windows) fn source_dispatch(&self, phase: &SourcePreparation, target: &IdentityClaim) -> SourceDispatch {
         SourceDispatch { lifecycle: Arc::downgrade(&self.lifecycle), phase: phase.clone(), target: target.clone() }
-    }
-
-    #[cfg(test)]
-    pub(in crate::platform::windows) fn elevated_epoch(&self, epoch: AdmissionEpoch) -> bool {
-        self.lifecycle.lock().source.elevated_epoch == Some(epoch)
     }
 
     #[cfg(test)]
@@ -663,6 +707,8 @@ mod ordinary_proof_tests {
         SourceChange::request_once(&mut endpoint, &worker, epoch);
         assert!(endpoint.is_none());
         SourceChange::request_once(&mut endpoint, &worker, epoch);
+        assert_eq!(change.send.counts().depth, 1);
+        #[cfg(feature = "dev-log")]
         assert_eq!(change.send.counts().submitted, 1);
         assert!(capture.capture_source(epoch).is_none());
         assert!(!source_epoch_active(&facts, epoch));
@@ -730,7 +776,7 @@ mod ordinary_proof_tests {
     #[test]
     fn readiness_belongs_to_the_pending_preparation_until_shutdown() {
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (send, mut receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+        let (send, mut receive) = super::super::super::pipeline::channel::channel(Default::default());
         worker.updates = Some(send);
         let mut facts = worker.lifecycle.lock();
         facts.status.phase = SessionPhase::Starting;
@@ -747,7 +793,7 @@ mod ordinary_proof_tests {
         prepare_source(&worker.lifecycle, &mut facts).unwrap();
         assert!(!withdrawn.current());
         let next = facts.source.preparation.as_ref().unwrap().epoch;
-        let mut take = || receive.try_recv().unwrap().source_ready.unwrap();
+        let mut take = || super::super::ControllerUpdates::drain(&mut receive).unwrap().source_ready.unwrap();
         take().apply(&worker.lifecycle, &mut facts);
         assert!(facts.source.ready.is_none());
         report(next);
@@ -771,7 +817,7 @@ mod ordinary_proof_tests {
     fn selector_and_controller_share_the_blind_trace_limit() {
         use crate::package::metadata::SourceBlindReason;
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (send, mut receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+        let (send, mut receive) = super::super::super::pipeline::channel::channel(Default::default());
         worker.updates = Some(send);
         let interval = |start, end| SourceBlindInterval {
             epoch: AdmissionEpoch(1), start_t_us: SessionTimeUs(start), before_t_us: SessionTimeUs(end),
@@ -783,12 +829,12 @@ mod ordinary_proof_tests {
         push_source_blind(&mut facts, interval(5, 6));
         worker.record_source_blind(interval(3, 4));
         worker.record_source_blind(interval(1, 2));
-        merge_milestones(&mut facts.source.evidence, receive.try_recv().unwrap().milestones.unwrap());
+        merge_milestones(&mut facts.source.evidence, super::super::ControllerUpdates::drain(&mut receive).unwrap().milestones.unwrap());
         let snapshot = source_evidence(&facts).unwrap();
         assert_eq!(snapshot.blind.iter().map(|row| row.start_t_us.0).collect::<Vec<_>>(), [1, 3, 5]);
         facts.source.evidence.blind.resize(MAX_SOURCE_TRACE, interval(5, 6));
         worker.record_source_blind(interval(7, 8));
-        merge_milestones(&mut facts.source.evidence, receive.try_recv().unwrap().milestones.unwrap());
+        merge_milestones(&mut facts.source.evidence, super::super::ControllerUpdates::drain(&mut receive).unwrap().milestones.unwrap());
         assert_eq!(facts.source.evidence.blind.len(), MAX_SOURCE_TRACE);
         assert!(facts.source.evidence.truncated);
     }
@@ -797,7 +843,7 @@ mod ordinary_proof_tests {
     fn source_stop_does_not_wait_for_facts_and_cleanup_keeps_the_first_cause() {
         use crate::protocol::{ClockOrigin, QpcFrequency};
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (send, mut receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+        let (send, mut receive) = super::super::super::pipeline::channel::channel(Default::default());
         worker.updates = Some(send);
         let mut facts = worker.lifecycle.lock();
         facts.bounds.origin.get_or_init(|| ClockOrigin {
@@ -811,7 +857,7 @@ mod ordinary_proof_tests {
         assert!(facts.source.evidence.failure.is_none());
         worker.source_finalization_failed(screen_fix_elevated::Failure::Protocol);
         receive_source_failure(&worker.lifecycle, &mut facts);
-        facts.receive_source_history(receive.try_recv().unwrap().milestones.unwrap());
+        facts.receive_source_history(super::super::ControllerUpdates::drain(&mut receive).unwrap().milestones.unwrap());
         assert_eq!(facts.source.evidence.failure, Some(primary));
         assert_eq!(facts.source.evidence.cleanup_failure.unwrap().stage, SourceStage::Cleanup);
     }
@@ -820,10 +866,6 @@ mod ordinary_proof_tests {
     fn input_finishes_visits_before_tail_and_forwards_late_cuts() {
         use std::num::{NonZeroU32, NonZeroU64};
         use crate::protocol::{FocusGeneration, WindowId, ipc::{ProcessInstance, elevated::WindowInstance}};
-        use crate::session::AdmissionBoundary;
-        let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (send, mut receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
-        worker.updates = Some(send);
         let visit = VisitBinding {
             epoch: AdmissionEpoch(1), source_generation: NonZeroU64::MIN, grant: NonZeroU64::MIN, witness_revision: 0,
             foreground: WindowInstance {
@@ -831,32 +873,82 @@ mod ordinary_proof_tests {
             },
             focus_generation: FocusGeneration(0), focus_revision: 0, resync_revision: NonZeroU64::MIN,
         };
-        let second = VisitBinding { grant: NonZeroU64::new(2).unwrap(), ..visit };
+        let two = NonZeroU64::new(2).unwrap();
+        for second in [
+            VisitBinding { grant: two, source_generation: two, ..visit },
+            VisitBinding { focus_generation: FocusGeneration(1), focus_revision: 1, ..visit },
+            VisitBinding { resync_revision: two, ..visit },
+        ] {
+            check_forwarded_cut(visit, second);
+        }
+    }
+
+    fn check_forwarded_cut(visit: VisitBinding, second: VisitBinding) {
+        use crate::session::AdmissionBoundary;
+        let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
+        let (send, mut receive) = super::super::super::pipeline::channel::channel(Default::default());
+        worker.updates = Some(send);
         let closed = AdmissionBoundary { epoch: visit.epoch, qpc: QpcTick(35), time: SessionTimeUs(35) };
         let mut facts = worker.lifecycle.lock();
         facts.bounds.opened = Some(AdmissionBoundary { qpc: QpcTick(0), time: SessionTimeUs(0), ..closed });
         let mut coverage = VisitCoverage::default();
+        let clock = crate::protocol::ClockOrigin {
+            origin_qpc: QpcTick(0),
+            qpc_frequency: crate::protocol::QpcFrequency(std::num::NonZeroU64::new(10_000_000).unwrap()),
+        };
+        coverage.delivered_input(visit, QpcTick(10), QpcTick(250));
+        coverage.delivered_input(second, QpcTick(260), QpcTick(350));
+        coverage.restrict_input(second, QpcTick(350));
         coverage.record(visit, SessionTimeUs(1), SessionTimeUs(20));
+        coverage.restrict_input(visit, QpcTick(120));
         coverage.restrict(&worker, visit, SessionTimeUs(12));
         coverage.record(visit, SessionTimeUs(1), SessionTimeUs(25));
         coverage.record(second, SessionTimeUs(26), SessionTimeUs(40));
         assert_eq!(coverage.finish(&worker, Some(closed)), Some(closed.time));
         assert!(coverage.finish(&worker, None).is_none());
+        coverage.restrict_input(visit, QpcTick(100));
         coverage.restrict(&worker, visit, SessionTimeUs(10));
-        let batch = receive.try_recv().unwrap();
+        let batch = super::super::ControllerUpdates::drain(&mut receive).unwrap();
         for row in batch.visits { row.apply(&mut facts); }
         assert_eq!(facts.source.intervals[0].evidence.before_t_us, SessionTimeUs(12));
         for cut in batch.visit_cuts { cut.apply(&mut facts); }
         assert_eq!(facts.source.intervals[0].evidence.before_t_us, SessionTimeUs(10));
         assert_eq!(facts.source.intervals[1].evidence.before_t_us, closed.time);
         assert!(receive.try_recv().is_err());
+        // A later receipt cannot widen the old interval. The opening itself
+        // is excluded once its before boundary reaches the start.
+        coverage.restrict_input(visit, QpcTick(140));
+        coverage.restrict(&worker, visit, SessionTimeUs(14));
+        let batch = super::super::ControllerUpdates::drain(&mut receive).unwrap();
+        for cut in batch.visit_cuts { cut.apply(&mut facts); }
+        let evidence = source_evidence(&facts).unwrap();
+        assert_eq!(evidence.intervals.len(), 2);
+        assert_eq!(evidence.intervals[0].before_t_us, SessionTimeUs(10));
+        coverage.restrict_input(visit, QpcTick(10));
+        coverage.restrict(&worker, visit, SessionTimeUs(1));
+        let batch = super::super::ControllerUpdates::drain(&mut receive).unwrap();
+        for cut in batch.visit_cuts { cut.apply(&mut facts); }
+        let evidence = source_evidence(&facts).unwrap();
+        assert_eq!(evidence.intervals.len(), 1);
+        assert_eq!(evidence.intervals[0].start_t_us, SessionTimeUs(26));
+        assert_eq!(evidence.intervals[0].before_t_us, closed.time);
+        let cuts = coverage.take_input_cuts(clock).unwrap();
+        assert_eq!(cuts.len(), 1);
+        assert_eq!((cuts[0].start, cuts[0].end), (SessionTimeUs(1), SessionTimeUs(25)));
+
+        // A whole non-empty cut may fit inside one stored microsecond.
+        coverage.delivered_input(visit, QpcTick(1200), QpcTick(1209));
+        coverage.restrict_input(visit, QpcTick(1201));
+        let cuts = coverage.take_input_cuts(clock).unwrap();
+        assert_eq!(cuts.len(), 1);
+        assert_eq!((cuts[0].start, cuts[0].end), (SessionTimeUs(120), SessionTimeUs(121)));
     }
 
     #[test]
     fn delayed_tail_restricts_only_its_opening_even_when_trace_is_full() {
         use crate::session::AdmissionBoundary;
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (send, mut receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+        let (send, mut receive) = super::super::super::pipeline::channel::channel(Default::default());
         worker.updates = Some(send);
         let epoch = AdmissionEpoch(1);
         let first = AdmissionBoundary { epoch, qpc: QpcTick(0), time: SessionTimeUs(0) };
@@ -871,7 +963,7 @@ mod ordinary_proof_tests {
         worker.lifecycle.lock().record_source_coverage(next, None, SessionTimeUs(25), SessionTimeUs(35));
         let mut facts = worker.lifecycle.lock();
         facts.source.evidence.uncertified_tails.resize(MAX_SOURCE_TRACE, SourceTail { epoch, tail });
-        facts.receive_source_history(receive.try_recv().unwrap().milestones.unwrap());
+        facts.receive_source_history(super::super::ControllerUpdates::drain(&mut receive).unwrap().milestones.unwrap());
         assert_eq!(facts.source.intervals[0].evidence.before_t_us, tail.first_t_us);
         assert_eq!(facts.source.intervals[1].evidence.before_t_us, SessionTimeUs(35));
         assert!(facts.source.evidence.truncated);
@@ -881,9 +973,9 @@ mod ordinary_proof_tests {
     fn late_closure_caps_source_coverage_in_both_arrival_orders() {
         use crate::session::AdmissionBoundary;
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (send, mut receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+        let (send, mut receive) = super::super::super::pipeline::channel::channel(Default::default());
         worker.updates = Some(send);
-        let mut drain = || receive.try_recv().unwrap().ordinary.unwrap().apply(&mut worker.lifecycle.lock());
+        let mut drain = || super::super::ControllerUpdates::drain(&mut receive).unwrap().ordinary.unwrap().apply(&mut worker.lifecycle.lock());
         let epoch = AdmissionEpoch(1);
         let opened = AdmissionBoundary { epoch, qpc: QpcTick(0), time: SessionTimeUs(0) };
         let closed = AdmissionBoundary { qpc: QpcTick(20), time: SessionTimeUs(20), ..opened };

@@ -43,10 +43,6 @@ impl History {
             let domain = domains.at(position)?;
             if domain.epoch <= previous { return Err(super::rows::invalid()); }
             previous = domain.epoch;
-            if domain.source == SelectedSourceKind::Elevated {
-                coverage.push(ClosedCoverage::Whole);
-                continue;
-            }
             let partial_available = partial.is_none();
             let (kind, span) = source.with_resolved(domain.epoch, &directory.join(format!("epoch-{}", domain.epoch)), check,
                 |ordered| {
@@ -73,37 +69,34 @@ impl History {
         let count = super::domains::visit_closed(context, clock, check, |domain| {
             if self.domains.at(position)? != domain { return Err(super::rows::invalid()); }
             position += 1;
-            if domain.source == SelectedSourceKind::Ordinary {
-                source.with_resolved(domain.epoch, work, check, |ordered| {
-                    let old_kind = self.coverage[(position - 1) as usize];
-                    let owns_span = matches!(old_kind, ClosedCoverage::Partial | ClosedCoverage::Gap);
-                    let can_store_span = self.partial.is_none() || owns_span;
-                    let mut kind = ClosedCoverage::Empty;
-                    let mut partial: Option<Span> = None;
-                    let mut observe = |run| kind.observe(&mut partial, domain, can_store_span, run);
-                    let same = if old_kind == ClosedCoverage::Ordered {
-                        original.with_resolved(domain.epoch, &work.with_extension("original"), check, |prior| {
-                            ordered.same_allowed(&prior, domain.epoch, domain.span, &mut observe, check)
-                        })?
-                    } else {
-                        let mut prior = self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.into_iter().flatten();
-                        let mut same = true;
-                        ordered.emit_allowed_checked(domain.epoch, domain.span, |run| {
-                            observe(run);
-                            same &= prior.next() == Some(run);
-                            Ok(())
-                        }, check)?;
-                        same && prior.next().is_none()
-                    };
-                    if same { return Ok(()); }
-                    if self.revision == source.revision() { return Err(super::rows::invalid()); }
-                    if owns_span || partial.is_some() { self.partial = partial; }
-                    self.coverage[(position - 1) as usize] = kind;
-                    changed = true;
-                    Ok(())
-                })?;
-            }
-            Ok(())
+            source.with_resolved(domain.epoch, work, check, |ordered| {
+                let old_kind = self.coverage[(position - 1) as usize];
+                let owns_span = matches!(old_kind, ClosedCoverage::Partial | ClosedCoverage::Gap);
+                let can_store_span = self.partial.is_none() || owns_span;
+                let mut kind = ClosedCoverage::Empty;
+                let mut partial: Option<Span> = None;
+                let mut observe = |run| kind.observe(&mut partial, domain, can_store_span, run);
+                let same = if old_kind == ClosedCoverage::Ordered {
+                    original.with_resolved(domain.epoch, &work.with_extension("original"), check, |prior| {
+                        ordered.same_allowed(&prior, domain.epoch, domain.span, &mut observe, check)
+                    })?
+                } else {
+                    let mut prior = self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.into_iter().flatten();
+                    let mut same = true;
+                    ordered.emit_allowed_checked(domain.epoch, domain.span, |run| {
+                        observe(run);
+                        same &= prior.next() == Some(run);
+                        Ok(())
+                    }, check)?;
+                    same && prior.next().is_none()
+                };
+                if same { return Ok(()); }
+                if self.revision == source.revision() { return Err(super::rows::invalid()); }
+                if owns_span || partial.is_some() { self.partial = partial; }
+                self.coverage[(position - 1) as usize] = kind;
+                changed = true;
+                Ok(())
+            })
         })?;
         if self.domains.count() != count { return Err(super::rows::invalid()); }
         check()?;
@@ -157,9 +150,6 @@ impl History {
     /// Select only complete allowed runs containing this physical segment's requests.
     pub(crate) fn permission_batch(&self, domain: Domain, requests: Vec<Permission>,
         check: &dyn Fn() -> io::Result<()>, ordered_batch: impl FnOnce(Vec<Permission>) -> io::Result<PermissionBatch>) -> io::Result<PermissionBatch> {
-        if domain.source == SelectedSourceKind::Elevated {
-            return PermissionBatch::build(domain, None, requests, check);
-        }
         let Some(inline) = self.inline_runs(domain)? else {
             return ordered_batch(requests);
         };
@@ -186,7 +176,6 @@ impl History {
         let domain = self.domain(epoch, source)?;
         if !request.valid() { return Err(technical_error(io::ErrorKind::Other, "Invalid correction permission request")); }
         if !request.inside(domain.span) { return Ok(false); }
-        if source == SelectedSourceKind::Elevated { return Ok(true); }
         Ok(self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.into_iter().flatten().any(|run| request.inside(run)))
     }
 
@@ -199,7 +188,6 @@ impl History {
         check()?;
         let domain = self.domain(epoch, source)?;
         let Some(window) = domain.span.intersect(window) else { return Ok(()); };
-        if source == SelectedSourceKind::Elevated { return emit(window, true); }
         let mut cursor = window.start;
         for allowed in self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.into_iter().flatten().filter_map(|run| run.intersect(window)) {
             check()?;
@@ -255,19 +243,17 @@ impl PermissionBatch {
             return Ok(Self { domain, runs: Vec::new() });
         }
         let mut runs = Vec::new();
-        if domain.source != SelectedSourceKind::Elevated {
-            let ordered = ordered.ok_or_else(|| technical_error(io::ErrorKind::InvalidData, "Missing ordinary correction evidence"))?;
-            requests.sort_unstable_by_key(|request| request.start());
-            let mut seeds = requests.into_iter().peekable();
-            ordered.with_run_cursor(domain.epoch, domain.span, check, |next| {
-                while read_to_end || seeds.peek().is_some() {
-                    let Some(run) = next()? else { break; };
-                    check()?;
-                    if Self::consume_run(&mut seeds, run) { runs.push(run); }
-                }
-                Ok(())
-            })?;
-        }
+        let ordered = ordered.ok_or_else(|| technical_error(io::ErrorKind::InvalidData, "Missing correction evidence"))?;
+        requests.sort_unstable_by_key(|request| request.start());
+        let mut seeds = requests.into_iter().peekable();
+        ordered.with_run_cursor(domain.epoch, domain.span, check, |next| {
+            while read_to_end || seeds.peek().is_some() {
+                let Some(run) = next()? else { break; };
+                check()?;
+                if Self::consume_run(&mut seeds, run) { runs.push(run); }
+            }
+            Ok(())
+        })?;
         check()?;
         Ok(Self { domain, runs })
     }
@@ -286,7 +272,6 @@ impl PermissionBatch {
         }
         if !request.valid() { return Err(technical_error(io::ErrorKind::InvalidData, "Invalid correction permission request")); }
         if !request.inside(self.domain.span) { return Ok(false); }
-        if source == SelectedSourceKind::Elevated { return Ok(true); }
         let index = self.runs.partition_point(|run| run.start <= request.start());
         Ok(index != 0 && request.inside(self.runs[index - 1]))
     }

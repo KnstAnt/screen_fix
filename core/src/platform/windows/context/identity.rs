@@ -1,6 +1,8 @@
+#[cfg(feature = "dev-log")]
+use std::sync::atomic::Ordering;
 use std::{
     collections::VecDeque, path::Path,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, atomic::AtomicBool},
     thread, time::{Duration, Instant},
 };
 
@@ -74,6 +76,11 @@ pub(in crate::platform::windows) fn approved_image_index(image: &str, approved: 
     Ok(approved.iter().position(|entry| *entry == actual))
 }
 
+#[cfg(feature = "dev-log")]
+type Resolution = (ProcessInstance, Instant);
+#[cfg(not(feature = "dev-log"))]
+type Resolution = ProcessInstance;
+
 /// Cache only executable authorization for a verified process object. A
 /// window handle or the currently foreground app cannot grant authorization
 /// for an earlier packet.
@@ -81,11 +88,12 @@ pub(in crate::platform::windows) struct ApprovedProcesses<'a> {
     profile: &'a ResolvedProfile,
     cache: VecDeque<CachedApproval>,
     pending: VecDeque<(ProcessInstance, Instant)>,
-    requests: Arc<concurrent_queue::ConcurrentQueue<ProcessInstance>>,
+    requests: Arc<concurrent_queue::ConcurrentQueue<Resolution>>,
+    #[cfg(feature = "dev-log")]
+    traffic: Arc<crate::devlog::traffic::Counts>,
     completed: channel::Sender<(ProcessInstance, Result<Option<usize>, ResolutionError>)>,
     owner: Option<thread::JoinHandle<()>>,
     results: channel::Receiver<(ProcessInstance, Result<Option<usize>, ResolutionError>)>,
-    stop: Arc<AtomicBool>,
     /// The resolver is blocked or gone (§6.2 row 15). Alternative spellings
     /// stay approval-unknown; no replacement thread is started.
     lost: bool,
@@ -96,8 +104,10 @@ impl<'a> ApprovedProcesses<'a> {
     pub fn new(profile: &'a ResolvedProfile) -> Self {
         let (completed, results) = channel::channel(Default::default());
         Self { profile, cache: VecDeque::with_capacity(PROCESS_CACHE), pending: VecDeque::with_capacity(PROCESS_CACHE),
+            #[cfg(feature = "dev-log")]
+            traffic: Default::default(),
             requests: Arc::new(concurrent_queue::ConcurrentQueue::bounded(channel::CAPACITY)), completed, results,
-            stop: Arc::new(AtomicBool::new(false)), owner: None, lost: false, start_failed: false }
+            owner: None, lost: false, start_failed: false }
     }
 
     fn start_pending(&mut self) -> Result<(), ()> {
@@ -107,18 +117,21 @@ impl<'a> ApprovedProcesses<'a> {
         if self.owner.is_some() || self.requests.is_empty() { return Ok(()); }
         let Some(lease) = StaticLease::claim(&RESOLVER_ACTIVE) else { return Ok(()) };
         let requests = self.requests.clone();
+        #[cfg(feature = "dev-log")]
+        let traffic = self.traffic.clone();
         let completed = self.completed.clone();
-        let stop = self.stop.clone();
         let approved = self.profile.approved_identities().to_vec();
         self.owner = Some(thread::Builder::new().name("executable-path-resolution".into()).spawn(crate::devlog::inherit(move || {
             let _lease = lease;
-            while !stop.load(Ordering::Acquire) {
+            while !requests.is_closed() {
                 let Ok(proof) = requests.pop() else { break };
+                #[cfg(feature = "dev-log")]
+                let proof = { traffic.received(proof.1.elapsed()); proof.0 };
                 let index = ProcessHandle::open_instance(proof)
                     .ok_or(ResolutionError::ProcessIdentityUnavailable)
                     .and_then(|process| approved_index(&process, &approved)
                         .map_err(|()| ResolutionError::ExecutablePathUnavailable));
-                if stop.load(Ordering::Acquire) { break; }
+                if requests.is_closed() { break; }
                 completed.send((proof, index));
             }
         })).map_err(|_| ())?);
@@ -167,7 +180,7 @@ impl<'a> ApprovedProcesses<'a> {
         // Only this owner may start another thread, after observing the exit.
         if !lost { lost = self.start_pending().is_err(); }
         if lost {
-            self.stop.store(true, Ordering::Release);
+            self.requests.close();
             self.pending.clear();
         }
         let newly = lost && !self.lost;
@@ -197,13 +210,29 @@ impl<'a> ApprovedProcesses<'a> {
         let index = match approval_match(&process.image_path()?, self.profile.approved_identities()).ok()? {
             ApprovalMatch::Resolved(index) => index,
             ApprovalMatch::Canonicalize(_) => {
-                if !self.lost && !self.start_failed && self.pending.len() < PROCESS_CACHE
+                if !self.lost && !self.start_failed
                     && !self.pending.iter().any(|(pending, _)| *pending == proof)
                 {
-                    if let Ok(displaced) = self.requests.force_push(proof) {
-                        if let Some(old) = displaced { self.pending.retain(|(pending, _)| *pending != old); }
+                    #[cfg(feature = "dev-log")]
+                    let submitted = {
+                        self.traffic.attempts.fetch_add(1, Ordering::Relaxed);
+                        (proof, Instant::now())
+                    };
+                    #[cfg(not(feature = "dev-log"))]
+                    let submitted = proof;
+                    if let Ok(_displaced) = self.requests.force_push(submitted) {
+                        #[cfg(feature = "dev-log")]
+                        {
+                            self.traffic.accepted.fetch_add(1, Ordering::Relaxed);
+                            self.traffic.peak(if _displaced.is_some() { channel::CAPACITY } else { self.requests.len() } as u64);
+                            if let Some((_, sent)) = _displaced { self.traffic.replaced(sent.elapsed()); }
+                        }
+                        if self.pending.len() == PROCESS_CACHE { self.pending.pop_front(); }
                         self.pending.push_back((proof, Instant::now()));
                         self.start_failed = self.start_pending().is_err();
+                    } else {
+                        #[cfg(feature = "dev-log")]
+                        self.traffic.closed.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 // Unknown approval remains private. A later result may admit
@@ -220,7 +249,12 @@ impl Drop for ApprovedProcesses<'_> {
     fn drop(&mut self) {
         // A blocked filesystem call retains only its own process handle and
         // immutable identities. Input and Stop never join that native call.
-        self.stop.store(true, Ordering::Release);
         self.requests.close();
+        #[cfg(feature = "dev-log")]
+        {
+            self.traffic.report("identity", "resolve", "close", channel::CAPACITY);
+            crate::devlog::devlog!("fifo", "identity_depth={} identity_results={:?} pending={} lost={}",
+                self.requests.len(), self.results.counts(), self.pending.len(), self.lost);
+        }
     }
 }

@@ -5,12 +5,47 @@ use crate::package::revocation::rows::Rows;
 use crate::package::revocation::journal::{Ordered, SourceOrder};
 use repair::{ImageEvidence, ImageProvenance};
 
+#[cfg(feature = "dev-log")]
+#[derive(Default, Debug, serde::Serialize)]
+struct PassCounts {
+    passes: u64,
+    full: u64,
+    suffix: u64,
+    retry: u64,
+    withdrawal: u64,
+    epoch_change: u64,
+    empty_prefix: u64,
+    no_unread_rows: u64,
+    no_candidates: u64,
+    previous_revision: Option<u64>,
+    revision: Option<u64>,
+    start_offset: u64,
+    selection_us: u128,
+    read_rows: u64,
+    read_bytes: u64,
+    selected: u64,
+    checked: u64,
+    rejected: u64,
+    source_orders: u64,
+    resolved_orders: u64,
+    source_rows: u64,
+    rewrite_requests: u64,
+}
+
 #[derive(Default)]
 pub struct Progress {
+    pub(in crate::platform::windows) rows: Option<crate::platform::windows::pipeline::channel::Sender<crate::platform::windows::still_rows::Update>>,
+    pub(in crate::platform::windows) bans: Option<crate::platform::windows::context::MediaBans>,
+    #[cfg(feature = "dev-log")] counts: PassCounts,
     epochs: Epochs,
-    ingress: Option<crate::platform::windows::pipeline::channel::Receiver<MediaUpdate>>,
+    ingress: Option<crate::platform::windows::pipeline::channel::Receiver<RepairUpdate>>,
+    withdrawals: Option<crate::platform::windows::pipeline::channel::Receiver<Withdrawal>>,
     sequence: u64, offset: u64, wait: WaitFor,
+    // Independent maxima over committed captures, including late arrivals.
+    prefix_bounds: Option<(AdmissionEpoch, SessionTimeUs)>,
+    // Accepted frame identities survive the sweep and transfer at Stop.
     active: Withdrawals,
+    // Only this batch schedules a pass over already published occurrences.
     received: Withdrawals,
     withdrawal_revision: u64,
     first_pending: Option<(u64, u64)>,
@@ -22,7 +57,17 @@ pub struct Progress {
 }
 impl Progress {
     pub(in crate::platform::windows) fn connect(&mut self, live: &Handle, wake: Arc<crate::platform::windows::pipeline::Wake>) -> io::Result<()> {
+        let (direct, withdrawals) = crate::platform::windows::pipeline::channel::channel(wake.clone());
         let (sender, receiver) = crate::platform::windows::pipeline::channel::channel(wake);
+        #[cfg(feature = "dev-log")]
+        sender.classify(&["Epoch", "History"], |update| match update {
+            RepairUpdate::Epoch(_) => 0,
+            RepairUpdate::History(..) => 1,
+        });
+        #[cfg(feature = "dev-log")]
+        direct.classify(&["Withdrawal"], |_| 0);
+        live.0.png_withdrawals.set(direct).map_err(|_| invalid())?;
+        self.withdrawals = Some(withdrawals);
         live.0.png_updates.set(sender).map_err(|_| invalid())?;
         self.ingress = Some(receiver);
         // Some isolated fixtures attach their PNG owner after simulating start.
@@ -36,28 +81,42 @@ impl Progress {
         if self.ingress.is_none() { self.connect(live, Default::default()).unwrap(); }
     }
 
-    fn mark_active(&mut self, id: FrameId, captured: SessionTimeUs) {
-        if self.active.accept(id, captured) {
+    pub(in crate::platform::windows) fn mark_active(&mut self, id: FrameId, captured: SessionTimeUs) {
+        if self.active.insert(id, captured) {
             self.withdrawal_revision = self.withdrawal_revision.wrapping_add(1);
         }
     }
 
-    pub(in crate::platform::windows) fn receive_events(&mut self) {
+    pub(in crate::platform::windows) fn receive_withdrawals(&mut self) {
         for _ in 0..crate::platform::windows::pipeline::channel::CAPACITY {
-            let Some(update) = self.ingress.as_mut().and_then(|input| input.try_recv().ok()) else { break; };
-            match update {
-                MediaUpdate::Repair(repair) => self.epochs.receive(repair),
-                MediaUpdate::Withdrawal { id, captured } => {
-                    // A previously issued rewrite remains due after the active mark ages out.
-                    self.received.insert(id, captured);
-                    self.mark_active(id, captured);
-                }
+            let Some(update) = self.withdrawals.as_mut().and_then(|input| input.try_recv().ok()) else { break; };
+            // A previously issued rewrite remains due after the active mark ages out.
+            self.received.insert(update.id, update.captured);
+            self.mark_active(update.id, update.captured);
+            if let Some(rows) = &self.rows {
+                rows.send(crate::platform::windows::still_rows::Update::Withdrawal(update));
             }
         }
     }
 
+    pub(in crate::platform::windows) fn receive_events(&mut self) {
+        if let Some(bans) = &mut self.bans { bans.latest(); }
+        self.receive_withdrawals();
+        for _ in 0..crate::platform::windows::pipeline::channel::CAPACITY {
+            let Some(update) = self.ingress.as_mut().and_then(|input| input.try_recv().ok()) else { break; };
+            self.epochs.receive(update);
+        }
+    }
+
+    pub(in crate::platform::windows) fn has_history_batch(&self) -> bool {
+        self.epochs.changes.is_some()
+    }
+
     pub(in crate::platform::windows) fn expire(&mut self, now: SessionTimeUs) {
-        self.active.expire(SessionTimeUs(now.0.saturating_sub(CLEANUP_PERIOD.as_micros() as i64)));
+        let cutoff = SessionTimeUs(now.0.saturating_sub(CLEANUP_PERIOD.as_micros() as i64));
+        for (_, captured) in self.active.ranges.values_mut() {
+            if captured.is_some_and(|at| at < cutoff) { *captured = None; }
+        }
     }
     pub(in crate::platform::windows) fn withdrawal_revision(&self) -> u64 { self.withdrawal_revision }
     pub(in crate::platform::windows) fn withdrawn(&self, id: FrameId) -> bool { self.active.contains(id) }
@@ -69,15 +128,30 @@ impl Progress {
 
     pub(in crate::platform::windows) fn finish(mut self) -> Withdrawals {
         self.receive_events();
-        self.active.include(self.received);
+        // Each received withdrawal was marked before forwarding to Stills.
+        // A consumed, empty or interrupted pass cannot change that identity.
         self.active
     }
 
     #[cfg(test)] pub fn sequence(&self) -> u64 { self.sequence }
     pub fn report_operations(&self) {
         #[cfg(feature = "dev-log")]
+        if let Some(input) = &self.withdrawals {
+            crate::devlog::devlog!("fifo", "png_withdrawals={:?}", input.counts());
+            for op in input.operation_counts() { crate::devlog::devlog!("fifo", "png_withdrawals={op:?}"); }
+        }
+        #[cfg(feature = "dev-log")]
+        if let Some(input) = &self.ingress {
+            crate::devlog::devlog!("fifo", "png_updates={:?}", input.counts());
+            for op in input.operation_counts() { crate::devlog::devlog!("fifo", "png_updates={op:?}"); }
+        }
+        #[cfg(feature = "dev-log")]
         crate::devlog::devlog!("approval_repair", "action=png_operations ingested={} evaluated={} pending_rows={}",
             self.sequence, self.evaluated, self.pending_rows);
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("approval_repair", "action=png_passes {:?}", self.counts);
+        #[cfg(all(test, feature = "dev-log"))]
+        crate::platform::windows::video_diagnostics::fixture_correction(&self.counts);
     }
     #[cfg(test)] pub fn fixture_after_occurrence(&mut self, hook: impl FnOnce(&Handle) -> io::Result<()> + Send + 'static) { self.after_occurrence = Some(Box::new(hook)); }
     #[cfg(test)] pub fn fixture_before_decision(&mut self, hook: impl FnOnce(&Handle) -> io::Result<()> + Send + 'static) { self.before_decision = Some(Box::new(hook)); }
@@ -90,11 +164,12 @@ struct Occurrence {
     start: (u64, u64),
     sequence: u64,
     row: ImageProvenance,
-    withdrawn: bool,
+    state: Disposition,
 }
 pub fn dirty_pending(progress: &Progress) -> bool {
     progress.ingress.as_ref().is_some_and(|input| !input.is_empty())
-        || !progress.received.ranges.is_empty() || progress.epochs.changes.is_some()
+        || progress.withdrawals.as_ref().is_some_and(|input| !input.is_empty())
+        || !progress.received.is_empty() || progress.has_history_batch()
 }
 // The PNG writer owns these two sort views only for its current provenance pass.
 struct PassOrder {
@@ -102,6 +177,10 @@ struct PassOrder {
     owned: bool,
     source: Option<SourceOrder>,
     resolved: Option<(u64, Ordered)>,
+    #[cfg(feature = "dev-log")] sources: u64,
+    #[cfg(feature = "dev-log")] resolutions: u64,
+    #[cfg(feature = "dev-log")] checked: u64,
+    #[cfg(feature = "dev-log")] source_rows: u64,
 }
 impl PassOrder {
     fn ordered(&mut self, snapshot: &Snapshot, epoch: u64) -> io::Result<&Ordered> {
@@ -110,13 +189,21 @@ impl PassOrder {
             self.clear()?;
             fs::create_dir(&self.directory)?;
             self.owned = true;
-            self.source = Some(snapshot.prefix.source_for_operation(snapshot.clock, &self.directory, &check)?);
+            self.source = Some(crate::platform::windows::trace_result!(CorrectionSource, [0, epoch, snapshot.prefix.revision()], {
+                snapshot.prefix.source_for_operation(snapshot.clock, &self.directory, &check)
+            })?);
+            #[cfg(feature = "dev-log")]
+            { self.sources += 1; self.source_rows += snapshot.prefix.revision(); }
         }
         let source = self.source.as_ref().ok_or_else(invalid)?;
         if self.resolved.as_ref().is_none_or(|(current, _)| *current != epoch) {
             let directory = self.directory.join("resolved");
             if self.resolved.take().is_some() && source.revision() != 0 { fs::remove_dir_all(&directory)?; }
-            self.resolved = Some((epoch, source.resolve_for_operation(epoch, &directory, &check)?));
+            self.resolved = Some((epoch, crate::platform::windows::trace_result!(CorrectionResolve, [0, epoch, source.revision()], {
+                source.resolve_for_operation(epoch, &directory, &check)
+            })?));
+            #[cfg(feature = "dev-log")]
+            { self.resolutions += 1; }
         }
         Ok(&self.resolved.as_ref().ok_or_else(invalid)?.1)
     }
@@ -130,23 +217,22 @@ impl PassOrder {
         Ok(())
     }
 }
-fn evaluate(snapshot: &Snapshot, rows: &[Occurrence], progress: &Progress, order: &mut PassOrder) -> io::Result<Vec<Disposition>> {
+fn evaluate(snapshot: &Snapshot, rows: &mut [Occurrence], progress: &Progress, order: &mut PassOrder) -> io::Result<()> {
     use crate::package::revocation::history::{Permission, PermissionBatch};
-    let mut answers = Vec::with_capacity(rows.len());
     let mut captures = Vec::new();
-    for (position, occurrence) in rows.iter().enumerate() {
+    for (position, occurrence) in rows.iter_mut().enumerate() {
         snapshot.check()?;
-        answers.push(match occurrence.row.evidence {
-            ImageEvidence::Elevated { published: true } => Disposition::Allowed,
-            ImageEvidence::Elevated { published: false } => Disposition::Ignored,
-            ImageEvidence::Ordinary { id, .. } if occurrence.withdrawn || progress.withdrawn(id) => Disposition::Rejected,
-            ImageEvidence::Ordinary { admission, bounds, .. } => {
+        occurrence.state = match occurrence.row.evidence {
+            ImageEvidence::LegacyElevated { published: true } => Disposition::Allowed,
+            ImageEvidence::LegacyElevated { published: false } => Disposition::Ignored,
+            ImageEvidence::Capture { id, .. } if matches!(occurrence.state, Disposition::Rejected) || progress.withdrawn(id) => Disposition::Rejected,
+            ImageEvidence::Capture { admission, bounds, .. } => {
                 captures.push((admission, bounds, position));
                 Disposition::Allowed
             }
-        });
+        };
     }
-    if captures.is_empty() { return Ok(answers); }
+    if captures.is_empty() { return Ok(()); }
     captures.sort_unstable_by_key(|(admission, _, _)| admission.0);
     let mut requests = Vec::new();
     let current = snapshot.refresh()?;
@@ -154,59 +240,79 @@ fn evaluate(snapshot: &Snapshot, rows: &[Occurrence], progress: &Progress, order
         let admission = group[0].0;
         let Some(epoch) = progress.epochs.get(admission)
         else {
-            for &(_, _, position) in group { answers[position] = Disposition::Pending(WaitFor::epoch()); }
+            for &(_, _, position) in group { rows[position].state = Disposition::Pending(WaitFor::epoch()); }
             continue;
         };
+        // The admission and both snapshot fences are fixed for this group.
+        // Leave an entirely pending group untouched, including error ordering.
+        let mut ready_domain = None;
         for &(_, bounds, position) in group {
             let wait = WaitFor::capture(bounds.latest, snapshot.fence, epoch.end)?;
             if wait.pending() {
-                answers[position] = Disposition::Pending(wait);
+                rows[position].state = Disposition::Pending(wait);
                 continue;
             }
-            let end = epoch.end.unwrap_or(snapshot.fence).min(snapshot.fence).min(current.fence);
-            let span = crate::package::revocation::domains::closed_span(epoch.start, end)?;
-            let domain = Domain { epoch: epoch.epoch.0, source: epoch.source, span };
+            let domain = if let Some(domain) = ready_domain { domain } else {
+                let end = epoch.end.unwrap_or(snapshot.fence).min(snapshot.fence).min(current.fence);
+                let span = crate::package::revocation::domains::closed_span(epoch.start, end)?;
+                let domain = Domain { epoch: epoch.epoch.0, source: epoch.source, span };
+                ready_domain = Some(domain);
+                domain
+            };
             requests.push((domain, Permission::Capture(bounds), position));
         }
     }
     drop(captures);
-    if requests.is_empty() { return Ok(answers); }
+    if requests.is_empty() { return Ok(()); }
     for group in requests.chunk_by(|a, b| a.0.epoch == b.0.epoch) {
         let domain = group[0].0;
         let ordered = order.ordered(&current, domain.epoch)?;
         let seeds = group.iter().map(|&(_, request, _)| request).collect();
+        #[cfg(feature = "dev-log")]
+        let _permission = crate::platform::windows::video_diagnostics::owner_span(
+            crate::platform::windows::video_diagnostics::Stage::CorrectionPermission, [0, domain.epoch, group.len() as u64]);
         let batch = PermissionBatch::for_live_requests(domain, ordered, seeds, &|| current.check())?;
         for &(_, request, position) in group {
             current.check()?;
-            answers[position] = if batch.permits(domain.epoch, SelectedSourceKind::Ordinary, request)? {
+            let ImageEvidence::Capture { source, .. } = rows[position].row.evidence else { return Err(invalid()); };
+            rows[position].state = if batch.permits(domain.epoch, source, request)? {
                 Disposition::Allowed
             } else { Disposition::Forbidden };
         }
+        #[cfg(feature = "dev-log")]
+        { order.checked += group.len() as u64; }
     }
     current.check()?;
-    Ok(answers)
+    Ok(())
 }
-pub(super) fn correct(owner: &Handle, progress: &mut Progress,
+pub(super) fn correct(owner: &Handle, clock: crate::protocol::ClockOrigin, progress: &mut Progress,
     end: crate::package::journal::ReadablePrefix,
     mut reconcile: impl FnMut(super::RevokedImages) -> io::Result<()>) -> io::Result<ImageCorrection> {
     use super::super::bundles::Impact;
     let committed = end.rows;
-    owner.check_snapshot(true)?;
+    owner.check_snapshot(true, &owner.0.worker)?;
     if end.rows < progress.sequence || end.bytes < progress.offset
         || end.rows == progress.sequence && end.bytes != progress.offset { return Err(invalid()); }
+    #[cfg(feature = "dev-log")]
+    { progress.counts.passes += 1; }
     if committed == 0 {
+        #[cfg(feature = "dev-log")]
+        { progress.counts.empty_prefix += 1; }
         let _ = progress.receive_updates();
         return Ok(ImageCorrection::Complete);
     }
     progress.receive_events();
-    let snapshot = owner.snapshot_from(true, progress.epochs.readable)?;
+    let snapshot = owner.snapshot_from(true, Some(clock), progress.epochs.readable)?;
     let updates = progress.epochs.changes.take();
     let changes = if let Some(changes) = updates {
         let (batch, remainder) = changes.batch(&snapshot)?;
         progress.epochs.changes = remainder;
         Some(batch)
     } else { None };
-    let dispatch = !progress.received.is_empty() || changes.is_some();
+    let mut prefix_bounds = progress.prefix_bounds;
+    let dispatch = !progress.received.is_empty() || changes.as_ref().is_some_and(|batch| {
+        progress.wait.pending() || prefix_bounds.is_some_and(|(epoch, latest)| batch.affects_prefix(epoch, latest))
+    });
     let retry = progress.wait.pending() && (dispatch || progress.wait.reached(Some(snapshot.fence)));
     // Revisit the unresolved range and then resume at the first unread row.
     let pending = progress.first_pending;
@@ -216,32 +322,57 @@ pub(super) fn correct(owner: &Handle, progress: &mut Progress,
     let mut waiting = if retry { WaitFor::default() } else { progress.wait };
     let mut first_pending = if retry { None } else { pending };
     let mut last_pending_seq = if retry { 0 } else { progress.last_pending_seq };
+    #[cfg(feature = "dev-log")]
+    let (mut read_rows, mut bytes_read, mut rejected, mut rewrites) = (0_u64, 0_u64, 0_u64, 0_u64);
+    #[cfg(feature = "dev-log")]
+    let selected_before = progress.evaluated;
+    #[cfg(feature = "dev-log")]
+    {
+        let counts = &mut progress.counts;
+        counts.previous_revision = counts.revision;
+        counts.revision = Some(snapshot.prefix.revision());
+        counts.start_offset = offset;
+        counts.retry += u64::from(retry);
+        counts.withdrawal += u64::from(!progress.received.is_empty());
+        counts.epoch_change += u64::from(changes.is_some());
+        counts.suffix += u64::from(!dispatch && !retry && sequence < end.rows);
+        counts.no_unread_rows += u64::from(sequence == end.rows);
+    }
     if sequence < end.rows {
         let withdrawals = std::mem::take(&mut progress.received);
-        let mut order = PassOrder { directory: owner.root().join("png-source"), owned: false, source: None, resolved: None };
+        #[cfg(feature = "dev-log")]
+        let mut selection = std::time::Duration::ZERO;
+        let mut order = PassOrder { directory: owner.root().join("png-source"), owned: false, source: None, resolved: None,
+            #[cfg(feature = "dev-log")] sources: 0,
+            #[cfg(feature = "dev-log")] resolutions: 0,
+            #[cfg(feature = "dev-log")] checked: 0,
+            #[cfg(feature = "dev-log")] source_rows: 0,
+        };
         let result = (|| -> io::Result<()> {
             let path = owner.root().join("raw/image_provenance.jsonl");
+            #[cfg(feature = "dev-log")]
+            let mut scanning = std::time::Instant::now();
             let mut rows = Rows::resume_prefix(&path, sequence, offset, end)?;
             let mut last_epoch = None;
             let mut candidates = super::RevokedImages::default();
             let mut selected_rows = Vec::new();
             let mut finish_rows = |rows: &mut Vec<Occurrence>, progress: &mut Progress| -> io::Result<()> {
-                let answers = crate::platform::windows::trace_result!(CorrectionEvaluate, [0, 0, committed], {
+                crate::platform::windows::trace_result!(CorrectionEvaluate, [0, 0, committed], {
                     evaluate(&snapshot, rows, progress, &mut order)
                 })?;
-                for (occurrence, mut state) in rows.drain(..).zip(answers) {
+                for occurrence in rows.drain(..) {
+                    let mut state = occurrence.state;
                     if matches!(state, Disposition::Forbidden)
-                        && let ImageEvidence::Ordinary { id, bounds, .. } = occurrence.row.evidence
+                        && let ImageEvidence::Capture { id, captured, .. } = occurrence.row.evidence
                     {
-                        let captured = SessionTimeUs(bounds.earliest.0.midpoint(bounds.latest.0));
-                        if progress.withdrawn(id) || withdraw(owner, id, captured)? {
+                        if progress.withdrawn(id) || withdraw(owner, Some(snapshot.clock), id, captured)? {
                             progress.mark_active(id, captured);
                             state = Disposition::Rejected;
                         }
                     }
                     #[cfg(test)]
                     if retry && occurrence.sequence == progress.last_pending_seq {
-                        if let ImageEvidence::Ordinary { admission, bounds, .. } = occurrence.row.evidence {
+                        if let ImageEvidence::Capture { admission, bounds, .. } = occurrence.row.evidence {
                             eprintln!("PNG retry seq={} epoch={} registered={} latest={} fence={} evidence_revision={} decision={state:?}",
                                 occurrence.sequence, admission.0, progress.epochs.get(admission).is_some(),
                                 bounds.latest.0, snapshot.fence.0, snapshot.prefix.revision());
@@ -253,12 +384,18 @@ pub(super) fn correct(owner: &Handle, progress: &mut Progress,
                         if first_pending.is_none_or(|prior| occurrence.start.0 < prior.0) { first_pending = Some(occurrence.start); }
                     }
                     if matches!(state, Disposition::Rejected)
-                        && let ImageEvidence::Ordinary { id, .. } = occurrence.row.evidence
+                        && let ImageEvidence::Capture { id, .. } = occurrence.row.evidence
                     {
+                        #[cfg(feature = "dev-log")]
+                        { rejected += 1; }
                         candidates.files.insert(occurrence.row.file);
                         candidates.frames.insert(id);
                         if candidates.frames.len() == crate::package::revocation::journal::CHUNK_RECORDS {
-                            reconcile(std::mem::take(&mut candidates))?;
+                            #[cfg(feature = "dev-log")]
+                            { rewrites += 1; }
+                            crate::platform::windows::trace_result!(CorrectionRewrite, [0, 0, committed], {
+                                reconcile(std::mem::take(&mut candidates))
+                            })?;
                         }
                     }
                 }
@@ -272,6 +409,8 @@ pub(super) fn correct(owner: &Handle, progress: &mut Progress,
                     rows = Rows::resume_prefix(&path, sequence, offset, end)?;
                 }
                 let Some(value) = rows.next(&|| snapshot.check())? else { break; };
+                #[cfg(feature = "dev-log")]
+                { read_rows += 1; bytes_read += rows.last_size(); }
                 let start = (sequence, offset);
                 sequence = value["seq"].as_u64().ok_or_else(invalid)?;
                 offset = offset.checked_add(rows.last_size()).ok_or_else(invalid)?;
@@ -279,10 +418,16 @@ pub(super) fn correct(owner: &Handle, progress: &mut Progress,
                 let fresh = sequence > progress.sequence;
                 let recheck_pending = retry && pending.is_some_and(|(before, _)| sequence > before && sequence <= progress.last_pending_seq);
                 let mut selected = fresh || recheck_pending;
-                let mut already_withdrawn = false;
-                if let ImageEvidence::Ordinary { id, admission, bounds } = row.evidence {
-                    already_withdrawn = withdrawals.contains(id);
-                    selected |= already_withdrawn;
+                let mut state = Disposition::Allowed;
+                if let ImageEvidence::Capture { id, admission, bounds, .. } = row.evidence {
+                    if fresh {
+                        let (epoch, latest) = prefix_bounds.unwrap_or((admission, bounds.latest));
+                        prefix_bounds = Some((epoch.max(admission), latest.max(bounds.latest)));
+                    }
+                    if withdrawals.contains(id) {
+                        state = Disposition::Rejected;
+                        selected = true;
+                    }
                     if !selected && let Some(range) = &changes {
                         if last_epoch.is_none_or(|(epoch, _)| epoch != admission.0) {
                             last_epoch = Some((admission.0, range.impact(admission.0, progress.epochs.entries.get(&admission))));
@@ -302,17 +447,54 @@ pub(super) fn correct(owner: &Handle, progress: &mut Progress,
                     progress.evaluated = progress.evaluated.saturating_add(1);
                     if recheck_pending { progress.pending_rows = progress.pending_rows.saturating_add(1); }
                 }
-                selected_rows.push(Occurrence { start, sequence, row, withdrawn: already_withdrawn });
+                selected_rows.push(Occurrence { start, sequence, row, state });
                 if selected_rows.len() == crate::package::revocation::journal::CHUNK_RECORDS {
+                    #[cfg(feature = "dev-log")]
+                    { selection += scanning.elapsed(); }
                     finish_rows(&mut selected_rows, progress)?;
+                    #[cfg(feature = "dev-log")]
+                    { scanning = std::time::Instant::now(); }
                 }
             }
+            #[cfg(feature = "dev-log")]
+            { selection += scanning.elapsed(); }
             if !selected_rows.is_empty() { finish_rows(&mut selected_rows, progress)?; }
             if !candidates.frames.is_empty() {
-                reconcile(candidates)?;
+                #[cfg(feature = "dev-log")]
+                { rewrites += 1; }
+                crate::platform::windows::trace_result!(CorrectionRewrite, [0, 0, committed], {
+                    reconcile(candidates)
+                })?;
             }
             Ok(())
         })();
+        #[cfg(feature = "dev-log")]
+        {
+            let counts = &mut progress.counts;
+            let selected = progress.evaluated - selected_before;
+            counts.selected += selected;
+            counts.checked += order.checked;
+            counts.selection_us += selection.as_micros();
+            counts.read_rows += read_rows;
+            counts.read_bytes += bytes_read;
+            counts.full += u64::from(read_rows == end.rows);
+            #[cfg(test)]
+            if read_rows == end.rows {
+                crate::platform::windows::video_diagnostics::fixture_full_pass(|| serde_json::json!({
+                    "pass":counts.passes, "revision":snapshot.prefix.revision(), "rows":read_rows, "bytes":bytes_read,
+                    "history_rows":snapshot.prefix.readable_prefix().rows, "history_bytes":snapshot.prefix.readable_prefix().bytes,
+                    "new_rows":end.rows.saturating_sub(progress.sequence), "retry":retry, "withdrawal":!withdrawals.is_empty(),
+                    "changes":changes.is_some(), "selected":selected, "checked":order.checked, "rejected":rejected,
+                    "selection_us":selection.as_micros(), "rewrites":rewrites
+                }));
+            }
+            counts.no_candidates += u64::from(selected == 0);
+            counts.rejected += rejected;
+            counts.source_orders += order.sources;
+            counts.resolved_orders += order.resolutions;
+            counts.source_rows += order.source_rows;
+            counts.rewrite_requests += rewrites;
+        }
         let cleanup = order.clear();
         if let Err(error) = result {
             progress.received.include(withdrawals);
@@ -320,14 +502,12 @@ pub(super) fn correct(owner: &Handle, progress: &mut Progress,
         }
         cleanup?;
     }
+    progress.prefix_bounds = prefix_bounds;
     progress.sequence = end.rows;
     progress.offset = end.bytes;
     progress.wait = waiting;
     progress.first_pending = first_pending;
     progress.last_pending_seq = last_pending_seq;
-    if dirty_pending(progress) {
-        owner.0.worker.pipeline_notify().correction_changed();
-    }
     Ok(if waiting.pending() { ImageCorrection::Pending(waiting) } else { ImageCorrection::Complete })
 }
 
@@ -342,10 +522,10 @@ fn png_epoch_fifo_keeps_the_close_when_the_opening_is_evicted() {
             start: SessionTimeUs(id as i64), end },
         opened: id, updated: revision,
     };
-    sender.send(MediaUpdate::Repair(RepairUpdate::Epoch(entry(1, None, 1))));
-    sender.send(MediaUpdate::Repair(RepairUpdate::Epoch(entry(1, Some(SessionTimeUs(2)), 2))));
+    sender.send(RepairUpdate::Epoch(entry(1, None, 1)));
+    sender.send(RepairUpdate::Epoch(entry(1, Some(SessionTimeUs(2)), 2)));
     for id in 2..=channel::CAPACITY as u64 {
-        sender.send(MediaUpdate::Repair(RepairUpdate::Epoch(entry(id, None, id + 1))));
+        sender.send(RepairUpdate::Epoch(entry(id, None, id + 1)));
     }
     assert!(progress.receive_updates().0.is_some());
     assert_eq!(progress.epochs.entries[&AdmissionEpoch(1)].value.end, Some(SessionTimeUs(2)));
@@ -361,19 +541,30 @@ fn png_marks_age_by_capture_time_without_cancelling_accepted_rewrites() {
     use crate::protocol::{CaptureEpoch, FrameSequence, MonitorId};
 
     let (sender, receiver) = channel::channel(Default::default());
-    let mut progress = Progress { ingress: Some(receiver), ..Default::default() };
+    let mut progress = Progress { withdrawals: Some(receiver), ..Default::default() };
     let frame = |seq| FrameId { monitor: MonitorId(1), epoch: CaptureEpoch(1), sequence: FrameSequence(seq) };
     for (seq, captured) in [(1, 49), (2, 50)] {
-        sender.send(MediaUpdate::Withdrawal { id: frame(seq), captured: SessionTimeUs(captured) });
+        sender.send(Withdrawal { id: frame(seq), captured: SessionTimeUs(captured) });
     }
+    assert!(dirty_pending(&progress));
     progress.receive_events();
+    assert!(dirty_pending(&progress));
     progress.expire(SessionTimeUs(60_000_050));
-    assert!(!progress.withdrawn(frame(1)));
+    assert!(progress.withdrawn(frame(1)));
+    assert_eq!(progress.active.preceding(frame(1)).unwrap().2, None);
+    assert_eq!(progress.active.preceding(frame(2)).unwrap().2, Some(SessionTimeUs(50)));
     assert!(progress.withdrawn(frame(2)));
-    sender.send(MediaUpdate::Withdrawal { id: frame(3), captured: SessionTimeUs(49) });
+    sender.send(Withdrawal { id: frame(3), captured: SessionTimeUs(49) });
     let (_, issued) = progress.receive_updates();
-    assert!(!progress.withdrawn(frame(3)));
-    assert_eq!(progress.withdrawal_revision(), 2);
+    assert!(!dirty_pending(&progress));
+    assert!(progress.withdrawn(frame(3)));
+    assert_eq!(progress.withdrawal_revision(), 3);
+    progress.expire(SessionTimeUs(120_000_050));
+    assert!(progress.withdrawn(frame(3)));
+    assert_eq!(progress.active.preceding(frame(3)).unwrap().2, None);
+    assert!(!dirty_pending(&progress));
+    let sealed = progress.finish();
+    for seq in 1..=3 { assert!(sealed.contains(frame(seq))); }
     // Source-issued corrections remain due for published uses across the local sweep.
     for seq in 1..=3 { assert!(issued.contains(frame(seq))); }
 }

@@ -190,13 +190,30 @@ impl FaultLog {
         self.omitted = self.omitted.saturating_add(1);
     }
 
+    fn attempt_index(&self) -> Option<usize> {
+        self.reports.iter().position(|report| report.class == FaultClass::Attempt)
+    }
+
     pub(crate) fn attempt_failure(&self) -> Option<&FaultReport> {
-        self.reports.iter().find(|report| report.class == FaultClass::Attempt)
+        self.attempt_index().map(|index| &self.reports[index])
+    }
+
+    /// The controller needs the latest causes after publication, not a second
+    /// copy of the package health report.
+    pub(crate) fn attempt_causes(&self) -> (Option<CaptureError>, impl Iterator<Item = Failure> + '_) {
+        self.causes(self.attempt_index())
+    }
+
+    fn causes(&self, selected: Option<usize>) -> (Option<CaptureError>, impl Iterator<Item = Failure> + '_) {
+        let additional = self.reports.iter().enumerate()
+            .filter(move |(index, _)| Some(*index) != selected)
+            .map(|(_, report)| report.failure());
+        (selected.map(|index| self.reports[index].error()), additional)
     }
 
     /// The attempt result at finalization: the first attempt failure, if any.
     pub(crate) fn outcome(&self) -> FaultOutcome {
-        self.select(self.reports.iter().position(|report| report.class == FaultClass::Attempt))
+        self.select(self.attempt_index())
     }
 
     /// The result when the attempt could not finish: the primary cause.
@@ -206,9 +223,7 @@ impl FaultLog {
     }
 
     fn select(&self, selected: Option<usize>) -> FaultOutcome {
-        let additional = self.reports.iter().enumerate()
-            .filter(|(index, _)| Some(*index) != selected)
-            .map(|(_, report)| report.failure()).collect();
+        let (error, additional) = self.causes(selected);
         let activity_losses = self.reports.iter().filter_map(|report| match report.class {
             FaultClass::Activity(activity) => Some(ActivityLoss {
                 component: report.failure().component(), activity, monitor: report.monitor,
@@ -218,8 +233,7 @@ impl FaultLog {
             FaultClass::Attempt => None,
         }).collect();
         FaultOutcome {
-            error: selected.map(|index| self.reports[index].error()),
-            additional, omitted: self.omitted, activity_losses,
+            error, additional: additional.collect(), omitted: self.omitted, activity_losses,
         }
     }
 }
@@ -272,5 +286,10 @@ mod tests {
         let outcome = log.outcome();
         assert_eq!(code(outcome.error), Some(2));
         assert!(matches!(outcome.activity_losses.as_slice(), [loss] if loss.first_t_us == Some(SessionTimeUs(40))));
+
+        log.record(attempt(3), Some(SessionTimeUs(60)));
+        let (first, additional) = log.attempt_causes();
+        assert_eq!(code(first), Some(2));
+        assert_eq!(additional.map(|cause| cause.native_code()).collect::<Vec<_>>(), [Some(7), Some(3)]);
     }
 }

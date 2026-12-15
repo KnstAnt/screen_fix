@@ -265,7 +265,7 @@ impl Converter {
         let completion = prepared.map(|prepared| prepared.submit(&self.context)).transpose()?;
         #[cfg(feature = "dev-log")]
         self.diagnostics.record(super::video_diagnostics::Stage::SignalFlush, signal_start.elapsed());
-        Ok(Some(PendingSample { copy_evicted: Default::default(), texture, fence_value, completion: std::cell::RefCell::new(completion),
+        Ok(Some(PendingSample { texture, fence_value, completion: std::cell::RefCell::new(completion),
             #[cfg(feature = "dev-log")]
             timing,
         }))
@@ -285,11 +285,17 @@ impl Converter {
 
     pub fn ready(&self, sample: &PendingSample) -> Result<bool, ProbeError> {
         if let Some(owner) = &self.completion { owner.service()?; }
+        Ok(self.fence_ready(sample)? && sample.completion.borrow().as_ref().is_none_or(super::gpu_completion::Ticket::ready))
+    }
+
+    /// The diagnostic conversion probe reads the fence without servicing or
+    /// releasing completion slots. Only ready() decides access to the sample.
+    pub(super) fn fence_ready(&self, sample: &PendingSample) -> Result<bool, ProbeError> {
         let value = unsafe { self.fence.GetCompletedValue() };
         if value == u64::MAX {
             return Err(unavailable("The GPU device became unavailable after video conversion"));
         }
-        let ready = value >= sample.fence_value && sample.completion.borrow().as_ref().is_none_or(super::gpu_completion::Ticket::ready);
+        let ready = value >= sample.fence_value;
         #[cfg(feature = "dev-log")]
         {
             sample.timing.observe(ready, std::time::Instant::now(), &self.diagnostics);
@@ -298,21 +304,22 @@ impl Converter {
         Ok(ready)
     }
 
-    pub(super) fn input(&mut self, sample: &PendingSample) -> Result<Option<encode::Input>, ProbeError> {
+    pub(super) fn input(&mut self, sample: &PendingSample) -> Result<std::task::Poll<Option<encode::Input>>, ProbeError> {
+        use std::task::Poll::{Pending, Ready};
         let Some(staging) = &self.staging else {
-            return Ok(Some(encode::Input::Texture(Arc::clone(&sample.texture))));
+            return Ok(Ready(Some(encode::Input::Texture(Arc::clone(&sample.texture)))));
         };
         let [width, height] = self.format.encoded.map(|side| side as usize);
         let rows = height + height / 2;
         if let Some(copy) = &mut self.copy {
-            let Some(result) = copy.poll()? else { return Ok(None) };
+            let Some(result) = copy.poll()? else { return Ok(Pending) };
             self.copy = None;
             match result {
                 Ok(packed) => {
                     self.memory.push(Arc::downgrade(&packed));
-                    return Ok(Some(encode::Input::Memory(packed)));
+                    return Ok(Ready(Some(encode::Input::Memory(packed))));
                 }
-                Err(super::readback::Rejected::Pressure) => { sample.copy_evicted.set(true); return Ok(None); }
+                Err(super::readback::Rejected::Pressure) => return Ok(Ready(None)),
                 Err(_) => return Err(unavailable("The NV12 download failed")),
             }
         }
@@ -323,18 +330,22 @@ impl Converter {
                     .ok_or_else(|| unavailable("The conversion completion slot is occupied"))?;
                 *sample.completion.borrow_mut() = Some(prepared.submit(&self.context)?);
             }
-            return Ok(None);
+            return Ok(Pending);
         };
         if let Some((downloads, notify)) = &self.downloads {
             self.copy = Some(super::readback::download_video(downloads, notify, guard, mapped, width * rows)?);
-            return Ok(None);
+            return Ok(Pending);
         }
         let mut packed = Vec::with_capacity(width * rows);
-        unsafe { mapped.for_each(|row| packed.extend_from_slice(row)); }
+        {
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("video_rows");
+            unsafe { mapped.for_each(|row| packed.extend_from_slice(row)); }
+        }
         drop(guard);
         let packed: Arc<[u8]> = packed.into();
         self.memory.push(Arc::downgrade(&packed));
-        Ok(Some(encode::Input::Memory(packed)))
+        Ok(Ready(Some(encode::Input::Memory(packed))))
     }
 
     fn acquire_texture(&mut self) -> Result<Option<Arc<ID3D11Texture2D>>, ProbeError> {
@@ -351,7 +362,6 @@ impl Converter {
 }
 
 pub(super) struct PendingSample {
-    pub copy_evicted: std::cell::Cell<bool>,
     completion: std::cell::RefCell<Option<super::gpu_completion::Ticket>>,
     #[cfg(feature = "dev-log")]
     pub timing: super::video_diagnostics::SampleTiming,

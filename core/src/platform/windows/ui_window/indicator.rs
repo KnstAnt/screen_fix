@@ -18,6 +18,8 @@ use windows_sys::Win32::{
 
 use crate::{CaptureError, session::{RecordingSource, SessionHandle, SourceWait, StatusSummary}};
 
+use super::super::hotkeys::StartResult;
+
 const TIMER: usize = 1;
 
 pub(super) struct Indicator {
@@ -28,6 +30,7 @@ pub(super) struct Indicator {
 
 struct State {
     fallback: HWND,
+    starts: std::rc::Weak<StartResult>,
     session: std::rc::Weak<SessionHandle>,
     error: Option<CaptureError>,
     failed: bool,
@@ -38,7 +41,7 @@ struct State {
 impl Indicator {
     pub(super) fn new(fallback: HWND) -> Result<Self, CaptureError> {
         let state = Box::new(RefCell::new(State {
-            fallback, session: std::rc::Weak::new(), error: None, failed: false, label: None, last_area: None,
+            fallback, starts: std::rc::Weak::new(), session: std::rc::Weak::new(), error: None, failed: false, label: None, last_area: None,
         }));
         // No owner: minimizing the main window must not hide this indicator.
         // Layered + transparent passes mouse input to the application underneath.
@@ -62,6 +65,10 @@ impl Indicator {
             return Err(native_error("Start the recording indicator timer"));
         }
         Ok(indicator)
+    }
+
+    pub(super) fn watch_starts(&mut self, starts: &std::rc::Rc<StartResult>) {
+        self.state.borrow_mut().starts = std::rc::Rc::downgrade(starts);
     }
 
     pub(super) fn observe(&mut self, session: &std::rc::Rc<SessionHandle>) -> Result<(), CaptureError> {
@@ -127,7 +134,17 @@ impl State {
     }
 
     fn refresh(&mut self, window: HWND) -> Result<(), CaptureError> {
-        let Some(control) = self.session.upgrade() else { return self.hide(window); };
+        let control = match self.session.upgrade() {
+            Some(control) => control,
+            None => {
+                let Some(control) = self.starts.upgrade().and_then(|starts| starts.observe()) else {
+                    return self.hide(window);
+                };
+                // Bind before any fallible window work so stop_failed sees this attempt.
+                self.session = std::rc::Rc::downgrade(&control);
+                control
+            }
+        };
         let Some(status) = control.status() else { return Ok(()); };
         let label = match status.summary() {
             StatusSummary::Starting(Some(SourceWait::Consent)) | StatusSummary::Paused(Some(SourceWait::Consent)) =>

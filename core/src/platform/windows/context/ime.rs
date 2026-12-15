@@ -1,6 +1,6 @@
 //! One bounded native IME reader. Synchronous window messages run only here.
 
-use std::{collections::VecDeque, thread, time::{Duration, Instant}};
+use std::{thread, time::{Duration, Instant}};
 
 use screen_fix_native_observation::ime::{has_ime, read};
 
@@ -11,7 +11,6 @@ use crate::protocol::{FocusGeneration, RequestId};
 use super::Visit;
 use super::super::{ProbeError, io_error, pipeline::channel};
 
-const QUEUED: usize = 2;
 const BUDGET: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,37 +40,40 @@ pub(super) struct Reader {
     key_result: Option<(RequestId, State)>,
 }
 
+#[cfg(feature = "dev-log")]
+fn classify(requests: &channel::Sender<Request>) {
+    requests.classify(&["Focus", "Key"], |request| match request.kind { Kind::Focus(_) => 0, Kind::Key(_) => 1 });
+}
+
 impl Reader {
     pub fn spawn() -> Result<Self, ProbeError> {
         let (requests, mut queued) = channel::channel::<Request>(Default::default());
+        #[cfg(feature = "dev-log")]
+        classify(&requests);
         let (returned, results) = channel::channel(Default::default());
         thread::Builder::new().name("context-ime".into()).spawn(crate::devlog::inherit(move || {
             queued.bind();
-            let mut pending = VecDeque::with_capacity(QUEUED);
-            loop {
-                let Some(request) = super::next_read(&mut queued, &mut pending, QUEUED, |old| {
-                    returned.send(Outcome { kind: old.kind, state: State::Unknown });
-                }) else {
-                    if queued.is_closed() && queued.is_empty() { break; }
+            while !queued.is_closed() {
+                let Ok(request) = queued.try_recv() else {
+                    if queued.is_closed() { break; }
                     queued.wait(None);
                     continue;
                 };
-                let state = read(request.visit.foreground, request.visit.native, request.expires);
+                // Reader owns both the request sender and the only result receiver.
+                let state = read(request.visit.foreground, request.visit.native, request.expires, || !queued.is_closed());
                 returned.send(Outcome { kind: request.kind, state });
+            }
+            #[cfg(feature = "dev-log")]
+            {
+                crate::devlog::devlog!("fifo", "ime_requests={:?} ime_results={:?}", queued.counts(), returned.counts());
+                for op in queued.operation_counts() { crate::devlog::devlog!("fifo", "ime_request={op:?}"); }
             }
         })).map_err(|error| io_error("Start the IME context reader", error))?;
         Ok(Self { requests, results, pending_focus: None, pending_key: None, focus_result: None, key_result: None })
     }
 
     fn submit(&mut self, request: Request) -> bool {
-        match self.requests.send_counted(request, |displaced| displaced.kind) {
-            channel::Delivery::Queued => true,
-            channel::Delivery::Evicted(kind) => {
-                self.complete(Outcome { kind, state: State::Unknown });
-                true
-            }
-            channel::Delivery::Closed => false,
-        }
+        self.requests.send_or_return(request, |_| ()).is_ok()
     }
 
     fn complete(&mut self, result: Outcome) {
@@ -153,6 +155,8 @@ impl Reader {
 #[test]
 fn queued_focus_changes_keep_the_latest_request_and_ignore_old_replies() {
     let (requests, mut queued) = channel::channel(Default::default());
+    #[cfg(feature = "dev-log")]
+    classify(&requests);
     let (_returned, results) = channel::channel(Default::default());
     let mut reader = Reader { requests, results, pending_focus: None, pending_key: None, focus_result: None, key_result: None };
     let expires = Instant::now() + BUDGET;
@@ -162,18 +166,27 @@ fn queued_focus_changes_keep_the_latest_request_and_ignore_old_replies() {
         assert!(reader.submit(request));
         reader.pending_focus = Some(request);
     }
+    #[cfg(feature = "dev-log")]
+    {
+        let counts = queued.counts();
+        let focus = queued.operation_counts()[0];
+        println!("PERF_FIFO ime capacity={} initial={} depth={} peak={} operation={} attempts={} accepted={} received={} replaced={} merged={} closed={} replaced_max_us={:?}",
+            counts.capacity, counts.traffic.initial_depth, counts.depth, counts.observed_peak, focus.kind, focus.attempts,
+            focus.traffic.accepted, focus.received, focus.traffic.replaced, focus.traffic.merged, focus.traffic.rejected_closed,
+            focus.traffic.replaced_max_us);
+        assert_eq!(focus.traffic.replaced, 1);
+    }
+    assert_eq!(queued.depth(), channel::CAPACITY);
+    #[cfg(feature = "dev-log")]
     assert_eq!(queued.counts().evicted, 1);
     let latest = FocusGeneration(channel::CAPACITY as u64 + 1);
-    let mut pending = VecDeque::new();
     let mut handled = Vec::new();
-    while let Some(request) = super::next_read(&mut queued, &mut pending, QUEUED, |old| {
-        reader.complete(Outcome { kind: old.kind, state: State::Unknown });
-    }) {
+    while let Ok(request) = queued.try_recv() {
         handled.push(request.visit.generation.0);
         assert_eq!(request.expires, expires);
         assert!(reader.focus_state(latest).is_none());
         reader.complete(Outcome { kind: request.kind, state: State::Closed });
     }
-    assert_eq!(handled, [2, latest.0 - 1, latest.0]);
+    assert!(handled.into_iter().eq(2..=latest.0));
     assert_eq!(reader.focus_state(latest), Some(State::Closed));
 }

@@ -1,10 +1,8 @@
 # Compact performance diagnostics — 2026-12-05
 
-## Purpose and evidence
+## Scope
 
-The supplied successful attempt 18ee42ef0ca278cc-5110-0 recorded monitor 0 for 67.385493 seconds, committed approval revision 4341 and passed package validation. It contained 236 queue-pressure and three conversion-pressure video slots. PNG maximum observed queue age was 17.406596 seconds; maximum new-image source-to-publication age was 10.494209 seconds. These observations locate consumer delays, not their unique cause. The old processing maximum excluded Pending returns and correction before selection.
-
-r6 changes diagnostics only, plus correcting that diagnostic maximum. It retains admission/provenance checks, pacing, selection priority, cancellation, deadlines, ownership transactions, media format and final validation. It does not remove checks or enlarge queues to hide pressure. No source pixels, input text or executable names are added to the log.
+Separate queue delay, active work and publication time. Measurements require a current Windows run. A long source-to-publication interval alone does not identify a slow encoder.
 
 ## Output
 
@@ -24,9 +22,9 @@ Timing stages are inclusive: `video_next` includes permission work; `history_loo
 | --- | --- |
 | video_next, video_close | Owner operation; monitor/admission epoch/slot |
 | video_permission | Source decision; monitor/capture epoch/frame sequence |
-| video_verdict, video_register | Applying verifier result and durable transfer; item is segment number; registration epoch unspecified |
+| video_register | Test fixture only. Released-file handoff with journal rows, identified by monitor, segment and row count. |
 | video_late | Actual late-decision branch; values are decision lateness beyond decision_due, not execution duration; monitor/admission/slot |
-| video_queue_evidence, video_conversion_evidence, video_pressure_evidence | Actual repeated-frame evidence branch, split by reason; event counts, zero duration |
+| video_conversion_evidence | Repeated frame with conversion pressure. Each event has zero duration. Late decisions report queue pressure through video_late. |
 | mft_input, mft_output, codec_park | Native codec calls/output processing and explicit polling sleep; unspecified identity, owner thread supplies context |
 | history_lookup, history_sync, history_ingest, history_prove, history_adopt | Full request and its preparation/adoption phases |
 | history_index | prepare_epoch reconciliation work; epoch/snapshot number, monitor unspecified; actual index construction is also included in history_prove |
@@ -56,19 +54,6 @@ Timing stages are inclusive: `video_next` includes permission work; `history_loo
 ## Boundaries
 
 Compact aggregation preserves all measured counts/totals/maxima and existing worst GPU samples, not a full event trace. Queue-state ages are observations, not a reconstructed continuous attribution of waiting time. The logger cannot guarantee durable output after forced termination, process abort or unavailable storage; failures are made visible rather than silently treated as a complete log. Pending scopes on a hung thread are reported only after it returns/unwinds. Existing functional journals remain authoritative for individual slot outcomes.
-
-## Verification
-
-Reused existing timing classes, scope guards, PNG worker fixtures and diagnostic sink fixtures. Added tests for Result error propagation and tail emission, unwind accounting/max identity, and a real PNG rate-Pending attempt producing neither a published image nor a dropped result. Updated existing CPU-format assertions and GPU record parser without weakening their count/interval assertions.
-
-Author and independent Critic reviewed the complete source delta, feature gates, identifier widths, early-return/Drop behavior and lock order. No local build, typecheck, formatter, test, application or benchmark was run. Windows compilation with/without dev-log and the existing full matrix must be repeated. Then record the same workflow: steady approved window, A→B→A switches, and a PNG burst. The next log should separate slow history/registration, codec work, admission waits, pacing and logging overhead without changing authorization policy.
-
-## Delivery
-
-Full: screen_fix_audit_remediation_full_r6_20261205.zip.
-Delta against r5: screen_fix_performance_logging_delta_20261205.zip.
-Both carry the same modified source bytes and this guide. CRC and SHA-256 inventories are verified against the workspace. These are diagnostic changes, not a claimed performance fix.
-
 
 ## Registration/correction measurement extension (2026-12-06)
 

@@ -2,8 +2,8 @@ use std::{
     collections::VecDeque,
     num::NonZeroU64,
     sync::{
-        Arc, mpsc,
-        atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release}},
+        Arc,
+        atomic::{AtomicU64, Ordering::{Acquire, Release}},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -27,7 +27,7 @@ use screen_fix_protocol::{
 use crate::{deadline::{Cancellation, CLEANUP}, win::{Failure, Result}};
 use super::{
     AtomicState, State, grant::Grant, outbox::{Outbox, Positions}, lifetime::{ProviderKind, qpc},
-    timing::{IME_BUDGET, NATIVE_BUDGET, POLL, UIA_BUDGET}, witness::{Foreground, Target},
+    timing::{IME_BUDGET, NATIVE_BUDGET, UIA_BUDGET}, witness::{Foreground, Target},
 };
 
 pub(super) const MAX_SEEN_WINDOWS: usize = 64;
@@ -57,12 +57,15 @@ impl SeenWindows {
 enum ReadState {
     Running,
     HandedOff,
+    Cancelled,
+    CancelledDelivery,
+    CancelledReturn,
     TimedOut,
     Returned,
 }
 
 impl State for ReadState {
-    const ALL: &'static [Self] = &[Self::Running, Self::HandedOff, Self::TimedOut, Self::Returned];
+    const ALL: &'static [Self] = &[Self::Running, Self::HandedOff, Self::Cancelled, Self::CancelledDelivery, Self::CancelledReturn, Self::TimedOut, Self::Returned];
 
     fn raw(self) -> u8 { self as u8 }
 }
@@ -108,11 +111,9 @@ impl Slot {
 struct Pending {
     bound: super::grant::BoundFocus,
     read: ReadBinding,
-    cancelled: Arc<AtomicBool>,
     state: Arc<AtomicState<ReadState>>,
 }
 
-type Released = (Slot, ReadBinding);
 
 #[derive(Default)]
 struct Proof {
@@ -123,15 +124,12 @@ struct Proof {
 }
 
 pub(super) enum Delivery {
-    Held(mpsc::Sender<super::outbox::OwnerEvent>, Arc<fifo::Wake>),
     Read(ReadDelivery),
     Commit(CommitDelivery),
 }
 
 pub(super) struct ReadDelivery {
     pending: Pending,
-    released: mpsc::Sender<Released>,
-    slot: Slot,
     proof: Proof,
 }
 
@@ -142,20 +140,31 @@ pub(super) struct CommitDelivery {
     expected_revision: u64,
 }
 
+fn delivery_status(state: ReadState, at: QpcTick, deadline: QpcTick) -> Option<ReadUnavailable> {
+    if state == ReadState::CancelledDelivery { Some(ReadUnavailable::Stale) }
+    else if at >= deadline { Some(ReadUnavailable::TimedOut) }
+    else { None }
+}
+
 impl Delivery {
-    pub(super) fn gate(&self, grant: &Grant, abort: &Cancellation, record: &mut Observation) -> Result<()> {
-        let Observation::Item { producer, position, evidence } = record else { return Ok(()); };
+    pub(super) fn gate(&self, grant: &Grant, abort: &Cancellation, record: &mut Observation) -> Result<QpcTick> {
+        let Observation::Item { producer, position, evidence } = record else { return qpc(); };
+        let completed;
         match self {
-            Self::Held(..) => {},
             Self::Read(read) => {
-                let now = qpc()?;
-                let status = if read.pending.cancelled.load(Acquire) {
-                    Some(ReadUnavailable::Stale)
-                } else if now >= read.pending.read.deadline_qpc {
-                    Some(ReadUnavailable::TimedOut)
-                } else if !read.proof.check(grant, read.pending.read.target) {
-                    Some(ReadUnavailable::Stale)
-                } else { None };
+                let pending = &read.pending;
+                let check = |at| delivery_status(pending.state.load(), at, pending.read.deadline_qpc);
+                let started = qpc()?;
+                let mut status = check(started);
+                if status.is_none() {
+                    // A native identity check may cross the request deadline
+                    // or overlap cancellation. Do not query the target twice.
+                    let valid = read.proof.check(grant, pending.read.target);
+                    completed = qpc()?;
+                    status = check(completed).or_else(|| (!valid).then_some(ReadUnavailable::Stale));
+                } else {
+                    completed = started;
+                }
                 if let Some(status) = status {
                     let (started_qpc, completed_qpc) = read_span(evidence);
                     *evidence = ContextEvidence::Rejected(ReadEvidence {
@@ -175,14 +184,20 @@ impl Delivery {
                         first_qpc: text.receipt_qpc, last_qpc: text.receipt_qpc,
                     });
                 }
+                completed = qpc()?;
             }
         }
-        Ok(())
+        Ok(completed)
     }
 }
 
 impl Drop for ReadDelivery {
-    fn drop(&mut self) { let _ = self.released.send((self.slot, self.pending.read)); }
+    fn drop(&mut self) {
+        // A fast delivery can finish before the UIA worker arms its subscription.
+        if !self.pending.state.transition(ReadState::HandedOff, ReadState::Returned) {
+            self.pending.state.transition(ReadState::CancelledDelivery, ReadState::CancelledReturn);
+        }
+    }
 }
 
 impl Proof {
@@ -215,33 +230,28 @@ fn read_span(evidence: &ContextEvidence) -> (Option<QpcTick>, Option<QpcTick>) {
 }
 
 struct Job {
-    released: mpsc::Sender<Released>,
     known_window: Option<WindowProcess>,
     query: Query,
     secondary: Option<IdentityClaim>,
     pending: Pending,
-    slot: Slot,
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        // The owner can be expiring reads after draining its release channel.
-        // Settle an unhanded job before notifying it that the slot is free.
+        // A handed-off read remains live until its delivery is dropped.
         let state = &self.pending.state;
-        if state.transition(ReadState::Running, ReadState::Returned)
-            || state.transition(ReadState::TimedOut, ReadState::Returned)
-        {
-            let _ = self.released.send((self.slot, self.pending.read));
+        if !state.transition(ReadState::Running, ReadState::Returned)
+            && !state.transition(ReadState::Cancelled, ReadState::Returned) {
+            state.transition(ReadState::TimedOut, ReadState::Returned);
         }
     }
 }
 
 pub(super) struct Owners {
+    uia_wake: Arc<fifo::Wake>,
     uia: fifo::Sender<Job>,
     ime: fifo::Sender<Job>,
     pending: [Option<Pending>; Slot::ALL.len()],
-    releases: mpsc::Receiver<Released>,
-    released: mpsc::Sender<Released>,
     workers: [JoinHandle<Result<()>>; 2],
     seen: SeenWindows,
     updates: fifo::Receiver<WindowProcess>,
@@ -249,25 +259,28 @@ pub(super) struct Owners {
 
 impl Owners {
     pub(super) fn start(grant: &Arc<Grant>, send: Outbox, updates: fifo::Receiver<WindowProcess>) -> Result<Self> {
-        let (released, releases) = mpsc::channel();
-        let (uia, uia_in) = fifo::channel(Default::default());
+        let uia_wake = Arc::new(fifo::Wake::default());
+        let (uia, uia_in) = fifo::channel(uia_wake.clone());
+        let reader = uia_wake.clone();
         let (ime, ime_in) = fifo::channel(Default::default());
         let common = Worker { grant: Arc::clone(grant), send };
         let uia_service = common.clone();
         let ui_worker = thread::Builder::new().name("elevated-context-uia".into())
-            .spawn(move || uia_service.run_uia(uia_in)).map_err(|_| Failure::Supervisor)?;
+            .spawn(move || uia_service.run_uia(uia_in, reader)).map_err(|_| Failure::Supervisor)?;
         let ime_worker = match thread::Builder::new().name("elevated-context-ime".into())
             .spawn(move || common.run_ime(ime_in))
         {
             Ok(worker) => worker,
             Err(_) => {
                 // Preserve the spawn failure after revoking and joining the UIA worker.
-                let _ = grant.abandon(|| { let _ = ui_worker.join(); });
+                let _ = grant.abandon(|| { uia.close(); let _ = ui_worker.join(); });
                 return Err(Failure::Supervisor);
             }
         };
-        Ok(Self { uia, ime, pending: std::array::from_fn(|_| None), released, releases, workers: [ui_worker, ime_worker], seen: SeenWindows::default(), updates })
+        Ok(Self { uia_wake, uia, ime, pending: std::array::from_fn(|_| None), workers: [ui_worker, ime_worker], seen: SeenWindows::default(), updates })
     }
+
+    pub(super) fn focus_changed(&self) { self.uia_wake.publish(); }
 
     pub(super) fn ended(&self) -> bool { self.workers.iter().any(JoinHandle::is_finished) }
 
@@ -281,17 +294,9 @@ impl Owners {
         uia.and(ime)
     }
 
-    fn release_completed(&mut self) {
-        for (slot, read) in self.releases.try_iter() {
-            let current = &mut self.pending[slot.index()];
-            if current.as_ref().is_some_and(|item| item.read == read) { *current = None; }
-        }
-    }
-
     pub(super) fn submit(&mut self, query: Query, secondary: Option<IdentityClaim>, focus: &super::grant::BoundFocus) -> Result<()> {
         let read = query.binding();
         let slot = Slot::of(&query).ok_or(Failure::Protocol)?;
-        self.release_completed();
         let pending = &mut self.pending;
         // A call still running past its request deadline blocks its provider
         // kind until it returns (E2).
@@ -300,11 +305,11 @@ impl Owners {
         }));
         // Request ids strictly increase per visit (`Owner::query`), so an
         // occupied slot is the only conflict.
-        if blocked || pending[slot.index()].is_some() {
+        if blocked || pending[slot.index()].as_ref().is_some_and(|item| !matches!(item.state.load(), ReadState::Returned | ReadState::CancelledReturn)) {
             return Err(Failure::Busy);
         }
         let current = Pending {
-            bound: focus.clone(), read, cancelled: Arc::new(AtomicBool::new(false)), state: Arc::new(AtomicState::new(ReadState::Running)),
+            bound: focus.clone(), read, state: Arc::new(AtomicState::new(ReadState::Running)),
         };
         pending[slot.index()] = Some(current.clone());
         let lane = if slot.ime() { &self.ime } else { &self.uia };
@@ -312,7 +317,7 @@ impl Owners {
             self.seen.receive(&mut self.updates);
             self.seen.find(read.target)
         } else { None };
-        if matches!(lane.send_counted(Job { released: self.released.clone(), known_window, query, secondary, pending: current, slot }, |_| ()), fifo::Delivery::Closed) {
+        if matches!(lane.send_counted(Job { known_window, query, secondary, pending: current }, |_| ()), fifo::Delivery::Closed) {
             // The worker has exited; the owner decides whether the grant
             // was revoked meanwhile.
             pending[slot.index()] = None;
@@ -324,25 +329,38 @@ impl Owners {
     /// Resolves every read still unresolved at its request deadline as timed
     /// out (E2). The worker discards its late return, and the slot stays
     /// occupied until the call actually returns.
-    pub(super) fn expire(&mut self, now: QpcTick) -> Result<Vec<ReadBinding>> {
-        self.release_completed();
+    pub(super) fn expire(&mut self, now: QpcTick) -> Vec<ReadBinding> {
         self.seen.receive(&mut self.updates);
-        let pending = &self.pending;
-        Ok(pending.iter().flatten().filter(|item| {
-            item.read.deadline_qpc <= now && item.state.transition(ReadState::Running, ReadState::TimedOut)
-        }).map(|item| {
-            item.cancelled.store(true, Release);
-            item.read
-        }).collect())
+        let mut expired = Vec::new();
+        for entry in &mut self.pending {
+            let Some(item) = entry else { continue };
+            if matches!(item.state.load(), ReadState::Returned | ReadState::CancelledReturn) {
+                *entry = None;
+            } else if item.read.deadline_qpc <= now
+                && (item.state.transition(ReadState::Running, ReadState::TimedOut)
+                    || item.state.transition(ReadState::Cancelled, ReadState::TimedOut))
+            {
+                expired.push(item.read);
+            }
+        }
+        expired
     }
 
-    pub(super) fn cancel(&mut self, visit: VisitBinding, request: RequestId) -> Result<()> {
-        self.release_completed();
-        let pending = &self.pending;
-        if let Some(found) = pending.iter().flatten().find(|item| item.read.visit == visit && item.read.request == request) {
-            found.cancelled.store(true, Release);
+    // Owners is created for exactly one visit. The dispatcher has already
+    // matched that visit, whose request numbers are strictly increasing.
+    pub(super) fn cancel(&self, request: RequestId) {
+        if let Some(found) = self.pending.iter().flatten().find(|item| item.read.request == request) {
+            cancel_read(&found.state);
         }
-        Ok(())
+    }
+}
+
+// Delivery may have returned before the focus worker finishes arming
+// commits. Preserve cancellation through that existing E2/E3 boundary.
+fn cancel_read(state: &AtomicState<ReadState>) {
+    use ReadState::*;
+    if !state.transition(Running, Cancelled) && !state.transition(HandedOff, CancelledDelivery) {
+        state.transition(Returned, CancelledReturn);
     }
 }
 
@@ -353,9 +371,9 @@ struct Worker {
 }
 
 impl Worker {
-    fn run_uia(&self, mut queue: fifo::Receiver<Job>) -> Result<()> {
+    fn run_uia(&self, mut queue: fifo::Receiver<Job>, wake: Arc<fifo::Wake>) -> Result<()> {
         queue.bind();
-        let mut uia = Uia::new();
+        let mut uia = Uia::new(wake);
         let mut positions = Positions::default();
         let scrubber = MetadataScrubber::new();
         let result = (|| {
@@ -363,7 +381,7 @@ impl Worker {
                 self.commits(&mut uia)?;
                 let Ok(job) = queue.try_recv() else {
                     if queue.is_closed() && queue.is_empty() { break; }
-                    queue.wait(Some(Instant::now() + POLL));
+                    queue.wait(None);
                     continue;
                 };
                 self.read(&job, &mut uia, &scrubber, &mut positions)?;
@@ -372,8 +390,11 @@ impl Worker {
         })();
         uia.subscriber.desired.store(0, Release);
         if let Some(client) = uia.client.take() {
-            let _guard = self.grant.session().lifetime.teardown(qpc()?)?;
+            let lifetime = &self.grant.session().lifetime;
+            let guard = lifetime.teardown(qpc()?)?;
             drop(client);
+            let cleanup = qpc().and_then(|at| lifetime.provider_returned(&guard, at));
+            return result.and(cleanup);
         }
         result
     }
@@ -393,12 +414,13 @@ impl Worker {
     }
 
     fn live(&self, pending: &Pending) -> bool {
-        !pending.cancelled.load(Acquire) && pending.bound.abort.check().is_ok()
+        matches!(pending.state.load(), ReadState::Running | ReadState::HandedOff | ReadState::Returned)
+            && pending.bound.abort.check().is_ok()
             && self.grant.read_open_focus(false, pending.bound.native).is_ok_and(|now| now < pending.read.deadline_qpc)
     }
 
     fn read(&self, job: &Job, uia: &mut Uia, scrubber: &MetadataScrubber, positions: &mut Positions) -> Result<()> {
-        if job.pending.cancelled.load(Acquire) || job.pending.bound.abort.check().is_err()
+        if job.pending.state.load() != ReadState::Running || job.pending.bound.abort.check().is_err()
             || self.grant.read_floor(false).is_err() { return Ok(()) }
         match job.query {
             Query::Focus { expected, .. } => self.uia(job, uia, scrubber, positions, Some(expected)),
@@ -435,7 +457,7 @@ impl Worker {
         let Some(limited) = self.deadline(read, UIA_BUDGET)? else {
             return send_error(ReadUnavailable::TimedOut);
         };
-        let Some(_call) = self.call(ProviderKind::Read, limited.0) else {
+        let Some(call) = self.call(ProviderKind::Read, limited.0) else {
             return send_error(ReadUnavailable::TimedOut);
         };
         if expected.is_some() {
@@ -451,19 +473,24 @@ impl Worker {
             (!current).then_some(ReadUnavailable::Stale)
         };
         if uia.client.is_none() {
-            uia.client = Client::open_scoped(Arc::clone(&uia.revision)).ok();
+            uia.client = Client::open_scoped(Arc::clone(&uia.revision), uia.wake.clone()).ok();
+            self.grant.session().lifetime.provider_returned(&call, qpc()?)?;
         }
         let Some(client) = uia.client.as_mut() else { return send_error(ReadUnavailable::Unavailable) };
         let native = uia::Request {
             id: read.request, generation: read.visit.focus_generation, focus_revision: expected_revision,
             expires: limited.1, query,
         };
-        if invalid(native).is_some() { return send_error(ReadUnavailable::Stale); }
+        if invalid(native).is_some() {
+            self.grant.session().lifetime.provider_returned(&call, qpc()?)?;
+            return send_error(ReadUnavailable::Stale);
+        }
         if expected.is_some() {
             uia.subscriber.drop_subscription();
             client.clear_subscription();
         }
         let result = client.read(native, scrubber, &invalid);
+        self.grant.session().lifetime.provider_returned(&call, result.completed.ok_or(Failure::Supervisor)?)?;
         let (started, completed) = (result.started, result.completed);
         let (outcome, editable) = uia_outcome(result, read, window, focus, || invalid(native).is_some())?;
         let returned = self.publish_item(job, build(ReadEvidence {
@@ -478,6 +505,8 @@ impl Worker {
             uia.subscriber.arm_commits(subscription, completed);
             let scope = self.commit_scope(window, focus.focus, job.pending.bound.abort.clone(), Arc::clone(&uia.revision), expected_revision);
             client.finish_scoped_read(true, &invalid, &uia.subscriber.desired, &uia.revision, &uia.commits, Some(scope));
+            // Subscription registration can block after the read was published.
+            self.grant.session().lifetime.provider_returned(&call, qpc()?)?;
         }
         Ok(())
     }
@@ -511,9 +540,9 @@ impl Worker {
         let read = job.pending.read;
         let start = qpc()?;
         let limited = self.deadline(read, NATIVE_BUDGET).ok().flatten();
-        let _call = limited.and_then(|(until, _)| self.call(ProviderKind::Read, until));
+        let call = limited.and_then(|(until, _)| self.call(ProviderKind::Read, until));
         let window = job.pending.read.visit.foreground.into();
-        let live = self.live(&job.pending) && _call.is_some();
+        let live = self.live(&job.pending) && call.is_some();
         let details = if live && read.target == WindowInstance::from(window) && job.secondary.is_none() {
             Some((window, None))
         } else if live && matches!(job.query, Query::Window(_) | Query::Hung(_)) {
@@ -548,6 +577,12 @@ impl Worker {
             }
             _ => return Err(Failure::Protocol),
         };
+        if let Some(call) = &call {
+            // observed() already sampled the return. Do not charge publication
+            // or construction of the outgoing proof to this native read.
+            let (_, completed) = read_span(&outcome);
+            self.grant.session().lifetime.provider_returned(call, completed.ok_or(Failure::Supervisor)?)?;
+        }
         let clipboard = match job.query {
             Query::ClipboardFence(_) => uia.subscriber.editable.map(|(_, focus, revision)| (focus, revision)),
             _ => None,
@@ -597,13 +632,14 @@ impl Worker {
             let foreground = read.visit.foreground.into();
             if let Some(focus) = FocusSnapshot::read(foreground).filter(|focus| focus.focus == expected)
                 && let Ok(Some((until, expires))) = self.deadline(read, IME_BUDGET)
-                && let Some(_call) = self.call(ProviderKind::Ime, until)
+                && let Some(call) = self.call(ProviderKind::Ime, until)
             {
                 let state = match ime::has_ime(Some(focus)) {
                     Some(true) => ime::read_scoped(foreground, Some(focus), expires, || self.live(&job.pending)),
                     Some(false) => ImeState::NotIme,
                     None => ImeState::Unknown,
                 };
+                self.grant.session().lifetime.provider_returned(&call, qpc()?)?;
                 if self.live(&job.pending) { value = Some(state); }
             }
         }
@@ -637,8 +673,10 @@ impl Worker {
                 lose(&mut uia.commit_positions, ContextGapCause::Stale, LossSpan::at(commit.receipt))?;
             }
             if let Some(client) = uia.client.as_mut() {
-                let _call = self.grant.session().lifetime.teardown(now)?;
+                let lifetime = &self.grant.session().lifetime;
+                let call = lifetime.teardown(now)?;
                 client.clear_subscription();
+                lifetime.provider_returned(&call, qpc()?)?;
             }
             return Ok(());
         }
@@ -686,7 +724,7 @@ impl Worker {
     }
 
     fn callback_current(&self, abort: &Cancellation, revision: &AtomicU64, expected: u64) -> bool {
-        revision.load(Acquire) == expected && self.grant.hook_open() && !self.grant.stopped()
+        revision.load(Acquire) == expected && self.grant.hook_open()
             && abort.check().is_ok()
     }
 
@@ -735,7 +773,7 @@ impl Worker {
 
     fn publish_item(&self, job: &Job, result: ContextEvidence, proof: Proof, positions: Option<&mut Positions>) -> Result<bool> {
         let now = qpc()?;
-        if job.pending.cancelled.load(Acquire) || job.pending.bound.abort.check().is_err()
+        if job.pending.bound.abort.check().is_err()
             || !job.pending.state.transition(ReadState::Running, ReadState::HandedOff)
         {
             return Ok(false);
@@ -745,13 +783,14 @@ impl Worker {
             ContextEvidence::Rejected(unavailable(job.pending.read, now, ReadUnavailable::TimedOut))
         } else { result };
         let delivery = Delivery::Read(ReadDelivery {
-            pending: job.pending.clone(), released: job.released.clone(), slot: job.slot, proof,
+            pending: job.pending.clone(), proof,
         });
         self.send.publish_checked(&self.grant, &job.pending.bound, result, delivery, positions)
     }
 }
 
 struct Uia {
+    wake: Arc<fifo::Wake>,
     client: Option<Client>,
     revision: Arc<AtomicU64>,
     commits: Arc<Commits>,
@@ -760,9 +799,10 @@ struct Uia {
 }
 
 impl Uia {
-    fn new() -> Self {
+    fn new(wake: Arc<fifo::Wake>) -> Self {
         Self {
-            client: None, revision: Arc::new(AtomicU64::new(1)), commits: Arc::new(Commits::new()),
+            client: None, revision: Arc::new(AtomicU64::new(1)),
+            commits: Arc::new(Commits::with_wake(Some(wake.clone()))), wake,
             commit_positions: Positions::default(), subscriber: Subscriber::default(),
         }
     }
@@ -853,6 +893,38 @@ mod seen_window_tests {
     use super::*;
     use screen_fix_protocol::{WindowId, ipc::ProcessInstance};
     use std::num::NonZeroU32;
+
+    #[test]
+    fn delivery_rechecks_time_and_cancellation_after_target_resolution() {
+        let state = AtomicState::new(ReadState::HandedOff);
+        let deadline = QpcTick(100);
+        assert!(delivery_status(state.load(), QpcTick(99), deadline).is_none());
+        assert!(matches!(delivery_status(state.load(), deadline, deadline), Some(ReadUnavailable::TimedOut)));
+        cancel_read(&state);
+        assert!(matches!(delivery_status(state.load(), QpcTick(99), deadline), Some(ReadUnavailable::Stale)));
+        assert!(matches!(delivery_status(state.load(), deadline, deadline), Some(ReadUnavailable::Stale)));
+    }
+
+    #[test]
+    fn cancelled_read_cannot_transfer_or_retire_its_delivery_early() {
+        use ReadState::*;
+        let state = AtomicState::new(Running);
+        cancel_read(&state);
+        assert!(state.load() == Cancelled);
+        assert!(!state.transition(Running, HandedOff));
+        assert!(state.transition(Cancelled, TimedOut));
+        assert!(state.transition(TimedOut, Returned));
+        let state = AtomicState::new(HandedOff);
+        assert!(!state.transition(Running, Cancelled));
+        cancel_read(&state);
+        assert!(state.load() == CancelledDelivery);
+        assert!(!state.transition(Cancelled, Returned));
+        assert!(!state.transition(Cancelled, TimedOut));
+        assert!(state.transition(CancelledDelivery, CancelledReturn));
+        let fast = AtomicState::new(Returned);
+        cancel_read(&fast);
+        assert!(fast.load() == CancelledReturn);
+    }
 
     #[test]
     fn context_replaces_reused_handles_and_keeps_only_surviving_updates() {

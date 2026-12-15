@@ -1,13 +1,103 @@
 # M1 algorithms addendum
 
-> Current execution evidence (2026-12-04): see [validation status](SCREEN_FIX_VALIDATION_20261204.md).
-> Dated execution-pending notes refer to their earlier checkpoints; confirmation is limited
-> to the scenarios and configuration listed in that report.
+## R17 execution rules · 14 December 2026
 
-**Latest still-buffer amendment (2026-12-02; implemented; r8 user Windows matrix passed 2026-12-05 within its tested scope):** [§7 of the still-burst amendment](SCREEN_FIX_M1_STILL_BURST_ADDENDUM.md) requires four retained GPU history frames and one shared twenty-image RAM buffer, including unresolved spill. Evict unresolved images before selected images; an unconfirmed arrival cannot evict selected work. Delayed events select across GPU/RAM with original temporal rules. [Implementation plan](SCREEN_FIX_M1_SHARED_BUFFER_PLAN.md). The ownership map and actual verification limits are in amendment §9.
+### PNG history and input correction
 
-Date: 2026-11-15 (Europe/Moscow)
-Project: screen_fix / Intercall Recorder
+The PNG owner keeps independent maxima of capture epoch and latest possible
+capture time for the processed prefix. With no pending decision or individual
+withdrawal, a change can skip that prefix if all registrations and scoped
+changes start in later epochs and all attempt-wide cuts start strictly after
+the time maximum. Equality requires review. Always process the new suffix.
+Commit the cursor and bounds together after successful processing and cleanup.
+On failure retain the previous cursor and bounds.
+
+The input journal owner cleans up a failed rewrite only after successful
+exclusive creation of its pending file and before successful replacement.
+Failure to reopen the replaced journal does not trigger pending-file cleanup.
+
+### Controller event loop
+
+R17 v7 replaces the former recorder-hotkeys pump and claim/return protocol. Apply [INP-9 and REL-2](SCREEN_FIX_M1_SPEC_ADDENDUM.md#controller-and-hotkeys) and [R12 §29](SCREEN_FIX_ARCHITECTURE_R12.md).
+
+1. **Idle.** Register and unregister on the controller thread. Use the existing layout validation and registration lifetime. On a settings change consume the latest whole setup, including loss of readiness. Apply binding changes outside an active attempt. A failed registration is visible to the UI and keeps Start unavailable. Never run registration from a helper, a UI callback or a per-attempt thread.
+2. **Dispatch.** Reuse the native message loop and the existing owner wake. Process available work before sleeping. Service both Windows and application sources in bounded turns, with no second collection of messages. In idle use event-driven sleep with no polling deadline. In an attempt use the earliest existing work deadline. Enqueue before signalling. A coalesced wake conveys no data. Check closure, actual OS failure and application exit. A wake failure cannot be reported as a successful start. Never block a sender. No auxiliary relay thread, lock, periodic UI repaint for intake or second wait.
+3. **Start.** Apply the current setup, including disabled Start, before deciding a request. One accepted request consumes one ready configuration and enters Starting immediately. Start from the UI and a native Start use the same path. Preserve the native trigger exactly once. Reuse the attempt's handle, status and result paths. The UI attaches the indicator at Starting and handles indicator failure by the existing stop/error path. Neither advancing startup nor taking Stop depends on a UI reply. Preserve the countdown, approved foreground check, existing mandatory readiness, failure and cancellation logic. Do not copy the Start key receipt into the admission clock. Never carry clipboard opt-in across attempts. Sample GetTickCount64 only when the user checks the clipboard box. Clearing the box removes the timestamp. Every replacement setup carries the original optional tick with its configuration. Both Start paths enable clipboard only if this tick is strictly later than the controller's last retirement tick, including after a preparation failure. Equal ticks keep clipboard disabled without rejecting Start. Clear the selection when consuming the start result and before opening a replacement controller.
+4. **Hotkeys.** Validate the native id, virtual key and modifiers. Keep the original Windows tick and sample QPC at receipt. Use existing receipt order and the actual outcome of the controller transition. Repeat Start yields AlreadyStartingOrRecording while active. TogglePause respects each pause cause, including the disk recheck. Checkpoint preserves its request identity and does not fabricate a save. Stop acts locally, including during countdown and pause. An already requested Stop wins. Additional commands cannot reopen or extend that attempt.
+5. **Progress.** While control matching is active, advance the existing safe control bound only through classified or explicitly missing receipts. Sample it before servicing native work. Never advance past undrained earlier activations on a partial turn. Carry it with an outcome or as the already required progress update during silence. Use the controller's existing service opportunities, including during Pause. No stream of empty packets during Idle or preflight before an origin. Measure gaps against the previous valid observation before replacing it, excluding suspend with existing power evidence. Unknown duration stays unknown. Preserve §13.11 and the existing 200 ms uncertain-input limit. A control progress gap is distinct from a missing notice with a known count.
+6. **Single outcome FIFO.** Reuse the existing controller-to-Input path. Each ordinary delivery carries one outcome or required progress, with optional preceding loss evidence. Use non-waiting admission without replacement. Keep the existing final Stop capacity on this same path. The sender alone retains the count and first/last receipt QPC of rejected outcomes in ControlLoss. If an ordinary send fails for capacity, the previous loss remains local and the new outcome is counted exactly once. Discard its payload. Do not count unsent progress as a keypress. Move pending evidence into the next admitted message before its subsequent outcome. Clear the producer's evidence only on successful local enqueue. No reply, delivery counter, resubmission, gap inferred from sequence numbers or cross-thread read of producer memory.
+7. **Final tail.** On leaving command processing, use the protected final position in the same FIFO for the Stop outcome and any remaining loss. A button, failure or OS stop with no hotkey may have loss only. With no remaining evidence or outcome, no synthetic key is needed. Publish before making the terminal input boundary observable, including error paths. A closed receiver is a failure path, never a successful delivery. The Stop transition itself remains independent of this publication. Input consumes preceding results, loss and the actual Stop outcome in order before sealing Context. Check that the normal final drain sees the tail even if there is no further keypress. Do not rely on an extra tick after shutdown. Cancellation before an admitted recording preserves the existing cancellation result without inventing timestamps or journals.
+8. **Input and Context.** Consume the same delivered data for chord classification and publication, preserving the existing ordering around source handling, Pause, Resume, Checkpoint and Stop. Apply the loss interval before deciding affected ambiguous input. Preserve matching and holding state with a demonstrated semantic lifetime. No second bounded transport, per-key one-element vector, duplicate Stop store or second admission policy in ControlInbox. Keep confirmed chords out of user input and preserve ordinary input and releases. Keep the gap count exact even if a separate stall has unknown count.
+9. **Return to idle.** Keep servicing native messages while finalization proceeds. Do not queue a Start for later. Retire the prior Windows interval across tick wrap. Close the controller's per-attempt diagnostic producer on every exit. Keep existing writer ownership, resource leases after a timeout, first cause, deadlines, final status, result and late completion rules. Detached work cannot publish into the next attempt. An exit request prevents rearming. Release registrations on their owning thread. No synchronous shutdown wait in the UI or in Drop.
+
+### Elevated collector cleanup at Stop
+
+When Stop overtakes an environment update, pass the earlier of the available Stop and forced cleanup limits to the collector shutdown path. The forced limit includes the published suspend bound. Keep the collector's own 750 ms maximum and the separate input certification reserve. This applies to limits already received by Input when shutdown begins. See the [elevated component specification, §3.3](SCREEN_FIX_ELEVATED_COMPONENT_SPEC_ADDENDUM.md).
+
+### Clipboard read cancellation
+
+1. After an eligible pre-fence, retain the notice, pre-fence completion and exclusive deadline in Context. Use the earlier of the original request deadline and 100 ms after pre-fence completion. Send Read through grants. Preserve ordinary grant semantics and the existing notice age limit of 500 ms.
+2. Before retiring a pending elevated read early, send Invalidate for its original VisitBinding through grants. Forward an actual focus or foreground change with its original QPC. Leave the change absent for other withdrawals, including Pause, Stop or lost eligibility without a focus event. Consume a withdrawal once. A temporary take of the stage, normal completion or deadline expiry needs no cancellation.
+3. At the existing read checks, consume available commands without waiting. A matching withdrawal ends the elevated read. A different visit's withdrawal has no effect. A subsequent Read supersedes the active elevated operation and becomes the current work directly. Preserve ordinary FIFO reads. Keep drop-oldest without extra processing and stop on closure. Keep the existing wake and Windows message service.
+4. Check eligibility before opening, around exclusion-format reads, before requesting text and on return before copying or forwarding the result. A running Windows call can finish after withdrawal. Release the clipboard on every exit. Preserve the original notice, source, sequence, owner, focus, privacy and time checks. Never publish a withdrawn result. Retain the matching post-fence and the exclusive context_before check before publication. No reference counts or weak-reference lifetime signal govern cancellation.
+
+### Frame and control input
+
+Preserve the immutable Start origin. Timestamp each command at its event and retain any cutoff it carries. Each frame keeps its source and receipt times. Timestamps use the established conversion and equal-time rules. Process each input in FIFO order. Use the existing monitor, period, frame and operation identities. A matching timestamp alone cannot identify an action. Applying Boundary starts the existing drain for that period. It does not change the source time of a later Still result. Check both arrival orders, an equal-time boundary, two monitors and Resume with new geometry. Do not add a merge queue, a barrier or a delivery acknowledgement.
+
+### Journal and publication
+
+1. Associate received halves by operation. Resolve event_ref only from a successfully written matching Input. Preserve the available side of an incomplete pair. Leave the link null when unavailable at ordinary publication. Do not reconstruct evicted messages or use reference counts to infer delivery.
+2. Apply each timely individual withdrawal to affected uses even when a pending job, a paced retry, a Saved result or a delayed row reaches its owner after the minute sweep. At 60,000,000 microseconds accept the withdrawal. At 60,000,001 ignore a new one. Check file and seen_file independently. Delete orphan files only at final cleanup.
+3. Keep Append and Prefix in their existing FIFO. Number records at extraction. Seal after draining the accepted tail and checking actual writer results. A silent eviction triggers no action. A closed reply ends that Prefix request without a retry.
+4. Handle the pre-close and post-cleanup reports as separate events. For Complete, prepare and flush the pending manifest, report readiness and return to event processing on the metadata thread. Apply the single controller decision for this attempt under C6–C6.1. Only a successful replacement permits Recorded. Preserve the existing Published path. Do not synchronously wait for a report or decision.
+
+**R17 §5.1 implementation.** CaptureEnded reaches the controller after producer results. It closes its Context health output and sends only the journal bounds, input losses, registration, clock origin and limits. Context closes after the other journals. An admitted closed prefix leads to the repair decision. Local cleanup also runs on failure. CleanupFinished stays on the launch route until the diagnostic writer exits. The controller incorporates the last outcomes before sending the package snapshot. A Published disposition is final. A prepared Complete returns to the same event loop with its two paths until the publication decision arrives. On disconnection no local snapshot or positive decision is inferred. The dev-log markers repair_wait and wait_authorization identify handoffs into event processing.
+
+**R17 §5.2 implementation.** Preserve FIFO order on each input. A capture event keeps its source and receipt times, monitoring period, geometry and FrameId. Readback completion time advances real work only. Opening a period or geometry precedes its own frames. Retire applies to the outgoing geometry. An exclusive prefix excludes either timestamp at or beyond the edge. Stopping during Pause retains the Pause prefix and the later Stop cutoff. CPU selection consumes the delivered frame prefix with its controls before final selection. Repeated exact WGC source bounds in the same period do not require another scan of retained sources.
+
+**R17 §5.3 implementation.** A producer advances its Stills prefix only through resolved registrations. The monitor holds its bound at the earliest outstanding receipt, including work handed over from Input. The row bound can advance during an input outage without certifying input coverage. The existing readback and PNG deadline distinguishes progress of healthy work from a repeated unchanged mark. An idle lane beyond the first outstanding row cannot stall that row. The journal joins actual results strictly below the minimum bound and resolves a link from already written Input data at that point. A missing link stays null. No outstanding delivery is inferred from a reference lifetime. An unfinished scroll burst protects the receipt of its current tick. Once its Next and Settled registrations reach the journal, their actual registration times protect the links. The existing minute sweep runs after ordinary publication and releases unused keys strictly below the certified prefix. Neither time comparison identifies an operation.
+
+**R17 §5.3 individual PNG withdrawal.** The source checks the inclusive 60-second limit when issuing a withdrawal. The PNG and Stills owners retain accepted FrameId ranges through their existing lifetime. Their minute sweep clears the expired capture timestamp in each range. Clearing the timestamp cannot restore the frame. Only the current batch in received schedules a correction of the existing prefix. Consuming that batch, including at an empty prefix, leaves the accepted identities available to late jobs and rows. PNG transfers the ranges to final repair at Stop. Repair checks both file and seen_file by frame identity before deciding whether any allowed use still names each digest. The file remains available to other uses until final cleanup.
+
+**14 December 2026.** [§8.5](#85-readback-hashing-deduplication-and-priority) defines the current still readback order. Earlier revision notes on cross-thread row copying, checkout, retained GPU candidates and replies describe obsolete implementations. Measure row-copy cost and multi-monitor capture latency on Windows.
+
+**User decision, 13 December 2026, A7.** Track the first successor of a scroll burst and the first frame of the quiet run in the CPU buffer thread. Extending a burst supersedes its provisional successor. An invalidating action or scroll end restarts the quiet run. A provisional hold alone cannot publish PNG. Preserve per-device and per-axis grouping, the input prefix, individual settling deadlines and original capture time.
+
+**R17 §6, NV12 copy.** Capture retains ownership of a mapped software video sample until the CPU has finished reading it. The existing GPU wake follows publication of the packed result or closure of its sender. A disconnected reply ends that copy. The pending copy still protects the mapping during cancellation. An encoder pressure diagnostic may read the conversion fence, but only the ordinary owner service retires registered completion slots.
+
+**R17 §6, foreground callbacks.** BufferForeground owns the ordinary subscription on the CPU message loop through final delivery. After removing the hooks, it delivers the accepted callback tail before closing the observer. Only an orderly finish with a successful final drain reports Stopped. An unexpected exit still closes the inbox. The native ring records the original receipt bounds and count of overwritten callbacks. A batch supplies one loss span to Context, preserving known bounds if QPC failed for other callbacks. Foreground policy receives the original loss indications, including unknown times. Later receipt FIFO eviction is separate. Accounting of that transport loss and delivery of distinct location loss batches remain open.
+
+**R17 §6, Context health intake.** The journal closes its capture health queue before its final read and before notifying the caller of an early journal failure. A later send returns the undelivered report as disconnected. Development counters attribute each replacement to the displaced category. The per-attempt limit on written rows and ordinary eviction accounting in omitted_health remain open.
+
+**R17 §6, input shutdown and transport.** For Recorder IPC, the failing lane offers its specific error on the connection's one first-failure channel before cancellation and data-channel closure (R12 §32). The owner keeps the first received cause across later reports, including when a write FIFO closes after its live check. Accepted read data still drains first. Collector-side cancellation remains immediate. Standard helper device logging state exists only with dev-log. During ordinary Stop certification, each existing service pass uses the earlier Stop bound, including a late session end, with the two-second reserve of §13.3.
+
+**R17 §6, UIA TextEdit and video marks.** The four-entry TextEdit FIFO records one Capacity loss at each displaced commit's original QPC receipt under R12 §27. Only surviving entries are sorted by receipt and delivered. This rule is specific to that callback queue. Capture sends a timed video mark with its epoch and source timestamp. The video owner maps it to a slot under §31. Capture counters stay with capture.
+
+**R17 §6 capture contract.** Capture uses the selected source at the frame boundary. Servicing native copies needs the receipt and monotonic time only. The CPU owner computes selection deadlines without consulting a PNG inbox. Closing a geometry preserves already made choices without consulting the old timeline. The R17 resize rule permits outstanding old allocations during the transition.
+
+**R17 §4.8 PNG priority.** Retention uses current CPU interests. For PNG only live public roles are combined before the initial offer. A ticket carries the highest priority and Before exemption already offered. A later assignment can strengthen those terms without resending pixels. A quiet candidate or pending scroll can influence retention without authorizing a PNG or changing its rank. PNG applies promotions only to its existing queue, in transport order. A promotion cannot restore a lost job or move a job ahead of the FIFO head.
+
+## Capture and correction
+
+**R5 execution order.** Read IME and UIA requests directly from the channel with their original deadlines. Match the result to the original request. Process queued Stills corrections before the next merge. Append gaps and rows directly in the writer, then flush a reached pause boundary there. On failure report the affected component and end that merge. Once all closed segments have returned their mappings, close the job sender. Keep the final evidence check and the independent manifest replacement result.
+
+Apply the [M1 decisions of 13 December 2026](SCREEN_FIX_M1_SPEC_ADDENDUM.md#m1-decisions-of-13-december-2026) in place of earlier shared-marker, private-bundle and live-deletion descriptions.
+
+1. Convert WGC SystemRelativeTime once with the accepted attempt clock. Copy source_t_us through monitor, video slots, still selection, encoding and publication. Keep the capture receipt max(dequeue, present), row ordering time, slot decision, PTS and actual event receipt independent. A later choice or repeat must never redate the source.
+2. Apply each delivered prohibition to its actual scope and effective interval [start, end). Keep explicit uncertainty and the existing conservative bounds predicate. A late release closes at its own effective time. Use the affected admission for an admission-scoped event even after a new admission opens. Never invent a read, approval generation or receipt. Visit identity is for intake security. Both media sources use the same time rule.
+3. Exclude affected candidates and correct already issued uses. Apply an individual FrameId withdrawal up to and including age 60 seconds measured from capture. The minute sweep ages active marks independently from previously accepted correction work. Preserve closed intervals until no eligible retained source can use them. Check the entire guarded display interval separately. A prohibited source cannot return after release. A prohibited repeat slot does not invalidate other uses of a permitted source.
+4. Evaluate before and seen independently using their own capture evidence, including an implicit shared file and stills without video. Materialize seen_file when removing its original implicit file link. A published or pending PNG with no remaining user is handled by ordinary final cleanup. Reconcile all final references before removing a digest. A dropped FIFO message is never replayed.
+5. For a group of ready PNG requests reuse one validated Domain for the same epoch and identical fence bounds. Keep pending requests and their bounds distinct. Do not reuse permissions across groups. At Stop compare preliminary and sealed evidence, re-evaluate affected work, install, validate and recheck the seal before the final repair receipt.
+
+### Publication order
+
+Use the original capture timestamp for every repeat. Convert the half-open display interval to 100 ns units, expand each end by the existing MP4 tolerance plus one tick, round outwards to microseconds and compare through the last included microsecond. Use the slot until mux timing exists, then the planned sample duration and finally the verified container interval. Re-evaluate when timing or evidence changes. A fully excluded part is discarded. A mixed part stays available for correction. Keep final validation against the sealed evidence.
+
+Register the operation before sending its results. The journal thread services Input and Stills in the same loop. Only a successful Input append yields a sequence. If an earlier result arrives first, yield to the other streams. An absent input record leaves event_ref null. Apply changes to the typed halves before joining them. A separate rewrite still covers already submitted rows. When a digest is shared, removing the before reference leaves an explicit seen_file for the surviving use.
+
+A history change or direct withdrawal can affect a previously settled occurrence before first_pending. Restart the occurrence scan in this case. On a fence retry use the first unresolved position. On append alone resume at the previous end. The cost of these passes remains unmeasured.
+
 ## 1. Scope and authority
 
 Read with SCREEN_FIX_M1_SPEC_ADDENDUM.md and Intercall Recorder technical spec v1 Windows.pdf. The accepted scope addendum takes precedence where it records an amendment, including the ELC-1–6 exception. The [elevated capture specification addendum](SCREEN_FIX_ELEVATED_COMPONENT_SPEC_ADDENDUM.md) records its authorization and source lifecycle. This document resolves implementation mechanics within that scope; it does not replace the PDF schemas or remove other requirements. target.txt and the PDF remain unchanged.
@@ -25,7 +115,7 @@ Constants identified as initial engineering settings below are bounded implement
 | Input Receiver and gate in core | Matching, private and published held state, classification and bounded ordered input staging | Selected native source and context evidence; publishable input and observation decisions |
 | Context service | Window/display snapshots and context ordering | Windows notifications; context values and UIA requests |
 | UIA worker | COM/UIA objects and subscriptions | Requests with IDs/generations; value-only results |
-| Per-monitor capture owner | WGC, immediate GPU context, native textures, frame history, thumbnail and staging resources | Wake signals and observation requests; immutable frame metadata/readback results |
+| Shared capture owner, per-monitor resources | WGC, immediate GPU context, native textures, frame history, thumbnail and staging resources | Wake signals, immutable frame metadata and packed pixels |
 | Per-monitor video worker | Encoder, muxer, bounded video queue, segment state | Owned samples; segment results and frame outcomes |
 | PNG worker | One CPU pixel job at a time, hash/file creation | Packed pixels; image hash and success/error |
 | Journal/output owner | Append-only journal files, sequence allocation and pending publication slots | Finalized record values; flush completion |
@@ -53,7 +143,7 @@ A texture remains mutable only to its capture owner. While retained by an encode
 
 ### 3.2 Ordered publication with bounded work
 
-Each stream has a small owner-controlled staging sequence. Reserve a private slot when its logical record is received, before matching, motion sampling, hotkey recognition or UIA can delay it; mark it Ready, Suppressed, Dropped or Pending. Assign serialized seq only to actual output rows in receipt order, without persisted placeholders for suppressed slots. Only a contiguous resolved prefix is eligible for append. Requests use private IDs until their published input seq is known; resolve event_ref before appending the dependent observation. If input overflow loses the causal row for an otherwise recordable still, retain the still with event_ref: null. The input ledger accounts for the lost row once.
+Each stream has a small owner-controlled staging sequence. Reserve a private slot when its logical record is received, before matching, motion sampling, hotkey recognition or UIA can delay it; mark it Ready, Suppressed, Dropped or Pending. Assign serialized seq only to actual output rows in receipt order, without persisted placeholders for suppressed slots. Only a contiguous resolved prefix is eligible for append. Requests use private IDs until their published input seq is known; resolve event_ref before appending the dependent observation. If input overflow loses the causal row for an otherwise recordable still, retain the still with event_ref: null. Silent eviction adds no loss row.
 
 Input classification may hold that stream's prefix while UIA is pending. Still encoding may hold the still stream's prefix. Neither stalls capture nor another journal. Queue sizes remain bounded; expiration/drop resolves a slot instead of waiting forever. A suppressed sensitive key produces no per-key persisted placeholder.
 
@@ -102,14 +192,14 @@ For foreground source selection, protected preparation and handoff:
 
 ## 5. Capture and frame retention
 
-### 5.1 Per-monitor capture loop
+### 5.1 Shared capture loop, per-monitor work
 
 1. Wake on frame availability, pacing/readback timer, configuration/control request.
 2. Before dequeue, obtain a free slot in the four-texture pool: release proven-irrelevant history or submit its shared-RAM spill. If transfer/video owners still occupy all four, service work and retry without an extra retained texture. Read available WGC frames. Check ContentSize and geometry version. Close each borrowed frame after copying; never retain its surface across pool recreation.
 3. For a valid frame, obtain an available recorder-owned native texture. Apply fixed HDR-to-SDR conversion when required; history and PNG pixels are native-size SDR BGRA8.
 4. Attach monotonically assigned frame ID, source/receipt time, geometry version, dimensions and color contract.
 5. Produce the 256x144 luma thumbnail. Score is mean absolute luma difference normalized to [0,1]; 0.002 refers to this normalized scale.
-6. Install frame metadata into the bounded temporal index (256 records, including holes) and run selectors across native/RAM work. Only four native textures retain pixels; metadata records are not additional raw buffers.
+6. Send metadata to the CPU owner for the bounded temporal index (256 records, including holes) and selection. Only four native textures retain pixels; metadata records are not additional raw buffers.
 7. Submit eligible video-slot work and nonblocking staging-copy work.
 8. Poll staging readiness without waiting. Return quickly to collection.
 
@@ -120,7 +210,12 @@ No-image availability is a normal wait, not a capture error. A healthy unchanged
 ### 5.2 Retention accounting
 
 The current amendment replaces the old 256 MB / extra-GPU-hold design with
-four retained native textures and one shared twenty-image raw RAM pool per monitor.
+four retained native textures and one pool of 22 raw images per monitor, including two places for arrivals.
+
+This limit covers the active extent. On resize release the idle stock and let outstanding old buffers expire on release. The transient byte budget includes each old allocation at its own extent in addition to the current pool. No wait or extra active reserve is needed.
+
+Within one monitor, the capture epoch in FrameId identifies the stock used by the frame. Count Ready and Encoding against the incoming frame's stock and select a victim from the same stock. A position, DPI or refresh-only change keeps the stock. A replacement gets a distinct capture epoch even if the display later returns to its former dimensions. Continue processing pending jobs and their original references across that transition.
+
 Private history spill, selected work, reserved readback and active PNG all use the
 same pool. Extents determine pre-admission allocation; no intermediate compression.
 A settled candidate is a reference to shared work, not an additional native copy.
@@ -167,7 +262,7 @@ Keep all key/button transitions except PDF control/password exclusions. Keep all
 
 Foreground approval must be established for the event's receipt context, not from a later UIA result. Capture a lightweight foreground identity with normal input receipt processing; hook callbacks remain copy-only. If a hook-only event's receipt-time foreground cannot be established from available ordered context evidence, conservatively suppress it as approval-unknown rather than attribute it to a later foreground. A pointer or other non-key record needs only the approved process instance in the foreground at its receipt. A key also needs a known, classified focus, and its privacy follows the actual focused window (section 13.4). Do not log unapproved window details.
 
-Pointer events retain their own hook position where matched, separate pos_recv, monitor and geometry identity. An unselected monitor produces no still or pointer UIA query. Ambiguous monitor attribution must not default to the primary display.
+Pointer events retain their own hook position where matched, separate pos_recv, monitor and geometry identity. An unselected monitor produces no still or pointer UIA query. Ambiguous monitor attribution must not default to the primary display. Raw-only movement during hook loss remains Input evidence and cannot initiate pre_motion.
 
 Elevated low-level hooks copy bounded source evidence and a cheap foreground tuple. The copy gates require an active grant with an unchanged scope serial and witness revision, fresh witness progress and current attachment and grant QPC leases. The collector owner compares the tuple and source timing with the pinned live process and witness. Native detailed reads and egress check the grant before and after work. A changed revision, uncertain source interval, expired lease or stale grant suppresses payload. The Recorder independently verifies its live scope and certified coverage before materialization. Scope loss can precede delivery of its notification; use the conservative lower QPC or the last proven prefix when needed. Device identities are translated through a bounded source-instance/native-lifetime inventory.
 
@@ -187,7 +282,7 @@ M1 checkpoint control is recorded as a request; it is not a confirmed save. Only
 
 ### 6.4 Gaps
 
-On overflow of a loss-tolerant FIFO, discard the oldest waiting record and retain the new arrival under the [REL-2 amendment](SCREEN_FIX_M1_SPEC_ADDENDUM.md). Apply the same rule to local staging. Keep counts and first/last missing times outside that queue where the loss contract permits timestamps. Emit the gap marker before the first retained post-gap data once capacity returns. Marker receipt time is its publication/admission time; its range preserves the earlier loss times.
+For dedicated hotkey outcomes apply [Controller event loop](#controller-event-loop). On overflow of any ordinary loss-tolerant FIFO, discard the oldest waiting record and retain the new arrival under the [REL-2 amendment](SCREEN_FIX_M1_SPEC_ADDENDUM.md). Apply the same rule to local staging. For separately reported source losses, keep counts and first and last missing times where permitted. Do not count or inspect silently evicted channel payloads. Emit the gap marker before the first retained post-gap data once capacity returns. Marker receipt time is its publication/admission time; its range preserves the earlier loss times.
 
 Close or invalidate known held interactions at the gap boundary and clear pending matches. When desktop checks permit, synchronize modifiers/buttons with marked synthetic changes. Do not infer missing ordinary key presses, motion paths or pen pressure.
 
@@ -240,36 +335,53 @@ Pointer requests preserve the original physical hit and root in addition to fore
 
 ### 8.1 Trigger lifecycle
 
-A trigger has a private request ID, monitor, geometry/continuity interval, event reference when publishable, role and timestamp. Its states are PendingSelection -> Retained -> Readback -> ReadyRAM -> Encoding -> Saved, or Suppressed/Dropped/Failed.
+A trigger has a private request ID, monitor, geometry/continuity interval, event reference when publishable, role and timestamp. The CPU owner selects a FrameId for each eligible role. Selection and readback may finish in either order. The first public use with ready pixels submits one PNG job. A later use of the same source joins the pending operation, shares the job during Encoding or uses its recorded outcome in Done. Each logical use keeps its own approval and result.
 
-Select from bounded frame history when input classification identifies a still trigger. Use its original receipt and matched device calibration. Raw input candidates reserve journal order only and hold no frame payload. Suppressed input creates no still job. Retain the selected pixels through PNG completion.
+Select from bounded frame history when input classification identifies a still trigger. Use its reliable source time directly or the single receipt-based adjustment in §8.2. Raw input candidates reserve journal order only and hold no frame payload. Suppressed input creates no still job. PNG owns the allocation through its last read. A completed result can outlive that allocation.
 
 If a delayed request arrives after its eligible frame left bounded history, return unavailable/uncertain; do not select a later frame. Matching/UIA delay is not a reason to fabricate the before image.
 
-Input-trigger monitor routing: pointer actions use the event's selected monitor; keyboard actions use the approved focused window's monitor from the event's context. If the relevant monitor is unknown, record unavailable rather than capturing an arbitrary screen. A point or focused window that touches only known non-selected displays records `unavailable(unselected_monitor)` and its still is dropped with reason `unselected_monitor`; every other unroutable case (no display, a span over a selected and a non-selected display, a display change after the event) records `not_observed` and `monitor_routing_unknown` (amended 2026-11-28). The display bounds come from the topology snapshot behind the `display` rows; nothing is captured from a non-selected display. Global start/final/idle observation operate independently on each selected available monitor. A confirmed-save signal identifies its affected monitor(s); absent application geometry, use selected monitors containing the approved window and record that routing basis.
+Input-trigger monitor routing: pointer actions use the event's selected monitor; keyboard actions use all selected physical displays intersecting the approved focused window at receipt. Use the existing visit bounds and receipt proof. A matched key uses the earlier record's display set even if its later partner has a device identifier and different bounds. Reserve independent operations per target. Publish Before and Seen together for each PreAction, and Next and Settled separately per target on release. No monitor waits for another monitor's image. All operations for the same published event use its Input reference. Resolve capture geometry independently after establishing physical membership. Finish the original reservation directly for an unknown monitor (`monitor_routing_unknown`) or a selected monitor without proven capture geometry (`capture_geometry_unavailable`). Keep geometry null in both cases. A paired registration carries a complete result with no frame slots. Deliver it once through the Before handle. Absence of a message is never a routing result. A point or focused window known to lie only on non-selected displays has unavailable capture geometry with reason `unselected_monitor`. It opens no still reservation. If final matching establishes this later, release the private request without a result, loss or retry. Without a capture route there is no CPU interval for a scroll burst. Report PreAction only at the first eligible tick per monitor evidence, device and axis after a gap of at least 300 ms. The Input owner retains only the last tick time for each such stream. A routed tick returns that stream to normal CPU handling. No deferred end observation is armed without a capture interval. A pointer event retains the unique display ID even if the selected capture is being reconfigured. Match both fields at the original packet time. Prefer the hook point. A receipt-only point gives at most uncertain monitor evidence. Seed the attempt from the UI display IDs. Context retains device paths across disconnection and pause, assigns unused IDs on discovery and dates changes of identity even at unchanged bounds. Do not attribute an earlier point to a later display. The display bounds come from the topology snapshot behind the `display` rows; nothing is captured from a non-selected display. Global start/final/idle observation operate independently on each selected available monitor. A confirmed-save signal identifies its affected monitor(s); absent application geometry, use selected monitors containing the approved window and record that routing basis.
 
 ### 8.2 Temporal selectors
 
-For input time t and measured applicable delay d:
-- adjusted = t - d.
+CLK-2/6 retain the actual receipt and a reliable provider stamp or null, with stream order (recv_t_us, seq). PRIV-2 compares the applicable cutoff to frame capture and input receipt. Only the applicable Windows tick cutoff uses mapped tick_ms minus 16 ms. Do not use that offset for other external events. The first receiver must preserve uncertainty where no valid rule exists. A delayed notice never expands a source prohibition through receipt.
+
+The current IMG-2 clarification uses one event boundary, independent of delivery delay.
+- With reliable source_t_us, adjusted = source_t_us. Never subtract device latency from this value.
+- Otherwise use the original recv_t_us minus the matched keyboard T8 or mouse T20 p99.9 delay exactly once. The receiver derives this boundary for the operation. Do not adjust again for a repeat, handoff, retry or write.
 - before = newest frame with source time strictly less than adjusted.
 - seen = newest frame with source time <= adjusted - refresh_interval.
-- Without valid calibration, use receipt time only as a provisional boundary, mark calibration missing/uncertain; do not imply d=0 was measured.
+- In the receipt fallback only, missing calibration leaves the provisional receipt boundary explicitly uncertain. No zero delay is implied.
 - Without known refresh interval, seen is unavailable/uncertain.
 - Choose within the same geometry/recording interval. Do not bridge pauses or monitor removal.
 - A later eligible frame must not replace a missing earlier one.
 
 Store logical before and seen references even when their image bytes deduplicate to one file. Missing seen must not cause a valid before to be discarded.
 
+The published trigger and its fallback keep the same original receipt. The optional adjustment describes the selection boundary. A valid mapped HID Scan Time supplies the action boundary directly. An initial or reset scan clock has no precise provider time. Coarse Windows ticks alone never enter this branch.
+
+For next use a reliable action-end time when available, otherwise the existing release receipt. Do not subtract the action-start calibration at release. A scroll burst ends 300 ms after its last tick. Keep the end boundary across a deferred selection and retain the independent owner deadline.
+
 For next after end time e, first search retained history for the earliest distinct captured frame whose source time is > e; only if no such frame has arrived yet, arm a future selector. Check the frame sequence/eviction boundary: if intervening eligible frames may already have been evicted, the first-frame result is unavailable/uncertain, not a later frame asserted as first. It need not have different pixels. A duplicate image still supplies a distinct observation time. No new frame is unavailable/pending, not a fabricated refreshed capture. A classified release carries the original end time even when normalization completes later.
+
+### Motion and rest (IMG-2, INP-5, CTX-10)
+
+Only a low-level mouse move opens a pre_motion candidate. Before matching, compare the hook receipt with the preceding hook motion receipt using the existing 300,000 µs inclusive threshold. A first hook move qualifies. Update the receipt on every hook move. A Raw Input packet cannot reserve the pair, reset the interval or veto it through its receipt time. The matched row keeps the hook route even when Raw Input arrived first. Keep the existing approval, visit, geometry, sampling and Before/Seen selectors. This does not change button, wheel, pen or keyboard triggers.
+
+For pointer_rest, Input records the observed hook point, approved foreground proof, focus generation, admission epoch and time of the last cursor movement. A move without a proven point cancels a stale target. Missing capture geometry alone does not cancel the timer. At 500,000 µs or later consume the due decision once, check the same focus, visit and epoch, then resolve the point against the display and capture maps at the decision tick. A new move restarts the interval. Use the certified tick for elevated input.
+
+A non-selected monitor yields no still and no pointer UIA query. A known selected monitor without geometry yields capture_geometry_unavailable with its monitor ID. Unknown placement yields monitor_routing_unknown with a null monitor. For an eligible route use the latest eligible frame at decision time and request UIA for the same point and geometry. If the route changes after dispatch, the CPU still checks the original decision geometry. There is no wait for geometry or UIA and no second rest poll in Context.
+
+Context first checks approval, window and root. Reuse an eligible cached read younger than 500 ms or link a pending request for the same point, geometry, window and root in this focus generation. An unrelated pending request gives pointer_query_busy without its ID. A new request returns its own ID immediately. The still carries the link when available. Preserve normal cursor appearance sampling, focus reads and pointer-down queries.
 
 ### 8.3 Trigger rules and overlapping actions
 
 | Trigger | Algorithm |
 | --- | --- |
 | start | Arm per monitor at start/resume; select first valid frame after boundary |
-| pre_motion | On first movement after >=300 ms without movement, reserve before/seen |
-| pointer_rest | On movement, reset 500 ms timer; on expiry with same approved context and no movement, request observation and pointer UIA |
+| pre_motion | First hook movement after at least 300 ms without hook motion. Reserve Before and Seen once. |
+| pointer_rest | Input waits for 500 ms of stillness in the same approved context. Resolve the route and initiate the observation and UIA together. |
 | pre_action | Button down, first scroll tick, non-repeat key down outside text, or first key of text burst after >=500 ms gap |
 | next | Arm on each matching button/key release; scroll ends at last tick +300 ms |
 | settled | Start per-monitor stability watcher after action end; retain candidate and confirm 500 ms below threshold; give up at 10 s |
@@ -298,24 +410,24 @@ pointer_rest and observe use their timer decision time and current eligible fram
 
 ### 8.5 Readback, hashing, deduplication and priority
 
-1. Capture owner schedules one chosen retained frame into staging immediately, including private/quiet candidates. All native sources share the four-texture pool; unresolved spill and selected work share twenty preallocated raw RAM buffers per selected monitor.
-2. Poll readiness in subsequent iterations with nonblocking Map; a still-drawing result is a retry, not a failure.
-3. When ready, copy only width*4 bytes per row into tightly packed CPU pixels; Unmap promptly. CPU row copying is bounded work and its cost must be measured.
-4. Release the GPU retention after submitting its ordered staging copy. Shared private/public work owns the packed CPU pixels. Private candidates wait in RAM until authorized; only then pass owned pixels to the PNG worker.
+1. Capture submits CopyResource to the monitor’s staging texture in capture order. Release the still use of the source after ordered submission. Respect independent video use. Capture does not consult candidate roles, consumer progress or RAM occupancy.
+2. Capture calls Map with D3D11_MAP_FLAG_DO_NOT_WAIT. On DXGI_ERROR_WAS_STILL_DRAWING resume other work and retry in a later scheduled slot. A failed Map supplies no rows and requires no Unmap.
+3. On the same thread copy width × 4 bytes per BGRA row using the source RowPitch and the packed destination stride. Use the existing nonblocking checkout once for the final allocation from the 22-buffer pool. If empty, follow the existing pressure outcome and unmap without writing or retrying. Do not inspect occupancy first. Keep all mapped views local.
+4. Unmap exactly once after the final read, including early exit after a successful Map. Never send partial data. Move the complete allocation and original metadata through the existing channel. Capture retains no still reference or completion state. On closure or cancellation release the allocation once under R12 §39. CPU matches frames and events in either arrival order and dispatches selected pixels to PNG independently of journal writes. When an arrival would exceed 20 retained images, CPU immediately releases the losing image under STILL_BURST §7.3. Process each arrival in order to restore two free places without waiting. The following steps run in PNG.
 5. Hash versioned dimensions/format/color header and packed rows with full BLAKE3.
 6. If a successfully saved identical hash already exists, reuse it. Do not charge another unique-image rate token or encode another PNG.
-7. Otherwise pace non-exempt new images at six per rolling second by deferring the job, not dropping it. Continue journal service and eligible/exempt jobs while waiting. Persist PNG through a temporary file; publish its hash path only after success.
+7. Pace new non-exempt images at six per rolling second per monitor. Keep the waiting job at the head of the FIFO. A Before promotion of that job can make it runnable immediately. Later jobs keep their places. The journal owner continues independently. Persist PNG through a temporary file and publish its hash path only after success.
 8. Resolve all corresponding ordered observation slots and release buffers.
 
-Use one PNG worker initially, which serializes deduplication and avoids duplicate concurrent writes. The successful-image index contains only completed files, never queued intentions. Hash naming is session-local content addressing, not a reason to keep full pixel history in RAM.
+One PNG worker serializes deduplication and file publication. Only completed files enter the successful-image index. Hash naming is session-local. A completed outcome needs no retained pixels.
 
 Use a rolling one-second window for the target six newly encoded non-exempt images per monitor. Only before images of pre_motion/pre_action are exempt; seen is high priority but not automatically exempt. Pixel-identical reuse is free.
 
-When scheduling or evicting pending jobs, highest priority is pre_motion/pre_action before and seen; then next, settled, checkpoint, start, final; pointer_rest/observe first to drop. Equal priority uses oldest request first. Already saved work is never retroactively removed just to admit a newer job. If the rate cap delays an admitted non-exempt image after earlier work consumed the budget, retain it for the next eligible deadline under step 7 and STILL_BURST §7. Rate pacing alone is not a drop; actual shared-buffer overflow, invalidation and failure keep their existing explicit outcomes.
+PNG executes jobs in FIFO order under R12 §37. On overflow of its local job queue, the priority order from highest to lowest is pre_motion/pre_action Before and Seen, Next, Settled, Checkpoint, Start, Final, then PointerRest and Observe. A new job displaces only a strictly lower priority. Among the lowest-ranked jobs the newest leaves first. A promotion changes the priority or rate exemption of the specified queued job without changing its position. The transport FIFO silently drops its oldest packet on overflow. CPU memory admission follows STILL_BURST §7.3 independently.
 
-Every nonsensitive dropped logical observation gets a reason and references. Deduplication suppresses duplicate files, not event history. Cursor position and recording timestamps are not pixels/hash input; actual changes to visible clock text in the captured application remain pixel changes, not metadata.
+For a nonsensitive observation resolved as dropped, retain the reason and the available references. Apply the journal rules of R12 §36 to the parts received. Deduplication preserves every logical use. Hash only the versioned header and pixels. A change to visible clock text in the captured application changes the pixels.
 
-An Action, Rest or confirmed Save opening during a collector-backed visit carries its exact visit, original time and geometry through the monitor queue. Open only after healthy certified coverage from the shared Receiver/Context path. The four circulating native history slots also bound private frames staged for a collector-backed visit while their proof catches up; pressure and expiry resolve unavailable work. Apply the same temporal selector and calibration in both selection phases. Readback, PNG/deduplication and the still journal check the selected visit and exclusive cutoff again before publishing. Allocate a durable input reference only after input-journal sequence allocation. Allocate checkpoint context and route confirmed fixture Save only while the selected foreground and visit remain current. Compare the original control activation or fixture receipt QPC against the exact visit's exclusive certificate and the existing context and geometry proof. Await proof within the bounded staging window and resolve expiry or closure through the unavailable path. The Recorder control row retains the action, outcome and request ID. Any later checkpoint-context row keeps the original control receipt separately from the publication receipt. The standard routes also respect the source-change latch. A suppressed sensitive trigger leaves no individual observation trace.
+An Action, Rest or confirmed Save during a collector-backed visit carries its exact visit, original time and geometry to CPU selection. Open only after healthy certified coverage from the shared Receiver/Context path. The CPU owner applies the temporal selector and calibration once. Private candidates share the CPU memory budget under STILL_BURST §7.3. GPU releases the still use of a native texture after the ordered copy under R12 §6, independently of visit certification. Readback, PNG/deduplication and the still journal check each capture against the scoped prohibitions available before publishing. Allocate a durable input reference only after input-journal sequence allocation. Allocate checkpoint context and route confirmed fixture Save only while the selected foreground and visit remain current. Compare the original control activation or fixture receipt QPC against the exact visit's exclusive certificate and the existing context and geometry proof. Await proof within the bounded staging window and resolve expiry or closure through the unavailable path. The Recorder control row retains the action, outcome and request ID. Any later checkpoint-context row keeps the original control receipt separately from the publication receipt. The standard routes also respect the source-change latch. A suppressed sensitive trigger leaves no individual observation trace.
 
 ## 9. Video slots and segment rotation
 
@@ -332,7 +444,7 @@ For each monitor and active segment epoch:
 
 Keep capture source time, processing receipt time and slot PTS separate. Compute lateness using the PDF changed-frame evidence, not from duplicate pixels alone.
 
-During a collector-backed visit, a closed slot can wait within the bounded staging window for its original capture receipt to qualify. Preserve the original slot PTS and record actual conversion availability. The selected frame and full slot span, including repeats, must fit the visit's exclusive proof. Expiry or a cutoff yields an explicit missing disposition. Withdraw an unpublished mux part with an excluded span and account for its affected slots. Standard-source scheduling keeps its existing timing. A late cutoff cannot retract media already published before external detection.
+During a collector-backed visit, a closed slot can wait within the bounded staging window for its original capture receipt to qualify. Preserve the original slot PTS and record actual conversion availability. Check the selected capture and each full presentation interval separately. Expiry or a cutoff yields an explicit missing disposition. Suppress an entirely disallowed part. Preserve dependencies in a mixed part for the ordinary per-use correction pass. Standard-source scheduling keeps its existing timing. A late cutoff reaches already published media through revision-based correction.
 
 ### 9.2 Rotation
 
@@ -430,9 +542,9 @@ Compilation and runtime tests require the separately established execution autho
 
 Verify timing, GPU-memory budgets and Windows scenarios against the [M1 acceptance criteria](SCREEN_FIX_M1_SPEC_ADDENDUM.md#6-revised-m1-acceptance-mapping).
 
-## 13. Remediation algorithms (2026-11-17)
+## 13. Detailed M1 algorithms
 
-This section records the algorithms of the M1 remediation plan (`SCREEN_FIX_M1_REMEDIATION_PLAN.md`) and the user decisions D-2 to D-10. Where it differs from an earlier section, this section applies. Journal field names change with the schema stage (D-1 A) and are documented separately with it. At that historical checkpoint the behaviour below was implemented and reviewed statically, but not yet compiled or executed. Later execution evidence is version-scoped: the r8 user Windows matrix (2026-12-05) passed 32 stages, with core 277/287 tests without/with dev-log. This does not qualify every PDF hardware scenario or untested real-recording workload; later code changes require their own verification.
+Apply the current M1 specification and journal schema. Sections 13.5 and 13.12 share the trigger rules in §8.
 
 ### 13.1 Terminal outcomes and the loss ledger
 
@@ -453,7 +565,7 @@ Emission:
 - Pending entries are written as gap rows before the next row of the same stream, in ascending first receipt.
 - A gap row's `recv_t_us` is its admission receipt: the maximum of the triggering receipt and the stream's last receipt. Its range fields keep the original loss times.
 - At a pause boundary pending entries precede the pause row. Losses noticed while paused follow the resume row with their original ranges. At close they precede the final health rows.
-- Capacity: before a data row, pending gap rows use the normal data capacity. If it is full they stay pending in the ledger (the data row itself becomes a `queue_overflow` loss), and an idle producer wake offers them again. Gap rows are emitted in reserved capacity before boundary rows and before a health row, by a blocking priority send when a waited flush finds the queue full, and at close in the ingress tail. Health rows always use the reserve. The reserve (24 entries above the data limit) is shared by gap batches, boundary rows and health rows. When it is full, a gap batch stays pending in the ledger, and a boundary or health row fails with a distinct `reserve` journal failure (F). Failure to append one is a journal failure (F) and produces no further health row.
+- Capacity: before a data row, pending gap rows use the normal data capacity. If it is full they stay pending in the ledger (a silent channel eviction does not create a gap), and an idle producer wake offers them again. Gap rows are emitted in reserved capacity before boundary rows and before a health row, by a blocking priority send when a waited flush finds the queue full, and at close in the ingress tail. Health rows always use the reserve. The reserve (24 entries above the data limit) is shared by gap batches, boundary rows and health rows. When it is full, a gap batch stays pending in the ledger, and a boundary or health row fails with a distinct `reserve` journal failure (F). Failure to append one is a journal failure (F) and produces no further health row.
 - The frames stream never records a loss. Video losses are slot rows with a reason (13.14).
 
 Health rows:
@@ -502,7 +614,7 @@ Rules:
 - The component is the reporting owner: COM/MF initialization and monitor preflight report video; topology, display enumeration and OS capability report capture; approved-application preflight reports context; hotkeys, disk, environment and clock report the controller; the indicator and window tracking report the interface; the input worker reports the receiver; helper errors report the input helper.
 
 Implementation notes:
-- Row 16: the PNG worker also owns the still journal. An encoder panic is caught; it is reported once as an L-auxiliary loss with a health row, and this and every later job resolves as `still_dropped` with reason `png_worker_unavailable`. The still journal and the recording continue. A still journal failure, or an exit of the worker outside the encoder, stays F (row 1) with no extra L report.
+- Row 16: the journal thread owns Stills and the PNG worker owns encoding. An encoder panic is caught; it is reported once as an L-auxiliary loss with a health row, and this and every later job resolves as `still_dropped` with reason `png_worker_unavailable`. The still journal and the recording continue. A still journal failure, or an exit of the worker outside the encoder, stays F (row 1) with no extra L report.
 - Cursor assets: a panic of the cursor asset owner is caught. The assets it already published keep their inventory entries; later assets are unavailable, and the context owner reports one L-auxiliary loss on its next health poll. A panic after the context loop's last poll keeps the inventory but is not reported.
 - Row 7: the collector writes status records on its owner thread with the 750 ms cleanup bound as their write deadline, the same bound within which the collector supervisor requires that thread's progress outside cleanup; a write still incomplete then fails the lane. A stalled Recorder command or query write is a transport failure, not a readiness-deadline expiry.
 - Row 17: a clipboard worker exit is reported once as an L-auxiliary loss with a context health row. No replacement worker is started, so no later clipboard events are produced.
@@ -542,7 +654,7 @@ Origin follows INP-7 precedence: promotion signature, then hook injection flags 
 - Every approved hook motion is a sample; ALG section 6.2 sampling still applies.
 - Raw relative packets received in (previous hook sample − W, this sample + W], not yet attributed, are attached as `delta` and `coalesced` when exactly one raw device produced them; at most one absolute packet is attached. Packets of several relative devices, or several absolute packets, make the sample's raw evidence unavailable with reason `ambiguous` (the row's correlation is `ambiguous`). Without any raw packet the reason is `not_observed`, or `blind` when the window crosses a recorded gap. A raw packet received within +W after a hook sample is attributed to that sample, so in dense motion a delta can lag by one sample.
 - Unattributed raw deltas go to the per-second raw-motion evidence in `input_health` and are not counted as cursor moves. No delta is attached to two samples.
-- While the pointer hook is missing or lost, raw packets drive sampling.
+- While the pointer hook is missing or lost, raw packets drive Input sampling only. Keep pos null with its reason and preserve pos_recv independently.
 - Wheel: in a maximal run of same-axis records without a gap or barrier, pair the k-th raw with the k-th hook when the run's raw records come from one device and the counts are equal. Otherwise each hook record is published with its raw value unavailable for reason `ambiguous` (correlation `ambiguous`), and the run's raw records are absorbed by its first row. A run of one producer only stays unpaired (`not_observed`). A run capped at 32 records is cut only where its raw and hook counts are equal.
 
 ### 13.6 Ordinary-key state across boundaries (I4)
@@ -554,11 +666,13 @@ Origin follows INP-7 precedence: promotion signature, then hook injection flags 
 
 ### 13.7 Liveness and blind intervals (I5)
 
+Sample Instant before the power callback reads QPC. Limit the first suspend deadline to the original two seconds. An unknown suspend QPC makes the deadline immediate. An unknown resume stays unknown. The four correction inputs receive their events before the sender takes the registered watch. Register before reading the local queue. A cycle number prevents an earlier cycle from overwriting a newer one. A late same-cycle suspend preserves an observed resume. No total order is guaranteed among concurrent callbacks. The first callback taking the watch supplies the deadline. Eviction before registration may lose evidence.
+
 - An input producer stall opens a blind interval after 250 ms of awake time and becomes L-required input at 5 s. Only records of the stalled producers are dropped; hook-health transitions inside the stall interval are not counted.
 - A malformed packet is skipped and counted (G), not fatal to the helper.
 - `input_health` rows report per-second coalesced, thinned and suppressed counts. The per-second suppressed counts exclude the privacy-adjacent classes (approval unknown, not approved, control uncertain, cluster excess) and the AltGr companion key, which is counted only in the stream summary.
 - A helper failure noticed after the pause prefix is published writes no runtime input health row; the final activity-loss row remains.
-- Suspend-excluded elapsed time comes from the power marks of the session; a mark without a QPC gives an unknown interval, never zero, and an unknown interval never produces a fault.
+- Suspend-excluded elapsed time comes from each receiver’s local power marks for this attempt. A mark without a QPC gives an unknown interval, never zero, and an unknown interval never produces a fault.
 
 ### 13.8 Focus classification (D-4; clarifies CTX-9 against section 7.1)
 
@@ -581,7 +695,7 @@ Read corrections (C1):
 - Slot k [start_k, end_k) is decided when the capture owner has delivered a frame with source time ≥ end_k, or when now ≥ end_k + G.
 - G is one capture pacing interval plus the conversion allowance, capped at two slot intervals. It is recorded per segment as `slot_decision_grace_us`.
 - A frame with source time in the slot is eligible whenever it becomes available before the decision; receipt before end_k is no longer required. `late` keeps its VID-4 meaning. Frames arriving after their slot was decided are counted as `arrived_after_decision`.
-- Same-size geometry changes (DPI or position) keep the repeat source. A frame that arrives before the epoch timeline is published is held for that timeline or counted as `timeline_pending`.
+- Same-size geometry changes (DPI or position) keep the repeat source. Capture forwards source timing and epoch identity without waiting for a timeline. The video thread constructs its own slot timeline from the epoch origin, effective frame rate and next slot index, then applies the received marks. The `timeline_pending` counter and slot label remain readable for historical manifests only.
 - Video capacities derive from the effective FPS: segment pictures and staged slots are computed from max(requested FPS, software FPS), and staged slots cover two segments.
 
 ### 13.10 Segment verification and encoder selection (V3, V4)
@@ -589,7 +703,9 @@ Read corrections (C1):
 - At rotation, finalize the MP4, release the sink writer and flush the part. Each journal timing pair comes from a successfully written sample. Frames receives the finalized media with its resolved rows and checks authorization and the deadline before renaming the part. An unpublished part contributes no published segment.
 - Full decoding remains applicable to actual media correction, REL-3 recovery of a remaining part, and the closed-package gate before Submit. Gate 2 compares each decoded picture with its journal timing within 1 ms.
 - Finalization and publication errors follow the existing failure paths. An unfinished required segment at the Stop deadline remains a required finalization failure.
-- Display read failures give unavailable fields instead of failing. An output whose color mode or rectangle cannot be read affects only that monitor; another selected monitor still resolves. HDR without an SDR white level uses the system BGRA8 conversion with a health row. Encoder selection failure at reconfigure is L-required for that monitor (capability selection, not recovery). Rejected hardware candidates are recorded with their causes (`encoder_candidate_rejected`), also when the selection fails because no encoder qualifies. The encoder self-check pictures are converted on the capture thread.
+- Display read failures give unavailable fields instead of failing. An output whose color mode or rectangle cannot be read affects only that monitor; another selected monitor still resolves. HDR without an SDR white level uses the system BGRA8 conversion with a health row. Encoder selection failure at reconfigure is L-required for that monitor (capability selection, not recovery). Rejected hardware candidates are recorded with their causes (`encoder_candidate_rejected`), also when the selection fails because no encoder qualifies.
+- During initial selection the video worker alone holds the device. Before capture starts it calls `encoder::probe_input` and polls the conversion locally. For software input the converter packs the mapped rows locally and releases the mapping.
+- During a format change the video worker requests a picture from the capture owner. In `serve_reconfiguring` that owner starts and polls `ProbeInput` on the probe device with its completion service. When the download service is attached it copies software input through `download_video`. The owner returns the picture or conversion error to the video worker, which performs the encoder check. The conversion deadline applies on both paths.
 - At Pause, publish the resolved prefix and close the lane mark once all staged rows have drained.
 - Hardware format negotiation (A7.11) extends the existing native-first/binary size search. For each size, try `full` (codec controls, full H.264 output, full NV12 input), `types_first` (same media types, then codec controls), `minimal_output` (output without optional color attributes, full NV12 input, then controls), and `encoder_type` (clone each driver-advertised H.264 output, supply required shape/profile/bitrate, then controls). In every strategy the supported B-picture-count control is set to zero before setting the output type (VID-5); the deferred controls above are latency/VBR/peak/GOP. The last strategy sets NV12 input first where accepted; an output-first MFT returning `MF_E_TRANSFORM_TYPE_NOT_SET` may advertise its output without input, which is set after output. Advertised types are tried in driver order on separate transforms, up to 64; an activation/device/input failure before reading a type ends that strategy without advancing its index; enumeration errors and limit exhaustion are explicit diagnostic outcomes. A driver-provided type is never accepted merely because it was advertised.
 - Every successfully configured attempt runs the existing 30-picture check, including SPS/VUI, dimensions, FPS, PTS order, no B-slices and initial/forced IDR. Existing B-frame rejection ends that hardware candidate; an admission interruption ends selection. ShutdownObject releases the activation's cached object before another attempt. A shutdown failure ends selection rather than risking instance reuse. Remember both the size and negotiation strategy/type index for the final re-creation of the best size, and repeat its self-check. Software keeps the original `full` configuration.
@@ -601,20 +717,21 @@ Read corrections (C1):
 ### 13.11 Session and completion rules
 
 - D-6 A: complete requires usable video for each selected monitor in each interval in which it was present and admitted. An admitted interval of a present monitor counts as without video only if it has no encoded slot and contains a slot that starts later than the interval start plus G; shorter intervals are counted in `short_intervals_without_video` and do not affect Complete. Approval-suppressed slots lie outside admitted intervals.
-- Hotkeys: the hotkey pump renews its progress mark at least every 50 ms, also without messages. A hotkey progress gap (over 250 ms) is measured as suspend-excluded time and records a control loss; it no longer disables hotkeys. There is no separate registration-loss health record: a `RegisterHotKey` registration belongs to its thread and is lost only when that thread stops, which is already detected and shown.
+- Hotkeys under R17 v7. While serving control input the controller renews its progress mark at least every 50 ms, also without messages. An observed progress gap over 250 ms of known awake time records a control loss. Keep processing later activations. Registration belongs to the controller. An actual registration or dispatch failure is reported separately. Never advance this bound on a heartbeat alone.
+
 - The countdown is held during lock, secure desktop and sleep. When the countdown ends with a non-approved foreground, or no readable foreground window, the start is held, not failed (user decision, 2026-11-28): nothing is admitted, the UI shows "Waiting for the approved application. Bring it to the foreground.", and the foreground is re-read on the controller cadence (25 ms) with no timeout. As soon as an approved foreground is observed, the full admission check (window coverage, processes, foreground) runs and recording starts at once, without a new countdown; the source (standard or elevated collector) is selected for that foreground, and an elevated target takes its consent and readiness path. A lock, secure desktop, sleep or pause during the wait discards any pending admission check and restarts the countdown when it clears. Stop during the wait is a cancellation: no failed package and no diagnostic report. An unverifiable foreground process (open, image path or access failure) still fails startup. An admitted failure is reported as a retained recording with its package path when the failed manifest is confirmed.
 
-### 13.12 Stills (P1–P3)
+### 13.12 Stills
 
-- The PNG inbox takes a short blocking lock; `capacity` is reported only when the queue is full and the new job does not outrank the lowest one.
-- Drop reasons are set at their cause: a save without an eligible interval gives `admission_closed` or `save_interval_changed`; a pointer rest gives `admission_changed`, `geometry_changed` or `frame_not_approved`; an approved private request with no selection gives `no_approved_interval` or `adjustment_failed`. Fallback reasons remain only for a handoff disconnect.
+- The PNG transport FIFO drops the oldest waiting operation when full. After receipt apply the PNG owner’s local capacity and admission rules. Never release in-use pixels because a waiting slot detached.
+- Save failures distinguish admission_closed from save_interval_changed. For rest apply §8 routing outcomes before dispatch. Later failures include admission_changed, geometry_changed and frame_not_approved. Private selections can fail with no_approved_interval or adjustment_failed.
 - A PNG write failure gives one context health row (`still_write_failure`) per episode of the same failing operation; each still row keeps its operation and native code.
-- At a forced drain deadline a finished PNG job keeps its result; an unfinished job is cancelled before its write and before its rename. An image published after its slot gave up is kept, unreferenced. The manifest PNG counter `unreferenced_images` is exact: every inventoried image that no journaled still row names in `file` or `seen_file`, plus revoked images whose removal failed.
-- A `pre_motion` envelope, with its still-row reservations, opens only for the first motion after 300 ms without motion, decided at receipt in the Receiver. Later motion reserves nothing.
-- Retention: pending private selections take part in reclaim by IMG-7 priority, newest first among equal priority. All private/public/history work shares twenty physical RAM places and four native textures. Live confirmation category precedes IMG-7 role ordering; newest means latest logical-consumer receipt, not source time.
+- A slot that stops waiting detaches its receiver. The PNG owner retains the job and pixels until its own outcome. It checks its finalization deadline at save entry and before publishing a completed temporary file. It also checks delivered withdrawals around publication. A completed result is preserved. If the last consumer detaches, a published image remains eligible for ordinary final cleanup using file and seen_file. A successfully installed and validated repair has zero unreferenced images.
+- Only hook moves enter the Receiver’s single 300 ms idle decision in §8. A later move within the interval reserves no rows.
+- Each selected monitor has four native history textures and 22 interchangeable packed CPU buffers for its active extent. Retain up to 20 distinct images, leaving two places for arrivals. On resize release idle old storage immediately. Old allocations still in use may temporarily take the total above 22. Release each on last use without waiting for PNG. CPU considers public slots, scroll successors and the quiet candidate. A private reservation alone gives no rank. Apply the selected category before role and recency under the still-burst contract §7.3.
 - `start` returns `history_lost` when an eligible frame after the boundary was already evicted, instead of a later frame.
 - Scroll ticks without device attribution form one unknown-device burst per monitor and axis; known devices are never merged.
-- One readback and one PNG job serve every slot that selected the same held frame. The job uses the highest attached priority, the rate exemption if any attached slot is exempt and the least restrictive coverage; each row is still checked against its own coverage. The work is released with its last private/public/quiet/history holder; history ownership is bounded and retired by certified progress or metadata compaction. The staging texture belongs to the native resource epoch; old accepted work drains before ordinary epoch replacement. Queue promotion updates an already waiting PNG job.
+- Keep a single physical copy and PNG job for shared uses of a FrameId. Promote queued work when a live consumer raises its priority. Check each published use against its own coverage. Retire native resources with their owner. Packed pixels can outlive that native generation.
 
 ### 13.13 Output inventory (P4)
 
@@ -622,7 +739,7 @@ Read corrections (C1):
 - The reader resolves a still or cursor image only if it is listed, and checks the listed size and dimensions against the file.
 - A complete package requires both lists. Complete packages recorded before this change, without the lists, fail validation; this follows the v6-only reader decision (D-1 A).
 
-### 13.14 Frames stream order and receipts (remediation plan §6.5)
+### 13.14 Frames stream order and receipts
 
 Receipt rule (amended, accepted by the user 2026-11-17). Rows are per monitor, in slot order across all epochs of the attempt. For row k, d_k is the slot decision receipt (kept as `slot_decided_t_us`) and e_k is the slot end, limited by the epoch cutoff when the epoch closes inside the slot.
 - A row that newly selects frame f has `recv_t_us` = the capture receipt of f. If that receipt is below the previous row's `recv_t_us`, f is not selected: it is counted in `frames_rejected` and the slot repeats. This replaces the former attempt failure on a frames order violation. (`frames_rejected` also counts frames that were not available before the decision or not accepted.)
@@ -663,168 +780,12 @@ preserve source/receipt/event times. Publication still requires current approval
 a completion notification is never approval. PDF, privacy rules, automatic stills,
 thumbnail change detection, video pacing and buffer limits remain unchanged.
 
-**2026-12-08 implementation update.** For current event delivery, capture-time prohibitions, evidence adoption and closed-media correction, use sections 5–8 of [the architecture](SCREEN_FIX_ARCHITECTURE.md). The following dated sections describe the earlier implementation. Its READY files, ROOT publication, head partitions and per-frame positive proof reuse have been retired.
+## 14. Live correction and completion
 
-## 14. Live correction and accepted-event completion (2026-12-03; incremental follow-up 2026-12-04)
-
-C6.5 applies exclusions while recording. Source and display eligibility are separate:
-whole capture uncertainty and the whole guarded display interval must be allowed.
-An old permitted picture cannot repeat through a display exclusion; a withdrawn source
-cannot reappear after approval reopens. Doubtful whole frames may be removed (C6.4).
-
-Event/deadline scheduling (2026-12-04):
-
-- Clear the owner's persistent wake latch before reading revisions and readiness. Save only
-  the revisions observed before processing; an event received during processing remains
-  dirty for the next iteration. Unchanged Input/Policy/disk notifications do not rebuild
-  grouped history. Bundle generation and epoch revision have separate consumers.
-- An unavailable epoch waits for registration. A PNG proof requires a snapshot fence strictly
-  greater than the latest capture bound; video requires at least its required fence. A closed
-  epoch permits examination once its end is reached, even if the original frame bound is later.
-  Aggregate missing-epoch state and the earliest pending time; retain both when both occur.
-- Compute one-shot time waits from the current QPC session clock, conservatively rounded to
-  microseconds. Recheck readiness after waking (including Resume). Time passing alone must
-  release a time-dependent proof; no additional window event is required.
-- Select another ready PNG while one is proof-blocked. Rate exemption bypasses only pacing.
-  A second stable same-grant read can make the existing fast source proof sufficient without
-  changing repair revision: use that cheap predicate for both queue and deadline readiness,
-  then rerun the existing withdrawal-first publication checks. Do not retain an expired rate
-  deadline as a wake cause for a proof-blocked job.
-- Cancel, Stop and finalization expiry make pending jobs eligible for the existing handling.
-  Stop does not unconditionally discard a source that now satisfies the existing fast proof.
-  Pending correction keeps applicable lifecycle deadlines and disk-evidence expiry; healthy
-  disk notifications check readiness without reconstructing the unchanged history.
-- There is no periodic correction retry. A necessary pass may still scan complete on-disk
-  provenance/history in the historical scheduling-only implementation. The P4 follow-up
-  below replaces routine full scans; explicit sealed verification remains complete.
-
-1. Native notifications close admission and append raw evidence promptly. Context reads
-   also wake correction when their semantic grant changes. Keep every raw read for later
-   source-order reconciliation; unchanged sequential same-grant reads cannot shrink the
-   allowed set and need not trigger another scan. Fast source proofs require strictly
-   separated normalized same-grant brackets; older sources use the actual interval index.
-2. Close an affected open video prefix through the existing encoder drain/IDR restart.
-   After verification, move media and a bounded complete provenance sidecar into a private
-   bundle, then publish READY. The existing correction consumers snapshot an acknowledged raw
-   journal prefix and registration generation. Shared history ingests only the new raw suffix,
-   maintaining disk-backed source ordering and reconciled domain heads. A bounded immutable
-   index cache shares equivalent epoch/fence proofs; readers retain independent cursors and
-   pinned artifacts survive eviction until their last reader releases them. Late source events
-   replay their conservatively affected domains with boundary context, not arrival-order guesses.
-   Global loss/unknown evidence can require broader invalidation; final verification rebuilds
-   the complete sealed reference. Within each history transaction (P1, 2026-12-05),
-   one working Head combines consecutive mutations of the same epoch. Registration,
-   raw ingestion, global/attempt invalidation and proof/replay retirement use that
-   same transaction-local mutation path. A switch spills the latest value before
-   another epoch is loaded; returning to an epoch reads its latest private spill.
-   Stable updates cannot clear Dirty or its minimum impact. Private spills flush
-   buffered bytes and close immediately; they do not individually OS-sync. Before
-   ROOT publication, the final pass syncs each changed Head delta used by post-commit
-   dirty dispatch, writes/syncs the final epoch states and reference/catalog files,
-   then uses the existing ROOT barrier. The working Head owns no live writer and
-   has no flushing destructor; interruption drops it before Store rollback/cleanup.
-   No accepted raw record is discarded or reordered. Cache eviction alone neither changes authority nor wakes work.
-   Use real admission starts/ends clipped to a finite snapshot fence. A source/display
-   envelope newer than that fence waits rather than being irrevocably withdrawn.
-   Registration uses one bounded reservation held by the existing producer owner.
-   A private writer gate orders competing epoch/bundle transfers; revision observers,
-   PNG, correction and finish never wait on it. Under the short state mutex reject
-   closed/failed ownership, precheck next counters and reserve the in-flight slot.
-   Release the state mutex for reads, validation, serialization, flush and moves.
-   Atomically publish complete staged epoch/READY descriptors with the existing
-   write-through move; initial CURRENT and sidecars are durable before READY.
-   A pass parses only complete READY and ignores its future generation until the
-   reserved owner commits. Commit the prechecked generation/epoch revision and
-   release the reservation together, without a fallible check after durable success.
-   Epoch publication notifies PNG after commit; bundle publication wakes video only.
-   An old observed epoch revision remains dirty when a concurrently published epoch
-   commits, so a proof using that complete file cannot consume the new revision early.
-   Preserve the existing snapshot fences and monotonic epoch end validation.
-
-   No-change epoch validation releases its reservation without increment or failure.
-   A preparation error reports the original typed cause before abort releases/wakes;
-   abort or unwind latches failed ownership, disallowing future generation reuse and
-   installation of uncertain private files. Finish closes admission to reservations
-   without the writer gate and joins the correction owner. Both generation-zero and
-   completed-pass exit paths require closed AND no in-flight reservation. A successful
-   last transfer changes generation; a no-change last transfer changes drained closure;
-   either wakes/revises the closing pass. Cancellation before publication aborts;
-   cancellation after durable success cannot prevent its state commit. Existing
-   producer joins, failure cleanup and accepted-tail sealing remain mandatory.
-3. Persist bundle/occurrence dependencies and route invalidation through disk-backed epoch,
-   source-frame and digest links. New READY bundles and committed PNG provenance suffixes
-   are dirty independently of history revisions. Claim dirty work before evaluation; a mark
-   received during a claim remains for a later pass. Aggregate pending epoch/fence readiness
-   in scalar owner state; a new unrelated item does not rescan all older pending items.
-   Evaluate affected current bundle versions using existing interval containment and media checks.
-   Unchanged files are reused without decoding. A changed version contains complete direct
-   logical-to-physical mappings and immutable capture provenance. Commit verified CURRENT
-   before deleting its predecessor. Source withdrawals are monotonic FrameId facts shared
-   with queued video/PNG decisions. PNG deletion runs on its sole writer, preserving shared
-   permitted digests. A fresh reduction over every occurrence linked to a touched digest
-   preserves Allowed/Pending ordinary references and successful elevated publication. Record
-   actual deletions separately and filter inventory once, including cooperative Stop before
-   returning control to finalization. Untouched files remain listed; failures prohibit Complete.
-4. Stop ends capture. Producer queues/journals close within their ordinary bounds; long PNG
-   correction cooperatively transfers to the final owner. Enter post-capture repair before
-   joining live codecs and installing CURRENT mappings. Keep the foreground observer until
-   ordinary synchronization/postprocessing is finished AND fixed Stop is at least one second
-   old. Close/drain/seal all accepted evidence. Compare complete closed domains and canonical
-   allowed runs: equivalent histories reuse staged output; changed histories correct the
-   already-repaired current version. Metadata scans remain necessary; unconditional second
-   decoding/re-encoding is removed. Neither a quiet second nor an empty queue proves full
-   Windows delivery. C6.2 continues to limit the guarantee to accepted evidence.
-5. For each video repair invocation, ingest its frozen frame journal once. Validate
-   and account for every row, then externally order the fixed-size scalar frame
-   projection by monitor, segment and original sequence with bounded chunks/fan-in.
-   Use a disk group index to retain manifest traversal and replacement-ID order;
-   require exact manifest counts, admission identity, frame order and complete group
-   consumption. Keep one segment within its existing picture capacity. The original
-   JSON journal remains authoritative for mapping/rewrite and final validation.
-   Close private handles before cleanup on all exits. This grouping never caches
-   eligibility or replaces the independent sealed-evidence pass.
-   Keep unaffected MP4 bytes after whole-frame checks. Decode each affected source
-   segment once, monotonically from its verified IDR. Encode whole retained runs using
-   the existing software encoder/no-B-frame scheduler, at most three outstanding pictures
-   and three input leases. Finalize each run to a staged part; keep only O(N) part/timing
-   metadata, where N is the source segment picture capacity. Drain/release the source
-   decoder once after all its runs, then verify the parts sequentially. No raw-pixel
-   history or second simultaneous decoder is introduced.
-   Preselection requires the whole display envelope, expanded by the existing gate-2
-   endpoint bound (1 ms) plus one 100 ns representation tick, to fit an allowed interval.
-   Adjacent retained source samples may close a gap of at most one representation tick
-   only after checking the whole extended interval with that guard. Never join across
-   a removed sample. Keep original PTS relative to the segment's session origin.
-   Read the single-track no-B-frame container's rational mdhd/stts timing and round its
-   bounds outward; unsupported edits, nonzero composition offsets or malformed tables
-   fail closed. Verify both actual container bounds and decoded timing against history,
-   then write actual decoded PTS/durations into the mapping. A normal rounding difference
-   is not an error; crossing authorization is. Recompression remains lossy.
-6. Preserve one logical frames row and one direct physical mapping per retained whole sample. Withdraw
-   revoked source references and reconstruct counters/summaries. Evaluate before/seen still
-   occurrences independently. Keep a digest if an allowed occurrence needs it, including
-   confirmed successful elevated publication under the prior auxiliary-file policy. Durable
-   PNG intents cover ordinary orphan/pending copies; unsuccessful elevated intents do not
-   protect them. Per-digest decisions and reference tallies reside on disk. Input/context
-   remain under their independent focus/privacy contracts with stable sequence references.
-7. Validate staged media and journals, install under the existing Incomplete manifest,
-   delete superseded forbidden files and pending copies, verify the installed inventory,
-   and remove repair workspace copies. Only then authorize Complete for the final revision.
-   Reconcile the PNG inventory-reference counter while preserving separate failed-removal
-   facts. Any required IO/decode/check/cleanup failure leaves an unexportable result.
-
-The ordinary Stop deadline does not expire active repair. Windows session-end and suspend
-budgets, stale/low disk samples and attempt faults still interrupt it. Existing capture
-memory limits remain. The approved combined peak admits one repair chain alongside bounded
-capture pools; active work has a separate suspend guard, released while idle. Repair uses the R1 budget in the event revocation plan, with encoder
-lease/outstanding/input/output peaks in dev.log; codec-internal RAM is not inferred from
-these counters. Crash recovery and full content-wide redaction remain outside this change.
-
-
+Use the [architecture](SCREEN_FIX_ARCHITECTURE.md) §§5–8 and the [current correction rules](M1_CURRENT.md). The delivery and completion contracts apply to the actual surviving journal prefix.
 ## 15. Older ordinary seen frames and latency interpretation (2026-12-04)
 
-Apply C1.1 without changing the existing selector: calculate the calibrated event boundary
-(or retain missing-calibration uncertainty), subtract one ceiling-rounded display period
+Apply C1.1 using the effective event boundary from §8.2, subtract one ceiling-rounded display period
 for seen, then select the latest eligible source timestamp at or before that boundary.
 An intervening disallowed-window interval does not itself invalidate an earlier permitted
 ordinary frame. Preserve the existing capture/admission/geometry checks and the separate
@@ -839,7 +800,7 @@ readback, queue/proof waits and saving. Queue wait starts at job.offered_at; pro
 measures one processing invocation. Their aggregate maxima need not belong to the same
 job and must not be added as an exact per-frame breakdown. Current maximum-delay counters
 do not identify the frame; NTFS timestamps may corroborate attribution but are not the
-QPC publication measurement. See SCREEN_FIX_VALIDATION_20261204.md for the observed case.
+QPC publication measurement.
 
 ### Query-bound positive capture reuse — P2, 2026-12-05
 
@@ -918,6 +879,17 @@ for P pauses. This is not a constant-memory claim or a measured speedup.
 
 The external decode verifier still retains all expected timing, including fragment
 mappings. Its conditional bounded-memory replacement is explicitly deferred because
-P4's private capture projection/writable repair stage is not a compatible read-only
-verifier scratch lifecycle. Full comparison remains intact; see
-SCREEN_FIX_ALGORITHM_P5_20261205.md for cost, reopening criteria and authored tests.
+the writable repair workspace cannot supply scratch space to a read-only verifier. Preserve the full comparison.
+
+### R17 review of focus reads and fixture saves
+
+A stale focus read may be reissued once under D-4d. The second request inherits
+the first request's absolute expiry at construction. The native hung-window
+check covers both the target and its root, once when the handles are equal.
+Focus and subscription validity are still rechecked across provider calls.
+
+Fixture saves keep the attempt's admission epoch and original time. Routing
+validates membership and uniqueness before iterating the selected monitors in
+their original order. Missing geometry or endpoints still affect the actual
+admission result, including partial admission. The fixture UI discards the
+previous attempt's message and reply receiver when another attempt starts.

@@ -10,7 +10,8 @@ use windows::Win32::{Foundation::HMODULE, Graphics::{
 }};
 use crate::{capture::frame::FrameExtent, package::metadata::{AttemptLayout, PngCounters},
     protocol::{EventRef, StreamId, StreamSequence}};
-use super::super::super::{com_apartment, pixels, controller::WorkerSession, still_time::Interval};
+use super::super::super::{com_apartment, pixels, controller::WorkerSession, still_time::Interval,
+    pipeline::channel, readback_selection::Message, native::{FrameHistory, NativeFrame, RECORDS}};
 use super::super::slot::{DropLog, Trigger};
 
 struct Expected { source: i64, receipt: i64, event_time: i64, event: bool, rgba: Vec<u8> }
@@ -29,11 +30,12 @@ struct Fixture {
     session: WorkerSession,
     counters: PngCounters,
     expected: BTreeMap<u64, Expected>,
-    audit: BTreeMap<u64, Rc<HeldFrame>>,
+    history: FrameHistory,
+    incoming: channel::Receiver<Message>,
     origin: Instant,
     extent: FrameExtent,
     stress: bool,
-    budget: Arc<readback::Budget>,
+    budget: std::rc::Rc<readback::Budget>,
 }
 
 impl Fixture {
@@ -52,18 +54,20 @@ impl Fixture {
         }
         let device = device.unwrap();
         let extent = FrameExtent::new(width, height).unwrap();
-        let budget = Arc::new(readback::Budget::default());
+        let budget = std::rc::Rc::new(readback::Budget::default());
         let images = NativeImages::new(&device, extent, &budget).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(images.allocation_bytes(), 4 * u64::from(width) * u64::from(height) * 4);
         let source = pixels::texture(&device, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0, false)
             .unwrap_or_else(|e| panic!("{e}"));
-        let readbacks = readback::Readbacks::new(budget.clone());
+        let mut readbacks = readback::Readbacks::new(budget.clone());
+        let (output, incoming) = super::super::super::readback_selection::inputs(Default::default());
+        readbacks.output = Some(output);
         let (png, mut rows, worker) = still_png::Worker::new(1);
-        let (_, stills) = Stills::new(rows.remove(0), budget.clone());
+        let (_, stills) = Stills::new(rows.remove(0), Default::default());
         let layout = AttemptLayout::still_fixture(root.clone());
         let session = WorkerSession::still_fixture(root.clone());
         Self { route: None, root, device, source, images, readbacks, stills, png, worker, layout, session,
-            counters: Default::default(), expected: BTreeMap::new(), audit: BTreeMap::new(), origin: Instant::now(), extent, stress, budget }
+            counters: Default::default(), expected: BTreeMap::new(), history: FrameHistory::default(), incoming: incoming.frames, origin: Instant::now(), extent, stress, budget }
     }
 
     fn wait_until(&self, deadline: Instant) {
@@ -74,27 +78,27 @@ impl Fixture {
     fn service(&mut self, write: bool) {
         if let Some(route) = &self.route { route.service(); }
         self.readbacks.poll(&self.images, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
-        self.stills.attach_shared_work();
-        self.stills.refresh_confirmation(&self.images.cpu);
-        for frame in self.stills.holds.frames() {
-            let native = frame.work.borrow().native_pending();
-            if native { self.images.keep(frame.clone()); }
-            frame.work.borrow_mut().advance(None);
-            self.audit.entry(frame.metadata.id.sequence.0).or_insert(frame);
+        self.readbacks.queue_oldest(&self.device, &mut self.images).unwrap_or_else(|e| panic!("{e}"));
+        while let Ok(Message::Still(stamp, result, _)) = self.incoming.try_recv() {
+            self.stills.receive_copy(stamp.id, result);
         }
-        self.stills.submit_png(&self.png, self.readbacks.downloads.as_ref().map(|(downloads, _)| downloads));
-        self.stills.start_readback(&self.device, &self.images, &mut self.readbacks, Instant::now())
-            .unwrap_or_else(|e| panic!("{e}"));
-        if write { self.worker.fixture_step(&self.layout, &self.session, &mut self.counters); }
-        self.stills.sample_occupancy(&self.images);
+        self.stills.attach_shared_work(&self.readbacks.bans);
+        self.stills.refresh_confirmation();
+        for work in self.stills.copies.values_mut() { work.advance(); }
+        self.stills.submit_png(&self.png);
+        if write {
+            self.worker.fixture_step(&self.layout, &self.session, &mut self.counters);
+        } else if !self.stress {
+            // Both full-size fixtures run the PNG owner on another thread.
+            self.worker.receive_jobs();
+        }
+        if let Some(frame) = self.history.records.back() { self.stills.sample_occupancy(frame.metadata.id.epoch); }
         assert!(self.images.cpu.used() <= 20);
     }
 
     fn generate(&mut self, id: u64, event: bool) {
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !self.stills.prepare_capture(&self.device, &mut self.images, &mut self.readbacks, &self.png, Instant::now())
-            .unwrap_or_else(|e| panic!("{e}"))
-        {
+        while self.images.free_destinations() == 0 {
             assert!(Instant::now() < deadline, "native pool failed to progress");
             self.service(false);
             self.wait_until(deadline);
@@ -123,15 +127,23 @@ impl Fixture {
         metadata.source_t_us = SessionTimeUs(source_time);
         metadata.recv_t_us = SessionTimeUs(source_time + 13);
         let interval = Interval { geometry: metadata.geometry.id, capture: metadata.id.epoch,
-            admission: metadata.admission, elevated_visit: None };
+            admission: metadata.admission, elevated: false };
         let event_time = source_time - 7;
         self.expected.insert(id, Expected { source: source_time, receipt: source_time + 13, event_time, event, rgba });
+        let metadata = Arc::new(metadata);
         self.images.remember(texture, metadata.clone());
+        if self.history.records.len() == RECORDS {
+            let removed = self.history.records.pop_front().unwrap();
+            self.stills.retire(removed.metadata.id);
+            self.history.last_evicted = Some(Arc::unwrap_or_clone(removed.metadata));
+        }
+        self.history.records.push_back(NativeFrame::record(metadata.clone()));
+        self.stills.remember(metadata.clone());
         if event {
             // Synthetic approved event: use the real next selector, not direct job insertion.
-            let selected = self.stills.select_next(&self.images.history, interval, SessionTimeUs(event_time));
+            let selected = self.stills.select_next(&self.history, interval, SessionTimeUs(event_time));
             let Selected::Retained(frame) = &selected else { panic!("eligible event frame not selected"); };
-            assert_eq!(frame.metadata.id, metadata.id);
+            assert_eq!(*frame, metadata.id);
             let mut slot = Public::new(Trigger::Next, Role::Image, SessionTimeUs(event_time),
                 metadata.geometry.id, metadata.admission, State::Selected(selected));
             slot.event = Some(EventRef { stream: StreamId::Input, seq: StreamSequence(id + 1) });
@@ -152,7 +164,7 @@ impl Fixture {
             self.generate(id, events(id));
         }
         assert!(start.elapsed() < Duration::from_secs(1), "generation exceeded one second; throughput fixture failed");
-        // No PNG worker step has run: saving cannot hide insufficient burst capacity.
+        // No PNG encoding or publication has run: saving cannot hide insufficient burst capacity.
         assert_eq!(fs::read_dir(self.root.join("raw/images")).unwrap().count(), 0);
     }
 
@@ -162,7 +174,7 @@ impl Fixture {
         loop {
             self.service(true);
             if self.stills.public.iter().all(|slot| matches!(&slot.state,
-                State::Work(frame) if frame.work.borrow().outcome().is_some())) { break; }
+                State::Work(frame) if self.stills.copies[frame].outcome().is_some())) { break; }
             assert!(Instant::now() < deadline, "PNG drain timed out: {}", self.root.display());
             thread::sleep(Duration::from_millis(1));
         }
@@ -172,7 +184,7 @@ impl Fixture {
         let mut journal = fs::File::create(&path).unwrap();
         for slot in &self.stills.public {
             let State::Work(frame) = &slot.state else { panic!("unfinished slot"); };
-            let (outcome, withdrawn) = frame.work.borrow().outcome().unwrap();
+            let (outcome, withdrawn) = self.stills.copies[frame].outcome().unwrap();
             assert!(!withdrawn);
             assert!(matches!(outcome, SlotOutcome::Saved { deduplicated: false, .. }));
             let row = slot.row(&outcome, &mut DropLog::default()).value().unwrap();
@@ -195,7 +207,7 @@ impl Fixture {
             assert_eq!(row["frame"]["recv_t_us"].as_i64(), Some(expected.receipt));
             assert_eq!(row["frame"]["id"]["sequence"].as_u64(), Some(id));
             assert_eq!(row["event_ref"]["stream"].as_str(), Some("input"));
-            assert_eq!(self.audit[&id].metadata.recv_t_us.0, expected.receipt);
+            assert_eq!(self.stills.copies.values().find(|work| work.metadata.id.sequence.0 == id).unwrap().metadata.recv_t_us.0, expected.receipt);
             let file = row["file"].as_str().unwrap();
             assert!(files.insert(file.to_owned()), "distinct patterns reused a file");
             let mut decoder = png::Decoder::new(BufReader::new(fs::File::open(self.root.join("raw").join(file)).unwrap()))
@@ -224,10 +236,10 @@ fn delayed_next_poll_uses_the_first_arrival_before_expiring_an_empty_wait() {
     let mut f = Fixture::new("next-delayed-poll");
     f.generate(1, false);
     f.generate(2, false);
-    let first = f.images.history.records.front().unwrap().metadata.clone();
-    let last = &f.images.history.records.back().unwrap().metadata;
+    let first = f.history.records.front().unwrap().metadata.clone();
+    let last = &f.history.records.back().unwrap().metadata;
     let interval = Interval { geometry: first.geometry.id, capture: first.id.epoch,
-        admission: first.admission, elevated_visit: first.elevated_visit() };
+        admission: first.admission, elevated: first.capture_source == crate::package::metadata::SelectedSourceKind::Elevated };
     let end = last.source_t_us;
     for (at, tail) in [(SessionTimeUs(first.source_t_us.0 - 1), None), (end, Some(last.id))] {
         let mut slot = Public::new(Trigger::Next, Role::Image, at, interval.geometry,
@@ -235,9 +247,9 @@ fn delayed_next_poll_uses_the_first_arrival_before_expiring_an_empty_wait() {
         slot.interval = Some(interval);
         f.stills.public.push_back(slot);
     }
-    f.stills.select_waiting(&f.images, SessionTimeUs(end.0 + NEXT_US));
+    f.stills.select_waiting(&f.history, SessionTimeUs(end.0 + NEXT_US));
     assert!(matches!(&f.stills.public[0].state,
-        State::Selected(Selected::Retained(frame)) if frame.metadata.id == first.id));
+        State::Selected(Selected::Retained(frame)) if *frame == first.id));
     assert!(matches!(&f.stills.public[1].state, State::Selected(Selected::Missing(Missing::NoEligibleFrame))));
     fs::remove_dir_all(&f.root).unwrap();
 }
@@ -260,17 +272,18 @@ fn high_rate_frames_without_events_lose_before_event_frames() {
     let _apartment = com_apartment().unwrap_or_else(|e| panic!("{e}"));
     let mut fixture = Fixture::new("burst-selective");
     // First fill unresolved history, then insert ten approved events amid noise.
-    // The writer is stalled throughout generation; all selected frames fit RAM20.
+    // The writer is stalled throughout generation; all selected frames fit the 20 retained places.
     fixture.produce(64, Duration::from_millis(5), |id| (20..50).contains(&id) && id % 3 == 2);
     assert_eq!(fixture.expected.iter().filter_map(|(&id, e)| e.event.then_some(id)).collect::<Vec<_>>(),
         vec![20, 23, 26, 29, 32, 35, 38, 41, 44, 47]);
     assert!(fixture.stills.counters.unconfirmed_evicted > 0, "test never exercised category eviction");
     assert!(fixture.stills.counters.unconfirmed_rejected > 0, "test never exercised overload rejection");
-    let dropped: Vec<_> = fixture.audit.iter().filter(|(_, f)| f.work.borrow().outcome().is_some()).collect();
+    let dropped: Vec<_> = fixture.stills.copies.values().filter(|work| work.outcome().is_some()).collect();
     assert!(!dropped.is_empty());
-    for (&id, frame) in dropped {
+    for frame in dropped {
+        let id = frame.metadata.id.sequence.0;
         assert!(!fixture.expected[&id].event, "event frame {id} was lost");
-        assert!(matches!(frame.work.borrow().outcome(), Some((SlotOutcome::Dropped { .. }, false))));
+        assert!(matches!(frame.outcome(), Some((SlotOutcome::Dropped { .. }, false))));
     }
     fixture.drain_and_verify();
     fs::remove_dir_all(&fixture.root).unwrap();

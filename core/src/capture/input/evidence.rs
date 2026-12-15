@@ -76,13 +76,22 @@ impl NormalizedInput {
                     _ => None,
                 });
                 let received = raw.and_then(|slot| slot.packet.position_at_receipt);
-                let geometry = match (event, received) {
-                    (Some(_), _) => hook.map_or(Evidence::Unavailable(reason), |slot| slot.geometry),
-                    (None, Some(_)) => match raw.map_or(Evidence::Unavailable(reason), |slot| slot.geometry) {
-                        Evidence::Observed(value) => Evidence::Uncertain { value, reason },
-                        other => other,
-                    },
-                    _ => Evidence::Unavailable(reason),
+                // Keep both fields from the same observation. A receipt-only
+                // position cannot prove which display received the action.
+                let (monitor, geometry) = match (hook, event, raw, received) {
+                    (Some(slot), Some(_), _, _) => (slot.monitor, slot.geometry),
+                    (_, None, Some(slot), Some(_)) => {
+                        let monitor = match slot.monitor {
+                            Evidence::Observed(value) => Evidence::Uncertain { value, reason },
+                            other => other,
+                        };
+                        let geometry = match slot.geometry {
+                            Evidence::Observed(value) => Evidence::Uncertain { value, reason },
+                            other => other,
+                        };
+                        (monitor, geometry)
+                    }
+                    _ => (Evidence::Unavailable(reason), Evidence::Unavailable(reason)),
                 };
                 let mut delta = None;
                 let mut raw_count = 0;
@@ -121,7 +130,7 @@ impl NormalizedInput {
                     points: PointerEvidence {
                         origin: origin.origin,
                         device: origin.device,
-                        monitor: geometry.map(|id| id.monitor),
+                        monitor,
                         geometry,
                         event_position: Evidence::from_option(event, reason),
                         receipt_position: Evidence::from_option(received, UnavailableReason::NotObserved),
@@ -220,4 +229,35 @@ fn origin(
         origin: if qualified && matches!(device, Evidence::Observed(_)) { InputOrigin::Hardware } else { InputOrigin::Unknown },
         device, cursor_id: Evidence::Unavailable(UnavailableReason::NotObserved), injector_hint: None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hook_monitor_wins_over_receipt_and_receipt_alone_stays_uncertain() {
+    use super::test_support::{collected, hook_pointer, pending, raw_pointer};
+    use crate::protocol::{GeometryEpoch, GeometryId, MonitorId};
+    let mut button = raw_pointer();
+    button.button_flags = 1;
+    let mut packet = collected(InputSample::RawPointer(button), 2, None);
+    packet.position_at_receipt = Some(PhysicalPoint { x: 120, y: 1 });
+    let mut raw = pending(packet);
+    raw.monitor = Evidence::Observed(MonitorId(1));
+    raw.geometry = Evidence::Observed(GeometryId { monitor: MonitorId(1), epoch: GeometryEpoch(1) });
+    let mut hook = pending(collected(hook_pointer(0x0201, 0), 1, None));
+    hook.monitor = Evidence::Observed(MonitorId(2));
+    hook.geometry = Evidence::Unavailable(UnavailableReason::UnselectedMonitor);
+    let input = CorrelatedInput {
+        first: raw, partners: vec![hook], correlation: Correlation::Matched,
+        promotion: None, cluster: None, absorbed: Vec::new(),
+    };
+    let with_hook = NormalizedInput::new(input, false, |_, _| None);
+    let points = with_hook.pointer.unwrap().points;
+    assert_eq!(points.monitor, Evidence::Observed(MonitorId(2)));
+    assert_eq!(points.geometry, Evidence::Unavailable(UnavailableReason::UnselectedMonitor));
+    let mut raw_only = with_hook.correlated;
+    raw_only.partners.clear();
+    raw_only.correlation = Correlation::Unmatched;
+    let points = NormalizedInput::new(raw_only, false, |_, _| None).pointer.unwrap().points;
+    assert!(matches!(points.monitor, Evidence::Uncertain { value: MonitorId(1), .. }));
+    assert!(points.event_position.observed().is_none());
 }

@@ -7,7 +7,12 @@
 //! Normal entries keep their row and byte budgets. The transport evicts the
 //! oldest whole packet at capacity. Only the writer can confirm an append or flush.
 
-use crate::package::diagnostics::cause::{IoFailure, technical_error};
+use crate::package::diagnostics::cause::technical_error;
+#[cfg(test)]
+use crate::package::diagnostics::cause::IoFailure;
+
+#[cfg(any(test, feature = "dev-log"))]
+use std::sync::atomic::Ordering;
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -16,7 +21,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
@@ -31,7 +35,7 @@ use crate::protocol::{EventRef, MonitorId, SessionTimeUs, StreamId, StreamSequen
 use super::{
     diagnostics::Failure,
     metadata::InputBlind,
-    outcome::{DroppedTotal, HealthKind, LossCount, LossEvidence, LossProducer, LossRange, LossReason, LossScope,
+    outcome::{DroppedTotal, HealthKind, LossEvidence, LossProducer, LossReason, LossScope,
         OrdinaryLoss, SuppressionClass, UiaOutcome, UiaRead},
     row::{BlindRow, RowCounts, RowKind, RowTally, stamp_receipt},
 };
@@ -67,16 +71,6 @@ pub(crate) struct JournalError {
     pub(crate) stream: StreamId,
     pub(crate) step: JournalStep,
     pub(crate) source: Option<io::Error>,
-}
-
-impl JournalError {
-    fn for_reply(&self) -> Self {
-        let source = self.source.as_ref().map(|cause| match cause.raw_os_error() {
-            Some(code) => io::Error::from_raw_os_error(code),
-            None => io::Error::new(cause.kind(), IoFailure::new(cause)),
-        });
-        Self { stream: self.stream, step: self.step, source }
-    }
 }
 
 impl std::fmt::Display for JournalError {
@@ -150,41 +144,11 @@ pub struct StreamSummary {
     pub os_flushes: u64,
     #[serde(default)]
     pub os_flush_max_us: u64,
-    #[serde(default)]
-    pub normal_entries_peak: usize,
-    #[serde(default)]
-    pub prepared_bytes_peak: usize,
     pub last_receipt: Option<SessionTimeUs>,
     pub last_data_receipt: Option<SessionTimeUs>,
-    // Only needed to reconcile the producer prefix before final publication.
-    #[serde(skip)]
-    evicted_data: EvictedData,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct EvictedData {
-    count: u64,
-    last: Option<SessionTimeUs>,
-}
-
-impl EvictedData {
-    fn merge(&mut self, other: Self) {
-        self.count = self.count.saturating_add(other.count);
-        self.last = self.last.max(other.last);
-    }
 }
 
 impl StreamSummary {
-    /// Only ordinary rows displaced after admission can explain a shorter prefix.
-    /// Pre-admission drops, health reports and lifecycle batches cannot substitute for them.
-    pub(crate) fn matches_queued(&self, count: u64, last: Option<SessionTimeUs>) -> bool {
-        let lost = self.evicted_data;
-        self.data_rows.checked_add(lost.count) == Some(count)
-            && self.last_data_receipt.max(lost.last) == last
-            && (lost.count == 0 || self.dropped_by_reason.get(&LossReason::QueueOverflow)
-                .is_some_and(|total| total.gap_items >= lost.count))
-    }
-
     /// The terminal outcomes reconcile with `offered` unless a loss count is unknown.
     pub(crate) fn outcome_total(&self) -> Option<u64> {
         let mut total = self.data_rows;
@@ -209,13 +173,6 @@ impl Flush {
             Self::Os => JournalStep::OsFlush,
         }
     }
-}
-
-pub(crate) type FlushOutcome = Receiver<Result<(), JournalError>>;
-
-pub(crate) enum FlushRequest<T = ()> {
-    Queued(Receiver<Result<T, JournalError>>),
-    Busy,
 }
 
 /// One runtime or final health condition. The row's receipt is never null:
@@ -256,34 +213,101 @@ impl HealthRecord {
     }
 }
 
-/// Capture reports are bounded over the entire attempt. The writer owns the receiver
-/// through the final flush, including when the regular Context ingress exits early.
 pub(crate) const MAX_CAPTURE_HEALTH: usize = 256;
+type HealthQueue = Arc<concurrent_queue::ConcurrentQueue<HealthEntry>>;
 type CaptureReport = (HealthRecord, Option<SessionTimeUs>);
-pub(crate) type CaptureHealthReceiver = Receiver<CaptureReport>;
+#[cfg(not(feature = "dev-log"))]
+type HealthEntry = CaptureReport;
+#[cfg(feature = "dev-log")]
+type HealthEntry = (Instant, CaptureReport);
+
+#[cfg(feature = "dev-log")]
+struct HealthTraffic {
+    capacity: usize,
+    traffic: [crate::devlog::traffic::Counts; 2],
+}
+
+#[cfg(feature = "dev-log")]
+impl HealthTraffic {
+    fn counter(&self, record: &HealthRecord) -> &crate::devlog::traffic::Counts {
+        &self.traffic[usize::from(record.kind == HealthKind::VideoFailure)]
+    }
+    fn receive(&self, (at, report): HealthEntry) -> CaptureReport {
+        self.counter(&report.0).received(at.elapsed());
+        report
+    }
+    fn report(&self) {
+        for (index, name) in ["ordinary", "video_failure"].into_iter().enumerate() {
+            self.traffic[index].report("health", name, "journal_exit", self.capacity);
+        }
+    }
+}
+
+pub(crate) struct CaptureHealthReceiver(HealthQueue, #[cfg(feature = "dev-log")] Arc<HealthTraffic>);
+
+impl CaptureHealthReceiver {
+    fn try_iter(&self) -> impl Iterator<Item = CaptureReport> + '_ {
+        let entries = std::iter::from_fn(|| self.0.pop().ok()).take(MAX_CAPTURE_HEALTH);
+        #[cfg(feature = "dev-log")]
+        let entries = entries.map(|entry| self.1.receive(entry));
+        entries
+    }
+}
+
+impl Drop for CaptureHealthReceiver {
+    fn drop(&mut self) {
+        // Also covers a failed launch before the Context journal took ownership.
+        self.0.close();
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CaptureHealthSender {
-    send: SyncSender<CaptureReport>,
-    // Admission lasts for the whole attempt, even after the journal drains.
-    ordinary: Arc<concurrent_queue::ConcurrentQueue<()>>,
+    send: HealthQueue,
+    #[cfg(feature = "dev-log")]
+    traffic: Arc<HealthTraffic>,
 }
 
 impl CaptureHealthSender {
     pub(crate) fn try_send(&self, report: CaptureReport) -> Result<(), mpsc::TrySendError<CaptureReport>> {
-        // VideoLoss sends once per monitor and has its own reserved capacity.
-        if report.0.kind != HealthKind::VideoFailure && self.ordinary.pop().is_err() {
-            return Err(mpsc::TrySendError::Full(report));
+        #[cfg(feature = "dev-log")]
+        let counter = self.traffic.counter(&report.0);
+        #[cfg(feature = "dev-log")]
+        counter.attempts.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "dev-log")]
+        let report = (Instant::now(), report);
+        match self.send.force_push(report) {
+            Ok(_displaced) => {
+                #[cfg(feature = "dev-log")]
+                {
+                    counter.accepted.fetch_add(1, Ordering::Relaxed);
+                    if let Some((at, (previous, _))) = _displaced {
+                        self.traffic.counter(&previous).replaced(at.elapsed());
+                    }
+                }
+                Ok(())
+            }
+            Err(closed) => {
+                let report = closed.into_inner();
+                #[cfg(feature = "dev-log")]
+                let report = {
+                    counter.closed.fetch_add(1, Ordering::Relaxed);
+                    report.1
+                };
+                Err(mpsc::TrySendError::Disconnected(report))
+            }
         }
-        self.send.try_send(report)
     }
 }
 
-pub(crate) fn capture_health_channel(monitor_count: usize) -> (CaptureHealthSender, CaptureHealthReceiver) {
-    let (send, receive) = mpsc::sync_channel(MAX_CAPTURE_HEALTH + monitor_count);
-    let ordinary = Arc::new(concurrent_queue::ConcurrentQueue::bounded(MAX_CAPTURE_HEALTH));
-    for _ in 0..MAX_CAPTURE_HEALTH { ordinary.push(()).unwrap(); }
-    (CaptureHealthSender { send, ordinary }, receive)
+pub(crate) fn capture_health_channel() -> (CaptureHealthSender, CaptureHealthReceiver) {
+    let send = Arc::new(concurrent_queue::ConcurrentQueue::bounded(MAX_CAPTURE_HEALTH));
+    let receive = Arc::clone(&send);
+    #[cfg(feature = "dev-log")]
+    let traffic = Arc::new(HealthTraffic { capacity: MAX_CAPTURE_HEALTH,
+        traffic: Default::default() });
+    let receive = CaptureHealthReceiver(receive, #[cfg(feature = "dev-log")] traffic.clone());
+    (CaptureHealthSender { send, #[cfg(feature = "dev-log")] traffic }, receive)
 }
 
 #[derive(Default)]
@@ -334,6 +358,8 @@ impl CaptureHealth {
     }
 
     fn finish(&mut self, journal: &mut JournalFile) -> Result<(), JournalError> {
+        // Close before the last intake. Already accepted reports remain readable.
+        if let Some(input) = &self.incoming { input.0.close(); }
         self.receive();
         self.write_through(journal, None)?;
         for (start, counts) in std::mem::take(&mut self.paused) {
@@ -357,12 +383,6 @@ pub(crate) enum FinalRow {
     Blind(InputBlind),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Submit {
-    Queued,
-    Dropped,
-}
-
 /// Gap rows are written in ascending first loss time.
 fn gap_order(loss: &OrdinaryLoss) -> (SessionTimeUs, SessionTimeUs) {
     (loss.range.first_t_us, loss.range.last_t_us)
@@ -380,42 +400,38 @@ struct QueuedRow {
     receipt: SessionTimeUs,
     object: Box<[u8]>,
     tally: RowTally,
-    bytes_held: Arc<AtomicUsize>,
 }
 
-impl Drop for QueuedRow {
-    fn drop(&mut self) {
-        self.bytes_held.fetch_sub(self.object.len(), Ordering::Relaxed);
+
+type JournalCorrection = Box<dyn FnOnce(JournalFile) -> Result<JournalFile, JournalError> + Send>;
+
+/// Allocation identity distinguishes simultaneous operations. The receipt is
+/// used only to release written links after their ordered prefix is complete.
+pub(crate) type EventKey = Arc<SessionTimeUs>;
+pub(crate) type EventLinks = Vec<EventKey>;
+#[derive(Default)]
+pub(crate) struct EventRefs(BTreeMap<usize, (EventKey, SessionTimeUs, Option<EventRef>)>);
+
+impl EventRefs {
+    pub(crate) fn take(&mut self, key: &EventKey) -> Option<EventRef> {
+        self.0.remove(&(Arc::as_ptr(key) as usize)).and_then(|(_, _, event)| event)
     }
-}
 
-enum FlushReply {
-    Notify(Box<dyn FnOnce() + Send>),
-    Done(SyncSender<Result<(), JournalError>>),
-}
+    fn written(&mut self, key: EventKey, event: EventRef) {
+        let at = *key;
+        self.0.entry(Arc::as_ptr(&key) as usize).or_insert((key, at, None)).2 = Some(event);
+    }
 
-fn complete_flush<T>(reply: SyncSender<Result<T, JournalError>>, result: Result<T, JournalError>) -> Result<(), JournalError> {
-    match result {
-        Ok(value) => { let _ = reply.try_send(Ok(value)); Ok(()) }
-        Err(error) => {
-            let _ = reply.try_send(Err(error.for_reply()));
-            Err(error)
+    // A scroll burst reserves Next and Settled when it ends. Retain the
+    // matching link through that later registration in either arrival order.
+    pub(crate) fn registered(&mut self, key: &EventKey, at: SessionTimeUs) {
+        if at > **key {
+            self.0.entry(Arc::as_ptr(key) as usize).or_insert_with(|| (key.clone(), at, None)).1 = at;
         }
     }
-}
 
-type StillsCorrection = Box<dyn FnOnce(JournalFile) -> Result<JournalFile, JournalError> + Send>;
-
-pub(crate) struct EventLinks {
-    pub senders: Vec<SyncSender<EventRef>>,
-    pub wake: Arc<fifo::Wake>,
-}
-
-impl Drop for EventLinks {
-    fn drop(&mut self) {
-        // Eviction and writer failure also release rows waiting for a reference.
-        self.senders.clear();
-        self.wake.publish();
+    pub(crate) fn sweep(&mut self, before: SessionTimeUs) {
+        self.0.retain(|_, (_, at, _)| *at >= before);
     }
 }
 
@@ -424,74 +440,11 @@ enum Entry {
     Boundary(SessionTimeUs, Vec<OrdinaryLoss>, Vec<(Box<[u8]>, RowTally)>),
     Gaps(SessionTimeUs, Vec<OrdinaryLoss>),
     Health(SessionTimeUs, Vec<OrdinaryLoss>, Box<[u8]>),
-    Flush(Flush, SessionTimeUs, Vec<OrdinaryLoss>, FlushReply),
-    CorrectStills(StillsCorrection),
-}
-
-/// Count displaced operations, independently of the rows and loss evidence they carry.
-#[cfg(any(test, feature = "dev-log"))]
-#[derive(Debug, Default, PartialEq, Eq)]
-struct EvictedEntries {
-    data: u64,
-    boundary: u64,
-    gaps: u64,
-    health: u64,
-    flush: u64,
-    correct_stills: u64,
-}
-
-#[cfg(any(test, feature = "dev-log"))]
-impl EvictedEntries {
-    fn note(&mut self, entry: &Entry) {
-        let count = match entry {
-            Entry::Data(..) => &mut self.data,
-            Entry::Boundary(..) => &mut self.boundary,
-            Entry::Gaps(..) => &mut self.gaps,
-            Entry::Health(..) => &mut self.health,
-            Entry::Flush(..) => &mut self.flush,
-            Entry::CorrectStills(..) => &mut self.correct_stills,
-        };
-        *count = count.saturating_add(1);
-    }
+    Flush(Flush, SessionTimeUs, Vec<OrdinaryLoss>),
+    CorrectStills(JournalCorrection),
 }
 
 impl Entry {
-    fn account_eviction(&self, ledger: &mut BTreeMap<LedgerKey, OrdinaryLoss>, offered: &mut u64, evicted: &mut EvictedData) {
-        let (gaps, rows) = match self {
-            Entry::Data(row, gaps, _) => {
-                evicted.merge(EvictedData { count: 1, last: Some(row.receipt) });
-                (gaps, Some((row.receipt, 1)))
-            }
-            Entry::Boundary(at, gaps, rows) => (gaps, Some((*at, rows.len() as u64))),
-            Entry::Health(at, gaps, _) => {
-                // Health rows normally sit outside offered data. Include a lost one
-                // when it becomes a counted overflow outcome.
-                *offered = offered.saturating_add(1);
-                (gaps, Some((*at, 1)))
-            }
-            Entry::Gaps(_, gaps) | Entry::Flush(_, _, gaps, _) => (gaps, None),
-            Entry::CorrectStills(_) => return,
-        };
-        let mut retain = |loss: OrdinaryLoss| {
-            ledger.entry((loss.reason, loss.producer))
-                .and_modify(|previous| previous.merge(loss)).or_insert(loss);
-        };
-        for &gap in gaps { retain(gap); }
-        if let Some((at, count)) = rows
-            && let Some(count) = std::num::NonZeroU64::new(count) {
-            retain(OrdinaryLoss { reason: LossReason::QueueOverflow, producer: None,
-                count: LossCount::Known(count), range: LossRange { first_t_us: at,
-                    last_t_us: at, source_seq: None, qpc: None } });
-        }
-    }
-
-    fn required_operation(&self) -> Option<JournalStep> {
-        match self {
-            Self::CorrectStills(_) | Self::Flush(_, _, _, FlushReply::Notify(_)) => Some(self.step()),
-            _ => None,
-        }
-    }
-
     /// The step a disconnected writer fails for this entry.
     fn step(&self) -> JournalStep {
         match self {
@@ -502,66 +455,12 @@ impl Entry {
     }
 }
 
-struct EntryCredit(Arc<AtomicUsize>);
-
-impl Drop for EntryCredit {
-    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
-}
-
 struct QueuedEntry {
     entry: Entry,
-    paused: bool,
-    _credit: Option<EntryCredit>,
 }
 
-/// Writer-local packets and losses survive a Stills file replacement.
-#[derive(Default)]
-struct Admitted {
-    #[cfg(any(test, feature = "dev-log"))]
-    evictions: EvictedEntries,
-    packets: VecDeque<QueuedEntry>,
-    losses: BTreeMap<LedgerKey, OrdinaryLoss>,
-    extra_offered: u64,
-    evicted_data: EvictedData,
-}
-
-impl Admitted {
-    fn receive(&mut self, pending: &mut fifo::Receiver<QueuedEntry>) -> Result<(), JournalStep> {
-        for _ in 0..JOURNAL_CAPACITY {
-            let Ok(packet) = pending.try_recv() else { break; };
-            if self.packets.len() == JOURNAL_CAPACITY {
-                let lost = self.packets.pop_front().expect("full journal FIFO");
-                #[cfg(any(test, feature = "dev-log"))]
-                self.evictions.note(&lost.entry);
-                if let Some(step) = lost.entry.required_operation() { return Err(step); }
-                lost.entry.account_eviction(&mut self.losses, &mut self.extra_offered, &mut self.evicted_data);
-            }
-            self.packets.push_back(packet);
-        }
-        Ok(())
-    }
-
-    fn attach_losses(&mut self, gaps: &mut Vec<OrdinaryLoss>) {
-        if self.losses.is_empty() { return; }
-        for loss in gaps.drain(..) {
-            self.losses.entry((loss.reason, loss.producer))
-                .and_modify(|previous| previous.merge(loss)).or_insert(loss);
-        }
-        gaps.extend(std::mem::take(&mut self.losses).into_values());
-        gaps.sort_by_key(gap_order);
-    }
-}
-
-#[derive(Default)]
-struct QueuePeaks {
-    normal_entries: AtomicUsize,
-    prepared_bytes: AtomicUsize,
-}
-
-/// Ingress-side totals delivered to the writer once, when the ingress closes.
 #[derive(Default)]
 struct IngressTotals {
-    evicted_data: EvictedData,
     offered: u64,
     suppressed: BTreeMap<SuppressionClass, u64>,
     sensitive: BTreeMap<LossReason, DroppedTotal>,
@@ -570,35 +469,20 @@ struct IngressTotals {
 
 /// The single reserved message an ingress sends when it closes.
 struct IngressTail {
+    correction: Option<JournalCorrection>,
     admission: Option<SessionTimeUs>,
     pending: Vec<OrdinaryLoss>,
     unreported_paused_health: BTreeMap<HealthKind, u64>,
     totals: IngressTotals,
 }
 
-/// How an entry may use the entry queue.
-#[derive(Clone, Copy)]
-enum Capacity {
-    /// Within the normal entry limit; a full queue refuses the entry.
-    Normal,
-    /// Lifecycle entries in the room reserved above the data limit; a full
-    /// reserve refuses the entry.
-    Reserved,
-}
-
 /// Only the logical stream's receipt-order stage owns this endpoint.
 /// It does not expose Clone or any file access.
 pub(crate) struct JournalIngress {
-    #[cfg(any(test, feature = "dev-log"))]
-    evictions: EvictedEntries,
+    correction: Option<JournalCorrection>,
     stream: StreamId,
     entries: fifo::Sender<QueuedEntry>,
-    normal_entries: Arc<AtomicUsize>,
-    row_limit: usize,
     tail: SyncSender<IngressTail>,
-    bytes_held: Arc<AtomicUsize>,
-    byte_limit: usize,
-    peaks: Arc<QueuePeaks>,
     /// The latest receipt this ingress admitted: a queued or dropped row, or a ledger admission.
     last_admission: Option<SessionTimeUs>,
     ledger: BTreeMap<LedgerKey, OrdinaryLoss>,
@@ -608,58 +492,93 @@ pub(crate) struct JournalIngress {
     sealed: Option<SessionTimeUs>,
 }
 
+pub(crate) struct StillsCorrections(fifo::Sender<QueuedEntry>);
+impl StillsCorrections {
+    pub(crate) fn correct_stills(&self, apply: impl FnOnce(JournalFile) -> Result<JournalFile, JournalError> + Send + 'static)
+        -> Result<(), JournalError> {
+        self.0.send_or_return(QueuedEntry { entry: Entry::CorrectStills(Box::new(apply)) }, |_| ())
+            .map(|_| ()).map_err(|_| JournalError { stream: StreamId::Stills, step: JournalStep::Rewrite, source: None })
+    }
+}
+
+pub(crate) struct InputRange {
+    pub epoch: crate::protocol::AdmissionEpoch,
+    pub start: SessionTimeUs,
+    pub end: SessionTimeUs,
+}
+
+fn delete_input(row: &mut Value) {
+    let Some(name) = row["kind"].as_str() else { return };
+    let kind = RowKind::parse(name);
+    if matches!(kind, RowKind::Gap | RowKind::InputHealth | RowKind::Blind
+        | RowKind::SuppressedInterval | RowKind::InputSourceLoss | RowKind::Deleted) { return; }
+    let was_action = kind.is_action() && row["synthetic"] != true;
+    *row = serde_json::json!({
+        "kind": "deleted", "seq": row["seq"], "recv_t_us": row["recv_t_us"], "was_action": was_action,
+    });
+}
+
 impl JournalIngress {
-    pub(crate) fn try_submit(&mut self, receipt: SessionTimeUs, value: Value) -> Result<Submit, JournalError> {
+    // Carry the operation in the reserved tail. Ordinary FIFO pressure must
+    // never discard the correction after the original input has been written.
+    pub(crate) fn revoke_input(&mut self, ranges: Vec<InputRange>, deadline: Option<Instant>) {
+        if ranges.is_empty() { return; }
+        debug_assert_eq!(self.stream, StreamId::Input);
+        self.correction = Some(Box::new(move |file| {
+            let pending = file.path.with_extension("revocation.pending");
+            let check = || {
+                if deadline.is_some_and(|until| Instant::now() >= until) {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+                Ok(())
+            };
+            let mut cursor = 0;
+            let mut removed_presses = std::collections::BTreeSet::new();
+            file.rewrite(&pending, |row| {
+                let at = SessionTimeUs(row["recv_t_us"].as_i64().ok_or_else(super::revocation::rows::invalid)?);
+                while ranges.get(cursor).is_some_and(|range| range.end <= at) { cursor += 1; }
+                // Adjacent QPC intervals can share one rounded receipt bucket.
+                let removed = ranges[cursor..].iter().take_while(|range| range.start <= at)
+                    .any(|range| at < range.end && row["admission_epoch"].as_u64() == Some(range.epoch.0));
+                if let Some(kind) = row["kind"].as_str().map(RowKind::parse) {
+                    match kind {
+                        RowKind::KeyDown | RowKind::PointerDown if row["synthetic"] == true
+                            || row.get("repeat").is_none_or(|repeat| *repeat == false) => {
+                            let key = kind.press_identity(row);
+                            if removed { removed_presses.insert(key); } else { removed_presses.remove(&key); }
+                        }
+                        RowKind::KeyUp | RowKind::PointerUp => {
+                            if removed_presses.remove(&kind.press_identity(row)) && !removed && row["synthetic"] != true {
+                                row["press_unavailable"] = Value::Bool(true);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if removed { delete_input(row); }
+                Ok(())
+            }, &check)
+        }));
+    }
+
+    pub(crate) fn corrections(&self) -> StillsCorrections { StillsCorrections(self.entries.clone()) }
+
+    pub(crate) fn try_submit(&mut self, receipt: SessionTimeUs, value: Value) -> Result<(), JournalError> {
         self.submit(receipt, value, None)
     }
 
-    pub(crate) fn submit(&mut self, receipt: SessionTimeUs, value: Value, confirmation: Option<EventLinks>) -> Result<Submit, JournalError> {
+    pub(crate) fn submit(&mut self, receipt: SessionTimeUs, value: Value, identities: Option<EventLinks>) -> Result<(), JournalError> {
         self.totals.offered = self.totals.offered.saturating_add(1);
         let row = self.prepare(receipt, value)?;
-        // A data row follows its pending gaps. While paused, pending gaps wait
-        // for the resume rows (gate 4); they cover only receipts at or after the
-        // pause cutoff, so a row admitted inside the pause keeps journal order.
-        if let Some(row) = row {
-            if self.queue_with_gaps(receipt, Capacity::Normal, |gaps| Entry::Data(row, gaps, confirmation))? {
-                return Ok(Submit::Queued);
-            }
-        } else {
-            self.offer_gap(receipt)?;
-        }
-        self.ledger_add(OrdinaryLoss {
-            reason: LossReason::QueueOverflow, producer: None, count: LossCount::Known(std::num::NonZeroU64::MIN),
-            range: LossRange { first_t_us: receipt, last_t_us: receipt, source_seq: None, qpc: None },
-        }, receipt)?;
-        Ok(Submit::Dropped)
+        self.queue_with_gaps(receipt, |gaps| Entry::Data(row, gaps, identities))
     }
 
-    /// Queue one entry in `room`. `false` means the room was full and the
-    /// entry was dropped; a disconnected writer is an error.
-    fn queue(&mut self, entry: Entry, room: Capacity) -> Result<bool, JournalError> {
+    fn queue(&mut self, entry: Entry) -> Result<(), JournalError> {
         let step = entry.step();
-        let credit = if matches!(room, Capacity::Normal) {
-            let Ok(previous) = self.normal_entries.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < self.row_limit).then_some(count + 1)
-            }) else { return Ok(false); };
-            self.peaks.normal_entries.fetch_max(previous + 1, Ordering::Relaxed);
-            Some(EntryCredit(Arc::clone(&self.normal_entries)))
-        } else { None };
-        let ledger = &mut self.ledger;
-        let totals = &mut self.totals;
-        match self.entries.send_counted(QueuedEntry { entry, paused: self.paused.is_some(), _credit: credit }, |lost| {
-            #[cfg(any(test, feature = "dev-log"))]
-            self.evictions.note(&lost.entry);
-            lost.entry.account_eviction(ledger, &mut totals.offered, &mut totals.evicted_data);
-            lost.entry.required_operation()
-        }) {
-            fifo::Delivery::Queued | fifo::Delivery::Evicted(None) => Ok(true),
-            fifo::Delivery::Evicted(Some(step)) => Err(self.error(step, None)),
-            fifo::Delivery::Closed => Err(self.error(step, None)),
-        }
+        self.entries.send_or_return(QueuedEntry { entry }, |_| ())
+            .map(|_| ()).map_err(|_| self.error(step, None))
     }
 
-    /// The single receipt owner queues a lifecycle batch in FIFO order using
-    /// room reserved above the normal entry limit. No producer waits on IO.
     /// Pending gaps precede the batch unless the stream is paused; then they
     /// wait until after the resume rows (gate 4).
     pub(crate) fn submit_boundary(
@@ -678,10 +597,7 @@ impl JournalIngress {
         }
         if encoded.is_empty() { return Ok(()); }
         self.totals.offered = self.totals.offered.saturating_add(encoded.len() as u64);
-        if !self.queue_with_gaps(receipt, Capacity::Reserved, |gaps| Entry::Boundary(receipt, gaps, encoded))? {
-            return Err(self.error(JournalStep::Reserve, None));
-        }
-        Ok(())
+        self.queue_with_gaps(receipt, |gaps| Entry::Boundary(receipt, gaps, encoded))
     }
 
     /// Write one health condition in reserved capacity, or count it while
@@ -695,10 +611,7 @@ impl JournalIngress {
         }
         let receipt = self.last_admission.map_or(health.detected, |last| last.max(health.detected));
         let row = self.encode(receipt, health.row(self.stream))?;
-        if !self.queue_with_gaps(receipt, Capacity::Reserved, |gaps| Entry::Health(receipt, gaps, row))? {
-            return Err(self.error(JournalStep::Reserve, None));
-        }
-        Ok(())
+        self.queue_with_gaps(receipt, |gaps| Entry::Health(receipt, gaps, row))
     }
 
     /// Account a policy suppression. Suppressions have no times.
@@ -743,39 +656,42 @@ impl JournalIngress {
         Ok(())
     }
 
-    fn queue_with_gaps(&mut self, admission: SessionTimeUs, capacity: Capacity,
-        packet: impl FnOnce(Vec<OrdinaryLoss>) -> Entry) -> Result<bool, JournalError> {
-        if self.paused.is_some() || self.ledger.is_empty() {
-            return self.queue(packet(Vec::new()), capacity);
-        }
+    fn take_gaps(&mut self, admission: SessionTimeUs) -> Result<Vec<OrdinaryLoss>, JournalError> {
+        if self.paused.is_some() || self.ledger.is_empty() { return Ok(Vec::new()); }
         self.check_order(admission)?;
-        let previous = std::mem::take(&mut self.ledger);
-        let mut gaps: Vec<_> = previous.values().copied().collect();
+        let mut gaps: Vec<_> = std::mem::take(&mut self.ledger).into_values().collect();
         gaps.sort_by_key(gap_order);
-        let accepted = self.queue(packet(gaps), capacity)?;
-        if accepted {
-            self.last_admission = Some(admission);
-        } else {
-            self.ledger = previous;
-        }
-        Ok(accepted)
+        self.last_admission = Some(admission);
+        Ok(gaps)
     }
 
-    /// Emit every pending entry, in ascending first loss time, at one admission
-    /// receipt. `false` means the normal or reserved room was full and the
-    /// entries stay pending.
-    fn emit_pending(&mut self, admission: SessionTimeUs, capacity: Capacity) -> Result<bool, JournalError> {
-        if self.ledger.is_empty() { return Ok(true); }
-        self.queue_with_gaps(admission, capacity, |gaps| Entry::Gaps(admission, gaps))
+    fn queue_with_gaps(&mut self, admission: SessionTimeUs,
+        packet: impl FnOnce(Vec<OrdinaryLoss>) -> Entry) -> Result<(), JournalError> {
+        let gaps = self.take_gaps(admission)?;
+        self.queue(packet(gaps))
     }
 
-    fn prepare(&mut self, receipt: SessionTimeUs, value: Value) -> Result<Option<QueuedRow>, JournalError> {
+    pub(crate) fn append_pending(&mut self, file: &mut JournalFile, at: SessionTimeUs) -> Result<(), JournalError> {
+        for gap in self.take_gaps(at)? { file.gap(at, gap)?; }
+        Ok(())
+    }
+
+    pub(crate) fn append_still(&mut self, file: &mut JournalFile, at: SessionTimeUs, value: Value) -> Result<(), JournalError> {
+        self.totals.offered = self.totals.offered.saturating_add(1);
+        let row = self.prepare(at, value)?;
+        self.append_pending(file, at)?;
+        file.data(at, &row.object, &row.tally)
+    }
+
+    pub(crate) fn append_stall(&mut self, file: &mut JournalFile, record: HealthRecord) -> Result<(), JournalError> {
+        self.append_pending(file, record.detected)?;
+        file.final_row(FinalRow::Health(record))
+    }
+
+    fn prepare(&mut self, receipt: SessionTimeUs, value: Value) -> Result<QueuedRow, JournalError> {
         let tally = RowTally::of(&value);
         let object = self.encode(receipt, value)?;
-        if !self.reserve(object.len()) {
-            return Ok(None);
-        }
-        Ok(Some(QueuedRow { receipt, object, tally, bytes_held: Arc::clone(&self.bytes_held) }))
+        Ok(QueuedRow { receipt, object, tally })
     }
 
     fn encode(&mut self, receipt: SessionTimeUs, mut value: Value) -> Result<Box<[u8]>, JournalError> {
@@ -789,23 +705,10 @@ impl JournalIngress {
         Ok(row.0.into_boxed_slice())
     }
 
-    fn reserve(&self, bytes: usize) -> bool {
-        let Ok(previous) = self.bytes_held.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            let updated = current.checked_add(bytes)?;
-            (updated <= self.byte_limit).then_some(updated)
-        }) else {
-            return false;
-        };
-        self.peaks.prepared_bytes.fetch_max(previous + bytes, Ordering::Relaxed);
-        true
-    }
 
-    /// Also called during an idle producer wake so a tail gap can be emitted
-    /// when capacity reappears without waiting for another application event.
-    /// While paused, pending entries wait for the resume rows.
-    pub(crate) fn offer_gap(&mut self, admission: SessionTimeUs) -> Result<bool, JournalError> {
-        if self.paused.is_some() { return Ok(true); }
-        self.emit_pending(admission, Capacity::Normal)
+    pub(crate) fn offer_gap(&mut self, admission: SessionTimeUs) -> Result<(), JournalError> {
+        if self.paused.is_some() || self.ledger.is_empty() { return Ok(()); }
+        self.queue_with_gaps(admission, |gaps| Entry::Gaps(admission, gaps))
     }
 
     /// The controller's pause holds from here: pending and later losses wait
@@ -837,44 +740,22 @@ impl JournalIngress {
         Ok(())
     }
 
-    /// Enqueue a prefix flush without blocking. Busy means the caller can
-    /// retry. Consuming the ingress always requests a final OS flush.
-    pub(crate) fn try_flush(
-        &mut self, kind: Flush, admission: SessionTimeUs,
-    ) -> Result<FlushRequest, JournalError> {
-        let (done, outcome) = mpsc::sync_channel(1);
-        Ok(if self.queue_with_gaps(admission, Capacity::Normal, |gaps| Entry::Flush(kind, admission, gaps, FlushReply::Done(done)))? {
-            FlushRequest::Queued(outcome)
-        } else {
-            FlushRequest::Busy
-        })
-    }
-
-    pub(crate) fn flush_then(&mut self, kind: Flush, admission: SessionTimeUs, done: impl FnOnce() + Send + 'static)
+    pub(crate) fn request_flush(&mut self, kind: Flush, admission: SessionTimeUs)
         -> Result<(), JournalError> {
-        self.queue_with_gaps(admission, Capacity::Reserved,
-            |gaps| Entry::Flush(kind, admission, gaps, FlushReply::Notify(Box::new(done))))?;
-        Ok(())
+        self.queue_with_gaps(admission, |gaps| Entry::Flush(kind, admission, gaps))
     }
 
     /// Queue the rewrite in append order. The writer reports any failure through its usual owner.
+    #[cfg(test)]
     pub(crate) fn correct_stills(&mut self, apply: impl FnOnce(JournalFile)
         -> Result<JournalFile, JournalError> + Send + 'static) -> Result<(), JournalError> {
-        self.send_reserved(Entry::CorrectStills(Box::new(apply)))
+        self.queue(Entry::CorrectStills(Box::new(apply)))
     }
 
     /// Admissions are nondecreasing.
     fn check_order(&self, at: SessionTimeUs) -> Result<(), JournalError> {
         if self.last_admission.is_some_and(|last| at < last) {
             return Err(self.error(JournalStep::Order, None));
-        }
-        Ok(())
-    }
-
-    /// Queue a lifecycle entry in the room reserved above the data limit.
-    fn send_reserved(&mut self, entry: Entry) -> Result<(), JournalError> {
-        if !self.queue(entry, Capacity::Reserved)? {
-            return Err(self.error(JournalStep::Reserve, None));
         }
         Ok(())
     }
@@ -894,12 +775,11 @@ impl Drop for JournalIngress {
         };
         let unreported_paused_health = self.take_paused_health();
         let tail = IngressTail {
+            correction: self.correction.take(),
             admission, pending: self.ledger.values().copied().collect(), unreported_paused_health,
             totals: std::mem::take(&mut self.totals),
         };
         let _ = self.tail.try_send(tail);
-        #[cfg(feature = "dev-log")]
-        crate::devlog::devlog!("journal", "stream={:?} transport_evictions={:?}", self.stream, self.evictions);
     }
 }
 
@@ -919,31 +799,10 @@ impl Write for RowBytes {
     }
 }
 
-/// Entry and byte bounds of one stream's data queue.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct JournalLimits {
-    rows: usize,
-    bytes: usize,
-}
-
-impl JournalLimits {
-    /// REL-2 queue targets.
-    pub(crate) fn for_stream(stream: StreamId) -> Self {
-        let (rows, bytes) = match stream {
-            StreamId::Input => (65_536, 8 * 1024 * 1024),
-            StreamId::Context => (8_192, 8 * 1024 * 1024),
-            StreamId::Frames => (8_192, 4 * 1024 * 1024),
-            StreamId::Stills => (8_192, 2 * 1024 * 1024),
-        };
-        Self { rows, bytes }
-    }
-}
-
 pub(crate) struct JournalOwner {
     stream: StreamId,
     final_rows: Option<fifo::Sender<Vec<FinalRow>>>,
     result: Receiver<Result<StreamSummary, JournalError>>,
-    peaks: Arc<QueuePeaks>,
 }
 
 enum StreamPoll {
@@ -951,16 +810,23 @@ enum StreamPoll {
     Finished,
 }
 
-type StreamStep = Box<dyn FnMut(bool) -> StreamPoll + Send>;
+type StillPoll = Box<dyn FnMut(&mut JournalFile, &mut EventRefs) -> Option<Option<Instant>> + Send>;
+type StreamStep = Box<dyn FnMut(bool, &mut EventRefs, &mut Option<StillPoll>) -> StreamPoll + Send>;
 
 #[derive(Default)]
 pub(crate) struct JournalGroup {
     pub(crate) wake: Arc<fifo::Wake>,
     streams: Vec<StreamStep>,
+    still_rows: Option<StillPoll>,
+    pub(crate) events: EventRefs,
     rotation: Option<fifo::Receiver<()>>,
 }
 
 impl JournalGroup {
+    pub(crate) fn add_still_rows(&mut self, poll: impl FnMut(&mut JournalFile, &mut EventRefs) -> Option<Option<Instant>> + Send + 'static) {
+        self.still_rows = Some(Box::new(poll));
+    }
+
     pub(crate) fn connect_rotation(&mut self) -> fifo::Sender<()> {
         let (send, receive) = fifo::channel_with_capacity(self.wake.clone(), 1);
         self.rotation = Some(receive);
@@ -971,7 +837,7 @@ impl JournalGroup {
         let mut next: Option<Instant> = None;
         let rotated = self.rotation.as_mut().is_some_and(|input| input.try_recv().is_ok());
         self.streams.retain_mut(|step| {
-            let StreamPoll::Pending(deadline) = step(rotated) else { return false; };
+            let StreamPoll::Pending(deadline) = step(rotated, &mut self.events, &mut self.still_rows) else { return false; };
             if let Some(deadline) = deadline {
                 next = Some(next.map_or(deadline, |previous| previous.min(deadline)));
             }
@@ -991,9 +857,9 @@ impl JournalGroup {
     }
 
     pub(crate) fn add(
-        &mut self, stream: StreamId, path: PathBuf, limits: JournalLimits, on_failure: impl FnOnce(&JournalError) + Send + 'static,
+        &mut self, stream: StreamId, path: PathBuf, on_failure: impl FnOnce(&JournalError) + Send + 'static,
     ) -> (JournalIngress, JournalOwner) {
-        self.add_with_health(stream, path, limits, on_failure, |_| {}, None)
+        self.add_with_health(stream, path, on_failure, |_| {}, None)
     }
 
     /// The evidence FIFO carries records and prefix requests in one admission order.
@@ -1007,7 +873,7 @@ impl JournalGroup {
         let mut on_failure = Some(on_failure);
         let mut disk = Instant::now();
         let mut buffered = disk;
-        self.streams.push(Box::new(move |_| {
+        self.streams.push(Box::new(move |_, _, _| {
             let step = (|| {
                 if let Some(path) = path.take() { file = Some(JournalFile::create(StreamId::Context, path)?); }
                 let writer = file.as_mut().expect("active evidence journal");
@@ -1034,53 +900,72 @@ impl JournalGroup {
         result
     }
 
-    pub(crate) fn add_context(&mut self, path: PathBuf, limits: JournalLimits, receive: CaptureHealthReceiver,
+    pub(crate) fn add_context(&mut self, path: PathBuf, receive: CaptureHealthReceiver,
         on_failure: impl FnOnce(&JournalError) + Send + 'static,
     ) -> (JournalIngress, JournalOwner) {
-        self.add_with_health(StreamId::Context, path, limits, on_failure, |_| {}, Some(receive))
+        self.add_with_health(StreamId::Context, path, on_failure, |_| {}, Some(receive))
     }
 
-    fn add_with_health(&mut self, stream: StreamId, path: PathBuf, limits: JournalLimits,
+    fn add_with_health(&mut self, stream: StreamId, path: PathBuf,
         on_failure: impl FnOnce(&JournalError) + Send + 'static, mut observe: impl FnMut(&mut JournalFile) + Send + 'static,
         incoming: Option<CaptureHealthReceiver>,
     ) -> (JournalIngress, JournalOwner) {
         let mut health = CaptureHealth { incoming, ..Default::default() };
-        let JournalLimits { rows: row_limit, bytes: byte_limit } = limits;
         let (entries, mut pending) = fifo::channel_with_capacity(self.wake.clone(), JOURNAL_CAPACITY);
+        #[cfg(feature = "dev-log")]
+        if stream != StreamId::Input {
+            entries.classify(&["Data", "Boundary", "Gaps", "Health", "Flush", "CorrectStills"], |queued: &QueuedEntry| match &queued.entry {
+                Entry::Data(..) => 0, Entry::Boundary(..) => 1, Entry::Gaps(..) => 2,
+                Entry::Health(..) => 3, Entry::Flush(..) => 4, Entry::CorrectStills(_) => 5,
+            });
+        }
         let (tail, closed) = mpsc::sync_channel::<IngressTail>(1);
         let (final_rows, mut finals) = fifo::channel::<Vec<FinalRow>>(self.wake.clone());
         let final_rows = matches!(stream, StreamId::Context | StreamId::Input).then_some(final_rows);
         let (done, result) = mpsc::sync_channel(1);
         let mut path = Some(path);
         let mut file = None;
-        let mut admitted = Admitted::default();
         let mut buffered = Instant::now();
         let mut disk = buffered;
         let mut awaiting_finals = false;
         let mut on_failure = Some(on_failure);
-        self.streams.push(Box::new(move |rotated| {
+        self.streams.push(Box::new(move |rotated, events, still_rows| {
             let step = (|| -> Result<StreamPoll, JournalError> {
                 if let Some(path) = path.take() {
                     file = Some(JournalFile::create(stream, path)?);
                 }
                 if !awaiting_finals {
-                    admitted.receive(&mut pending).map_err(|step| file.as_ref().expect("active journal").error(step, None))?;
-                    // On rotation, synchronize the accepted prefix. New arrivals stay in the FIFO.
+                    let mut next_row = None;
+                    // Corrections already queued belong before the next append.
+                    if stream == StreamId::Stills && pending.is_empty() && let Some(poll) = still_rows.as_mut() {
+                        let writer = file.as_mut().expect("active Stills journal");
+                        let prior = writer.summary.os_flushes;
+                        match poll(writer, events) {
+                            Some(deadline) => next_row = deadline,
+                            None => *still_rows = None,
+                        }
+                        if prior != writer.summary.os_flushes {
+                            disk = Instant::now();
+                            buffered = disk;
+                        }
+                    }
+                    let mut remaining = pending.depth();
                     loop {
                         let journal = file.as_mut().expect("active journal");
-                        match journal.service_entry(&mut health, &mut pending, &mut admitted, &mut buffered, &mut disk)? {
+                        match journal.service_entry(events, &mut health, &mut pending, &mut buffered, &mut disk)? {
                             Service::Progress => (),
                             Service::Correct(apply) => {
                                 file = Some(apply(file.take().expect("active Stills journal"))?);
                             }
-                            Service::Idle if !rotated => return Ok(StreamPoll::Pending(Some((buffered + BUFFER_INTERVAL).min(disk + DISK_INTERVAL)))),
+                            Service::Idle if !rotated => {
+                                let timer = (buffered + BUFFER_INTERVAL).min(disk + DISK_INTERVAL);
+                                return Ok(StreamPoll::Pending(Some(next_row.map_or(timer, |row| row.min(timer)))));
+                            }
                             Service::Idle => (),
                             Service::Closed => {
                                 let mut tail = closed.try_recv().map_err(|_| journal.error(JournalStep::Close, None))?;
-                                admitted.attach_losses(&mut tail.pending);
-                                tail.totals.offered = tail.totals.offered.saturating_add(admitted.extra_offered);
-                                tail.totals.evicted_data.merge(admitted.evicted_data);
                                 let cutoff = tail.admission;
+                                let correction = tail.correction.take();
                                 journal.close(tail)?;
                                 // Stop can seal a later prefix than the last data row.
                                 if let Some(through) = cutoff {
@@ -1088,12 +973,16 @@ impl JournalGroup {
                                     health.write_through(journal, Some(through))?;
                                 }
                                 journal.flush(Flush::Os)?;
+                                if let Some(apply) = correction {
+                                    file = Some(apply(file.take().expect("active input journal"))?);
+                                }
                                 awaiting_finals = true;
                                 break;
                             }
                         }
                         if !rotated { return Ok(StreamPoll::Pending(Some(Instant::now()))); }
-                        if admitted.packets.is_empty() {
+                        remaining = remaining.saturating_sub(1);
+                        if remaining == 0 {
                             let journal = file.as_mut().expect("active journal");
                             journal.flush_prefix(Flush::Os, Some(&mut health))?;
                             disk = Instant::now();
@@ -1118,9 +1007,20 @@ impl JournalGroup {
             match step {
                 Ok(wait @ StreamPoll::Pending(_)) => wait,
                 outcome => {
+                    if outcome.is_err() && let Some(input) = &health.incoming {
+                        input.0.close();
+                    }
                     #[cfg(feature = "dev-log")]
-                    crate::devlog::devlog!("journal", "stream={stream:?} transport={:?} writer_evictions={:?} pending={} finals={:?}",
-                        pending.counts(), admitted.evictions, admitted.packets.len(), finals.counts());
+                    if stream == StreamId::Input {
+                        crate::devlog::devlog!("journal", "stream={stream:?} finals={:?}", finals.counts());
+                    } else {
+                        crate::devlog::devlog!("journal", "stream={stream:?} transport={:?} finals={:?}", pending.counts(), finals.counts());
+                    }
+                    #[cfg(feature = "dev-log")]
+                    if let Some(incoming) = &health.incoming { incoming.1.report(); }
+                    #[cfg(feature = "dev-log")]
+                    for op in pending.operation_counts() { crate::devlog::devlog!("fifo", "journal={stream:?} operation={op:?}"); }
+                    if stream == StreamId::Stills { *still_rows = None; }
                     let result = outcome.map(|_| file.as_ref().expect("finished journal").summary());
                     if let Err(error) = &result {
                         on_failure.take().expect("single journal failure")(error);
@@ -1131,25 +1031,22 @@ impl JournalGroup {
                 }
             }
         }));
-        let peaks = Arc::new(QueuePeaks::default());
         let ingress = JournalIngress {
-            #[cfg(any(test, feature = "dev-log"))]
-            evictions: EvictedEntries::default(),
-            stream, entries, normal_entries: Arc::default(), row_limit, tail, bytes_held: Arc::default(), byte_limit,
-            peaks: Arc::clone(&peaks), last_admission: None, ledger: BTreeMap::new(), totals: IngressTotals::default(),
-            paused: None, sealed: None,
+            stream, entries, tail,
+            last_admission: None, ledger: BTreeMap::new(), totals: IngressTotals::default(),
+            paused: None, sealed: None, correction: None,
         };
-        (ingress, JournalOwner { stream, final_rows, result, peaks })
+        (ingress, JournalOwner { stream, final_rows, result })
     }
 
 }
 
 impl JournalOwner {
     #[cfg(test)]
-    pub(crate) fn spawn(stream: StreamId, path: PathBuf, limits: JournalLimits,
+    pub(crate) fn spawn(stream: StreamId, path: PathBuf,
         on_failure: impl FnOnce(&JournalError) + Send + 'static) -> Result<(JournalIngress, Self), JournalError> {
         let mut group = JournalGroup::default();
-        let pair = group.add(stream, path, limits, on_failure);
+        let pair = group.add(stream, path, on_failure);
         std::thread::Builder::new().spawn(crate::devlog::inherit(move || group.finish()))
             .map_err(|source| JournalError { stream, step: JournalStep::Start, source: Some(source) })?;
         Ok(pair)
@@ -1161,20 +1058,19 @@ impl JournalOwner {
 
     /// Close the stream after its final rows; only Context and Input take them.
     pub(crate) fn finish_with(self, rows: Vec<FinalRow>) -> Result<StreamSummary, JournalError> {
-        let Self { stream, final_rows, result, peaks } = self;
+        let Self { stream, final_rows, result } = self;
         if let Some(send) = &final_rows && !rows.is_empty() {
             // If the stream has failed, report once to the UI.
             send.send(rows);
         }
         drop(final_rows);
-        let mut summary = result.recv().map_err(|_| JournalError { stream, step: JournalStep::Close, source: None })??;
-        summary.normal_entries_peak = peaks.normal_entries.load(Ordering::Relaxed);
-        summary.prepared_bytes_peak = peaks.prepared_bytes.load(Ordering::Relaxed);
+        let summary = result.recv().map_err(|_| JournalError { stream, step: JournalStep::Close, source: None })??;
         Ok(summary)
     }
 }
 
 pub(crate) struct JournalFile {
+    #[cfg(feature = "dev-log")] appended_bytes: u64,
     synced_rows: Option<u64>,
     rewrite_version: u64,
     stream: StreamId,
@@ -1189,7 +1085,7 @@ enum Service {
     Progress,
     Idle,
     Closed,
-    Correct(StillsCorrection),
+    Correct(JournalCorrection),
 }
 
 /// A complete read-visible prefix, not a disk-durability or delivery receipt.
@@ -1223,7 +1119,7 @@ impl JournalFile {
     pub(crate) fn create(stream: StreamId, path: PathBuf) -> Result<Self, JournalError> {
         let file = File::create_new(&path)
             .map_err(|source| JournalError { stream, step: JournalStep::Create, source: Some(source) })?;
-        Ok(Self { synced_rows: None, rewrite_version: 0, stream, path, file: BufWriter::new(file),
+        Ok(Self { #[cfg(feature = "dev-log")] appended_bytes: 0, synced_rows: None, rewrite_version: 0, stream, path, file: BufWriter::new(file),
             summary: StreamSummary::default(), counts: RowCounts::default() })
     }
 
@@ -1263,6 +1159,9 @@ impl JournalFile {
     /// Nothing still queued at another owner is certified by this boundary.
     pub(crate) fn written_rows(&self) -> u64 { self.summary.rows }
 
+    #[cfg(feature = "dev-log")]
+    pub(crate) fn appended_bytes(&self) -> u64 { self.appended_bytes }
+
     /// The last successful disk sync of this file, including periodic flushes.
     pub(crate) fn synced_rows(&self) -> Option<u64> { self.synced_rows }
 
@@ -1295,12 +1194,13 @@ impl JournalFile {
         let Self { path, file, rewrite_version, .. } = self;
         // Already flushed successfully. into_parts never retries buffered IO.
         drop(file.into_parts());
+        check().map_err(|source| error(JournalStep::Rewrite, source))?;
+        let mut rows = super::revocation::rows::Rows::prefix(&path, prefix.rows, prefix.bytes)
+            .map_err(|source| error(JournalStep::Read, source))?;
+        let mut output = super::revocation::rows::Writer::create(pending)
+            .map_err(|source| error(JournalStep::Rewrite, source))?;
+        // Only a successful create_new gives this rewrite a file to clean up.
         let summary = (|| -> Result<StreamSummary, JournalError> {
-            check().map_err(|source| error(JournalStep::Rewrite, source))?;
-            let mut rows = super::revocation::rows::Rows::prefix(&path, prefix.rows, prefix.bytes)
-                .map_err(|source| error(JournalStep::Read, source))?;
-            let mut output = super::revocation::rows::Writer::create(pending)
-                .map_err(|source| error(JournalStep::Rewrite, source))?;
             let mut tally = super::revocation::rows::SummaryTally::default();
             while let Some(mut row) = rows.next(check).map_err(|source| error(JournalStep::Read, source))? {
                 let sequence = row.get("seq").cloned();
@@ -1321,13 +1221,15 @@ impl JournalFile {
             crate::platform::windows::replace_manifest(pending, &path, check)
                 .map_err(|source| error(JournalStep::Replace, source))?;
             Ok(summary)
-        })()?;
+        })().inspect_err(|_| {
+            if stream == StreamId::Input { let _ = std::fs::remove_file(pending); }
+        })?;
         let file = File::options().append(true).open(&path)
             .map_err(|source| error(JournalStep::Reopen, source))?;
         let counts = RowCounts::of(&summary);
         let rewrite_version = rewrite_version.checked_add(1).ok_or_else(|| error(JournalStep::Rewrite,
             technical_error(io::ErrorKind::InvalidData, "Journal rewrite version overflow")))?;
-        Ok(Self { synced_rows: None, rewrite_version, stream, path, file: BufWriter::new(file), summary, counts })
+        Ok(Self { #[cfg(feature = "dev-log")] appended_bytes: 0, synced_rows: None, rewrite_version, stream, path, file: BufWriter::new(file), summary, counts })
     }
 
     // A timer or rotation carries no admission time. Keep later detections pending.
@@ -1353,30 +1255,23 @@ impl JournalFile {
         Ok(())
     }
 
-    fn service_entry(&mut self, health: &mut CaptureHealth, pending: &mut fifo::Receiver<QueuedEntry>, admitted: &mut Admitted, buffered: &mut Instant, disk: &mut Instant)
+    fn service_entry(&mut self, events: &mut EventRefs, health: &mut CaptureHealth, pending: &mut fifo::Receiver<QueuedEntry>, buffered: &mut Instant, disk: &mut Instant)
         -> Result<Service, JournalError> {
         self.service_deadlines(buffered, disk, Some(health))?;
-        let Some(packet) = admitted.packets.pop_front() else {
-            return Ok(if pending.is_closed() && pending.is_empty() { Service::Closed } else { Service::Idle });
+        let Ok(QueuedEntry { entry }) = pending.try_recv() else {
+            return Ok(if pending.is_drained() { Service::Closed } else { Service::Idle });
         };
-        let QueuedEntry { mut entry, paused, _credit } = packet;
-        if !paused && !admitted.losses.is_empty() {
-            match &mut entry {
-                Entry::Data(_, gaps, _) | Entry::Boundary(_, gaps, _) | Entry::Health(_, gaps, _)
-                | Entry::Gaps(_, gaps) | Entry::Flush(_, _, gaps, _) => admitted.attach_losses(gaps),
-                Entry::CorrectStills(_) => {}
-            }
-        }
-        drop(_credit);
         health.receive();
         match entry {
-            Entry::Data(row, gaps, confirmation) => {
+            Entry::Data(row, gaps, identities) => {
                 for gap in gaps { self.gap(row.receipt, gap)?; }
                 health.write_through(self, Some(row.receipt))?;
                 self.data(row.receipt, &row.object, &row.tally)?;
-                if let Some(links) = confirmation {
+                if let Some(links) = identities {
                     let event = EventRef { stream: self.stream, seq: StreamSequence(self.summary.rows) };
-                    for sender in &links.senders { let _ = sender.try_send(event); }
+                    for key in links {
+                        events.written(key, event);
+                    }
                 }
             }
             Entry::Boundary(receipt, gaps, rows) => {
@@ -1398,14 +1293,11 @@ impl JournalFile {
                 self.append(Some(receipt), &row)?;
                 self.counts.count_health();
             }
-            Entry::Flush(kind, admission, gaps, done) => {
+            Entry::Flush(kind, admission, gaps) => {
                 let result = gaps.into_iter().try_for_each(|gap| self.gap(admission, gap))
                     .and_then(|()| health.write_through(self, Some(admission)))
                     .and_then(|()| self.flush(kind));
-                match done {
-                    FlushReply::Notify(done) => { result?; done(); }
-                    FlushReply::Done(reply) => complete_flush(reply, result)?,
-                }
+                result?;
                 *buffered = Instant::now();
                 if matches!(kind, Flush::Os) {
                     *disk = *buffered;
@@ -1425,7 +1317,7 @@ impl JournalFile {
 
     /// Pending ledger entries precede the stream's final health rows.
     fn close(&mut self, closed: IngressTail) -> Result<(), JournalError> {
-        let IngressTail { admission, mut pending, unreported_paused_health, totals } = closed;
+        let IngressTail { admission, mut pending, unreported_paused_health, totals, .. } = closed;
         if !pending.is_empty() {
             let admission = admission.ok_or_else(|| self.error(JournalStep::Order, None))?;
             pending.sort_by_key(gap_order);
@@ -1439,8 +1331,7 @@ impl JournalFile {
             }))?;
             self.counts.count_health();
         }
-        let IngressTotals { offered, suppressed, sensitive, paused_health, evicted_data } = totals;
-        self.summary.evicted_data = evicted_data;
+        let IngressTotals { offered, suppressed, sensitive, paused_health } = totals;
         self.summary.offered = offered;
         self.summary.suppressed_by_class = suppressed;
         self.summary.paused_health = paused_health;
@@ -1505,6 +1396,11 @@ impl JournalFile {
         write!(self.file, "{{\"seq\":{seq},").and_then(|()| self.file.write_all(&object[1..]))
             .and_then(|()| self.file.write_all(b"\n"))
             .map_err(|source| self.error(JournalStep::Append, Some(source)))?;
+        #[cfg(feature = "dev-log")]
+        {
+            // Replace the opening brace with {"seq":<decimal>, and add LF.
+            self.appended_bytes += object.len() as u64 + 9 + u64::from(seq.ilog10());
+        }
         self.summary.rows = seq;
         self.summary.last_receipt = receipt.or(self.summary.last_receipt);
         Ok(())
@@ -1539,89 +1435,78 @@ mod tests {
     type TestResult = Result<(), Box<dyn Error>>;
 
     #[test]
-    fn flush_reply_preserves_safe_json_facts() {
+    fn journal_error_preserves_safe_json_facts() {
         let json = serde_json::from_value::<u64>(serde_json::json!("private row text")).unwrap_err();
         let original = JournalError { stream: StreamId::Input, step: JournalStep::Encode,
             source: Some(io::Error::other(json)) };
-        let (send, receive) = mpsc::sync_channel(1);
-        let owner = complete_flush::<()>(send, Err(original)).unwrap_err();
-        let reply = receive.recv().unwrap().unwrap_err();
-        let source = reply.source.unwrap();
-        assert_eq!(IoFailure::new(&source), IoFailure::new(owner.source.as_ref().unwrap()));
+        let facts = IoFailure::new(original.source.as_ref().unwrap());
+        let source = io::Error::other(facts.clone());
+        assert_eq!(IoFailure::new(&source), facts);
         assert!(!source.to_string().contains("private row text"));
     }
 
     #[test]
-    fn fifo_eviction_releases_row_bytes_and_closes_operation_replies() {
+    fn ordered_cleanup_keeps_later_scroll_results_in_both_arrival_orders() {
+        let mut events = EventRefs::default();
+        for input_first in [true, false] {
+            let replaced = Arc::new(at(100));
+            let live = Arc::new(at(100));
+            let event = EventRef { stream: StreamId::Input, seq: StreamSequence(2) };
+            events.written(replaced.clone(), event);
+            if input_first { events.written(live.clone(), event); }
+            events.registered(&live, at(200));
+            if !input_first { events.written(live.clone(), event); }
+            events.sweep(at(150));
+            assert_eq!(events.take(&replaced), None);
+            events.sweep(at(200));
+            assert_eq!(events.take(&live), Some(event));
+            events.written(live, event);
+            events.sweep(at(201));
+            assert!(events.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn fifo_eviction_retains_only_the_surviving_operation_kinds() {
         let (send, mut receive) = fifo::channel_with_capacity(Default::default(), JOURNAL_CAPACITY);
-        let bytes = Arc::new(AtomicUsize::new(2));
-        let (reference, row_reply) = mpsc::sync_channel(1);
-        let row = QueuedRow { receipt: at(1), object: Box::from(&b"{}"[..]), tally: RowTally::Plain,
-            bytes_held: Arc::clone(&bytes) };
-        let submit = |entry| send.send(QueuedEntry { entry, paused: false, _credit: None });
-        submit(Entry::Data(row, Vec::new(), Some(EventLinks { senders: vec![reference], wake: Default::default() })));
-        let (done, flush_reply) = mpsc::sync_channel(1);
-        submit(Entry::Flush(Flush::Os, at(1), Vec::new(), FlushReply::Done(done)));
+        let reference = Arc::new(at(1));
+        let row = QueuedRow { receipt: at(1), object: Box::from(&b"{}"[..]), tally: RowTally::Plain };
+        let submit = |entry| send.send(QueuedEntry { entry });
+        submit(Entry::Data(row, Vec::new(), Some(vec![reference])));
+        submit(Entry::Flush(Flush::Os, at(1), Vec::new()));
         for _ in 0..JOURNAL_CAPACITY { submit(Entry::Gaps(at(1), Vec::new())); }
-        assert_eq!(bytes.load(Ordering::Relaxed), 0);
-        assert!(matches!(row_reply.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
-        assert!(matches!(flush_reply.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
         drop(send);
-        for _ in 0..JOURNAL_CAPACITY { assert!(receive.try_recv().is_ok()); }
+        for _ in 0..JOURNAL_CAPACITY { assert!(matches!(receive.try_recv().unwrap().entry, Entry::Gaps(..))); }
         assert!(receive.is_closed() && receive.is_empty());
     }
 
     #[test]
-    fn writer_admits_a_new_batch_before_consuming_its_old_backlog() {
+    fn writer_fifo_preserves_only_the_newest_batch() {
         let (send, mut pending) = fifo::channel_with_capacity(Default::default(), JOURNAL_CAPACITY);
-        let bytes = Arc::new(AtomicUsize::new(0));
-        let submit = |sequence: usize| {
-            bytes.fetch_add(2, Ordering::Relaxed);
-            let row = QueuedRow { receipt: at(sequence as i64), object: Box::from(&b"{}"[..]),
-                tally: RowTally::Plain, bytes_held: Arc::clone(&bytes) };
-            send.send(QueuedEntry { entry: Entry::Data(row, Vec::new(), None), paused: false, _credit: None });
-        };
-        let mut admitted = Admitted::default();
-        for seq in 1..=JOURNAL_CAPACITY { submit(seq); }
-        admitted.receive(&mut pending).unwrap();
-        drop(admitted.packets.pop_front().unwrap());
-        for seq in JOURNAL_CAPACITY + 1..=2 * JOURNAL_CAPACITY { submit(seq); }
-        admitted.receive(&mut pending).unwrap();
-        assert!(pending.is_empty());
-        assert_eq!(admitted.evictions, EvictedEntries { data: (JOURNAL_CAPACITY - 1) as u64, ..Default::default() });
-        assert_eq!(pending.counts().evicted, 0);
-        assert_eq!(admitted.evicted_data.count, (JOURNAL_CAPACITY - 1) as u64);
-        assert_eq!(admitted.evicted_data.last, Some(at(JOURNAL_CAPACITY as i64)));
-        assert_eq!(bytes.load(Ordering::Relaxed), 2 * JOURNAL_CAPACITY);
-        let mut gaps = Vec::new();
-        admitted.attach_losses(&mut gaps);
-        assert_eq!(gaps.len(), 1);
-        assert_eq!(gaps[0].record().count, Some((JOURNAL_CAPACITY - 1) as u64));
-        assert_eq!(gaps[0].range.first_t_us, at(2));
-        assert_eq!(gaps[0].range.last_t_us, at(JOURNAL_CAPACITY as i64));
-        for seq in JOURNAL_CAPACITY + 1..=2 * JOURNAL_CAPACITY {
-            let Entry::Data(row, _, _) = admitted.packets.pop_front().unwrap().entry else { panic!("expected data") };
-            assert_eq!(row.receipt, at(seq as i64));
+        for sequence in 1..=2 * JOURNAL_CAPACITY {
+            let row = QueuedRow { receipt: at(sequence as i64), object: Box::from(&b"{}"[..]), tally: RowTally::Plain };
+            send.send(QueuedEntry { entry: Entry::Data(row, Vec::new(), None) });
+            if sequence == JOURNAL_CAPACITY { drop(pending.try_recv().unwrap()); }
         }
-        assert_eq!(bytes.load(Ordering::Relaxed), 0);
+        for sequence in JOURNAL_CAPACITY + 1..=2 * JOURNAL_CAPACITY {
+            let Entry::Data(row, gaps, _) = pending.try_recv().unwrap().entry else { panic!("expected data") };
+            assert!(gaps.is_empty());
+            assert_eq!(row.receipt, at(sequence as i64));
+        }
+        assert!(pending.is_empty());
     }
 
     #[test]
-    fn writer_counts_displaced_operations_even_when_a_required_rewrite_fails() {
+    fn displaced_flush_and_rewrite_do_not_execute() {
         let (send, mut pending) = fifo::channel_with_capacity(Default::default(), JOURNAL_CAPACITY);
-        let submit = |entry| send.send(QueuedEntry { entry, paused: false, _credit: None });
-        let (done, reply) = mpsc::sync_channel(1);
-        submit(Entry::Flush(Flush::Os, at(1), Vec::new(), FlushReply::Done(done)));
+        let submit = |entry| send.send(QueuedEntry { entry });
+        submit(Entry::Flush(Flush::Os, at(1), Vec::new()));
         submit(Entry::CorrectStills(Box::new(|_| panic!("displaced rewrite ran"))));
-        for _ in 2..JOURNAL_CAPACITY { submit(Entry::Gaps(at(1), Vec::new())); }
-        let mut admitted = Admitted::default();
-        admitted.receive(&mut pending).unwrap();
-        for _ in 0..2 { submit(Entry::Gaps(at(2), Vec::new())); }
-        assert_eq!(admitted.receive(&mut pending), Err(JournalStep::Rewrite));
-        assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
-        assert_eq!(admitted.evictions, EvictedEntries { flush: 1, correct_stills: 1, ..Default::default() });
-        assert_eq!(admitted.evicted_data.count, 0);
-        assert_eq!(pending.counts().evicted, 0);
+        for _ in 0..JOURNAL_CAPACITY { submit(Entry::Gaps(at(2), Vec::new())); }
+        for _ in 0..JOURNAL_CAPACITY {
+            assert!(matches!(pending.try_recv().unwrap().entry, Entry::Gaps(_, _)));
+        }
+        assert!(pending.is_empty());
     }
 
     /// A scratch directory, removed when dropped.
@@ -1643,6 +1528,28 @@ mod tests {
     }
 
     #[test]
+    fn still_merge_appends_and_flushes_in_the_writer_pass() -> TestResult {
+        let scratch = Scratch::new("direct-still")?;
+        let path = scratch.0.join("stills.jsonl");
+        let mut group = JournalGroup::default();
+        let (mut ingress, owner) = group.add(StreamId::Stills, path.clone(),
+            |error| panic!("{error}"));
+        group.add_still_rows(move |writer, _| {
+            assert_eq!(writer.written_rows(), 0);
+            ingress.append_still(writer, at(7), serde_json::json!({"kind":"still_dropped"})).unwrap();
+            assert_eq!(writer.written_rows(), 1);
+            writer.flush(Flush::Os).unwrap();
+            None
+        });
+        let _ = group.service();
+        assert_eq!(fs::read_to_string(path)?.lines().count(), 1);
+        group.finish();
+        let summary = owner.finish()?;
+        assert_eq!((summary.offered, summary.data_rows), (1, 1));
+        Ok(())
+    }
+
+    #[test]
     fn rotation_syncs_queued_journal_rows_and_leaves_evidence_on_its_own_schedule() -> TestResult {
         let scratch = Scratch::new("rotation-journals")?;
         let mut group = JournalGroup::default();
@@ -1650,7 +1557,7 @@ mod tests {
         let mut streams = Vec::new();
         for stream in [StreamId::Input, StreamId::Context, StreamId::Stills] {
             let path = scratch.0.join(format!("{stream:?}.jsonl"));
-            let (mut ingress, owner) = group.add(stream, path.clone(), JournalLimits::for_stream(stream), |e| panic!("{e}"));
+            let (mut ingress, owner) = group.add(stream, path.clone(), |e| panic!("{e}"));
             for n in 1..=3 {
                 ingress.try_submit(at(n), serde_json::json!({"n": n}))?;
             }
@@ -1691,7 +1598,7 @@ mod tests {
         let mut group = JournalGroup::default();
         let rotation = group.connect_rotation();
         let (mut input, mut owner) = group.add(StreamId::Input, path.clone(),
-            JournalLimits::for_stream(StreamId::Input), |error| panic!("{error}"));
+            |error| panic!("{error}"));
         for n in 1..=3 {
             input.try_submit(at(n), serde_json::json!({"n": n}))?;
         }
@@ -1720,7 +1627,7 @@ mod tests {
         let mut group = JournalGroup::default();
         let rotation = group.connect_rotation();
         let (reported, errors) = mpsc::channel();
-        let (mut input, owner) = group.add_with_health(StreamId::Input, path, JournalLimits::for_stream(StreamId::Input),
+        let (mut input, owner) = group.add_with_health(StreamId::Input, path,
             move |error| { reported.send((error.stream, error.step)).unwrap(); },
             |journal| {
                 // Buffering a small row succeeds; draining it to this handle fails.
@@ -1728,7 +1635,7 @@ mod tests {
             }, None);
         let stills_path = scratch.0.join("stills.jsonl");
         let (mut stills, _stills_owner) = group.add(StreamId::Stills, stills_path.clone(),
-            JournalLimits::for_stream(StreamId::Stills), |e| panic!("{e}"));
+            |e| panic!("{e}"));
         let _ = group.service();
         input.try_submit(at(1), serde_json::json!({"n": 1}))?;
         stills.try_submit(at(1), serde_json::json!({"n": 1}))?;
@@ -1743,8 +1650,8 @@ mod tests {
     }
 
     #[test]
-    fn capture_health_quota_survives_drains_and_reserves_video_failures() {
-        let (health, receive) = capture_health_channel(2);
+    fn capture_health_accepts_ordinary_and_video_reports_after_drains() {
+        let (health, receive) = capture_health_channel();
         let failure = Failure::new(crate::package::diagnostics::FailureComponent::Video, "fixture", None);
         let video = crate::package::finalize::video_failure_health(failure, MonitorId(1), at(10));
         let ordinary = HealthRecord { kind: HealthKind::EncoderCandidateRejected, ..video };
@@ -1752,12 +1659,69 @@ mod tests {
         for index in 0..MAX_CAPTURE_HEALTH {
             let sender = if index % 2 == 0 { &health } else { &second };
             sender.try_send((ordinary, None)).unwrap();
-            assert!(receive.try_recv().is_ok());
+            assert!(receive.try_iter().next().is_some());
         }
-        assert!(second.try_send((ordinary, None)).is_err());
+        second.try_send((ordinary, None)).unwrap();
         health.try_send((video, None)).unwrap();
         second.try_send((HealthRecord { monitor: Some(MonitorId(2)), ..video }, Some(at(9)))).unwrap();
-        assert_eq!(receive.try_iter().count(), 2);
+        assert_eq!(receive.try_iter().count(), 3);
+        #[cfg(feature = "dev-log")]
+        {
+            let stats = &receive.1;
+            let [ordinary, video] = &stats.traffic;
+            assert_eq!(ordinary.received.load(Ordering::Relaxed), MAX_CAPTURE_HEALTH as u64 + 1);
+            assert_eq!(video.received.load(Ordering::Relaxed), 2);
+            assert_eq!(ordinary.depth(), Some(0));
+            assert_eq!(video.depth(), Some(0));
+        }
+    }
+
+    #[test]
+    fn health_close_keeps_survivors_and_refuses_subsequent_reports() {
+        let (send, receive) = capture_health_channel();
+        let failure = Failure::new(crate::package::diagnostics::FailureComponent::Video, "fixture", None);
+        let video = crate::package::finalize::video_failure_health(failure, MonitorId(1), at(10));
+        let ordinary = HealthRecord { kind: HealthKind::EncoderCandidateRejected, ..video };
+        for _ in 0..MAX_CAPTURE_HEALTH { send.try_send((ordinary, None)).unwrap(); }
+        send.try_send((video, None)).unwrap();
+        receive.0.close();
+        assert!(matches!(send.try_send((ordinary, Some(at(11)))),
+            Err(mpsc::TrySendError::Disconnected((record, pause)))
+                if record.kind == ordinary.kind && pause == Some(at(11))));
+        let retained: Vec<_> = receive.try_iter().map(|(record, _)| record.kind).collect();
+        assert_eq!(retained.len(), MAX_CAPTURE_HEALTH);
+        assert!(retained[..MAX_CAPTURE_HEALTH - 1].iter().all(|kind| *kind == ordinary.kind));
+        assert_eq!(retained.last(), Some(&video.kind));
+        #[cfg(feature = "dev-log")]
+        {
+            let [ordinary, video] = &receive.1.traffic;
+            assert_eq!(ordinary.replaced.load(Ordering::Relaxed), 1);
+            assert_eq!(ordinary.closed.load(Ordering::Relaxed), 1);
+            assert_eq!(video.replaced.load(Ordering::Relaxed), 0);
+            assert_eq!(video.accepted.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn health_closes_before_launch_and_before_context_failure_callback() -> TestResult {
+        let failure = Failure::new(crate::package::diagnostics::FailureComponent::Video, "fixture", None);
+        let report = crate::package::finalize::video_failure_health(failure, MonitorId(2), at(12));
+        let (early, receive) = capture_health_channel();
+        drop(receive);
+        assert!(matches!(early.try_send((report, None)), Err(mpsc::TrySendError::Disconnected(_))));
+
+        let scratch = Scratch::new("context-health-create-failure")?;
+        let (send, receive) = capture_health_channel();
+        let mut group = JournalGroup::default();
+        let during_failure = send.clone();
+        let (_ingress, owner) = group.add_context(scratch.0.clone(),
+            receive, move |_| {
+                assert!(matches!(during_failure.try_send((report, None)), Err(mpsc::TrySendError::Disconnected(_))));
+            });
+        let _ = group.service();
+        assert!(owner.finish().is_err());
+        assert!(matches!(send.try_send((report, None)), Err(mpsc::TrySendError::Disconnected(_))));
+        Ok(())
     }
 
     #[test]
@@ -1765,7 +1729,7 @@ mod tests {
         let scratch = Scratch::new("context-health-periodic")?;
         let path = scratch.0.join("context.jsonl");
         let mut writer = JournalFile::create(StreamId::Context, path.clone())?;
-        let (send, receive) = capture_health_channel(3);
+        let (send, receive) = capture_health_channel();
         let mut health = CaptureHealth { incoming: Some(receive), ..Default::default() };
         let failure = Failure::new(crate::package::diagnostics::FailureComponent::Video, "fixture", None);
         let report = |monitor, time| crate::package::finalize::video_failure_health(failure, MonitorId(monitor), at(time));
@@ -1784,6 +1748,7 @@ mod tests {
         assert_eq!(health.ordinary.len(), 1);
         assert_eq!(health.ordinary.front().unwrap().detected, at(11));
         health.finish(&mut writer)?;
+        assert!(matches!(send.try_send((report(4, 12), None)), Err(mpsc::TrySendError::Disconnected(_))));
         assert_eq!(writer.finish()?.health_rows, 3);
         Ok(())
     }
@@ -1794,17 +1759,16 @@ mod tests {
         let path = scratch.0.join("context.jsonl");
         let mut group = JournalGroup::default();
         let rotation = group.connect_rotation();
-        let (health, receive) = capture_health_channel(3);
+        let (health, receive) = capture_health_channel();
         let (mut ingress, mut owner) = group.add_context(path.clone(),
-            JournalLimits::for_stream(StreamId::Context), receive, |e| panic!("{e}"));
+            receive, |e| panic!("{e}"));
         let failure = Failure::new(crate::package::diagnostics::FailureComponent::Video, "fixture", None);
         for (monitor, time) in [(2, 11), (1, 10)] {
             let record = crate::package::finalize::video_failure_health(failure, MonitorId(monitor), at(time));
             health.try_send((record, None)).unwrap();
         }
-        let FlushRequest::Queued(done) = ingress.try_flush(Flush::Os, at(10))? else { panic!("empty queue") };
+        ingress.request_flush(Flush::Os, at(10))?;
         let _ = group.service();
-        done.try_recv()??;
         let row: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
         assert_eq!(row["detected_t_us"], 10);
         // An older detection arrives after the explicit flush. No new Context packet follows.
@@ -1834,9 +1798,9 @@ mod tests {
         let scratch = Scratch::new("context-health-pauses")?;
         let path = scratch.0.join("context.jsonl");
         let mut group = JournalGroup::default();
-        let (health, receive) = capture_health_channel(1);
+        let (health, receive) = capture_health_channel();
         let (mut ingress, mut owner) = group.add_context(path.clone(),
-            JournalLimits::for_stream(StreamId::Context), receive, |e| panic!("{e}"));
+            receive, |e| panic!("{e}"));
         let failure = Failure::new(crate::package::diagnostics::FailureComponent::Stills, "fixture", None);
         let report = |time| HealthRecord {
             kind: HealthKind::StillWriteFailure, failure, detected: at(time), first_affected: Some(at(time)),
@@ -1871,9 +1835,9 @@ mod tests {
         for (early, late) in [(false, false), (false, true), (true, false), (true, true)] {
             let path = scratch.0.join(format!("context-{early}-{late}.jsonl"));
             let mut group = JournalGroup::default();
-            let (health, receive) = capture_health_channel(2);
+            let (health, receive) = capture_health_channel();
             let (ingress, mut owner) = group.add_context(path.clone(),
-                JournalLimits::for_stream(StreamId::Context), receive, |e| panic!("{e}"));
+                receive, |e| panic!("{e}"));
             if early {
                 let failure = Failure::new(crate::package::diagnostics::FailureComponent::Video, "fixture", None);
                 let record = crate::package::finalize::video_failure_health(failure, MonitorId(2), at(9));
@@ -1927,6 +1891,94 @@ mod tests {
         assert!(truncated.next(&|| Ok(())).is_err());
         let mut wrong_count = super::super::revocation::rows::Rows::prefix(&path, 0, prefix.bytes)?;
         assert!(wrong_count.next(&|| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn input_revocation_keeps_numbers_and_removes_payloads() -> TestResult {
+        let scratch = Scratch::new("input-revocation")?;
+        let path = scratch.0.join("input.jsonl");
+        let (mut input, owner) = JournalOwner::spawn(StreamId::Input, path.clone(),
+            |error| panic!("{error}"))?;
+        for (t, value) in [
+            (9, serde_json::json!({"kind":"pointer_move","admission_epoch":1})),
+            (10, serde_json::json!({"kind":"key_down","admission_epoch":1,"vk":65,"text":"private"})),
+            (11, serde_json::json!({"kind":"text_commit","admission_epoch":1,"text":"private"})),
+            (12, serde_json::json!({"kind":"input_health","admission_epoch":1})),
+            (13, serde_json::json!({"kind":"pointer_move","admission_epoch":2})),
+            (14, serde_json::json!({"kind":"key_up","admission_epoch":1,"vk":65})),
+        ] {
+            input.try_submit(at(t), value)?;
+        }
+        input.revoke_input(vec![
+            InputRange { epoch: crate::protocol::AdmissionEpoch(0), start: at(9), end: at(11) },
+            InputRange { epoch: crate::protocol::AdmissionEpoch(1), start: at(10), end: at(14) },
+        ], None);
+        input.seal(at(14))?;
+        let summary = owner.finish()?;
+        assert_eq!((summary.rows, summary.data_rows, summary.offered), (6, 6, 6));
+        let body = fs::read_to_string(path)?;
+        assert!(!body.contains("private"));
+        let rows: Vec<Value> = body.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+        assert_eq!(rows[0]["kind"], "pointer_move");
+        assert_eq!(rows[1], serde_json::json!({"seq":2,"recv_t_us":10,"kind":"deleted","was_action":true}));
+        assert_eq!(rows[2], serde_json::json!({"seq":3,"recv_t_us":11,"kind":"deleted","was_action":false}));
+        assert_eq!(rows[3]["kind"], "input_health");
+        assert_eq!(rows[4]["kind"], "pointer_move");
+        assert_eq!(rows[5]["press_unavailable"], true);
+        assert_eq!(rows[5]["seq"], 6);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_input_correction_does_not_publish_success_or_replace_existing_files() -> TestResult {
+        for collision in [false, true] {
+            let scratch = Scratch::new("input-correction-failure")?;
+            let path = scratch.0.join("input.jsonl");
+            let pending = path.with_extension("revocation.pending");
+            if collision { fs::write(&pending, b"existing")?; }
+            let (mut input, owner) = JournalOwner::spawn(StreamId::Input, path.clone(),
+                |_| {})?;
+            input.try_submit(at(1), serde_json::json!({"kind":"pointer_move","admission_epoch":1}))?;
+            input.revoke_input(vec![InputRange {
+                epoch: crate::protocol::AdmissionEpoch(1), start: at(1), end: at(2),
+            }], (!collision).then(Instant::now));
+            input.seal(at(2))?;
+            assert!(owner.finish().is_err());
+            let row: Value = serde_json::from_slice(&fs::read(path)?)?;
+            assert_eq!(row["kind"], "pointer_move");
+            if collision { assert_eq!(fs::read(pending)?, b"existing"); }
+            else { assert!(!pending.exists()); }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn input_rewrite_only_cleans_up_its_own_staging_file() -> TestResult {
+        for collision in [false, true] {
+            let scratch = Scratch::new("input-create-race")?;
+            let path = scratch.0.join("input.jsonl");
+            let pending = path.with_extension("revocation.pending");
+            let mut writer = JournalFile::create(StreamId::Input, path.clone())?;
+            writer.data(at(1), br#"{"recv_t_us":1,"kind":"pointer_move"}"#, &RowTally::Plain)?;
+            writer.readable_prefix()?;
+            let original = fs::read(&path)?;
+            let first = std::cell::Cell::new(true);
+            let result = writer.rewrite(&pending, |_| Err(io::Error::other("transform failed")), &|| {
+                if collision && first.replace(false) { fs::write(&pending, b"other owner")?; }
+                Ok(())
+            });
+            let error = result.err().expect("rewrite must fail");
+            assert_eq!(error.step, JournalStep::Rewrite);
+            assert_eq!(fs::read(path)?, original);
+            if collision {
+                assert_eq!(error.source.unwrap().kind(), io::ErrorKind::AlreadyExists);
+                assert_eq!(fs::read(pending)?, b"other owner");
+            } else {
+                assert!(error.source.unwrap().to_string().contains("transform failed"));
+                assert!(!pending.exists());
+            }
+        }
         Ok(())
     }
 
@@ -2003,14 +2055,14 @@ mod tests {
     }
 
     #[test]
-    fn displaced_rows_and_their_attached_gaps_survive_in_the_loss_totals() -> TestResult {
+    fn displaced_rows_do_not_replay_their_attached_gaps() -> TestResult {
         let scratch = Scratch::new("journal-transport-loss")?;
         let path = scratch.0.join("input.jsonl");
         let (mut ingress, owner) = JournalOwner::spawn(StreamId::Input, path.clone(),
-            JournalLimits::for_stream(StreamId::Input), |_| {})?;
+            |_| {})?;
         let (entered, waiting) = mpsc::sync_channel(1);
         let (release, resume) = mpsc::sync_channel(1);
-        ingress.send_reserved(Entry::CorrectStills(Box::new(move |writer| {
+        ingress.queue(Entry::CorrectStills(Box::new(move |writer| {
             entered.send(()).unwrap();
             resume.recv().unwrap();
             Ok(writer)
@@ -2024,8 +2076,7 @@ mod tests {
         release.send(())?;
         let summary = owner.finish()?;
         assert_eq!(summary.data_rows, JOURNAL_CAPACITY as u64);
-        assert_eq!(summary.dropped, (2 * JOURNAL_CAPACITY + 3) as u64);
-        assert_eq!(summary.offered, summary.data_rows + summary.dropped);
+        assert_eq!(summary.dropped, 0);
         let mut samples = Vec::new();
         let journal = fs::read_to_string(path)?;
         for line in journal.lines() {
@@ -2033,43 +2084,31 @@ mod tests {
             if let Some(sample) = row["sample"].as_u64() { samples.push(sample); }
         }
         let last = (3 * JOURNAL_CAPACITY) as u64;
-        assert!(summary.matches_queued(last, Some(at(last as i64))));
-        assert!(!summary.matches_queued(last + 3, Some(at(last as i64))));
-        assert!(!summary.matches_queued(last, Some(at(last as i64 + 1))));
         assert!(serde_json::to_value(&summary)?.get("evicted_data").is_none());
         assert_eq!(samples, ((2 * JOURNAL_CAPACITY) as u64 + 1..=last).collect::<Vec<_>>());
-        let tail: Value = serde_json::from_str(journal.lines().last().expect("final loss row"))?;
-        assert_eq!(tail["kind"], "gap");
-        assert_eq!(tail["recv_t_us"].as_u64(), Some(last));
-        let gap: GapRecord = serde_json::from_value(tail)?;
-        assert_eq!(gap.reason, LossReason::QueueOverflow);
-        assert_eq!(gap.last_recv_t_us, at((2 * JOURNAL_CAPACITY) as i64));
+        assert_eq!(journal.lines().count(), JOURNAL_CAPACITY);
         Ok(())
     }
 
     #[test]
-    fn stop_reconciles_producer_and_writer_evictions_once() -> TestResult {
+    fn stop_keeps_written_prefix_and_surviving_fifo_tail() -> TestResult {
         let scratch = Scratch::new("two-stage-prefix")?;
         let path = scratch.0.join("input.jsonl");
         let mut group = JournalGroup::default();
         let (mut ingress, mut owner) = group.add(StreamId::Input, path.clone(),
-            JournalLimits::for_stream(StreamId::Input), |error| panic!("{error}"));
+            |error| panic!("{error}"));
         let limit = JOURNAL_CAPACITY as i64;
         for seq in 1..=2 * limit + 1 {
-            assert!(matches!(ingress.try_submit(at(seq), serde_json::json!({"sample": seq}))?, Submit::Queued));
-            // One written row, then a full writer backlog minus one.
+            ingress.try_submit(at(seq), serde_json::json!({"sample": seq}))?;
+            // Service a single row before the producer continues.
             if seq == limit { let _ = group.service(); }
         }
-        // The producer FIFO displaced one row and the writer will displace the earlier backlog.
-        assert_eq!(ingress.evictions, EvictedEntries { data: 1, ..Default::default() });
         ingress.seal(at(2 * limit + 1))?;
         drop(owner.final_rows.take());
         group.finish();
         let summary = owner.finish()?;
         assert_eq!(summary.data_rows, (limit + 1) as u64);
-        assert_eq!(summary.dropped, limit as u64);
-        assert_eq!(summary.outcome_total(), Some(summary.offered));
-        assert!(summary.matches_queued((2 * limit + 1) as u64, Some(at(2 * limit + 1))));
+        assert_eq!(summary.dropped, 0);
         let rows = fs::read_to_string(path)?;
         let samples = rows.lines().map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter_map(|row| row["sample"].as_i64());
@@ -2078,31 +2117,28 @@ mod tests {
     }
 
     #[test]
-    fn only_a_recorded_data_eviction_can_explain_the_missing_last_row() -> TestResult {
+    fn missing_last_row_is_not_recreated_by_stop() -> TestResult {
         let scratch = Scratch::new("queued-prefix")?;
         for boundary in [false, true] {
             let mut group = JournalGroup::default();
             let (mut ingress, mut owner) = group.add(StreamId::Context, scratch.0.join(format!("{boundary}.jsonl")),
-                JournalLimits::for_stream(StreamId::Context), |error| panic!("{error}"));
+                |error| panic!("{error}"));
             let row = serde_json::json!({"sample": 1});
             if boundary {
                 ingress.submit_boundary(at(7), [row])?;
             } else {
-                assert!(matches!(ingress.try_submit(at(7), row)?, Submit::Queued));
+                ingress.try_submit(at(7), row)?;
             }
             // Displace the last row without adding a newer data receipt.
             for _ in 0..JOURNAL_CAPACITY {
-                ingress.send_reserved(Entry::Gaps(at(7), Vec::new()))?;
+                ingress.queue(Entry::Gaps(at(7), Vec::new()))?;
             }
             ingress.seal(at(7))?;
             drop(owner.final_rows.take());
             group.finish();
-            let mut summary = owner.finish()?;
+            let summary = owner.finish()?;
             assert_eq!(summary.data_rows, 0);
-            assert_eq!(summary.dropped, 1);
-            assert_eq!(summary.matches_queued(1, Some(at(7))), !boundary);
-            summary.dropped_by_reason.clear();
-            assert!(!summary.matches_queued(1, Some(at(7))));
+            assert_eq!(summary.dropped, 0);
         }
         Ok(())
     }
@@ -2112,7 +2148,7 @@ mod tests {
         let scratch = Scratch::new("journal-sensitive-loss")?;
         let path = scratch.0.join(journal_file(StreamId::Input));
         fs::create_dir_all(path.parent().expect("a journal directory"))?;
-        let (mut ingress, owner) = JournalOwner::spawn(StreamId::Input, path.clone(), JournalLimits::for_stream(StreamId::Input), |_| {})?;
+        let (mut ingress, owner) = JournalOwner::spawn(StreamId::Input, path.clone(), |_| {})?;
         let key_count = NonZeroU64::new(2).expect("a nonzero count");
         ingress.record_loss(LossEvidence::sensitive(LossReason::QueueOverflow, Some(LossProducer::KeyboardHook), key_count), at(10))?;
         ingress.record_loss(ordinary(3, 5, 10), at(10))?;

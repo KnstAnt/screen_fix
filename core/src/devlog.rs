@@ -17,7 +17,9 @@
 
 use std::{borrow::Cow, fmt::Arguments, path::Path, time::{Duration, Instant}};
 
-use crate::{config::ResolvedCaptureConfig, protocol::{ClockOrigin, QpcTick}};
+use crate::{config::ResolvedCaptureConfig, protocol::QpcTick};
+#[cfg(feature = "dev-log")]
+use crate::protocol::ClockOrigin;
 
 /// Whether the development log is compiled in.
 pub(crate) const ENABLED: bool = cfg!(feature = "dev-log");
@@ -36,29 +38,136 @@ macro_rules! devlog {
 }
 pub(crate) use devlog;
 
+/// Existing bounded transports without FIFO counters. Relaxed snapshots are
+/// observational only. A concurrent receive can precede send accounting.
+#[cfg(feature = "dev-log")]
+pub(crate) mod traffic {
+    use std::{sync::atomic::{AtomicU64, Ordering::Relaxed}, time::Duration};
+
+    #[derive(Default)]
+    pub(crate) struct Counts {
+        pub attempts: AtomicU64,
+        pub accepted: AtomicU64,
+        pub received: AtomicU64,
+        pub replaced: AtomicU64,
+        pub full: AtomicU64,
+        pub abandoned: AtomicU64,
+        pub closed: AtomicU64,
+        peak: AtomicU64,
+        receive_age: AtomicU64,
+        replace_age: AtomicU64,
+    }
+
+    fn sample(counter: &AtomicU64, age: Duration) {
+        counter.fetch_max(u64::try_from(age.as_micros()).unwrap_or(u64::MAX).saturating_add(1), Relaxed);
+    }
+
+    impl Counts {
+        pub fn depth(&self) -> Option<u64> {
+            self.accepted.load(Relaxed).checked_sub(self.received.load(Relaxed))?.checked_sub(self.replaced.load(Relaxed))?.checked_sub(self.abandoned.load(Relaxed))
+        }
+
+        pub fn peak(&self, depth: u64) { self.peak.fetch_max(depth, Relaxed); }
+
+        pub fn received(&self, age: Duration) {
+            self.received.fetch_add(1, Relaxed);
+            sample(&self.receive_age, age);
+        }
+
+        pub fn replaced(&self, age: Duration) {
+            self.replaced.fetch_add(1, Relaxed);
+            sample(&self.replace_age, age);
+        }
+
+        pub fn report(&self, channel: &str, operation: &str, at: &str, capacity: usize) {
+            let age = |v: &AtomicU64| v.load(Relaxed).checked_sub(1);
+            super::devlog!("fifo", "channel={channel} operation={operation} snapshot={at} capacity={capacity} initial=0 depth={:?} observed_peak={} attempts={} accepted={} received={} replaced={} merged=0 full={} closed={} abandoned={} received_max_us={:?} replaced_max_us={:?}",
+                self.depth(), self.peak.load(Relaxed), self.attempts.load(Relaxed), self.accepted.load(Relaxed),
+                self.received.load(Relaxed), self.replaced.load(Relaxed), self.full.load(Relaxed),
+                self.closed.load(Relaxed), self.abandoned.load(Relaxed), age(&self.receive_age), age(&self.replace_age));
+        }
+    }
+}
+
 #[cfg(feature = "dev-log")]
 mod sink {
     use std::{
         cell::RefCell, fmt, fs::File, io::{LineWriter, Write}, path::PathBuf,
-        sync::{Arc, OnceLock}, thread, time::{SystemTime, UNIX_EPOCH},
+        thread, time::{SystemTime, UNIX_EPOCH},
     };
     use screen_fix_native_observation::fifo;
     use super::{ClockOrigin, QpcTick};
+    use crate::{session::AdmissionBoundary, protocol::QpcFrequency};
+
+    // Keep producer UTC, thread identity and original tick even if the
+    // writer was not yet created. Only the existing Start line carries
+    // the boundary and frequency. No Debug text is parsed as a clock.
+    pub(super) struct Line {
+        utc: std::time::Duration,
+        at: Option<QpcTick>,
+        body: String,
+        start: Option<(AdmissionBoundary, QpcFrequency)>,
+    }
 
     #[derive(Clone)]
     struct Producer {
-        sender: fifo::Sender<String>,
-        clock: Arc<OnceLock<ClockOrigin>>,
+        sender: std::sync::Arc<fifo::Sender<Line>>,
+        clock: Option<ClockOrigin>,
     }
 
     thread_local! {
         static PRODUCER: RefCell<Option<Producer>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn begin(capacity: usize, clock: Arc<OnceLock<ClockOrigin>>) -> super::LogInput {
+    pub(super) fn begin(capacity: usize) -> super::LogInput {
         let (sender, receiver) = fifo::channel_with_capacity(Default::default(), capacity);
-        PRODUCER.with(|slot| slot.replace(Some(Producer { sender, clock: clock.clone() })));
-        super::LogInput { receiver, clock }
+        PRODUCER.with(|slot| slot.replace(Some(Producer { sender: std::sync::Arc::new(sender), clock: None })));
+        super::LogInput { receiver }
+    }
+
+    pub(super) fn release_attempt() {
+        PRODUCER.with(|slot| slot.take());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn attempt_exit_releases_the_local_sender_before_thread_exit() {
+        for panic in [false, true] {
+            let (scope, input) = super::begin_attempt();
+            assert!(!input.receiver.is_closed());
+            let finished = std::panic::catch_unwind(move || {
+                let _scope = scope;
+                if panic { panic!("aborted attempt"); }
+            });
+            assert_eq!(finished.is_err(), panic);
+            assert!(input.receiver.is_closed());
+            assert!(PRODUCER.with(|slot| slot.borrow().is_none()));
+        }
+    }
+
+    /// Native callbacks do not inherit our TLS. A failed OS unregister can
+    /// retain the callback context, so it must not keep the writer alive.
+    #[derive(Default)]
+    pub(crate) struct CallbackLog(std::sync::Weak<fifo::Sender<Line>>);
+
+    impl CallbackLog {
+        pub(crate) fn current() -> Self {
+            PRODUCER.with(|slot| slot.borrow().as_ref()
+                .map(|p| Self(std::sync::Arc::downgrade(&p.sender))).unwrap_or_default())
+        }
+
+        pub(crate) fn dropped(&self, message: fmt::Arguments<'_>) {
+            if let Some(sender) = self.0.upgrade() {
+                sender.send(Line::new("fifo", message));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl super::LogInput {
+        pub(crate) fn fixture_line(&mut self) -> Option<String> {
+            self.receiver.try_recv().ok().map(|line| line.render(&mut None))
+        }
     }
 
     pub(super) fn inherit<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
@@ -70,16 +179,24 @@ mod sink {
     }
 
     pub(super) fn start(path: PathBuf, input: super::LogInput) -> Option<thread::JoinHandle<()>> {
-        let super::LogInput { receiver: mut input, clock } = input;
+        let super::LogInput { receiver: mut input } = input;
         thread::Builder::new().name("dev-log".into()).spawn(move || {
+            let recording = path.file_name() == Some(std::ffi::OsStr::new(super::FILE_NAME));
             let file = match File::create(path) {
                 Ok(file) => file,
                 Err(error) => { let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic log could not be opened: {error}"); return; }
             };
-            let mut log = LogFile { file: LineWriter::new(file), stats: Stats::default(), clock };
+            let mut log = LogFile { file: LineWriter::new(file), stats: Stats::default(), clock: None, failed_lines: 0, stop: recording.then(StopSummary::default) };
             input.bind();
             loop {
-                while let Ok(line) = input.try_recv() { append(&mut log, &line); }
+                while let Ok(line) = input.try_recv() {
+                    if (line.start.is_some() || log.clock.is_some()) && line.at.is_none()
+                        && let Some(stop) = &mut log.stop {
+                        stop.gaps.insert("log_qpc".into());
+                    }
+                    let text = line.render(&mut log.clock);
+                    append(&mut log, &text);
+                }
                 if input.is_closed() && input.is_empty() { break; }
                 input.wait(None);
             }
@@ -87,37 +204,245 @@ mod sink {
             // has gone. It is an I/O call but never a submission to this FIFO.
             let counts = input.counts();
             let line = format_line("devlog", format_args!("evicted_lines={} transport={counts:?}", counts.evicted),
-                log.clock.get().copied());
+                log.clock);
             append(&mut log, &line);
-            finish(log);
+            finish(log, counts);
         }).map_err(|error| { let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic writer could not start: {error}"); }).ok()
     }
 
     #[derive(Default)]
     struct Stats { since: Option<std::time::Instant>, count: u64,
         write_us: u128, write_max_us: u128, failed_lines: u64 }
+    // The existing writer sees every delivered phase, including those from
+    // detached owners after a controller timeout. No work on producer paths.
+    #[derive(Default)]
+    struct StopSummary {
+        rows: usize,
+        bytes: usize,
+        phases: std::collections::BTreeMap<String, String>,
+        started: std::collections::BTreeSet<String>,
+        released: std::collections::BTreeSet<String>,
+        gaps: std::collections::BTreeSet<String>,
+    }
+
+    fn field<'a>(line: &'a str, key: &str) -> &'a str {
+        line.split_ascii_whitespace().filter_map(|word| word.split_once('='))
+            .find_map(|(name, value)| (name == key).then_some(value)).unwrap_or("NA")
+    }
+
+    fn tick(value: &str) -> Option<i64> {
+        let qpc = value.strip_prefix("Some(").and_then(|v| v.strip_suffix(')')).unwrap_or(value);
+        qpc.strip_prefix("QpcTick(")?.strip_suffix(')')?.parse().ok()
+    }
+
+    impl StopSummary {
+        fn observe(&mut self, line: &str) {
+            let Some((_, body)) = line.split_once("] ") else { return };
+            if body.starts_with("stop: phase=") || body.starts_with("manifest: phase=")
+                || matches!(body.strip_prefix("approval_repair: ").map(|row| field(row, "action")),
+                    Some("stage_stills" | "closed_history" | "closed_png" | "overflow_compare" | "reuse_staged")) {
+                self.rows += 1;
+                self.bytes += body.len();
+            }
+            let Some(row) = body.strip_prefix("stop: phase=").or_else(|| {
+                // Initial Incomplete and journal replacements are not final publication.
+                if self.phases.contains_key("prepare_manifest") { body.strip_prefix("manifest: phase=") }
+                else { None }
+            }) else { return };
+            let Some((phase, data)) = row.split_once(' ') else { return };
+            if tick(field(data, "qpc")).is_none() { self.gaps.insert(format!("{phase}.qpc")); }
+            let flags: &[&str] = match phase {
+                "controller_return" => &["requested", "ok", "start_available"],
+                "result_sent" => &["sent", "start_available"],
+                "media_owner_released" | "metadata_released" | "metadata_timeout" => &["start_available"],
+                "repair_decision" => &["requested", "png_ready"],
+                "monitor_wait" => &["input_prefix"],
+                "fallback_close" => &["foreground", "evidence"],
+                "compare_end" => &["second_pass"],
+                "install_begin" => &["overflow_cleanup"],
+                "admission_closed" => &["sampled"],
+                "metadata_join_end" | "journal_end" | "monitor_return" | "record_return" | "repair_end"
+                | "inventory_end" | "publication_end" | "authorize_complete" | "replace_end"
+                | "orphan_cleanup_end" | "fallback_seal_end" | "overflow_cleanup_end" => &["ok"],
+                _ => &[],
+            };
+            for key in flags {
+                if field(data, key).parse::<bool>().is_err() { self.gaps.insert(format!("{phase}.{key}")); }
+            }
+            if matches!(phase, "media_owner_started" | "media_owner_released") {
+                let id = field(data, "id");
+                let ids = if phase == "media_owner_started" { &mut self.started } else { &mut self.released };
+                if !id.starts_with("ThreadId(") || !ids.insert(id.to_owned()) { self.gaps.insert(phase.into()); }
+                return;
+            }
+            let key = if matches!(phase, "journal_begin" | "journal_end") {
+                format!("{phase}.{}", field(data, "stream"))
+            } else { phase.to_owned() };
+            self.phases.insert(key, data.to_owned());
+        }
+
+        fn summary(self) -> String {
+            let Self { phases, started, released, mut gaps, rows, bytes } = self;
+            let has = |p: &str| phases.contains_key(p);
+            let get = |p: &str, k: &str| field(phases.get(p).map_or("", String::as_str), k);
+            let yes = |p: &str, k: &str| get(p, k) == "true";
+            let mut require = |list: &str| {
+                for phase in list.split_ascii_whitespace() {
+                    if !has(phase) { gaps.insert(phase.into()); }
+                }
+            };
+            require("wait_metadata metadata_released controller_return result_sent");
+            let timeout = has("metadata_timeout");
+            if !timeout { require("metadata_join_begin metadata_join_end"); }
+            let outcome = get("controller_return", "outcome");
+            let complete = outcome == "Some(Complete)";
+            if complete || has("record_begin") {
+                require("record_begin record_return repair_decision fallback_close live_drop_begin orphan_cleanup_begin orphan_cleanup_end png_exit_wait png_exit_return");
+                require("journal_begin.Input journal_end.Input journal_begin.Context journal_end.Context journal_begin.Stills journal_end.Stills");
+                if !timeout || has("prepare_manifest") { require("prepare_manifest inventory_begin inventory_end publication_end"); }
+                if complete || yes("record_return", "ok") || has("monitor_wait") {
+                    require("monitor_wait monitor_return report_wait report_return lanes_released still_wait still_return frames_finish_begin frames_finish_end");
+                }
+            }
+            if complete || yes("controller_return", "requested") { require("admission_closed"); }
+            if yes("fallback_close", "foreground") { require("fallback_foreground_end"); }
+            if yes("fallback_close", "evidence") { require("fallback_seal fallback_seal_end"); }
+            if complete || yes("repair_decision", "requested") { require("repair_end");
+                if yes("repair_decision", "png_ready") { require("repair_wait"); } }
+            if complete || yes("repair_end", "ok") {
+                require("live_finish_begin live_finish_end preliminary_begin preliminary_end observer_begin observer_end foreground_finish_begin foreground_released seal_begin seal_end compare_begin compare_end codec_join_begin codec_join_end install_begin png_cleanup_begin png_cleanup_end install_end validate_begin validate_end");
+                if yes("compare_end", "second_pass") { require("second_begin second_end"); }
+                if yes("install_begin", "overflow_cleanup") { require("overflow_cleanup_begin overflow_cleanup_end"); }
+            }
+            if has("compare_end") { require("compare_begin seal_begin seal_end preliminary_begin preliminary_end"); }
+            if has("seal_end") { require("seal_begin foreground_finish_begin foreground_released observer_begin observer_end"); }
+            if has("observer_begin") { require("preliminary_begin preliminary_end"); }
+            if has("validate_end") { require("validate_begin install_begin install_end"); }
+            if has("install_begin") { require("codec_join_begin codec_join_end compare_begin compare_end"); }
+            if has("second_end") { require("second_begin"); }
+            if complete || has("authorize_complete") { require("wait_authorization"); }
+            if complete || has("wait_authorization") && !timeout { require("authorize_complete"); }
+            if complete || yes("publication_end", "ok") || has("replace_begin") { require("replace_begin replace_end"); }
+            if has("publication_end") && !matches!(get("publication_end", "disposition"),
+                "None" | "Some(Recorded)" | "Some(StoppedBeforeFirstFrame)" | "Some(ApprovalSuppressed)"
+                | "Some(VideoUnavailable)" | "Some(InputUnavailable)" | "Some(Failed)") { gaps.insert("disposition".into()); }
+            if started != released || complete && started.is_empty() { gaps.insert("media_owners".into()); }
+            if !matches!(outcome, "Some(Complete)" | "Some(Incomplete)" | "Some(Cancelled)" | "None")
+                || yes("controller_return", "ok") == (outcome == "None") { gaps.insert("outcome".into()); }
+            if yes("controller_return", "requested") && get("controller_return", "request_qpc")
+                .strip_prefix("Some(").and_then(|v| v.strip_suffix(')')).and_then(|v| v.parse::<i64>().ok()).is_none() {
+                gaps.insert("request_qpc".into());
+            }
+            if complete && (!yes("admission_closed", "sampled") || !get("admission_closed", "stop").starts_with("Some(")
+                || !get("admission_closed", "closed").starts_with("Some(") || !yes("authorize_complete", "ok")
+                || !yes("replace_end", "ok") || !yes("repair_end", "ok")) { gaps.insert("complete".into()); }
+            if has("observer_end") {
+                let sample = (tick(get("observer_begin", "stop")), tick(get("observer_begin", "qpc")),
+                    tick(get("observer_end", "qpc")), get("observer_begin", "frequency").parse::<u64>(),
+                    get("observer_begin", "remaining_ticks").parse::<i128>());
+                if !matches!(sample, (Some(stop), Some(begin), Some(end), Ok(hz), Ok(left))
+                    if hz > 0 && end >= begin && i128::from(end)-i128::from(stop) >= i128::from(hz)
+                    && left == (i128::from(stop)+i128::from(hz)-i128::from(begin)).max(0)) {
+                    gaps.insert("observer_minimum".into());
+                }
+            }
+            let sealed = get("seal_end", "revision");
+            let provisional = get("preliminary_end", "revision");
+            for phase in ["compare_begin", "compare_end"] {
+                if has(phase) && (sealed.parse::<u64>().is_err() || provisional.parse::<u64>().is_err()
+                    || sealed != get(phase, "sealed") || provisional != get(phase, "provisional")) {
+                    gaps.insert("revisions".into());
+                }
+            }
+            if has("compare_end") && (sealed.parse::<u64>().ok() < provisional.parse::<u64>().ok()
+                || yes("compare_end", "second_pass") && provisional == sealed)
+                || has("second_begin") && !yes("compare_end", "second_pass")
+                || has("second_end") && (get("second_end", "revision") != sealed
+                    || get("second_end", "images_in") != get("preliminary_end", "images_out")) {
+                gaps.insert("second_pass".into());
+            }
+            for (phase, fields) in [
+                ("preliminary_end", "revision source_bytes prepare_us stage_us images_in images_out"),
+                ("second_end", "revision prepare_us stage_us images_in images_out"),
+                ("compare_end", "compare_us"),
+                ("png_cleanup_end", "inventory kept removed resident elapsed_us"),
+            ] {
+                if has(phase) && fields.split_ascii_whitespace().any(|key| get(phase, key).parse::<u64>().is_err()) {
+                    gaps.insert(format!("{phase}.metrics"));
+                }
+            }
+            if has("seal_end") && get("seal_end", "source_bytes").strip_prefix("Some(")
+                .and_then(|v| v.strip_suffix(')')).and_then(|v| v.parse::<u64>().ok()).is_none() {
+                gaps.insert("seal_bytes".into());
+            }
+            if has("validate_end") && get("validate_end", "revision") != sealed
+                || yes("authorize_complete", "ok") && get("authorize_complete", "revision") != format!("Some({sealed})") {
+                gaps.insert("verified_revision".into());
+            }
+            format!("fields={} rows={rows} bytes={bytes} outcome={outcome} requested={} timeout={timeout} repair={} second={} authorization={} replaced={} media_started={} media_released={} start_available={} sent={} gaps={}",
+                if gaps.is_empty() { "present" } else { "incomplete" }, get("controller_return", "requested"),
+                get("repair_end", "ok"), get("compare_end", "second_pass"), get("authorize_complete", "ok"),
+                get("replace_end", "ok"), started.len(), released.len(), get("controller_return", "start_available"),
+                get("result_sent", "sent"), if gaps.is_empty() { "none".into() } else { gaps.into_iter().collect::<Vec<_>>().join(",") })
+        }
+    }
+
     struct LogFile {
+        stop: Option<StopSummary>,
         file: LineWriter<File>,
         stats: Stats,
-        clock: Arc<OnceLock<ClockOrigin>>,
+        // Per-window counters reset after log_io. Retain the attempt total.
+        failed_lines: u64,
+        clock: Option<ClockOrigin>,
     }
 
     fn report(log: &mut LogFile, force: bool) {
-        let LogFile { file, stats, clock } = log;
+        let LogFile { file, stats, clock, failed_lines, .. } = log;
         let elapsed = stats.since.map(|since| since.elapsed()).unwrap_or_default();
         if stats.count == 0 || !force && elapsed < std::time::Duration::from_secs(1) { return; }
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         if writeln!(file, "{}.{:06} t_us={} [devlog] log_io: calls={} window_us={} write_us={} write_max_us={} failed_lines={}",
-            now.as_secs(), now.subsec_micros(), session_time(clock.get().copied()), stats.count, elapsed.as_micros(), stats.write_us, stats.write_max_us, stats.failed_lines).is_ok() {
+            now.as_secs(), now.subsec_micros(), session_time(*clock), stats.count, elapsed.as_micros(), stats.write_us, stats.write_max_us, stats.failed_lines).is_ok() {
             *stats = Stats::default();
         } else {
             if stats.failed_lines == 0 { let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("screen-fix: diagnostic log write failed; recording policy is unchanged\n")); }
             stats.failed_lines += 1;
+            *failed_lines += 1;
         }
     }
-    fn finish(mut log: LogFile) {
+
+    fn finish(mut log: LogFile, counts: fifo::Counts) {
+        if let Some(mut stop) = log.stop.take() {
+            if counts.evicted != 0 || counts.disconnected != 0 || counts.depth != 0 || counts.submitted != counts.received {
+                stop.gaps.insert("transport".into());
+            }
+            if log.failed_lines != 0 { stop.gaps.insert("io".into()); }
+            if log.clock.is_none() && stop.phases.get("admission_closed").is_some_and(|row|
+                field(row, "stop").starts_with("Some(") || field(row, "closed").starts_with("Some(")) {
+                stop.gaps.insert("start_clock".into());
+            }
+            let line = format_line("stop_summary", format_args!("{}", stop.summary()), log.clock);
+            append(&mut log, &line);
+        }
         report(&mut log, true);
-        if let Err(error) = log.file.flush() {
+        // A terminal record outside the FIFO and window statistics uses the
+        // existing final flush. A write/flush failure also reaches stderr.
+        // Only accept the runner's numeric timestamp and stage, never arbitrary
+        // text inherited from the desktop environment.
+        let run = std::env::var("SCREEN_FIX_RUN_ID").ok().filter(|id| {
+            let Some(suffix) = id.strip_prefix("event-pipeline-") else { return false };
+            let mut parts = suffix.split('-');
+            matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(day), Some(time), Some(stage), None) if day.len() == 8 && time.len() == 6
+                    && !stage.is_empty() && stage.len() <= 10
+                    && day.bytes().chain(time.bytes()).chain(stage.bytes()).all(|byte| byte.is_ascii_digit()))
+        });
+        let lost = counts.evicted + counts.disconnected;
+        let line = format_line("devlog_end", format_args!(
+            "run_id={} lost_lines={lost} failed_lines={} submitted={} received={} remaining={}",
+            run.as_deref().unwrap_or("N/A"), log.failed_lines, counts.submitted, counts.received, counts.depth),
+            log.clock);
+        if let Err(error) = writeln!(log.file, "{line}").and_then(|_| log.file.flush()) {
             let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic log final flush failed: {error}");
         }
     }
@@ -126,10 +451,12 @@ mod sink {
     pub(super) fn capture(run: impl FnOnce(), path: PathBuf) {
         let prior = PRODUCER.with(|slot| slot.take());
         // Content fixtures assert all emitted diagnostics, including bursts larger than a production lane.
-        let writer = start(path, begin(4096, Default::default())).expect("start diagnostic fixture");
+        let writer = start(path, begin(4096)).expect("start diagnostic fixture");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         PRODUCER.with(|slot| slot.replace(prior));
-        writer.join().expect("drain diagnostic fixture");
+        let _ = writeln!(std::io::stderr(), "PERF_LAST phase=devlog_producers_released");
+        let drained = writer.join();
+        if result.is_ok() { drained.expect("drain diagnostic fixture"); }
         if let Err(payload) = result { std::panic::resume_unwind(payload); }
     }
 
@@ -138,11 +465,10 @@ mod sink {
     fn producer_outlives_controller_and_finishes_its_original_log() {
         use std::sync::mpsc;
         let path = std::env::temp_dir().join(format!("screen-fix-late-log-{}", std::process::id()));
-        let origin = Arc::new(OnceLock::new());
-        let input = begin(fifo::CAPACITY, origin.clone());
+        let (scope, input) = super::begin_attempt();
         assert_eq!(session_us(101), None);
-        origin.set(ClockOrigin { origin_qpc: crate::protocol::QpcTick(100),
-            qpc_frequency: crate::protocol::QpcFrequency(std::num::NonZeroU64::MIN) }).unwrap();
+        mark_start(AdmissionBoundary { qpc: QpcTick(100), epoch: crate::protocol::AdmissionEpoch(1),
+            time: crate::protocol::SessionTimeUs(0) }, QpcFrequency(std::num::NonZeroU64::MIN));
         line("fixture", format_args!("before directory creation"));
         let (release, wait) = mpsc::channel();
         let file_path = path.clone();
@@ -153,11 +479,23 @@ mod sink {
             line("fixture", format_args!("after controller exit"));
             writer
         }));
-        PRODUCER.with(|slot| slot.take());
+        drop(scope);
+        let (second, mut next) = super::begin_attempt();
+        assert_eq!(session_us(201), None);
+        mark_start(AdmissionBoundary { qpc: QpcTick(200), epoch: crate::protocol::AdmissionEpoch(1),
+            time: crate::protocol::SessionTimeUs(0) }, QpcFrequency(std::num::NonZeroU64::MIN));
+        line("fixture", format_args!("second attempt"));
         release.send(()).unwrap();
         producer.join().unwrap().join().unwrap();
+        assert_eq!(session_us(201), Some(1_000_000));
+        drop(second);
+        assert!(next.receiver.is_closed());
+        assert!(next.fixture_line().unwrap().contains("phase Starting -> Recording"));
+        assert!(next.fixture_line().unwrap().contains("second attempt"));
+        assert!(next.fixture_line().is_none());
         let output = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
+        assert!(!output.contains("second attempt"));
         assert!(output.contains("after controller exit"));
         assert!(output.contains("before directory creation"));
         assert!(output.find("before directory creation").unwrap() < output.find("after controller exit").unwrap());
@@ -167,7 +505,7 @@ mod sink {
     #[test]
     fn early_lines_use_the_attempt_fifo_and_account_for_eviction() {
         let path = std::env::temp_dir().join(format!("screen-fix-early-log-{}", std::process::id()));
-        let input = begin(2, Default::default());
+        let input = begin(2);
         for message in ["oldest", "middle", "newest"] {
             line("fixture", format_args!("{message}"));
         }
@@ -179,9 +517,58 @@ mod sink {
         assert!(!text.contains("fixture: oldest"));
         assert!(text.find("fixture: middle").unwrap() < text.find("fixture: newest").unwrap());
         assert!(text.contains("evicted_lines=1"));
+        let end = text.lines().last().unwrap();
+        assert!(end.contains("devlog_end: run_id=") && end.contains("lost_lines=1 failed_lines=0 submitted=3 received=2 remaining=0"));
         assert!(text.find("fixture: newest").unwrap() < text.find("evicted_lines=1").unwrap());
         assert!(text.contains("capacity: 2") && text.contains("observed_peak: 2"));
         assert!(text.contains("submitted: 3") && text.contains("received: 2"));
+    }
+
+    #[test]
+    fn writer_uses_original_ticks_and_requires_its_start_line() {
+        let boundary = AdmissionBoundary { qpc: QpcTick(100), epoch: crate::protocol::AdmissionEpoch(1),
+            time: crate::protocol::SessionTimeUs(0) };
+        let hz = QpcFrequency(std::num::NonZeroU64::new(10_000_000).unwrap());
+        for case in ["cancelled", "lost", "started", "cancelled_again"] {
+            let input = begin(if case == "lost" { 1 } else { fifo::CAPACITY });
+            assert_eq!(session_us(120), None);
+            let submit = |name: &str, tick| {
+                let mut sample = Line::new("fixture", format_args!("{name}"));
+                sample.at = tick;
+                PRODUCER.with(|slot| slot.borrow().as_ref().unwrap().sender.send(sample));
+            };
+            if case != "lost" { submit("early", Some(QpcTick(99))); }
+            if matches!(case, "started" | "lost") {
+                mark_start(boundary, hz);
+                assert_eq!(session_us(99), Some(-1));
+                assert_eq!(session_us(120), Some(2));
+            }
+            if case == "started" {
+                submit("delayed", Some(QpcTick(99)));
+                submit("clock_error", None);
+            }
+            submit("last", Some(QpcTick(120)));
+            PRODUCER.with(|slot| slot.take());
+            let path = std::env::temp_dir().join(format!("screen-fix-clock-{case}-{}", std::process::id()));
+            start(path.clone(), input).unwrap().join().unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let time = |name: &str| text.lines().find(|line| line.ends_with(name)).unwrap()
+                .split_ascii_whitespace().nth(1).unwrap();
+            if case != "lost" { assert_eq!(time("fixture: early"), "t_us=-"); }
+            if case == "started" {
+                assert!(text.contains("session: phase Starting -> Recording opened="));
+                assert!(text.contains("qpc_frequency=10000000"));
+                assert_eq!(time("fixture: delayed"), "t_us=-");
+                assert_eq!(time("fixture: clock_error"), "t_us=-");
+                assert_eq!(time("fixture: last"), "t_us=2");
+            } else {
+                assert!(!text.contains("phase Starting -> Recording"));
+                assert_eq!(time("fixture: last"), "t_us=-");
+            }
+            if case == "lost" { assert!(text.contains("lost_lines=1 failed_lines=0 submitted=2 received=1 remaining=0")); }
+            assert_eq!(session_us(120), None);
+        }
     }
 
     /// The session time of now, `-` before Start.
@@ -211,7 +598,7 @@ mod sink {
 
     /// The session time of a QPC value, once the origin is set.
     pub(super) fn session_us(qpc: i64) -> Option<i128> {
-        PRODUCER.with(|slot| slot.borrow().as_ref()?.clock.get().map(|origin| scale(qpc, *origin)))
+        PRODUCER.with(|slot| slot.borrow().as_ref()?.clock.map(|origin| scale(qpc, origin)))
     }
 
     /// The session time of now; no QPC read before Start.
@@ -221,27 +608,65 @@ mod sink {
         }))
     }
 
-    pub(super) fn line(tag: &str, message: std::fmt::Arguments<'_>) {
+    pub(crate) fn bind_clock(origin: ClockOrigin) {
         let _ = PRODUCER.try_with(|slot| {
-            if let Some(attempt) = slot.borrow().as_ref() {
-                attempt.sender.send(format_line(tag, message, attempt.clock.get().copied()));
+            if let Some(attempt) = slot.borrow_mut().as_mut() {
+                attempt.clock.get_or_insert(origin);
             }
         });
     }
 
-    fn format_line(tag: &str, message: fmt::Arguments<'_>, origin: Option<ClockOrigin>) -> String {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        let t_us = session_time(origin);
-        let thread = std::thread::current();
-        let micros = now.subsec_micros();
-        let secs = now.as_secs();
-        match thread.name() {
-            Some(name) => format!("{secs}.{micros:06} t_us={t_us} [{name}] {tag}: {message}"),
-            None => format!("{secs}.{micros:06} t_us={t_us} [{:?}] {tag}: {message}", thread.id()),
+    pub(crate) fn mark_start(boundary: AdmissionBoundary, frequency: QpcFrequency) {
+        bind_clock(ClockOrigin { origin_qpc: boundary.qpc, qpc_frequency: frequency });
+        let _ = PRODUCER.try_with(|slot| {
+            if let Some(attempt) = slot.borrow().as_ref() {
+                let mut line = Line::new("session", format_args!("phase Starting -> Recording"));
+                line.start = Some((boundary, frequency));
+                attempt.sender.send(line);
+            }
+        });
+    }
+
+    pub(super) fn line(tag: &str, message: fmt::Arguments<'_>) {
+        let _ = PRODUCER.try_with(|slot| {
+            if let Some(attempt) = slot.borrow().as_ref() {
+                attempt.sender.send(Line::new(tag, message));
+            }
+        });
+    }
+
+    impl Line {
+        fn new(tag: &str, message: fmt::Arguments<'_>) -> Self {
+            let utc = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            let at = crate::platform::windows::clock::qpc().ok();
+            let thread = std::thread::current();
+            let body = match thread.name() {
+                Some(name) => format!("[{name}] {tag}: {message}"),
+                None => format!("[{:?}] {tag}: {message}", thread.id()),
+            };
+            Self { utc, at, body, start: None }
+        }
+
+        fn render(mut self, clock: &mut Option<ClockOrigin>) -> String {
+            if let Some((boundary, frequency)) = self.start {
+                use std::fmt::Write as _;
+                clock.get_or_insert(ClockOrigin { origin_qpc: boundary.qpc, qpc_frequency: frequency });
+                let _ = write!(self.body, " opened={boundary:?} qpc_frequency={}", frequency.0);
+            }
+            // A pre-Start producer may enqueue after the marker. Never
+            // substitute the writer's receive tick or date that early line.
+            let t_us = SessionTime((*clock).zip(self.at).and_then(|(origin, at)|
+                (at >= origin.origin_qpc).then(|| scale(at.0, origin))));
+            format!("{}.{:06} t_us={t_us} {}", self.utc.as_secs(), self.utc.subsec_micros(), self.body)
         }
     }
 
+    fn format_line(tag: &str, message: fmt::Arguments<'_>, mut origin: Option<ClockOrigin>) -> String {
+        Line::new(tag, message).render(&mut origin)
+    }
+
     fn append(log: &mut LogFile, line: &str) {
+        if let Some(stop) = &mut log.stop { stop.observe(line); }
         let start = std::time::Instant::now();
         let failed = writeln!(log.file, "{line}").is_err();
         let elapsed = start.elapsed().as_micros();
@@ -253,6 +678,7 @@ mod sink {
         if failed {
             if stats.failed_lines == 0 { let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic log write failed"); }
             stats.failed_lines += 1;
+            log.failed_lines += 1;
         }
         report(log, false);
     }
@@ -261,15 +687,31 @@ mod sink {
 
 #[cfg(feature = "dev-log")]
 pub(crate) struct LogInput {
-    receiver: screen_fix_native_observation::fifo::Receiver<String>,
-    clock: std::sync::Arc<std::sync::OnceLock<ClockOrigin>>,
+    receiver: screen_fix_native_observation::fifo::Receiver<sink::Line>,
 }
 #[cfg(not(feature = "dev-log"))]
 pub(crate) type LogInput = ();
 
-pub(crate) fn begin_attempt(_origin: &std::sync::Arc<std::sync::OnceLock<ClockOrigin>>) -> LogInput {
+#[cfg(feature = "dev-log")]
+pub(crate) use sink::{CallbackLog, bind_clock, mark_start};
+
+// End the local producer even on early return or unwind. Other threads retain
+// their own senders until their work for this attempt ends.
+pub(crate) struct AttemptLog(std::marker::PhantomData<std::rc::Rc<()>>);
+
+#[cfg(feature = "dev-log")]
+impl Drop for AttemptLog {
+    fn drop(&mut self) {
+        sink::release_attempt();
+    }
+}
+
+pub(crate) fn begin_attempt() -> (AttemptLog, LogInput) {
     #[cfg(feature = "dev-log")]
-    return sink::begin(screen_fix_native_observation::fifo::CAPACITY, _origin.clone());
+    let input = sink::begin(screen_fix_native_observation::fifo::CAPACITY);
+    #[cfg(not(feature = "dev-log"))]
+    let input = ();
+    (AttemptLog(std::marker::PhantomData), input)
 }
 
 /// Bind a new recorder thread to the same attempt, including before its path is known.
@@ -394,12 +836,14 @@ pub(crate) fn capture_fixture(run: impl FnOnce()) -> String {
     let path = std::env::temp_dir().join(format!("screen-fix-devlog-test-{}-{}",
         std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink::capture(run, path.clone())));
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::remove_file(path).unwrap();
+    let text = std::fs::read_to_string(&path);
+    let cleanup = std::fs::remove_file(path);
     if let Err(payload) = outcome {
-        eprintln!("{text}");
+        if let Ok(partial) = text { let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{partial}\n")); }
         std::panic::resume_unwind(payload);
     }
+    let text = text.expect("read diagnostic fixture");
+    cleanup.expect("remove diagnostic fixture");
     text
 }
 
@@ -411,6 +855,7 @@ fn fixture_sink_isolates_accounting_and_flushes_short_and_failed_runs() {
             .map(|fields| fields.split_whitespace().next().unwrap().parse::<u64>().unwrap()).sum()
     }
     let first = capture_fixture(|| { write("fixture", format_args!("first")); });
+    assert!(first.lines().last().unwrap().contains("lost_lines=0 failed_lines=0 submitted=1 received=1 remaining=0"));
     assert_eq!(calls(&first), 2, "{first}"); // payload and final transport summary
     assert!(first.contains("evicted_lines=0") && first.contains("first_overflow_us: None"));
     let failed = std::panic::catch_unwind(|| capture_fixture(|| {
