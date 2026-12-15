@@ -62,6 +62,56 @@ selection and forced software reuse the existing 30-picture H.264 self-check.
 
 Check the current run log for RESULT PASS and every stage END exit=0. Prior stress runs do not establish lifecycle acceptance.
 
+## Large-frame PNG measurements
+
+The stress run with dev-log emits a second PERF_CSV group per case named
+`stress_png_<mode>_<width>x<height>,<base_fps>,<repeat>`. Match it to the existing
+`stress_<mode>_...` group and summary. Peak always supplies 20 pictures in one
+second. Sustained uses the specified input rate. Use total_us / n for the
+mean and read p50, p95 and max in microseconds. These are elapsed times on the
+PNG worker, including preemption. They do not measure CPU cycles or device time.
+
+| Metric | Measurement |
+|---|---|
+| png_hash | BLAKE3 over the input and its metadata. A deferred job retains the digest. |
+| png_convert | Sum of timed BGRA to RGBA row conversions per image. Row timing adds overhead. |
+| png_codec | Encoder setup, stream, finish and loop overhead after subtracting conversion and file calls. |
+| png_encode | Inclusive sum of png_convert and png_codec before rounding. |
+| png_file_io | Time inside File write and flush calls below the 256 KiB buffer. Excludes sync_all. |
+| png_sync | File sync_all after encoder completion. |
+| png_write | Inclusive write_png call including png_encode, png_file_io, png_sync and metadata. |
+| png_publish | Final file publication after sync. |
+| png_after_admit | Successful admission through publication and rate accounting, including file creation and png_write. Excludes hash and limiter wait. |
+| png_attempt | Processing of each attempt, including deferred attempts and other bookkeeping. |
+| png_pending_rate | Processing time of the attempt that deferred. Its count gives the number of deferrals. |
+| png_rate_wait | Time from returning a deferred job to the queue until eligibility, capped at its actual retry. |
+| png_rate_late | Time from eligibility until retry, including fixture polling and scheduling delay. |
+
+Each dev-log stress case emits one PERF_COUNTS row keyed by the original
+stress case, base FPS and repeat. Check buffer_bytes (262144), files, file_bytes
+and positive_writes. The fixture uses the recorder's one-slot progress channel
+without consuming intermediate timestamps. Its submitted count measures successful
+nonempty File writes, including the final partial buffer. It does not count
+physical disk operations. Divide file_bytes by positive_writes for the mean
+write size. Compare calls per file at the same resolution and workload.
+A full progress slot can replace an old timestamp. This is separate from loss
+of a still image. The fixture does not model wake handling by the live receiver.
+
+Add only disjoint components. Retain the original worker_step series for the cost of
+all steps including idle polls. A job may spend time behind another job, so queue
+age is not limiter wait. Each deferral contributes one wait and one late sample.
+If there are no deferrals all three rate series are absent. The stress harness
+polls at 1 ms intervals. It does not measure production wake latency. File creation
+and other unclassified work remain in the attempt total. Measurements are printed
+after drain. The synthetic source has no session clock.
+
+The per-monitor window counts successful new non-exempt images by admission
+time after deduplication. Check that the seventh admission waits until the
+oldest of six admissions is one second old. Failure does not consume a slot.
+Actual publication times may cluster if encoding durations differ. A six-per-second
+limit alone does not establish a sustained throughput of six.
+Do not extrapolate solid-color correction fixtures to unique noisy input.
+
 ## Native MP4 ownership qualification
 
 Use Windows release builds with and without dev-log. Run the exact ignored test `consecutive_finish_jobs_on_one_monitor` first on the affected machine. Require two ordered results, eight independently decoded pictures per file, matching PTS, durations, byte counts and EOF. Any proxy registration error is a failure. Include both additional native tests in the full stress inventory.

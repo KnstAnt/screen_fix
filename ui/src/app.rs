@@ -7,7 +7,7 @@ use screen_fix_core::{
     AttemptStage, Remedy,
     config::{
         CapturePace, ClipboardMode, DisplayKey, ExecutableIdentity, MAX_SELECTED_MONITORS,
-        ResolvedCaptureConfig, ResolvedProfile, SelectedMonitor,
+        PngCompression, ResolvedCaptureConfig, ResolvedProfile, SelectedMonitor,
     },
     package::diagnostics::{DiagnosticSnapshot, Failure, FailureComponent, ReportOutcome},
     platform::{self, LauncherChild},
@@ -72,10 +72,17 @@ struct Setup {
     display_ids: BTreeMap<DisplayKey, MonitorId>,
     selected: Vec<SelectedMonitor>,
     pace: CapturePace,
+    png_compression: PngCompression,
     folder: PathBuf,
 }
 
 impl Setup {
+    fn resolved_profile(&self) -> Result<ResolvedProfile, screen_fix_core::config::ConfigError> {
+        ResolvedProfile::m1_stub(
+            NonZeroU16::MIN, self.approved_executables.clone(), ClipboardMode::Disabled, self.pace,
+        ).map(|profile| profile.with_pen_hid(self.record_pen).with_png_compression(self.png_compression))
+    }
+
     /// `snapshot` with the chosen output folder.
     fn snapshot(&self, snapshot: DiagnosticSnapshot) -> DiagnosticSnapshot {
         snapshot.with_output_root(self.folder.clone())
@@ -397,6 +404,18 @@ impl ScreenFix {
                 ui.selectable_value(&mut self.setup.pace, CapturePace::Fps60, "60 FPS pilot");
             });
         if self.setup.pace != previous_pace { self.hotkeys.dirty = true; }
+        let previous_compression = self.setup.png_compression;
+        egui::ComboBox::from_label("PNG compression")
+            .selected_text(match self.setup.png_compression {
+                PngCompression::Fast => "Fast",
+                PngCompression::Fastest => "Fastest",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.setup.png_compression, PngCompression::Fast, "Fast");
+                ui.selectable_value(&mut self.setup.png_compression, PngCompression::Fastest, "Fastest");
+            })
+            .response.on_hover_text("Both modes are lossless. Fastest may produce larger screenshots. Video is unaffected.");
+        if self.setup.png_compression != previous_compression { self.hotkeys.dirty = true; }
         if let Some(error) = &self.setup.display_error {
             ui.label(error);
         }
@@ -862,12 +881,11 @@ impl ScreenFix {
         if self.hotkeys.ready && !self.hotkeys.dirty { return; }
         self.hotkeys.dirty = false;
         let setup = &self.setup;
-        let approved = setup.approved_executables.clone();
-        let config = ResolvedProfile::m1_stub(NonZeroU16::MIN, approved, ClipboardMode::Disabled, setup.pace)
+        let config = setup.resolved_profile()
             .and_then(|profile| ResolvedCaptureConfig::new(
                 setup.folder.clone(),
                 setup.selected.clone(),
-                profile.with_pen_hid(setup.record_pen),
+                profile,
                 Vec::new(),
             )).and_then(|config| config.with_display_ids(&setup.display_ids));
         let config = match config {
@@ -1124,6 +1142,22 @@ pub(crate) fn diagnostic(component: FailureComponent, operation: &'static str) -
 
 pub(crate) fn with_report(message: &str, report: ReportOutcome) -> String {
     format!("{message}\n{report}")
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+
+    #[test]
+    fn png_selection_applies_to_the_next_profile_only() {
+        let mut setup = Setup::default();
+        assert_eq!(setup.resolved_profile().unwrap().png_compression(), PngCompression::Fast);
+        setup.png_compression = PngCompression::Fastest;
+        let selected = setup.resolved_profile().unwrap();
+        setup.png_compression = PngCompression::Fast;
+        assert_eq!(selected.png_compression(), PngCompression::Fastest);
+        assert_eq!(setup.resolved_profile().unwrap().png_compression(), PngCompression::Fast);
+    }
 }
 
 #[cfg(test)]

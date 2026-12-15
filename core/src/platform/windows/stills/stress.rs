@@ -59,6 +59,14 @@ fn large_frame_stress_matrix() {
             let mut f = Fixture::sized("stress", width, height, true);
             let (_, _, dummy) = still_png::Worker::new(1);
             let mut worker = std::mem::replace(&mut f.worker, dummy);
+            // Mirror recording's one-slot progress channel. The fixture samples
+            // submitted writes, not the number of timestamps left in the slot.
+            #[cfg(feature = "dev-log")]
+            let writes = {
+                let (send, receive) = crate::platform::windows::pipeline::channel::channel_with_capacity(Default::default(), 1);
+                worker.connect_writes(send);
+                receive
+            };
             let root = f.root.clone();
             let (mut saved, mut dropped, mut latency) = (0, 0, 0);
             let (mut generated, mut missed) = (0u64, 0u64);
@@ -76,6 +84,8 @@ fn large_frame_stress_matrix() {
                     let mut counters = PngCounters::default();
                     let mut samples = Vec::new();
                     let (mut steps, mut total, mut max) = (0u64, 0u128, 0u128);
+                    #[cfg(feature = "dev-log")]
+                    crate::platform::windows::video_diagnostics::fixture_begin_with_filter(true);
                     // Sender disconnection also ends the thread when the source panics.
                     while matches!(receiver.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
                         let started = Instant::now();
@@ -84,6 +94,23 @@ fn large_frame_stress_matrix() {
                         samples.push(elapsed);
                         steps += 1; total += elapsed; max = max.max(elapsed);
                         thread::sleep(Duration::from_millis(1));
+                    }
+                    #[cfg(feature = "dev-log")]
+                    {
+                        // Export on the same thread, after the measured workload.
+                        let case = format!("stress_png_{mode}_{width}x{height}");
+                        let counts = crate::platform::windows::video_diagnostics::fixture_end(
+                            &case, base_fps as usize, repeat as usize);
+                        let count = |name: &str| counts.iter().find(|row| row.0 == name).map_or(0, |row| row.1);
+                        let saved = counters.new_images as usize;
+                        for phase in ["png_after_admit", "png_encode", "png_convert", "png_codec", "png_file_io",
+                            "png_sync", "png_publish", "png_write"] {
+                            assert_eq!(count(phase), saved, "{case} incomplete {phase}");
+                        }
+                        assert!(count("png_hash") >= saved);
+                        for phase in ["png_rate_wait", "png_rate_late"] {
+                            assert_eq!(count(phase), count("png_pending_rate"), "{case} incomplete {phase}");
+                        }
                     }
                     (counters, steps, total, max, samples)
                 });
@@ -137,8 +164,8 @@ fn large_frame_stress_matrix() {
                     if Instant::now() >= deadline {
                         let elapsed = start.elapsed();
                         let pending = f.stills.public.len();
-                        drop(stop);
                         eprintln!("PERF_LAST phase=png_deadline mode={mode} size={width}x{height} base_fps={base_fps} repeat={repeat} expected_pending=0 pending={pending} generated={generated} saved={saved} dropped={dropped} missed={missed} elapsed_us={} service_max_us={service_max}", elapsed.as_micros());
+                        drop(stop);
                         // The current encode can finish after the deadline.
                         let (c, steps, total, max, _) = writer.join().expect("PNG worker panicked");
                         panic!("{mode} {width}x{height} base_fps={base_fps} deadline at {elapsed:?}: \
@@ -155,8 +182,10 @@ fn large_frame_stress_matrix() {
                 }
                 drop(stop);
                 let drain = drain_start.elapsed();
-                eprintln!("PERF_LAST phase=png_drained mode={mode} size={width}x{height} base_fps={base_fps} repeat={repeat} generated={generated} saved={saved} dropped={dropped} missed={missed}");
+                // The worker prints its CSV on stdout after stop. Keep stderr
+                // outside that interval when the runner merges both streams.
                 let (counters, steps, total, max, samples) = writer.join().expect("PNG worker panicked");
+                eprintln!("PERF_LAST phase=png_drained mode={mode} size={width}x{height} base_fps={base_fps} repeat={repeat} generated={generated} saved={saved} dropped={dropped} missed={missed}");
                 (feed, drain, counters, steps, total, max, samples)
             });
             let key = format!("stress_{mode}_{width}x{height},{base_fps},{repeat}");
@@ -184,6 +213,15 @@ fn large_frame_stress_matrix() {
             let files: Vec<_> = fs::read_dir(f.root.join("raw/images")).unwrap().map(Result::unwrap).collect();
             assert_eq!(files.len() as u64, saved);
             let bytes: u64 = files.iter().map(|p| p.metadata().unwrap().len()).sum();
+            #[cfg(feature = "dev-log")]
+            {
+                let counts = writes.counts();
+                let buffer = crate::platform::windows::still_png::PNG_WRITE_BUFFER;
+                let calls = counts.submitted;
+                assert_eq!(counts.disconnected, 0);
+                assert!(calls >= saved && calls <= bytes);
+                eprintln!("PERF_COUNTS,{key},buffer_bytes={buffer},files={saved},file_bytes={bytes},positive_writes={calls}");
+            }
             let (readbacks, readback_us, map_us) = f.budget.statistics();
             let total = feed.as_secs_f64() + drain.as_secs_f64();
             let line = format!("{mode},{base_fps},{width},{height},{fps},{scheduled},{generated},{missed},{saved},{dropped},{:.3},{:.3},{:.2},{:.2},{:.2},{:.2},{},{readbacks},{readback_us},{map_us},{:.2}",

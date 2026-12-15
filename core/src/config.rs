@@ -34,6 +34,14 @@ pub enum ClipboardMode {
     OptIn,
 }
 
+/// Lossless compression for still screenshots in one recording attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PngCompression {
+    #[default]
+    Fast,
+    Fastest,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CapturePace {
     #[default]
@@ -75,6 +83,7 @@ pub struct ResolvedProfile {
     approved: BoundedList<ExecutableIdentity, MAX_APPROVED_EXECUTABLES>,
     clipboard: ClipboardMode,
     capture_pace: CapturePace,
+    png_compression: PngCompression,
     pen_hid: bool,
 }
 
@@ -91,7 +100,16 @@ impl ResolvedProfile {
         if has_duplicate(approved.as_slice(), |previous, identity| previous == identity) {
             return Err(ConfigError::DuplicateApprovedIdentity);
         }
-        Ok(Self { revision, approved, clipboard, capture_pace, pen_hid: false })
+        Ok(Self { revision, approved, clipboard, capture_pace, png_compression: PngCompression::default(), pen_hid: false })
+    }
+
+    pub fn with_png_compression(mut self, compression: PngCompression) -> Self {
+        self.png_compression = compression;
+        self
+    }
+
+    pub fn png_compression(&self) -> PngCompression {
+        self.png_compression
     }
 
     pub fn with_pen_hid(mut self, enabled: bool) -> Self {

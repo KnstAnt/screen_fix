@@ -16,6 +16,7 @@ use std::{
 };
 
 use crate::{
+    config::PngCompression,
     capture::frame::CaptureColor,
     package::{
         ArtifactKind, ArtifactRef, ImageDigest,
@@ -36,6 +37,9 @@ use super::{ProbeError, clock, pipeline::channel, readback::Pixels, still_rows::
 
 
 const MAX_NEW_IMAGES: usize = 6;
+// One active still encoder. Coalesce PNG headers, payloads and CRCs before
+// reporting file progress. This does not change the PNG chunk size.
+pub(super) const PNG_WRITE_BUFFER: usize = 256 * 1024;
 pub(super) const PROGRESS_WAIT: Duration = Duration::from_secs(15);
 const WINDOW: Duration = Duration::from_secs(1);
 
@@ -70,7 +74,10 @@ pub(super) enum Outcome {
 
 #[cfg(feature = "dev-log")]
 #[derive(Default)]
-struct JobTrace { attempts: u64, rate_pending: u64, processing_us: u128 }
+struct JobTrace {
+    attempts: u64, rate_pending: u64, processing_us: u128,
+    #[cfg(test)] deferred_at: Option<Instant>,
+}
 
 enum Command {
     Job(Job),
@@ -193,16 +200,14 @@ impl Ticket {
     }
 }
 
-/// The new images each monitor published within the last `WINDOW`.
+/// Admission instants of successfully published, non-exempt images per monitor.
 #[derive(Default)]
 struct RateWindow(HashMap<MonitorId, VecDeque<Instant>>);
 
 impl RateWindow {
-    /// Forget the images of `monitor` older than `WINDOW`; true while it may
-    /// publish another new image.
-    fn admits(&mut self, monitor: MonitorId) -> bool {
+    /// The left edge is open. Checking the window never reserves a slot.
+    fn admits(&mut self, monitor: MonitorId, now: Instant) -> bool {
         let rate = self.0.entry(monitor).or_default();
-        let now = Instant::now();
         while rate.front().is_some_and(|old| now.duration_since(*old) >= WINDOW) {
             rate.pop_front();
         }
@@ -213,9 +218,9 @@ impl RateWindow {
         self.0.get(&monitor).and_then(|rate| rate.front()).map(|at| *at + WINDOW)
     }
 
-    /// Count a new image of `monitor` published now.
-    fn record(&mut self, monitor: MonitorId) {
-        self.0.entry(monitor).or_default().push_back(Instant::now());
+    /// Only the serial PNG owner calls this after successful publication.
+    fn record(&mut self, monitor: MonitorId, admitted_at: Instant) {
+        self.0.entry(monitor).or_default().push_back(admitted_at);
     }
 }
 
@@ -569,6 +574,16 @@ impl Worker {
     ) {
         self.receive_jobs();
         if let Some(mut job) = self.take_job(|| session.finalization_deadline()) {
+            #[cfg(feature = "dev-log")]
+            if let Some(start) = job.trace.deferred_at.take() {
+                use super::video_diagnostics::{fixture_sample, Stage};
+                let resumed = Instant::now();
+                // One interval per deferral, including an early promotion.
+                // Time after eligibility belongs to the harness, not the limit.
+                let allowed = job.not_before.clamp(start, resumed);
+                fixture_sample(Stage::PngRateWait, allowed.duration_since(start).as_micros());
+                fixture_sample(Stage::PngRateLate, resumed.duration_since(allowed).as_micros());
+            }
             if let Some(outcome) = self.process(layout, &mut job, session, counters) {
                 let reply = job.ready.reply.clone();
                 drop(job);
@@ -576,6 +591,10 @@ impl Worker {
                     session.pipeline_notify().publish(super::pipeline::Event::Png);
                 }
             } else {
+                #[cfg(feature = "dev-log")]
+                if super::video_diagnostics::fixture_large_frames() {
+                    job.trace.deferred_at = Some(Instant::now());
+                }
                 self.jobs.push_front(job);
             }
         }
@@ -911,8 +930,10 @@ impl Worker {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Some(failed("check_image_path", error)),
         }
-        let admitted = self.rate.admits(metadata.id.monitor);
-        if !policy.exempt && !admitted {
+        // Each retry gets a fresh instant after deduplication. No other PNG
+        // job can enter the encoder while this owner finishes the image.
+        let admitted_at = Instant::now();
+        if !policy.exempt && !self.rate.admits(metadata.id.monitor, admitted_at) {
             // The same head waits for its monitor’s window or a Before promotion.
             job.not_before = self.rate.next_admission(metadata.id.monitor).expect("a full rate window owns timestamps");
             return None;
@@ -926,7 +947,8 @@ impl Worker {
             Ok(file) => file,
             Err(error) => return Some(failed("create_temporary_image", error)),
         };
-        let result = write_png(file, &job.ready.pixels, self.writes.as_ref()).and_then(|bytes| {
+        let compression = session.config().profile().png_compression();
+        let result = write_png(file, &job.ready.pixels, compression, self.writes.as_ref()).and_then(|bytes| {
             if expired(self) { return Err(Outcome::Dropped(Dropped::Deadline)); }
             check_withdrawals(&mut self.image_progress)?;
             crate::platform::windows::trace_result!(PngPublish,
@@ -942,9 +964,6 @@ impl Worker {
                 return Some(outcome);
             }
         };
-        if !policy.exempt {
-            self.rate.record(metadata.id.monitor);
-        }
         self.images.push(ImageFile { file: reference.relative_uri(), bytes,
             width: metadata.extent.width.get(), height: metadata.extent.height.get() });
         if metadata.capture_source == crate::package::metadata::SelectedSourceKind::Elevated {
@@ -953,6 +972,14 @@ impl Worker {
             }
         }
         if let Err(outcome) = check_withdrawals(&mut self.image_progress) { return Some(outcome); }
+        if !policy.exempt {
+            self.rate.record(metadata.id.monitor, admitted_at);
+        }
+        #[cfg(all(test, feature = "dev-log"))]
+        if super::video_diagnostics::fixture_large_frames() {
+            use super::video_diagnostics::{fixture_sample, Stage};
+            fixture_sample(Stage::PngAfterAdmit, admitted_at.elapsed().as_micros());
+        }
         Some(Outcome::Saved { reference, reused: false })
     }
 }
@@ -975,33 +1002,47 @@ fn digest(pixels: &Pixels) -> ImageDigest {
 
 /// Encode `pixels` as an RGBA PNG into the new temporary `file`, sync it and
 /// return its size. Convert one packed row at a time, keeping BGRA intact.
-fn write_png(mut file: File, pixels: &Pixels, progress: Option<&channel::Sender<Instant>>) -> Result<u64, Outcome> {
+fn write_png(
+    mut file: File, pixels: &Pixels, compression: PngCompression, progress: Option<&channel::Sender<Instant>>,
+) -> Result<u64, Outcome> {
         crate::platform::windows::trace_result!(PngWrite, [pixels.metadata.id.monitor.0 as u64, pixels.metadata.id.epoch.0 as u64, pixels.metadata.id.sequence.0], {
     let (width, height) = (pixels.metadata.extent.width.get(), pixels.metadata.extent.height.get());
     #[cfg(feature = "dev-log")]
     let started = Instant::now();
     #[cfg(feature = "dev-log")]
     let mut io_time = Duration::ZERO;
-    let mut encoder = png::Encoder::new(ProgressWriter {
+    let output = ProgressWriter {
         file: &mut file, progress,
         #[cfg(feature = "dev-log")] io_time: &mut io_time,
-    }, width, height);
+    }.buffered();
+    let mut encoder = png::Encoder::new(output, width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder.write_header().map_err(|_| png_failure())?;
+    encoder.set_compression(match compression {
+        PngCompression::Fast => png::Compression::Fast,
+        PngCompression::Fastest => png::Compression::Fastest,
+    });
+    let mut writer = encoder.write_header().map_err(png_error)?;
     // PNG takes RGBA. Keep the source in its original BGRA layout.
     let stride = (width as usize).checked_mul(4).ok_or_else(png_failure)?;
     let mut rgba = vec![0; stride];
-    let mut stream = writer.stream_writer().map_err(|_| png_failure())?;
+    let mut stream = writer.stream_writer().map_err(png_error)?;
+    #[cfg(all(test, feature = "dev-log"))]
+    let mut conversion = super::video_diagnostics::fixture_large_frames().then_some(Duration::ZERO);
     for bgra in pixels.bgra().chunks_exact(stride) {
+        #[cfg(all(test, feature = "dev-log"))]
+        let row_start = conversion.map(|_| Instant::now());
         for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
             dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
         }
-        stream.write_all(&rgba).map_err(|_| png_failure())?;
+        #[cfg(all(test, feature = "dev-log"))]
+        if let (Some(total), Some(start)) = (&mut conversion, row_start) { *total += start.elapsed(); }
+        stream.write_all(&rgba).map_err(|e| failed("encode_png", e))?;
     }
-    stream.finish().map_err(|_| png_failure())?;
-    writer.finish().map_err(|_| png_failure())?;
+    stream.finish().map_err(png_error)?;
+    // png 0.18 Writer::finish writes IEND and calls Write::flush on its
+    // output. Propagate that flush error before sync_all or publication.
+    writer.finish().map_err(png_error)?;
     #[cfg(feature = "dev-log")]
     {
         // The existing png_write is inclusive. These two components partition
@@ -1011,6 +1052,14 @@ fn write_png(mut file: File, pixels: &Pixels, progress: Option<&channel::Sender<
         let id = [pixels.metadata.id.monitor.0 as u64, pixels.metadata.id.epoch.0 as u64, pixels.metadata.id.sequence.0];
         owner_record(Stage::PngEncode, encode, id);
         owner_record(Stage::PngFileIo, io_time, id);
+        #[cfg(test)]
+        if let Some(convert) = conversion {
+            // Keep the existing inclusive encode measurement. Split it before
+            // rounding to microseconds and never count file writes twice.
+            let codec = encode.checked_sub(convert).expect("row conversion is inside encode");
+            super::video_diagnostics::fixture_sample(Stage::PngConvert, convert.as_micros());
+            super::video_diagnostics::fixture_sample(Stage::PngCodec, codec.as_micros());
+        }
     }
     {
         #[cfg(feature = "dev-log")]
@@ -1028,6 +1077,12 @@ struct ProgressWriter<'a> {
     progress: Option<&'a channel::Sender<Instant>>,
     #[cfg(feature = "dev-log")] io_time: &'a mut Duration,
 }
+impl ProgressWriter<'_> {
+    fn buffered(self) -> io::BufWriter<Self> {
+        io::BufWriter::with_capacity(PNG_WRITE_BUFFER, self)
+    }
+}
+
 impl io::Write for ProgressWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         #[cfg(feature = "dev-log")]
@@ -1048,6 +1103,13 @@ impl io::Write for ProgressWriter<'_> {
         #[cfg(feature = "dev-log")]
         { *self.io_time += start.elapsed(); }
         result
+    }
+}
+
+fn png_error(error: png::EncodingError) -> Outcome {
+    match error {
+        png::EncodingError::IoError(error) => failed("encode_png", error),
+        _ => png_failure(),
     }
 }
 
@@ -1101,6 +1163,70 @@ mod burst_tests {
         drop(worker);
         assert!(writes.is_drained());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn png_buffer_reports_only_file_writes_and_flushes_the_tail() {
+        let path = std::env::temp_dir().join(format!("screen-fix-buffer-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let (sender, mut writes) = channel::channel_with_capacity(Default::default(), 1);
+        let mut file = File::create_new(&path).unwrap();
+        #[cfg(feature = "dev-log")]
+        let mut io_time = Duration::ZERO;
+        {
+            let mut out = ProgressWriter { file: &mut file, progress: Some(&sender),
+                #[cfg(feature = "dev-log")] io_time: &mut io_time }.buffered();
+            assert_eq!(out.capacity(), 256 * 1024);
+            for _ in 0..63 { out.write_all(&[0x5a; 4096]).unwrap(); }
+            assert!(writes.try_recv().is_err());
+            assert_eq!(out.get_ref().file.metadata().unwrap().len(), 0);
+            out.write_all(&[0xa5; 8192]).unwrap();
+            assert!(writes.try_recv().is_ok());
+            out.flush().unwrap();
+            assert!(writes.try_recv().is_ok());
+            out.flush().unwrap();
+            assert!(writes.try_recv().is_err());
+        }
+        drop(file);
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(bytes.len(), 65 * 4096);
+        assert!(bytes[..63 * 4096].iter().all(|&b| b == 0x5a));
+        assert!(bytes[63 * 4096..].iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn both_png_modes_preserve_rgba_pixels() {
+        let path = std::env::temp_dir().join(format!("screen-fix-compression-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let pixels = fixture_pixels(7);
+        for compression in [PngCompression::Fast, PngCompression::Fastest] {
+            write_png(File::create_new(&path).unwrap(), &pixels, compression, None).unwrap();
+            let encoded = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            let mut reader = png::Decoder::new(std::io::Cursor::new(encoded)).read_info().unwrap();
+            let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut decoded).unwrap();
+            assert_eq!((info.width, info.height), (8, 6));
+            assert_eq!(info.color_type, png::ColorType::Rgba);
+            assert_eq!(&decoded[..info.buffer_size()], &[93, 17, 7, 255].repeat(8 * 6)[..]);
+        }
+    }
+
+    #[test]
+    fn png_finish_reports_a_rejected_buffered_write_without_progress() {
+        let path = std::env::temp_dir().join(format!("screen-fix-flush-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::write(&path, b"unchanged").unwrap();
+        let (sender, mut writes) = channel::channel_with_capacity(Default::default(), 1);
+        // File::open is read-only. This PNG fits in the buffer, so the first
+        // actual write fails while finishing the image.
+        let result = write_png(File::open(&path).unwrap(), &fixture_pixels(7), PngCompression::Fast, Some(&sender));
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(matches!(result, Err(Outcome::Failed { operation: "encode_png", native_code: Some(_) })));
+        assert!(writes.try_recv().is_err());
+        assert_eq!(bytes, b"unchanged");
     }
 
     #[test]
@@ -1289,7 +1415,7 @@ mod burst_tests {
             let _ticket = inbox.request(fixture_pixels(100), Priority::Next, false).unwrap();
             worker.receive_jobs();
             let mut job = worker.take_job(|| None).unwrap();
-            for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1)); }
+            for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1), Instant::now()); }
             let mut counters = PngCounters::default();
             assert!(worker.process(&layout, &mut job, &session, &mut counters).is_none());
             assert!(job.not_before > job.offered_at);
@@ -1317,7 +1443,7 @@ mod burst_tests {
         let captured = frame.metadata.source_t_us;
         let ticket = inbox.request(frame, Priority::Next, false).unwrap();
         let mut counters = PngCounters::default();
-        for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1)); }
+        for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1), Instant::now()); }
         worker.fixture_step(&layout, &session, &mut counters);
         assert!(ticket.poll().is_none());
         assert!(worker.jobs[0].digest.is_some());
@@ -1385,7 +1511,7 @@ mod burst_tests {
         worker.receive_jobs();
         let mut job = worker.take_job(|| None).unwrap();
         let mut counters = PngCounters::default();
-        for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1)); }
+        for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1), Instant::now()); }
         assert!(worker.process(&layout, &mut job, &session, &mut counters).is_none());
         let _other = inbox.request(fixture_pixels(2), Priority::Next, false).unwrap();
         worker.receive_jobs();
@@ -1460,7 +1586,8 @@ mod burst_tests {
             assert_eq!((info.width, info.height), (8, 6));
             assert_eq!(&decoded[..2], &[93, 17]);
         }
-        for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1)); }
+        for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1), Instant::now()); }
+        let before_reuse = worker.rate.0.clone();
         let reuse = inbox.request(fixture_pixels(0), Priority::Next, false).unwrap();
         worker.receive_jobs();
         let mut job = worker.take_job(|| None).unwrap();
@@ -1468,6 +1595,7 @@ mod burst_tests {
         assert!(matches!(outcome, Outcome::Saved { reused: true, .. }));
         job.ready.reply.try_send(outcome).unwrap();
         assert!(matches!(reuse.poll(), Some(Outcome::Saved { reused: true, .. })));
+        assert_eq!(worker.rate.0, before_reuse);
         assert_eq!(counters.deduplicated_jobs, 1);
         fs::remove_dir_all(root).unwrap();
     }
@@ -1531,20 +1659,64 @@ mod burst_tests {
     }
 
     #[test]
-    fn e4_png_rate_deadline_is_oldest_actual_publication() {
+    fn e4_png_rate_deadline_is_oldest_successful_admission() {
         let mut rate = RateWindow::default();
+        let monitor = MonitorId(1);
         let at = Instant::now();
-        rate.0.insert(MonitorId(1), [at, at + Duration::from_millis(100)].into_iter().collect());
-        assert_eq!(rate.next_admission(MonitorId(1)), Some(at + WINDOW));
+        for index in 0..6 {
+            let admitted_at = at + Duration::from_millis(index * 100);
+            assert!(rate.admits(monitor, admitted_at));
+            rate.record(monitor, admitted_at);
+        }
+        let due = at + Duration::from_secs(1);
+        assert_eq!(rate.next_admission(monitor), Some(due));
         assert_eq!(rate.next_admission(MonitorId(2)), None);
+        assert!(!rate.admits(monitor, due - Duration::from_micros(1)));
+        assert!(rate.admits(monitor, due));
+        rate.record(monitor, due);
+        assert!(!rate.admits(monitor, due));
+        assert_eq!(rate.next_admission(monitor), Some(due + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn png_success_charges_admission_before_file_progress_and_failure_costs_no_slot() {
+        let root = std::env::temp_dir().join(format!("screen-fix-admit-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir_all(root.join("raw")).unwrap();
+        let layout = AttemptLayout::still_fixture(root.clone());
+        let session = WorkerSession::still_fixture(root.clone());
+        let (inbox, _rows, mut worker) = Worker::new(1);
+        let (sender, mut writes) = channel::channel_with_capacity(Default::default(), 1);
+        worker.connect_writes(sender);
+        let mut counters = PngCounters::default();
+        // Keep the journal directory, but omit raw/images. A new image gets
+        // admitted and then fails to create its temporary file.
+        let first = inbox.request(fixture_pixels(42), Priority::Next, false).unwrap();
+        worker.fixture_step(&layout, &session, &mut counters);
+        assert!(matches!(first.poll(), Some(Outcome::Failed { operation: "create_temporary_image", .. })));
+        assert_eq!(worker.rate.next_admission(MonitorId(1)), None);
+        assert!(writes.try_recv().is_err());
+        fs::create_dir(root.join("raw/images")).unwrap();
+        let second = inbox.request(fixture_pixels(43), Priority::Next, false).unwrap();
+        let start = Instant::now();
+        worker.fixture_step(&layout, &session, &mut counters);
+        assert!(matches!(second.poll(), Some(Outcome::Saved { reused: false, .. })));
+        assert_eq!((counters.failed_jobs, counters.new_images), (1, 1));
+        let written = writes.try_recv().unwrap();
+        let admissions = &worker.rate.0[&MonitorId(1)];
+        assert_eq!(admissions.len(), 1);
+        assert!((start..=written).contains(&admissions[0]));
+        drop(worker);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn monitor_rate_windows_are_independent() {
         let mut rate = RateWindow::default();
-        for _ in 0..MAX_NEW_IMAGES { rate.record(MonitorId(1)); }
-        assert!(!rate.admits(MonitorId(1)));
-        assert!(rate.admits(MonitorId(2)));
+        for _ in 0..MAX_NEW_IMAGES { rate.record(MonitorId(1), Instant::now()); }
+        let now = Instant::now();
+        assert!(!rate.admits(MonitorId(1), now));
+        assert!(rate.admits(MonitorId(2), now));
         assert_eq!(rate.0[&MonitorId(1)].len(), MAX_NEW_IMAGES);
     }
 }

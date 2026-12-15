@@ -730,10 +730,10 @@ pub(crate) fn open(_input: LogInput, _attempt: &Path, _config: &ResolvedCaptureC
         if sink::start(_attempt.join(FILE_NAME), _input).is_none() { return; }
         let profile = _config.profile();
         write("devlog", format_args!(
-            "opened build={} features=[dev-log] debug_assertions={} monitors={} profile_revision={} fps={} clipboard={:?} pen_hid={} approved_executables={} calibrations={}",
+            "opened build={} features=[dev-log] debug_assertions={} monitors={} profile_revision={} fps={} clipboard={:?} pen_hid={} approved_executables={} calibrations={} png_compression={:?}",
             env!("CARGO_PKG_VERSION"), cfg!(debug_assertions), _config.monitors().len(), profile.revision(),
             profile.capture_pace().frames_per_second(), profile.clipboard(), profile.pen_hid(),
-            profile.approved_identities().len(), _config.calibrations().len(),
+            profile.approved_identities().len(), _config.calibrations().len(), profile.png_compression(),
         ));
     }
 }

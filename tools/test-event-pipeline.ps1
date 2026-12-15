@@ -1063,6 +1063,7 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
         if (@($records -ceq "PERF_WORKLOAD,version=2,seconds=$seconds,repeats=$repeats,png_codec=native,publication_age=NA_no_session_clock").Count -ne 1) { $gaps.Add('stress_workload') }
         if (@($records -ceq 'PERF_CSV_HEADER,case,size,repeat,phase,n,total_us,p50_us,p95_us,max_us').Count -ne 1) { $gaps.Add('stress_schema') }
         if (@($records -cmatch '^(peak|sustained),').Count -ne (18 * $repeats)) { $gaps.Add('stress_row_count') }
+        if (@($records -cmatch '^PERF_COUNTS,stress_').Count -ne (18 * $repeats)) { $gaps.Add('stress_write_counts') }
         if (@($records -cmatch '^Stress complete;').Count -ne 1) { $gaps.Add('stress_final') }
         if (@($records -cmatch '^mode,base_fps,width,height,.*service_max_us$').Count -ne 1) { $gaps.Add('stress_header') }
         foreach ($mode in 'peak','sustained') {
@@ -1072,7 +1073,9 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
                         $key = "$mode,$fps,$geometry"
                         $size = $geometry.Replace(',', 'x')
                         $case = "stress_${mode}_$size,$fps,$repeat"
+                        $pngCase = "stress_png_${mode}_$size,$fps,$repeat"
                         $expectedRows.Add($case)
+                        $expectedRows.Add($pngCase)
                         $rows = @($records -cmatch "^$key(,\d+){6}(,\d+\.\d+){6}(,\d+){4},\d+\.\d+,$repeat(,\d+){2},NA(,\d+){9}$")
                         if ($rows.Count -ne 1) { $gaps.Add("$key/repeat=$repeat"); continue }
                         $fields = $rows[0].Split(',')
@@ -1081,6 +1084,38 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
                         if ([long]$fields[4] -ne $rate -or [long]$fields[5] -ne $slots -or
                             [long]$fields[6] + [long]$fields[7] -ne $slots -or
                             [long]$fields[8] + [long]$fields[9] -ne [long]$fields[6]) { $gaps.Add("$case/accounting") }
+                        # PNG samples are emitted by the worker after drain. A blocked
+                        # poll is not a new wait. Each deferred attempt has one retry.
+                        $saved = [long]$fields[8]
+                        $writes = @($records -cmatch "^PERF_COUNTS,$case,")
+                        if ($writes.Count -ne 1 -or $writes[0] -cnotmatch "^PERF_COUNTS,$case,buffer_bytes=262144,files=$saved,file_bytes=([1-9]\d*),positive_writes=([1-9]\d*)$") {
+                            $gaps.Add("$case/write_counts")
+                        } elseif ([long]$Matches[2] -lt $saved -or [long]$Matches[2] -gt [long]$Matches[1]) {
+                            $gaps.Add("$case/write_balance")
+                        }
+                        $pending = 0L
+                        $pngCounts = @{}
+                        $pngTotals = @{}
+                        foreach ($line in $records -cmatch "^PERF_CSV,$pngCase,") {
+                            $sample = $line.Split(',')
+                            if ($sample.Count -ne 10) { $gaps.Add("$pngCase/schema"); continue }
+                            $pngCounts[$sample[4]] = [long]$sample[5]
+                            $pngTotals[$sample[4]] = [long]$sample[6]
+                        }
+                        if ($pngCounts.ContainsKey('png_pending_rate')) { $pending = $pngCounts['png_pending_rate'] }
+                        foreach ($metric in 'png_after_admit','png_encode','png_convert','png_codec','png_file_io','png_sync','png_write','png_publish') {
+                            if ($pngCounts[$metric] -ne $saved) { $gaps.Add("$pngCase/$metric/count") }
+                        }
+                        if ([long]$pngCounts['png_hash'] -lt $saved) { $gaps.Add("$pngCase/hash_count") }
+                        if ([long]$pngCounts['png_attempt'] -ne ($saved + $pending + [long]$fields[25] + [long]$fields[26])) {
+                            $gaps.Add("$pngCase/attempt_count")
+                        }
+                        foreach ($metric in 'png_rate_wait','png_rate_late') {
+                            if ([long]$pngCounts[$metric] -ne $pending) { $gaps.Add("$pngCase/$metric/count") }
+                        }
+                        # Each component is truncated separately to whole microseconds.
+                        $rounding = [long]$pngTotals['png_encode'] - [long]$pngTotals['png_convert'] - [long]$pngTotals['png_codec']
+                        if ($rounding -lt 0 -or $rounding -gt $saved) { $gaps.Add("$pngCase/encode_partition") }
                         foreach ($phase in 'generate','service','worker_step','harness_sleep') {
                             $samples = @($records -cmatch "^PERF_CSV,$case,$phase,")
                             $na = @($records -ceq "PERF_NA,$case,$phase,no_observations")
@@ -1149,7 +1184,8 @@ function Test-StageAssessment {
     if ($r.Failed -or 'transport_rows' -notin $r.Gaps) { throw 'Missing FIFO series accepted' }
     $name = 'fixture::large_frame_stress_matrix'
     $r = Get-StageAssessment $name @("test $name ... ok", 'test result: ok. 1 passed; 0 failed;', 'NATIVE_EXIT=0') 0 $false $true $false $false
-    if ($r.Failed -or 'stress_workload' -notin $r.Gaps -or 'stress_peak_1920x1080,6,1/metrics_end' -notin $r.Gaps) { throw 'Missing stress series accepted' }
+    if ($r.Failed -or 'stress_workload' -notin $r.Gaps -or 'stress_write_counts' -notin $r.Gaps -or 'stress_peak_1920x1080,6,1/metrics_end' -notin $r.Gaps -or
+        'stress_png_peak_1920x1080,6,1/metrics_end' -notin $r.Gaps) { throw 'Missing stress series accepted' }
     $r = Get-StageAssessment 'fixture' @() -1 $false $true $true $true
     if ($r.Reason -ne 'nonzero_exit' -or $r.Telemetry -ne 'INCOMPLETE') { throw 'Crash cause lost' }
     $r = Get-StageAssessment 'fixture' @('PERF_LAST phase=map') -1 $true $true $false $false

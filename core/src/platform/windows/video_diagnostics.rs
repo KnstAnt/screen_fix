@@ -28,6 +28,11 @@ pub(super) enum Stage {
     #[cfg(test)] GpuRows,
     #[cfg(test)] GpuUnmap,
     CorrectionSource, CorrectionResolve, CorrectionPermission, CorrectionRewrite, Mp4Finalize, Mp4Release, Mp4Sync, Mp4Publish,
+    #[cfg(test)] PngAfterAdmit,
+    #[cfg(test)] PngConvert,
+    #[cfg(test)] PngCodec,
+    #[cfg(test)] PngRateWait,
+    #[cfg(test)] PngRateLate,
     OrderSort, OrderResolve,
 }
 const N: usize = Stage::OrderResolve as usize + 1;
@@ -53,7 +58,13 @@ const NAMES: [&str; N] = [
     #[cfg(test)] "gpu_map",
     #[cfg(test)] "gpu_rows",
     #[cfg(test)] "gpu_unmap",
-    "correction_source", "correction_resolve", "correction_permission", "correction_rewrite", "mp4_finalize", "mp4_release", "mp4_sync", "mp4_publish", "order_sort", "order_resolve",
+    "correction_source", "correction_resolve", "correction_permission", "correction_rewrite", "mp4_finalize", "mp4_release", "mp4_sync", "mp4_publish",
+    #[cfg(test)] "png_after_admit",
+    #[cfg(test)] "png_convert",
+    #[cfg(test)] "png_codec",
+    #[cfg(test)] "png_rate_wait",
+    #[cfg(test)] "png_rate_late",
+    "order_sort", "order_resolve",
 ];
 #[derive(Clone, Copy, Default)]
 struct Metric { count: u64, total_us: u128, max_us: u128, max_id: [u64; 3], max_begin_us: i128, max_end_us: u128, outcomes: [u64; 4] }
@@ -274,23 +285,36 @@ pub(super) fn observe_wait(wait: super::live_repair::WaitFor, id: [u64; 3]) {
 // Opt-in, thread-local, bounded samples for manual measurement fixtures only.
 // Production keeps the original fixed-size aggregate and allocates no samples.
 #[cfg(test)]
-struct FixtureSamples { full_passes: Vec<serde_json::Value>, orders: crate::package::revocation::journal::OrderMetrics, correction: Option<serde_json::Value>, values: Vec<(Option<&'static str>, usize, u128, Instant)>, phase: Option<&'static str> }
+struct FixtureSamples { large_frames: bool, full_passes: Vec<serde_json::Value>, orders: crate::package::revocation::journal::OrderMetrics, correction: Option<serde_json::Value>, values: Vec<(Option<&'static str>, usize, u128, Instant)>, phase: Option<&'static str> }
 #[cfg(test)]
 thread_local! { static FIXTURE_SAMPLES: RefCell<Option<FixtureSamples>> = const { RefCell::new(None) }; }
 #[cfg(test)]
 pub(super) fn fixture_sample(stage: Stage, us: u128) {
     FIXTURE_SAMPLES.with(|slot| {
         if let Some(samples) = slot.borrow_mut().as_mut() {
+            // Sampling each blocked poll would count the same queue age repeatedly
+            // and could exhaust the fixture bound on a 120-second run.
+            if samples.large_frames && !matches!(stage,
+                Stage::PngAfterAdmit | Stage::PngHash | Stage::PngEncode | Stage::PngConvert | Stage::PngCodec |
+                Stage::PngFileIo | Stage::PngSync | Stage::PngPublish | Stage::PngWrite |
+                Stage::PngAttempt | Stage::PngPendingRate | Stage::PngRateWait | Stage::PngRateLate
+            ) { return; }
             assert!(samples.values.len() < 262_144, "performance fixture sample bound exceeded; do not silently truncate");
             samples.values.push((samples.phase, stage as usize, us, Instant::now()));
         }
     });
 }
 #[cfg(test)]
-pub(super) fn fixture_begin() {
+pub(super) fn fixture_begin() { fixture_begin_with_filter(false); }
+#[cfg(test)]
+pub(super) fn fixture_large_frames() -> bool {
+    FIXTURE_SAMPLES.with(|slot| slot.borrow().as_ref().is_some_and(|samples| samples.large_frames))
+}
+#[cfg(test)]
+pub(super) fn fixture_begin_with_filter(large_frames: bool) {
     FIXTURE_SAMPLES.with(|slot| {
         assert!(slot.borrow().is_none());
-        *slot.borrow_mut() = Some(FixtureSamples { full_passes: Vec::new(), orders: Default::default(), correction: None, values: Vec::new(), phase: None });
+        *slot.borrow_mut() = Some(FixtureSamples { large_frames, full_passes: Vec::new(), orders: Default::default(), correction: None, values: Vec::new(), phase: None });
     });
 }
 #[cfg(test)]
