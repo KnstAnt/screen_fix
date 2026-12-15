@@ -2,7 +2,7 @@
 //! buffer between two threads in the process MTA. The CPU gets no COM pointer.
 mod handoff;
 mod pending;
-pub(in crate::platform::windows) use pending::run_native;
+pub(in crate::platform::windows) use pending::{run_native, write_sample};
 use super::*;
 use super::super::{com_apartment, encoder, pixels};
 use serde_json::{Value, json};

@@ -2,7 +2,25 @@
 
 ## Scope and status
 
-This change extends the existing Windows fixtures. It does not change the production recording algorithm. Tests are authored and statically reviewed; no build, test, formatter or benchmark was run locally. Actual results require execution on the recording machine. Earlier r3 matrix results do not qualify r6 diagnostics or these r7 additions.
+The measurements below apply to the named Windows fixtures. Keep the workload, build features and storage location with each result. Earlier runs do not establish acceptance of later revisions.
+
+## R17 PNG hash comparison
+
+From the workspace root on Windows run `powershell -NoProfile -File .\tools\test-png-hash.ps1`. Append `-HashOnly` to skip both 4K integration runs. The runner builds the locked core tests twice in a disposable copy under target, with dev-log enabled. The first build uses the unchanged production manifests (standard BLAKE3). The second enables `pure` only in the copied core and native-observation manifests. The runner checks Cargo features and requires distinct test binaries. Cargo features and build-script cfgs describe compiled support. The CPU may select a different instruction set at runtime. Check for fallback to the same backend before interpreting timings.
+
+The isolated test uses the production digest on eight synthetic BGRA frames per resolution and three color tags. It records full digests for synthetic data only. Each run verifies 48 vectors and measures 96 calls per resolution after warm-up. Input allocation, filling, assertions and output are outside the timed interval. The runner alternates pure/standard/standard/pure and requires exact equality across builds. Compare p50 and p95 in microseconds. The joint test then runs once per build. Compare png_hash, queue delays, video counts and PNG outcomes under load. Timings have no pass threshold. Logs remain in the printed target directory.
+
+Reference results on the tested Windows machine with BLAKE3 1.8.7. Both isolated comparisons matched all 48 digests in each of four runs. The standard build reduced the mean of the two per-build 4K medians by 35–36%. Under joint load, 60 hashes took 516.54 ms in total with standard and 712.27 ms with pure. Both runs delivered 150 video frames in five segments, 60 images and 60 input events. Maximum PNG processing time increased from 29.8 to 49.1 ms in that pair of runs. The comparison establishes a hashing improvement on this machine only.
+
+## R17 live PNG prefix verification
+
+Run the focused tests on Windows with `cargo test -p screen-fix-core --release --lib --features dev-log -- r17_png --include-ignored --nocapture --test-threads=1`. The cost fixture compares the production permission shortcut with full source ordering and reconciliation over 12 growing prefixes. It excludes PNG encoding and disk publication. Timing has no pass threshold. The live fixture injects a prohibition between the initial snapshot and the decision and checks the subsequent withdrawal of an earlier capture.
+
+In `approval_repair action=png_passes` and `PERF_CORRECTION`, `prefix_hits` counts groups served by the shortcut, `prefix_captures` counts their captures and `prefix_fallbacks` counts groups submitted to full ordering. Subtract `prefix_captures` from `checked` for fallback captures. `prefix_us` measures prefix adoption and coverage checks across both outcomes, inside correction evaluation. It excludes fallback sorting and per-row decisions. The same fields appear in full-pass records. The stress runner checks the counters, initial hits and fallback after a late transition.
+
+The cumulative counters `provenance_opens` and `evidence_opens` count successful opens by the two persistent readers, excluding full ordering. Each stays at zero until first use and then at one per PNG owner. The stress runner checks both counters. In `r17_png_io_comparison`, Control uses the production readers and requires exactly one open per journal for each 60-step run. Reopen, Handle and Buffered remain independent timing references.
+
+In the supplied Windows comparison, Control took 13.51 ms per pair of journal reads before reuse and 0.041 ms after reuse. These are aggregate means over 240 paired steps in separate runs. In the subsequent joint 4K run both open counters were one, 60 captures used the shortcut and none required fallback. The first pass with an image accounted for 19.504 ms of 21.175 ms total prefix time. Include first use when reporting totals. These values are observations, not deadlines.
 
 ## Workloads and evidence
 
@@ -36,7 +54,7 @@ $env:SCREEN_FIX_STRESS_REPEATS = '3'
 powershell -ExecutionPolicy Bypass -File .\tools\test-event-pipeline.ps1 -Stress -StageTimeoutSeconds 1800
 ```
 
-The runner discovers the ignored tests. Five workloads require `-Stress`: large-frame PNG, history, registration, live PNG correction and joint capture/registration. The history workload also runs without dev-log. Repeats apply to the GPU/PNG matrix only; history samples are repeated within each history size. Defaults remain 10 seconds per sustained case and one matrix repeat. Allowed duration is 1..120 seconds and repeats 1..5. For longer runs raise the stage timeout deliberately: each repeat has nine sustained cases, nine peaks and possible drain time. Keep all repeats, including failures; do not rerun until green and discard the earlier samples.
+The runner discovers the ignored tests. The `-Stress` switch enables the large-frame and GPU matrices, Map and NV12 copy comparisons, four MF input/recording comparisons, history, registration, live PNG correction and both joint workloads. See [the complete runner scope](SCREEN_FIX_M1_EVENT_PIPELINE_ACCEPTANCE.md). The history workload also runs without dev-log. Repeats apply to the GPU/PNG matrix only; history samples are repeated within each history size. Defaults remain 10 seconds per sustained case and one matrix repeat. Allowed duration is 1..120 seconds and repeats 1..5. For longer runs raise the stage timeout deliberately: each repeat has nine sustained cases, nine peaks and possible drain time. Keep all repeats, including failures; do not rerun until green and discard the earlier samples.
 
 For a focused history measurement only:
 

@@ -4,7 +4,9 @@ use crate::package::diagnostics::cause::technical_error;
 
 use std::{fs, io, path::Path};
 use crate::package::metadata::SelectedSourceKind;
-use super::{domains::{Domain, Domains}, journal::SourceOrder, timeline::{Bounds, Span}};
+use super::{domains::{Domain, Domains}, journal::{Provisional, SourceOrder, incremental::Store},
+    raw::Raw, rows::PngReader, reconcile::ObservationKind, timeline::{Bounds, Eligibility, Span}};
+use crate::protocol::SessionTimeUs;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClosedCoverage { Ordered, Empty, Whole, Partial, Gap }
@@ -217,6 +219,89 @@ impl Permission {
             Self::Capture(bounds) => run.start <= bounds.earliest && bounds.latest < run.end,
             Self::Display(span) => run.start <= span.start && span.end <= run.end,
         }
+    }
+}
+
+// A sufficient condition for a whole ordinary batch. Anything ambiguous
+// goes through the same full reconciliation as the reference.
+#[derive(Clone, Copy, Default)]
+struct PngTail {
+    uncertain_through: Option<SessionTimeUs>,
+    banned_through: Option<SessionTimeUs>,
+    allowed_from: Option<SessionTimeUs>,
+}
+
+impl PngTail {
+    fn advance(&mut self, store: &mut Store, reader: &mut PngReader, prefix: &Provisional<Raw>, epoch: u64,
+        check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        let mut next = *self;
+        store.advance_png(prefix, reader, &mut |read| {
+            while let Some(change) = read()? {
+                let item = change.observation;
+                let e = item.evidence;
+                if !e.scope.applies(epoch) || item.unchanged() { continue; }
+                if e.eligibility != Eligibility::Allowed {
+                    next.allowed_from = None;
+                    next.uncertain_through = next.uncertain_through.max(Some(e.bounds.latest));
+                    if matches!(item.observation, ObservationKind::Prohibition | ObservationKind::Boundary) {
+                        next.banned_through = next.banned_through.max(Some(e.bounds.latest));
+                    }
+                } else if let Some(grant) = item.observed_grant()
+                    && next.uncertain_through.is_none_or(|end| end < e.bounds.earliest)
+                    && next.banned_through.is_none_or(|end| end < grant.earliest) {
+                    next.allowed_from.get_or_insert(e.bounds.latest);
+                }
+            }
+            Ok(())
+        }, check)?;
+        *self = next;
+        Ok(())
+    }
+}
+
+/// Owned by one live PNG writer. Never used for final authorization.
+/// Keep one admission only. A newer admission needs all attempt-wide
+/// prohibitions, so replay its first prefix before adopting later suffixes.
+#[derive(Default)]
+pub(crate) struct PngPrefix {
+    current: Option<(u64, Store, PngTail)>,
+    reader: PngReader,
+}
+
+impl PngPrefix {
+    #[cfg(any(test, feature = "dev-log"))]
+    pub(crate) fn opens(&self) -> u64 { self.reader.opens() }
+
+    pub(crate) fn batch(&mut self, clock: crate::protocol::ClockOrigin, prefix: &Provisional<Raw>,
+        domain: Domain, requests: &[Permission], check: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<Option<PermissionBatch>> {
+        if domain.source != SelectedSourceKind::Ordinary || domain.epoch == 0 { return Ok(None); }
+        if let Some((epoch, store, _)) = &self.current {
+            if store.clock() != clock {
+                return Err(technical_error(io::ErrorKind::InvalidData, "PNG evidence clock changed"));
+            }
+            if domain.epoch < *epoch { return Ok(None); }
+        }
+        if self.current.as_ref().is_none_or(|(epoch, _, _)| domain.epoch > *epoch) {
+            let mut store = Store::live(clock);
+            let mut tail = PngTail::default();
+            tail.advance(&mut store, &mut self.reader, prefix, domain.epoch, check)?;
+            self.current = Some((domain.epoch, store, tail));
+        } else if let Some((epoch, store, tail)) = &mut self.current {
+            tail.advance(store, &mut self.reader, prefix, *epoch, check)?;
+        }
+        let Some(start) = self.current.as_ref().and_then(|(_, _, tail)| tail.allowed_from)
+            else { return Ok(None); };
+        let Some(run) = Span::new(start.max(domain.span.start), domain.span.end) else { return Ok(None); };
+        if !requests.iter().all(|r| matches!(r, Permission::Capture(_)) && r.valid() && r.inside(run)) {
+            return Ok(None);
+        }
+        Ok(Some(PermissionBatch { domain, runs: vec![run] }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn normalized(&self) -> u64 {
+        self.current.as_ref().map_or(0, |(_, store, _)| store.normalized())
     }
 }
 

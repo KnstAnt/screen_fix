@@ -1,6 +1,6 @@
 # Registration and live PNG correction measurements
 
-This change instruments the existing algorithm and adds manual Windows fixtures. It does not optimize registration, history admission, correction, locks, syncs, rename/publication order, or recovery. No build, formatter, test, benchmark, or application run was performed when preparing this change. Static review is not a successful Windows execution.
+The dated revision notes below describe the original measurement fixtures. For current R17 comparisons use [PNG prefix and hash measurements](SCREEN_FIX_PERFORMANCE_TESTS_20261205.md) and [joint 4K software recording](SCREEN_FIX_M1_VIDEO_TIMING.md#joint-4k-software-recording-stress). References to the 600-slot workload and excluded MFT encoding apply to the control only.
 
 ## Why these workloads
 
@@ -81,7 +81,7 @@ Assertions require registration during the active feed, PNG selection in every f
 
 ### Choose and record the measurement volume
 
-The earlier fixtures defaulted to the Windows temporary directory, which can be on a different volume from the supplied recording (`S:\...`). Those IO timings cannot be compared as if storage were identical. The manual registration/PNG/joint fixtures accept optional `SCREEN_FIX_PERF_ROOT`; ordinary tests retain their existing temporary-directory behavior. Each case emits `PERF_ENV` JSON with its actual fixture_root and workload identity. JSON safely represents spaces/commas/backslashes in Windows paths.
+The earlier fixtures defaulted to the Windows temporary directory, which can be on a different volume from the supplied recording (`S:\...`). Those IO timings cannot be compared as if storage were identical. The manual registration/PNG/joint fixtures accept optional `SCREEN_FIX_PERF_ROOT`; ordinary tests retain their existing temporary-directory behavior. The fixtures emit the workload identity in `PERF_ENV` and redact `fixture_root`. Record the selected volume separately when comparing runs.
 
 For both baseline and after-change measurements, select the same volume and folder policy. To investigate the supplied S: recording use an appropriate S: scratch directory:
 
@@ -204,8 +204,7 @@ read-only observation of the worker result: the existing permission API can itse
 proof and would mask a skipped correction pass. Replace this seam with the backend in
 P3/P4; do not delete the initial-work oracle in advance. Timing phase
 samples are retained as observations, without requiring redundant scans, marker writes,
-sync counts or a specific loop count. PNG source-age must still have no samples because
-the fixture uses a synthetic clock. Late correction remains checked at every existing
+sync counts or a specific loop count. Only the synthetic-clock PNG correction fixture omits source age. Both joint workloads use live QPC and report source age. Late correction remains checked at every existing
 post-correction gate before allowing further queued publication, plus final inventory,
 withdrawal, job balances and provenance completeness.
 

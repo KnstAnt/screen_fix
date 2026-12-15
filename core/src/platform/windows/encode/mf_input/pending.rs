@@ -164,6 +164,32 @@ struct Rotation {
     dir: Directory,
 }
 
+// Shared test muxer: the short retention probes and the paced joint feed
+// use the same SPS/PPS, IDR and local timestamp handling.
+pub(in crate::platform::windows) fn write_sample(headers: &mut h264::Headers, mux: &mut Option<mp4::Recording>,
+    path: &std::path::Path, local: usize, pts: i64, duration: i64,
+    transform: &IMFTransform, sample: &IMFSample) -> Result<(), ProbeError> {
+    let media = if local == 0 {
+        let media = stage(unsafe { transform.GetOutputCurrentType(0) }, "Read fixture media type")?;
+        headers.read_media_type(&media)?;
+        Some(media)
+    } else { None };
+    let picture = headers.inspect(sample)?;
+    if picture.b_slice { return Err(unavailable("Unexpected H.264 B picture")); }
+    if let Some(media) = media {
+        let sequence = headers.segment_header(&picture)?;
+        encoder::signal_color(&media)?;
+        stage(unsafe { media.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &sequence) }, "Set fixture SPS/PPS")?;
+        *mux = Some(mp4::Recording::open(&media, path)?);
+    }
+    stage(unsafe { sample.SetSampleTime(pts) }, "Set fixture local PTS")?;
+    stage(unsafe { sample.SetSampleDuration(duration) }, "Set fixture duration")?;
+    stage(unsafe { sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, pts as u64) }, "Set fixture DTS")?;
+    stage(unsafe { sample.SetUINT32(&MFSampleExtension_CleanPoint, u32::from(picture.idr)) }, "Set fixture IDR")?;
+    mux.as_ref().unwrap().write(sample)?;
+    Ok(())
+}
+
 impl Rotation {
     fn open(size: [u32; 2]) -> Result<Self, ProbeError> {
         let (sender, png) = mp4::handoff::open(Default::default())?;
@@ -177,24 +203,8 @@ impl Rotation {
 
     fn write(&mut self, i: usize, transform: &IMFTransform, sample: &IMFSample) -> Result<(), ProbeError> {
         let local = i % 15;
-        let media = if local == 0 {
-            let media = stage(unsafe { transform.GetOutputCurrentType(0) }, "Read M6 media type")?;
-            self.headers.read_media_type(&media)?;
-            Some(media)
-        } else { None };
-        let picture = self.headers.inspect(sample)?;
-        if let Some(media) = media {
-            let sequence = self.headers.segment_header(&picture)?;
-            encoder::signal_color(&media)?;
-            stage(unsafe { media.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &sequence) }, "Set M6 SPS/PPS")?;
-            self.mux = Some(mp4::Recording::open(&media, &self.dir.0.join(format!("{i}.mp4")))?);
-        }
-        let pts = ticks(local);
-        stage(unsafe { sample.SetSampleTime(pts) }, "Set M6 local PTS")?;
-        stage(unsafe { sample.SetSampleDuration(ticks(local+1)-pts) }, "Set M6 duration")?;
-        stage(unsafe { sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, pts as u64) }, "Set M6 DTS")?;
-        stage(unsafe { sample.SetUINT32(&MFSampleExtension_CleanPoint, u32::from(picture.idr)) }, "Set M6 IDR")?;
-        self.mux.as_ref().unwrap().write(sample)?;
+        write_sample(&mut self.headers, &mut self.mux, &self.dir.0.join(format!("{i}.mp4")),
+            local, ticks(local), ticks(local+1)-ticks(local), transform, sample)?;
         if i == 14 { self.queue(1, 15); }
         Ok(())
     }

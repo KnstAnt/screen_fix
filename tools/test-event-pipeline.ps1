@@ -53,7 +53,7 @@ function ConvertTo-SafeCargoLine([string]$Line) {
     if ($Line -cmatch '^\d+\.\d+ t_us=[-0-9]+ \[[a-zA-Z0-9_:.() -]+\] owner_timing: window_us=\d+ origin_unix_us=\d+ format=n/total_us/max_us@monitor,epoch,item:plain,ok,error,unwind~begin_us,end_us(?: [a-z0-9_]+=\d+/\d+/\d+@\d+,\d+,\d+:\d+,\d+,\d+,\d+~-?\d+,\d+)+$') { return $prefix + $Line }
     if ($Line -match '^screen-fix: diagnostic (log .*failed|log could not be opened|writer could not start)') { return $prefix + 'screen-fix: diagnostic log write failed' }
     if ($Line -cmatch '^PERF_(?:CSV(?:_HEADER)?|PHASE_CSV(?:_HEADER)?|WORKLOAD|COUNTS|LOOP|NA|METRICS_END),' -or
-            $Line -cmatch '^PERF_(?:GPU_(?:(?:MATRIX|MAP|NV12(?:_COPY)?)(?:_BEGIN)?|ROWS)|MF_(?:BEGIN|CONTRACT|INPUT|OWNERSHIP|HANDOFF|REUSE|PENDING|M6(?:_CONFIG|_ERROR)?|M7(?:_TIME)?)|FIFO|PAUSE|STOP|LAST|ORDER|EVIDENCE_LAYOUT|HISTORY_SEAL|EVIDENCE|ENV|JOINT(?:_FEED|_PNG_EXIT|_RESULT)?|PNG|REFERENCES|CORRECTION) ' -or
+            $Line -cmatch '^PERF_(?:GPU_(?:(?:MATRIX|MAP|NV12(?:_COPY)?)(?:_BEGIN)?|ROWS)|MF_(?:BEGIN|CONTRACT|INPUT|OWNERSHIP|HANDOFF|REUSE|PENDING|M6(?:_CONFIG|_ERROR)?|M7(?:_TIME)?)|FIFO|PAUSE|STOP|LAST|ORDER|EVIDENCE_LAYOUT|HISTORY_SEAL|EVIDENCE|ENV|JOINT(?:_FEED|_PNG_EXIT|_RESULT|_INPUT|_CODEC)?|PNG|REFERENCES|CORRECTION) ' -or
             $Line -cmatch '^(PERF (?:history=|history_diagnostics |phase=)|Starting (peak|sustained) |Stress complete;|mode,base_fps,|(?:peak|sustained),)' -or
             $Line -match '^\d+\.\d+ t_us=[-0-9]+ \[[a-zA-Z0-9_:.() -]+\] (?:evidence_io|evidence_seal|devlog|log_io|devlog_end|approval_repair|fifo|stop|stop_summary|manifest): ') {
         # In PERF_JOINT_FEED, "image" is exactly three timing counters.
@@ -303,6 +303,23 @@ function Test-MetricFields($Object, [string[]]$Fields, [string]$Label, $Gaps) {
     foreach ($field in $Fields) {
         $value = $Object.$field
         if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0) { $Gaps.Add("$Label/$field") }
+    }
+}
+
+function Test-PngPrefixMetrics($Metrics, [string]$Label, $Gaps) {
+    $before = $Gaps.Count
+    Test-MetricFields $Metrics @('provenance_opens','evidence_opens','prefix_hits','prefix_captures','prefix_fallbacks','prefix_us','checked') $Label $Gaps
+    if ($Gaps.Count -ne $before) { return }
+    if ($Metrics.provenance_opens -gt 1 -or $Metrics.evidence_opens -gt 1 -or
+        ($Metrics.checked -gt 0 -and $Metrics.provenance_opens -ne 1) -or
+        ($Metrics.prefix_hits -gt 0 -and $Metrics.evidence_opens -ne 1)) {
+        $Gaps.Add("$Label/reader_opens")
+    }
+    $fallbackCaptures = $Metrics.checked - $Metrics.prefix_captures
+    if ($Metrics.prefix_hits -gt $Metrics.prefix_captures -or $Metrics.prefix_fallbacks -gt $fallbackCaptures -or
+        (($Metrics.prefix_hits -eq 0) -ne ($Metrics.prefix_captures -eq 0)) -or
+        (($Metrics.prefix_fallbacks -eq 0) -ne ($fallbackCaptures -eq 0))) {
+        $Gaps.Add("$Label/prefix_counts")
     }
 }
 
@@ -841,8 +858,9 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
         }
         if ($tag -eq 'PERF_ENV' -and $item.fixture_root -cne 'redacted') { $gaps.Add('env/privacy_marker') }
     }
+    $jointSlots = if ($Name.EndsWith('::joint_capture_registration_4k_stress')) { 150 } else { 600 }
     $pngFields = 'jobs_offered','jobs_accepted','jobs_evicted','jobs_rejected','new_images','deduplicated_jobs','pending_at_exit','dropped_at_processing','failed_jobs','queue_peak','queue_wait_max_us','processing_max_us'
-    if ($ExactTest -and $Name -match '::(png_live_correction_stress_matrix|joint_capture_registration_stress)$') {
+    if ($ExactTest -and $Name -match '::(png_live_correction_stress_matrix|joint_capture_registration(?:_4k)?_stress)$') {
         # The existing fixtures close their journal before the next PERF_ENV.
         # Attribution therefore uses that boundary even for asynchronous writes.
         $corrections = @{}
@@ -853,7 +871,7 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
             try { $item = ConvertFrom-Json -InputObject $json -ErrorAction Stop }
             catch { $gaps.Add("$tag/invalid_json"); continue }
             if ($tag -eq 'PERF_ENV') {
-                $current = if ($item.case -eq 'joint') { 'joint_png,600,0' } else { "$($item.case),$($item.size),$($item.repeat)" }
+                $current = if ($item.case -eq 'joint') { "joint_png,$jointSlots,0" } else { "$($item.case),$($item.size),$($item.repeat)" }
                 $references[$current] = 0
             } elseif ($null -eq $current) { $gaps.Add("$tag/no_env") }
             elseif ($tag -eq 'PERF_REFERENCES') {
@@ -871,10 +889,12 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
                 $corrections[$key] = $item.metrics
                 $m = $item.metrics
                 Test-MetricFields $m @('passes','full','suffix','retry','withdrawal','epoch_change','empty_prefix','no_unread_rows','no_candidates','start_offset','selection_us','read_rows','read_bytes','selected','checked','rejected','source_orders','resolved_orders','source_rows','rewrite_requests') "$key/correction" $gaps
+                Test-PngPrefixMetrics $m "$key/correction" $gaps
                 if ($item.full_passes -isnot [array] -or $item.full_passes.Count -ne $m.full) { $gaps.Add("$key/full_count") }
                 $lastPass = 0
                 foreach ($pass in $item.full_passes) {
                     Test-MetricFields $pass @('pass','revision','rows','bytes','history_rows','history_bytes','new_rows','selected','checked','rejected','selection_us','rewrites') "$key/full" $gaps
+                    Test-PngPrefixMetrics $pass "$key/full" $gaps
                     if ($pass.pass -le $lastPass -or $pass.pass -gt $m.passes -or $pass.rows -eq 0 -or $pass.bytes -eq 0 -or
                         $pass.history_rows -ne $pass.revision -or $pass.selected -gt $pass.rows -or $pass.new_rows -gt $pass.rows -or
                         $pass.retry -isnot [bool] -or $pass.withdrawal -isnot [bool] -or $pass.changes -isnot [bool] -or
@@ -948,6 +968,8 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
                             } elseif ($null -ne $item.history_update -or 'history_update' -cnotin $item.PSObject.Properties.Name) {
                                 $gaps.Add("$key/unexpected_history_update")
                             }
+                            if ($corrections[$key].prefix_captures -lt $size) { $gaps.Add("$key/prefix_initial") }
+                            if ($case -eq 'png_late' -and $corrections[$key].prefix_fallbacks -lt 1) { $gaps.Add("$key/prefix_late") }
                             if ($case -eq 'png_withdraw' -and ($corrections[$key].withdrawal -lt 1 -or $references[$key] -lt 1)) {
                                 $gaps.Add("$key/withdrawal")
                             }
@@ -985,9 +1007,9 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
             }
         }
     }
-    if ($ExactTest -and $Name.EndsWith('::joint_capture_registration_stress')) {
-        $expectedRows.Add('joint_register,600,0')
-        $expectedRows.Add('joint_png,600,0')
+    if ($ExactTest -and $Name -cmatch '::joint_capture_registration(?:_4k)?_stress$') {
+        $expectedRows.Add("joint_register,$jointSlots,0")
+        $expectedRows.Add("joint_png,$jointSlots,0")
         foreach ($tag in 'PERF_JOINT_FEED','PERF_JOINT_PNG_EXIT') {
             $data = @($records -cmatch "^$tag ")
             if ($data.Count -ne 1) { $gaps.Add($tag); continue }
@@ -1023,12 +1045,51 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
             if ($phase -eq 'PERF_JOINT_RESULT') {
                 Test-MetricFields $item.png $pngFields "$phase/png" $gaps
                 Test-MetricFields $item.capture @('video_pressure','video_discarded','rejected_approval','still_readbacks_completed','still_map_copy_max_us') "$phase/capture" $gaps
-                if ($item.register_calls -gt 0 -and @($records -match "^PERF_CSV,joint_register,600,0,video_register,$($item.register_calls)(,\d+){4}$").Count -ne 1) { $gaps.Add('joint_register/video_register') }
+                if ($item.register_calls -gt 0 -and @($records -match "^PERF_CSV,joint_register,$jointSlots,0,video_register,$($item.register_calls)(,\d+){4}$").Count -ne 1) { $gaps.Add('joint_register/video_register') }
                 if ($item.png.new_images -gt 0) {
                     foreach ($metric in 'png_encode','png_file_io','png_sync','png_publish') {
-                        if (@($records -match "^PERF_CSV,joint_png,600,0,$metric,[1-9]\d*(,\d+){4}$").Count -ne 1) { $gaps.Add("joint_png/$metric") }
+                        if (@($records -match "^PERF_CSV,joint_png,$jointSlots,0,$metric,[1-9]\d*(,\d+){4}$").Count -ne 1) { $gaps.Add("joint_png/$metric") }
                     }
                 }
+            }
+        }
+    }
+    if ($ExactTest -and $Name.EndsWith('::joint_capture_registration_4k_stress')) {
+        $jointRows = @{}
+        foreach ($tag in 'PERF_JOINT_CODEC','PERF_JOINT_INPUT','PERF_JOINT','PERF_JOINT_RESULT','PERF_ENV') {
+            $data = @($records -cmatch "^$tag ")
+            if ($data.Count -ne 1) { $gaps.Add("$tag/count"); continue }
+            try { $jointRows[$tag] = ConvertFrom-Json -InputObject ($data[0].Substring($tag.Length + 1)) -ErrorAction Stop }
+            catch { $gaps.Add("$tag/invalid_json") }
+        }
+        if ($jointRows.Count -eq 5) {
+            $codecRow = $jointRows.PERF_JOINT_CODEC
+            $inputRow = $jointRows.PERF_JOINT_INPUT
+            $feedRow = $jointRows.PERF_JOINT
+            $endRow = $jointRows.PERF_JOINT_RESULT
+            Test-MetricFields $codecRow @('width','height','fps','submitted','output','registered','native','bytes') 'joint4k' $gaps
+            Test-MetricFields $inputRow @('events','dropped') 'joint4k/input' $gaps
+            if ($codecRow.width -ne 3840 -or $codecRow.height -ne 2160 -or $codecRow.fps -ne 15 -or
+                $jointRows.PERF_ENV.codec -cne 'software_h264' -or $feedRow.scheduled -ne 150) { $gaps.Add('joint4k/format') }
+            Test-MetricFields $endRow @('png_during_feed') 'joint4k/png' $gaps
+            if ($endRow.png_during_feed -lt 1 -or $inputRow.events -ne $feedRow.png_selection_offered -or $inputRow.dropped -ne 0 -or
+                $endRow.png.new_images -lt 1) { $gaps.Add('joint4k/events') }
+            $pictures = 0L
+            $parts = @($codecRow.segments)
+            for ($i = 0; $i -lt $parts.Count; $i++) {
+                $part = $parts[$i]
+                if (($part -isnot [int] -and $part -isnot [long]) -or $part -lt 1 -or $part -gt 30 -or
+                    ($i -lt ($parts.Count - 1) -and $part -ne 30)) { $gaps.Add('joint4k/segment'); continue }
+                $pictures += $part
+            }
+            if ($parts.Count -lt 2 -or $parts.Count -ne $endRow.register_calls -or $codecRow.bytes -lt 1 -or
+                $pictures -ne $feedRow.consumed -or $pictures -ne $codecRow.submitted -or $pictures -ne $codecRow.output -or
+                $pictures -ne $codecRow.registered -or $pictures -ne $codecRow.native) { $gaps.Add('joint4k/accounting') }
+            foreach ($metric in 'mp4_finalize','mp4_release','mp4_sync') {
+                if (@($records -cmatch "^PERF_CSV,joint_png,150,0,$metric,$($parts.Count)(,\d+){4}$").Count -ne 1) { $gaps.Add("joint4k/$metric") }
+            }
+            foreach ($metric in 'ready_to_process_input','mft_input') {
+                if (@($records -cmatch "^PERF_CSV,joint_register,150,0,$metric,$pictures(,\d+){4}$").Count -ne 1) { $gaps.Add("joint4k/$metric") }
             }
         }
     }
@@ -1292,6 +1353,17 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
 }
 
 function Test-StageAssessment {
+    $prefixGaps = New-Object 'System.Collections.Generic.List[string]'
+    $sample = [pscustomobject]@{ checked=3; provenance_opens=1; evidence_opens=1; prefix_hits=1; prefix_captures=2; prefix_fallbacks=1; prefix_us=0 }
+    Test-PngPrefixMetrics $sample 'png' $prefixGaps
+    if ($prefixGaps.Count) { throw 'Valid PNG prefix counters rejected' }
+    $sample.evidence_opens = 2
+    Test-PngPrefixMetrics $sample 'png' $prefixGaps
+    if ('png/reader_opens' -notin $prefixGaps) { throw 'Repeated PNG evidence open accepted' }
+    $sample.evidence_opens = 1
+    $sample.prefix_captures = 3
+    Test-PngPrefixMetrics $sample 'png' $prefixGaps
+    if ('png/prefix_counts' -notin $prefixGaps) { throw 'Inconsistent PNG prefix counters accepted' }
     if ((ConvertTo-SafeCargoLine 'E1 generation=1 source_100ns=22 close_us=9 pixels=abcdef') -cne 'E1 generation=1 source_100ns=22 close_us=9') { throw 'WGC timing redaction failed' }
     $feed = 'PERF_JOINT_FEED {"image":[1,2,3]}'
     if ((ConvertTo-SafeCargoLine $feed) -cne $feed -or (ConvertTo-SafeCargoLine 'PERF_JOINT_FEED {"image":"private"}') -cne 'PRIVATE_RECORD_OMITTED') { throw 'Joint field redaction failed' }
@@ -1393,6 +1465,11 @@ function Test-StageAssessment {
     $name = 'fixture::registration_dependency_stress_matrix'
     $r = Get-StageAssessment $name (@("test $name ... ok",'PERF_COUNTS,register_distinct,1,0,unique_sources=1,confirmed_rows=1') + $footer) 0 $false $true $false $false
     if ($r.Failed -or 'register_distinct,1,0/video_register' -notin $r.Gaps) { throw 'Missing registration timing not detected' }
+    $name = 'fixture::joint_capture_registration_4k_stress'
+    $r = Get-StageAssessment $name (@("test $name ... ok") + $footer) 0 $false $true $false $false
+    if ($r.Failed -or 'PERF_JOINT_CODEC/count' -notin $r.Gaps -or 'PERF_JOINT_INPUT/count' -notin $r.Gaps) {
+        throw 'Missing joint H.264 and Input reports not detected'
+    }
     $name = 'fixture::joint_capture_registration_stress'
     $r = Get-StageAssessment $name (@("test $name ... ok",'PERF_JOINT {"case":"joint","repeat":0}') + $footer) 0 $false $true $false $false
     if ($r.Failed -or 'PERF_JOINT/generated' -notin $r.Gaps) { throw 'Missing joint count not detected' }
@@ -1662,7 +1739,7 @@ try {
             $id = "$crate/$name"
             if (-not $ignoredPlanned.Add($id)) { $blocked.Add("duplicate_ignored/$id") }
             Write-RunLog "DISCOVERED_TEST group=$target test=$name"
-            if (-not $Stress -and ($name.EndsWith('::large_frame_stress_matrix') -or $name.EndsWith('::gpu_stage_stress_matrix') -or $name.EndsWith('::gpu_map_comparison') -or $name.EndsWith('::gpu_nv12_map_comparison') -or $name.EndsWith('::gpu_nv12_copy_comparison') -or $name.EndsWith('::mf_nv12_input_comparison') -or $name.EndsWith('::mf_nv12_handoff_and_reuse') -or $name.EndsWith('::mf_nv12_pending_comparison') -or $name.EndsWith('::mf_nv12_recording_comparison') -or $name.EndsWith('::history_performance_stress_matrix') -or $name.EndsWith('::registration_dependency_stress_matrix') -or $name.EndsWith('::png_live_correction_stress_matrix') -or $name.EndsWith('::joint_capture_registration_stress'))) {
+            if (-not $Stress -and ($name.EndsWith('::large_frame_stress_matrix') -or $name.EndsWith('::gpu_stage_stress_matrix') -or $name.EndsWith('::gpu_map_comparison') -or $name.EndsWith('::gpu_nv12_map_comparison') -or $name.EndsWith('::gpu_nv12_copy_comparison') -or $name.EndsWith('::mf_nv12_input_comparison') -or $name.EndsWith('::mf_nv12_handoff_and_reuse') -or $name.EndsWith('::mf_nv12_pending_comparison') -or $name.EndsWith('::mf_nv12_recording_comparison') -or $name.EndsWith('::history_performance_stress_matrix') -or $name.EndsWith('::registration_dependency_stress_matrix') -or $name.EndsWith('::png_live_correction_stress_matrix') -or $name.EndsWith('::joint_capture_registration_stress') -or $name.EndsWith('::joint_capture_registration_4k_stress'))) {
                 $skipped.Add($name)
                 Write-RunLog "SKIP $name (enable -Stress; minutes, about 1 GiB RAM and substantial disk writes)"
                 continue

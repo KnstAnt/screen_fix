@@ -953,3 +953,6 @@ fn evidence_tail_yields_to_stills_in_the_same_group() {
     assert_eq!(stills.finish().unwrap().data_rows, 1);
     assert_eq!(owner.seal().unwrap().revision(), 1000);
 }
+
+#[path = "png_prefix_tests.rs"]
+mod png_prefix;

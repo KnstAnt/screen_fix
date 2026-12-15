@@ -3,7 +3,32 @@ use crate::package::diagnostics::cause::technical_error;
 use std::{fs::File, io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write}, path::Path};
 use serde_json::Value;
 use crate::package::journal::MAX_ROW_BYTES;
-pub(crate) struct Rows { input: BufReader<File>, bytes: Vec<u8>, sequence: u64, end: Option<(u64, u64)> }
+
+/// One independent read handle per append-only live PNG journal and attempt.
+/// Keep no read-ahead between passes. Every use seeks to a committed boundary.
+#[derive(Default)]
+pub(crate) struct PngReader {
+    opened: Option<(std::path::PathBuf, File)>,
+    #[cfg(any(test, feature = "dev-log"))]
+    opens: u64,
+}
+impl PngReader {
+    pub(crate) fn file(&mut self, path: &Path) -> io::Result<&File> {
+        if self.opened.is_none() {
+            self.opened = Some((path.to_owned(), File::open(path)?));
+            #[cfg(any(test, feature = "dev-log"))]
+            { self.opens += 1; }
+        }
+        match &self.opened {
+            Some((source, file)) if source == path => Ok(file),
+            _ => Err(invalid()),
+        }
+    }
+    #[cfg(any(test, feature = "dev-log"))]
+    pub(crate) fn opens(&self) -> u64 { self.opens }
+}
+
+pub(crate) struct Rows<R = File> { input: BufReader<R>, bytes: Vec<u8>, sequence: u64, end: Option<(u64, u64)> }
 impl Rows {
     pub(crate) const MAX_LINE_BYTES: u64 = MAX_ROW_BYTES as u64 + 32;
     pub fn open(path: &Path) -> io::Result<Self> { Ok(Self { input: BufReader::new(File::open(path)?), bytes: Vec::new(), sequence: 0, end: None }) }
@@ -25,11 +50,7 @@ impl Rows {
     pub fn resume_prefix(path: &Path, sequence: u64, offset: u64,
         end: crate::package::journal::ReadablePrefix) -> io::Result<Self> {
         if sequence > end.rows || offset > end.bytes { return Err(invalid()); }
-        let mut rows = Self::prefix(path, end.rows, end.bytes)?;
-        rows.input.seek(SeekFrom::Start(offset))?;
-        rows.sequence = sequence;
-        rows.end = Some((end.rows, end.bytes - offset));
-        Ok(rows)
+        Self::resume_file(File::open(path)?, sequence, offset, end)
     }
     /// Sequence identities survive rewrite even when changed JSON has a different
     /// length. Locate the byte after a specific row without reading the whole prefix.
@@ -78,6 +99,21 @@ impl Rows {
             }
         }
         Err(invalid())
+    }
+
+}
+
+impl<R: Read + Seek> Rows<R> {
+    pub(crate) fn resume_file(file: R, sequence: u64, offset: u64,
+        end: crate::package::journal::ReadablePrefix) -> io::Result<Self>
+    where R: std::borrow::Borrow<File> {
+        let source: &File = file.borrow();
+        if sequence > end.rows || offset > end.bytes || end.bytes > source.metadata()?.len() {
+            return Err(invalid());
+        }
+        let mut input = BufReader::new(file);
+        input.seek(SeekFrom::Start(offset))?;
+        Ok(Self { input, bytes: Vec::new(), sequence, end: Some((end.rows, end.bytes - offset)) })
     }
 
     pub fn last_size(&self) -> u64 { self.bytes.len() as u64 }

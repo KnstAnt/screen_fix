@@ -54,7 +54,7 @@ const CHANNEL: usize = 64;
 /// Confirmed saves queued for this owner; one step drains at most this many.
 const SAVE_QUEUE: usize = readback::BURST_IMAGES;
 const PUBLIC_SLOTS: usize = 128;
-const NEXT_US: i64 = 1_000_000;
+const NEXT_US: i64 = SETTLED_US;
 const SETTLED_US: i64 = 10_000_000;
 const OBSERVE_US: i64 = 2_000_000;
 

@@ -1276,6 +1276,46 @@ fn png_occurrence(sequence: u64, file: &str, source: i64) -> serde_json::Value {
         "source_uncertainty_us":0,"approval_generation":1,"published":false})
 }
 #[test]
+fn r17_png_live_prefix_refresh_and_late_withdrawal() {
+    let f = Fixture::new();
+    f.read(0, 0, true);
+    let mut progress = ImageProgress::default();
+    let file = format!("raw/images/{:064x}.png", 1);
+    append_png_provenance(&f, png_occurrence(1, &file, 50));
+    assert_eq!(f.correct_images(&mut progress, 1).unwrap(), ImageCorrection::Complete);
+    assert!(!f.delivered(frame(1, 50).id));
+    // Deliver a prohibition after the pass snapshot but before its permission
+    // decision. The refreshed prefix must invalidate the previous shortcut.
+    append_png_provenance(&f, png_occurrence(2, &file, 70));
+    let capture = Capture { observer_qpc: f.receipt.clock.origin_qpc,
+        frequency: f.receipt.clock.qpc_frequency, recorder: f.journal.as_ref().unwrap().recorder() };
+    progress.fixture_before_decision(move |_| {
+        capture.append(QpcTick(100), Source::Transition {
+            foreground: true, prohibited: Some(true), source_tick: None, anchor: None,
+            bounds: Some((QpcTick(40), QpcTick(40))),
+        });
+        assert!(!capture.recorder.failed());
+        Ok(())
+    });
+    assert_eq!(f.correct_images(&mut progress, 2).unwrap(), ImageCorrection::Complete);
+    assert!(f.delivered(frame(2, 70).id));
+    #[cfg(feature = "dev-log")]
+    {
+        let log = crate::devlog::capture_fixture(|| progress.report_operations());
+        let report = log.lines().find(|line| line.contains("action=png_passes")).unwrap();
+        for metric in ["provenance_opens: 1,", "evidence_opens: 1,", "prefix_hits: 1,", "prefix_captures: 1,", "prefix_fallbacks: 1,",
+            "checked: 2,", "source_orders: 1,", "prefix_us: "] {
+            assert!(report.contains(metric), "{report}");
+        }
+    }
+    // Normal history dispatch must revisit the previously accepted occurrence.
+    let mut history = cache::History::default();
+    f.advance(&mut history, &f.handle.snapshot(false).unwrap()).unwrap();
+    f.correct_images(&mut progress, 2).unwrap();
+    assert!(f.delivered(frame(1, 50).id));
+}
+
+#[test]
 fn late_transition_rechecks_png_before_the_closed_epoch_end_without_a_live_index() {
     let mut history = cache::History::default();
     let f = Fixture::new();

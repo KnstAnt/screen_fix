@@ -62,7 +62,7 @@ fn download(converter: &mut gpu::Converter, source: &ID3D11Texture2D, size: Size
     }
 }
 
-fn sources(device: &ID3D11Device, size: SizeInt32) -> [ID3D11Texture2D; 2] {
+pub(in crate::platform::windows::monitor) fn sources(device: &ID3D11Device, size: SizeInt32) -> [ID3D11Texture2D; 2] {
     let (w,h) = (size.Width as u32, size.Height as u32);
     let context = unsafe { device.GetImmediateContext().unwrap() };
     [0usize, 1].map(|phase| {

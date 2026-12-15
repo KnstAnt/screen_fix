@@ -779,12 +779,17 @@ fn write_row(writer: &mut impl Write, value: &impl serde::Serialize) -> io::Resu
 
 /// Errors remain observable after iterator exhaustion: callers check them
 /// before accepting the staged result. Each allocation is bounded per record.
-pub(crate) struct Records<'a, T: serde::de::DeserializeOwned = Evidence> { checkpoint: &'a dyn Fn() -> io::Result<()>, reader: BufReader<File>, error: Option<io::Error>, _record: PhantomData<T> }
+pub(crate) struct Records<'a, T: serde::de::DeserializeOwned = Evidence, R = File> { checkpoint: &'a dyn Fn() -> io::Result<()>, reader: BufReader<R>, error: Option<io::Error>, _record: PhantomData<T> }
 impl<'a, T: serde::de::DeserializeOwned> Records<'a, T> {
     #[cfg(test)]
     fn open(path: &Path) -> io::Result<Self> { Self::open_checked(path, &|| Ok(())) }
-    pub(crate) fn open_checked(path: &Path, checkpoint: &'a dyn Fn() -> io::Result<()>) -> io::Result<Self> { checkpoint()?; Ok(Self { checkpoint, reader: BufReader::with_capacity(RECORD_BYTES as usize, File::open(path)?), error: None, _record: PhantomData }) }
+    pub(crate) fn open_checked(path: &Path, checkpoint: &'a dyn Fn() -> io::Result<()>) -> io::Result<Self> { checkpoint()?; Ok(Self::from_reader(File::open(path)?, checkpoint)) }
     fn check(&mut self) -> io::Result<()> { self.error.take().map_or(Ok(()), Err) }
+}
+impl<'a, T: serde::de::DeserializeOwned, R: Read> Records<'a, T, R> {
+    fn from_reader(reader: R, checkpoint: &'a dyn Fn() -> io::Result<()>) -> Self {
+        Self { checkpoint, reader: BufReader::with_capacity(RECORD_BYTES as usize, reader), error: None, _record: PhantomData }
+    }
     pub(crate) fn read(&mut self) -> io::Result<Option<T>> {
         (self.checkpoint)()?;
         let mut bytes = Vec::new();

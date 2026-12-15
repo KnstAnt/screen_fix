@@ -1,5 +1,11 @@
 # Still pipeline logging and diagnostics
 
+## R17 Stop and PNG correction
+
+The dev-log writer compares thread IDs and roles from actual `media_owner_started` and `media_owner_released` events in `stop_summary`. A mismatch or an empty owner set on Complete produces `media_owners` in `gaps`. Eviction, disconnect, residual depth or unequal submitted and received counts produce `transport`. Failed log lines produce `io`. These gaps can coexist. They describe the completeness of diagnostics. The controller owns the recording outcome.
+
+In `approval_repair action=png_passes`, `provenance_opens` and `evidence_opens` count successful opens by the two persistent PNG readers over their lifetime. Full ordering and sealed verification are outside those counters. Use `prefix_hits`, `prefix_captures`, `prefix_fallbacks` and `prefix_us` with [the measurement definitions](SCREEN_FIX_PERFORMANCE_TESTS_20261205.md#r17-live-png-prefix-verification). A fallback group uses full ordering. A read error propagates.
+
 ## Monitor pressure
 
 The dev-log monitor records conversion busy and missing encoder input. The still_buffer series are promote, evict_unconfirmed and evict_selected. The physical allocation count includes the two arrival places. No video queue-full series is maintained. Ordinary FIFO eviction does not generate an extra journal row. The controller’s dedicated hotkey result path retains its own terminal outcome and loss evidence.

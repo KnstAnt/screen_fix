@@ -50,7 +50,8 @@ pub(crate) struct Raw {
 }
 /// Previous attempts serialized the staging receipt inside an evidence envelope.
 #[derive(Deserialize)]
-struct NativeRow {
+pub(super) struct NativeRow {
+    pub(super) seq: Option<u64>,
     revision: Option<u64>,
     observer_qpc: Option<QpcTick>,
     envelope: Option<Evidence>,

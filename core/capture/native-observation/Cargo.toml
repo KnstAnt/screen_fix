@@ -19,7 +19,7 @@ context = [
 [dependencies]
 concurrent-queue = "2.5.0"
 screen-fix-protocol = { path = "../../../protocol" }
-blake3 = { version = "1", features = ["pure"] }
+blake3 = "1"
 serde = { version = "1", features = ["derive"], optional = true }
 windows-core = { version = "0.62.2", optional = true }
 windows = { version = "0.62.2", optional = true, features = [

@@ -1,5 +1,7 @@
 //! Real capture-side conversion/queue/PNG owners plus released-file handoff.
-//! No WGC acquisition, Video::run, MFT, verifier or final video-slot verdicts.
+//! Both feeds are synthetic. The 4K variant also runs the software MFT and MP4 sink.
+#[path = "joint_codec.rs"]
+mod codec;
 use super::*;
 use crate::package::{ArtifactKind, metadata::{SegmentSummary, SegmentEncoding, Geometry}};
 use crate::protocol::{SegmentId, UncertaintyUs};
@@ -94,6 +96,11 @@ fn register(live: &LiveFixture, segment: u32, frames: &[FrameMetadata],
     file.write_all(b"released").unwrap(); file.sync_all().unwrap(); drop(file);
     live.handle.register_video(&summary, &rows, 0).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(fs::read(path).unwrap(), b"released");
+    check_rows(&summary, &rows, inspect);
+}
+
+fn check_rows(summary: &SegmentSummary, rows: &[slots::Row],
+    inspect: &mut impl FnMut(MonitorId, SegmentId) -> std::io::Result<(u64, crate::package::revocation::rows::Rows)>) {
     let (first, mut journal) = inspect(summary.monitor, summary.segment).unwrap();
     for (index, row) in rows.iter().enumerate() {
         let mut expected = serde_json::to_value(row).unwrap();
@@ -108,21 +115,40 @@ fn register(live: &LiveFixture, segment: u32, frames: &[FrameMetadata],
 #[test]
 #[ignore = "manual real VideoFeed/PNG/correction/registration load; codec and verifier excluded; enable -Stress"]
 fn joint_capture_registration_stress() {
-    const FPS: u64 = 60;
-    const SCHEDULED: u64 = 600;
+    run_joint(false);
+}
+
+#[test]
+#[ignore = "manual 4K software H.264, PNG, event journals and MP4 rotation; enable -Stress"]
+fn joint_capture_registration_4k_stress() {
+    run_joint(true);
+}
+
+fn run_joint(software: bool) {
+    let fps = if software { 15_u64 } else { 60 };
+    let scheduled = 10 * fps;
+    let size = if software { gpu_matrix::UHD } else { SIZE };
     const BATCH: usize = 128;
     let mut registrations = Vec::new();
     let mut selected = 0_u64;
     let mut selection_rejected = 0_u64;
     let mut violations: Vec<&str> = Vec::new();
     let mut video_accounting = None;
-    let (result, capture) = with_owner_options(false, false, true, |mut owner, mut cpu, open, mut receive, _, _, live, mut marks| {
-        let live = live.unwrap();
+    let (result, capture) = with_owner_format(software, false, true, software.then_some((size, fps as u32)), |mut owner, mut cpu, open, mut receive, _, _, live, mut marks| {
+        let mut live = live.unwrap();
+        let mut events = live.events.take();
+        let sources = software.then(|| gpu_matrix::nv12_map::sources(&owner.device, size));
+        let download = software.then(|| {
+            let jobs = controlled_downloads(&mut owner);
+            thread::spawn(move || readback::fixture_download_worker(jobs))
+        });
         let disk_gate = live.disk_gate.clone();
         println!("PERF_ENV {}", serde_json::json!({"case":"joint","repeat":0,"fixture_root":"redacted",
-            "fps":FPS,"scheduled":SCHEDULED,"registration_batch":BATCH,"queue_capacity":pipeline::channel::CAPACITY,
-            "png_offer_window_slots":10,"png_planned_windows":60,"png_offer_policy":"first_available_frame_no_catchup","pixels":"128x64","pattern":"sequence_mod_256","clock":"live_qpc",
-            "codec":"excluded","verifier":"excluded","final_video_slot_verdicts":"excluded"}));
+            "fps":fps,"scheduled":scheduled,"registration_batch":if software { codec::BATCH } else { BATCH },"queue_capacity":pipeline::channel::CAPACITY,
+            "png_clock_hz":60,"png_offer_window_slots":10,"png_planned_windows":60,"png_offer_policy":"first_available_frame_no_catchup","pixels":if software { "3840x2160" } else { "128x64" },
+            "pattern":if software { "alternating_checkerboard_with_counter" } else { "sequence_mod_256" },"clock":"live_qpc",
+            "codec":if software { "software_h264" } else { "excluded" },
+            "verifier":if software { "h264_headers_pts_and_published_rows" } else { "excluded" },"final_video_slot_verdicts":"excluded"}));
         SENDS.with(|value| *value.borrow_mut() = Some([0; 3]));
         let mut diag = FeedDiagnostic::default();
         diag.phase = "feed";
@@ -134,6 +160,12 @@ fn joint_capture_registration_stress() {
             let consumer = scope.spawn(move || {
                 timing::fixture_begin();
                 receive.bind();
+                if software {
+                    let count = codec::record(live, receive, ending).unwrap_or_else(|e| panic!("{e}"));
+                    let intervals = timing::fixture_intervals(Stage::VideoRegister);
+                    timing::fixture_end("joint_register", scheduled as usize, 0);
+                    return (count, intervals);
+                }
                 let mut inspect = live.handle.fixture_video_reader();
                 let mut batch = Vec::with_capacity(BATCH); let mut segment = 0; let mut count = 0_u64;
                 let mut stopping = false;
@@ -151,12 +183,12 @@ fn joint_capture_registration_stress() {
                 }
                 if !batch.is_empty() { segment += 1; register(&live, segment, &batch, &mut inspect); }
                 let intervals = timing::fixture_intervals(Stage::VideoRegister);
-                let counts = timing::fixture_end("joint_register", SCHEDULED as usize, 0);
+                let counts = timing::fixture_end("joint_register", scheduled as usize, 0);
                 let _ = counts; // Timings are observations, not required implementation steps.
                 (count, intervals)
             });
             let mut next = 0;
-            while next < SCHEDULED {
+            while next < scheduled {
                 let now = Instant::now();
                 let work_begin = Instant::now();
                 diag.phase = "feed_service";
@@ -169,8 +201,8 @@ fn joint_capture_registration_stress() {
                 diag.elapsed(0, work_begin);
                 // Ready-work service can consume an entire scheduled interval.
                 // Reobserve the schedule before refreshing policy or generating.
-                let due = (begin.elapsed().as_nanos() * u128::from(FPS) / 1_000_000_000) as u64;
-                if due >= SCHEDULED { diag.missed += SCHEDULED - next; break; }
+                let due = (begin.elapsed().as_nanos() * u128::from(fps) / 1_000_000_000) as u64;
+                if due >= scheduled { diag.missed += scheduled - next; break; }
                 if due >= next {
                     let work_begin = Instant::now();
                     diag.phase = "policy_refresh";
@@ -183,7 +215,13 @@ fn joint_capture_registration_stress() {
                     // before copying another source. A busy pool misses this fixed
                     // offer slot; do not extend/replay the workload or wait for GPU.
                     let ready = owner.images.native.free_destinations() != 0;
-                    let image = if ready { try_image(&owner, open, due + 1, 0) }
+                    let image = if ready {
+                        if let Some(pair) = &sources {
+                            let source = &pair[(due % 2) as usize];
+                            codec::stamp(&owner, source, due as u32);
+                            image_from_source(&owner, open, due + 1, 0, source)
+                        } else { try_image(&owner, open, due + 1, 0) }
+                    }
                         else { diag.prepare_blocked += 1; None };
                     diag.elapsed(2, work_begin);
                     if let Some((texture, mut metadata)) = image {
@@ -191,14 +229,20 @@ fn joint_capture_registration_stress() {
                         let work_begin = Instant::now();
                         diag.phase = "publication";
                         let frame = owner.images.publish(texture, metadata.clone(), &owner.painter, &mut owner.video,
-                            SIZE, Instant::now(), owner.counters, &open, &owner.media.latest().bans).unwrap_or_else(|e| panic!("{e}"));
+                            size, Instant::now(), owner.counters, &open, &owner.media.latest().bans).unwrap_or_else(|e| panic!("{e}"));
                         owner.still_event(frame.expect("admitted fixture frame"));
                         diag.elapsed(3, work_begin);
                         diag.generated += 1;
                         // Attribute selection to actual wall time after potentially
                         // expensive service/publication, never to a stale due slot.
-                        let png_slot = (begin.elapsed().as_nanos() * u128::from(FPS) / 1_000_000_000) as u64;
+                        let png_slot = (begin.elapsed().as_nanos() * 60 / 1_000_000_000) as u64;
                         if let Some(quarter) = diag.schedule.offer(png_slot) {
+                            if let Some(input) = &mut events {
+                                input.try_submit(metadata.recv_t_us, serde_json::json!({
+                                    "kind":"fixture_next", "event_index":selected+1,
+                                    "source_t_us":metadata.source_t_us.0, "frame_id":metadata.id,
+                                })).unwrap();
+                            }
                             if cpu.select(&mut owner, &metadata) {
                                 diag.schedule.retained[quarter] += 1;
                             } else { selection_rejected += 1; }
@@ -206,7 +250,7 @@ fn joint_capture_registration_stress() {
                         }
                     } else { diag.missed += 1; if ready { diag.native_missed += 1; } }
                 }
-                let deadline = begin + Duration::from_nanos(next * 1_000_000_000 / FPS);
+                let deadline = begin + Duration::from_nanos(next * 1_000_000_000 / fps);
                 owner.pipeline.as_ref().unwrap().wait(Some(deadline));
             }
             let feed_end = Instant::now();
@@ -240,18 +284,19 @@ fn joint_capture_registration_stress() {
             let (consumed, intervals) = consumer.join().unwrap();
             (consumed, intervals, feed_end)
         });
+        drop(events);
         registrations = intervals;
         let sent = SENDS.with(|value| value.borrow_mut().take().unwrap());
         // Collect contract failures; report all evidence and close owners before
         // asserting. Workload coverage failures are distinct from data accounting.
-        if diag.generated + diag.missed != SCHEDULED { violations.push("source_accounting"); }
+        if diag.generated + diag.missed != scheduled { violations.push("source_accounting"); }
         if consumed != sent[0] { violations.push("consumer_accounting"); }
-        video_accounting = Some((diag.generated, consumed, sent));
+        video_accounting = Some((diag.generated, consumed, sent, begin, feed_end));
         if sent[2] != 0 { violations.push("consumer_disconnected_before_drain"); }
         if diag.schedule.offered.iter().any(|n| *n == 0) { violations.push("workload_png_offer_coverage"); }
         if diag.schedule.retained.iter().any(|n| *n == 0) { violations.push("workload_png_retained_coverage"); }
         if !registrations.iter().any(|(start, _)| *start < feed_end) { violations.push("workload_registration_outside_feed"); }
-        let timeline = slots::Timeline::new(SessionTimeUs(0), 30).unwrap_or_else(|e| panic!("{e}"));
+        let timeline = slots::Timeline::new(SessionTimeUs(0), if software { 15 } else { 30 }).unwrap_or_else(|e| panic!("{e}"));
         let evidence = slots::Evidence::new(256);
         marks.apply(open.boundary.epoch, timeline, &evidence).unwrap_or_else(|e| panic!("{e}"));
         let latest = timeline.containing(current(open)).unwrap_or_else(|e| panic!("{e}"));
@@ -264,7 +309,7 @@ fn joint_capture_registration_stress() {
                 _ => {},
             }
         }
-        println!("PERF_JOINT {}", serde_json::json!({"case":"joint","repeat":0,"scheduled":SCHEDULED,
+        println!("PERF_JOINT {}", serde_json::json!({"case":"joint","repeat":0,"scheduled":scheduled,
             "generated":diag.generated,"observed_read_attempts":diag.reads,"missed_source_slots":diag.missed,"native_missed":diag.native_missed,"prepare_blocked":diag.prepare_blocked,"consumed":consumed,
             "send_ok":sent[0],"send_evicted_oldest":sent[1],"send_disconnected":sent[2],"capture_counters":"PERF_JOINT_RESULT_after_owner_finish",
             "png_selection_offered":selected,"png_selection_rejected":selection_rejected,"png_offered_quarters":diag.schedule.offered,"png_retained_quarters":diag.schedule.retained,"violations":violations,"feed_us":feed_end.duration_since(begin).as_micros(),
@@ -273,9 +318,12 @@ fn joint_capture_registration_stress() {
         diag.phase = "owner_finish";
         eprintln!("PERF_LAST phase=joint_consumer_closed consumed={consumed}");
         owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
+        if let Some(download) = download { download.join().unwrap(); }
         diag.phase = "closed";
     });
-    let (generated, consumed, sent) = video_accounting.unwrap();
+    let (generated, consumed, sent, begin, feed_end) = video_accounting.unwrap();
+    let png_during_feed = result.published.iter().filter(|(_, end)| *end >= begin && *end <= feed_end).count();
+    if software && png_during_feed == 0 { violations.push("workload_png_outside_feed"); }
     // A successful replacement admits one frame and removes one from the FIFO.
     // Conversion pressure is counted before submission and cannot include it.
     if generated != consumed + sent[1] + capture.video_pressure + capture.video_discarded
@@ -283,6 +331,8 @@ fn joint_capture_registration_stress() {
     // Outcome contracts survive implementations that eliminate correction work.
     // Do not require a particular internal phase or a minimum processing duration.
     if result.counters.new_images + result.counters.deduplicated_jobs == 0 { violations.push("workload_no_published_png"); }
+    if software && registrations.len() < 2 { violations.push("no_rotation"); }
+    if software && result.counters.new_images == 0 { violations.push("no_4k_png"); }
     if result.counters.jobs_offered == 0 { violations.push("workload_no_png_jobs"); }
     if result.counters.jobs_offered != result.counters.jobs_accepted + result.counters.jobs_rejected {
         violations.push("png_admission_accounting");
@@ -296,7 +346,7 @@ fn joint_capture_registration_stress() {
         b.min(d).saturating_duration_since(*a.max(c)).as_micros()
     })).sum::<u128>();
     println!("PERF_JOINT_RESULT {}", serde_json::json!({"case":"joint","repeat":0,"png":result.counters,"capture":capture,"capture_scope":"after_owner_finish",
-        "register_calls":registrations.len(),"correction_calls":result.correction.len(),"observed_overlap_us":overlap,
+        "register_calls":registrations.len(),"png_during_feed":png_during_feed,"correction_calls":result.correction.len(),"observed_overlap_us":overlap,
         "overlap_requirement":"observational_zero_allowed_after_optimization","png_selected":selected,"phase_counts":result.phases,"violations":violations}));
     if let Some(first) = violations.first() {
         eprintln!("PERF_LAST phase=joint_verify expected_violations=0 actual={} reason={first} generated={generated} consumed={consumed} evicted={} pending={} failed={}",

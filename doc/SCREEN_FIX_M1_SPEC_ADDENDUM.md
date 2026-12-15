@@ -1,5 +1,11 @@
 # M1 specification addendum and implementation scope
 
+## R17 clarifications of 15 December 2026
+
+Apply IMG-2 to the original action boundary. A subsequent foreground change alone does not disqualify an earlier Before or Seen. Effective prohibitions still apply. Next has a ten-second selection deadline from the original slot time. The one-second scroll-prefix certification limit is independent. See [selection rules](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md) and [acceptance](M1_ACCEPTANCE.md).
+
+Keep the selected lossless PNG compression profile for the attempt. Fast remains the default and Fastest remains available. The BLAKE3 implementation choice preserves the full digest and its input format. The live permission shortcut changes neither the withdrawal rules nor the final check against sealed evidence.
+
 ## R17 decisions of 14 December 2026
 
 These decisions take precedence over earlier descriptions. See [R12](SCREEN_FIX_ARCHITECTURE_R12.md) and [M1 operating rules](M1_CURRENT.md).
@@ -519,7 +525,7 @@ The following is an implementation checklist, not a list of completed work.
 - Exact pixel-content deduplication including image dimensions/format/color contract, excluding timestamp and cursor metadata.
 - Preserve trigger/event references even when several observations reuse one stored image.
 - Bound retained images/readbacks/PNG jobs; apply PDF priorities, rate policy and explicit dropped-job records.
-- One PNG worker initially; increase concurrency only when measurement justifies it.
+- M1 uses one PNG worker. Keep the existing priority of runnable image jobs over MP4 finish jobs.
 - Link Action, Rest and Save requests from a collector-backed visit to the original certified evidence, visit and geometry. Expired or excluded evidence has an explicit unavailable disposition; durable input references are allocated by the owning journal.
 
 ### M1-09. Journals, minimal package and diagnostics (DATA, REL)

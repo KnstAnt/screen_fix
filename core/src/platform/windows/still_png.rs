@@ -1720,3 +1720,7 @@ mod burst_tests {
         assert_eq!(rate.0[&MonitorId(1)].len(), MAX_NEW_IMAGES);
     }
 }
+
+#[cfg(test)]
+#[path = "still_png_hash_tests.rs"]
+mod hash_tests;

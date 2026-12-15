@@ -9,8 +9,13 @@ From the project directory, on an interactive Windows desktop:
 The runner discovers and runs the release workspace with dev-log disabled and
 enabled, builds the recorder with dev-log and runs ignored core and native
 observation cases individually. FIFO measurements run in both modes. Use
-`-Stress` to include large frames, history, registration dependencies, PNG
-correction and joint capture. History then runs in both modes as well.
+`-Stress` to include large frames, GPU staging and NV12 comparisons, MF input and recording cases, history, registration dependencies, PNG correction and both joint capture runs. History then runs in both modes as well. The normal runner tests the configured BLAKE3 build. Use [the dedicated comparison](SCREEN_FIX_PERFORMANCE_TESTS_20261205.md#r17-png-hash-comparison) to check it against the pure build.
+
+## Joint workload boundaries
+
+The 600-slot control uses a released-file stand-in. The 150-slot [4K test](SCREEN_FIX_M1_VIDEO_TIMING.md#joint-4k-software-recording-stress) runs the software H.264 encoder at 15 fps with synthetic input and real MP4 registration. Require the number of input rows to match offered selections with no input drops. Check for PNG publication during the feed and at least two registered parts. Each non-final part has 30 pictures and the final part has 1–30. Their sum must equal consumed, submitted, native, output and registered picture counts. A run without source losses has five parts of 30. Report source misses separately. Zero observed registration/correction overlap is allowed.
+
+## Reading the runner result
 
 Independent stages continue after a failure. The project root contains the
 `event-pipeline-*.log` summary and a matching directory of filtered stage logs.

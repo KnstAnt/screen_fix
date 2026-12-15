@@ -231,6 +231,44 @@ impl Fixture {
 
 #[test]
 #[ignore = "Windows D3D hardware; native still history"]
+fn r17_next_waits_for_a_late_frame_and_expires_at_ten_seconds() {
+    let _apartment = com_apartment().unwrap_or_else(|e| panic!("{e}"));
+    let mut f = Fixture::new("next-ten-seconds");
+    f.generate(1, false);
+    let first = f.history.records.back().unwrap().metadata.clone();
+    let interval = Interval { geometry: first.geometry.id, capture: first.id.epoch,
+        admission: first.admission, elevated: false };
+    let waiting = |at, tail| {
+        let mut slot = Public::new(Trigger::Next, Role::Image, at, interval.geometry,
+            interval.admission, State::Selected(Selected::AwaitNext(Some(tail))));
+        slot.interval = Some(interval);
+        slot
+    };
+    let at = first.recv_t_us;
+    f.stills.public.push_back(waiting(at, first.id));
+    for elapsed in [1_000_000, 2_164_323] {
+        f.stills.select_waiting(&f.history, SessionTimeUs(at.0 + elapsed));
+        assert!(matches!(&f.stills.public[0].state, State::Selected(Selected::AwaitNext(_))));
+    }
+    // Move the fixture clock without sleeping or changing capture deadlines.
+    f.origin -= Duration::from_micros(2_164_337);
+    f.generate(2, false);
+    let next = f.history.records.back().unwrap().metadata.clone();
+    assert!(next.source_t_us.0 > at.0 + 2_164_323);
+    f.stills.select_waiting(&f.history, next.recv_t_us);
+    assert!(matches!(&f.stills.public[0].state,
+        State::Selected(Selected::Retained(frame)) if *frame == next.id));
+    f.stills.public.push_back(waiting(next.recv_t_us, next.id));
+    f.stills.select_waiting(&f.history, SessionTimeUs(next.recv_t_us.0 + 9_999_999));
+    assert!(matches!(&f.stills.public[1].state, State::Selected(Selected::AwaitNext(_))));
+    f.stills.select_waiting(&f.history, SessionTimeUs(next.recv_t_us.0 + 10_000_000));
+    assert!(matches!(&f.stills.public[1].state,
+        State::Selected(Selected::Missing(Missing::NoEligibleFrame))));
+    fs::remove_dir_all(&f.root).unwrap();
+}
+
+#[test]
+#[ignore = "Windows D3D hardware; native still history"]
 fn delayed_next_poll_uses_the_first_arrival_before_expiring_an_empty_wait() {
     let _apartment = com_apartment().unwrap_or_else(|e| panic!("{e}"));
     let mut f = Fixture::new("next-delayed-poll");

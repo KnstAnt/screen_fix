@@ -48,6 +48,12 @@ Under CLK-2/6 keep recv_t_us and reliable source_t_us or null. Order by (recv_t_
 
 The raw evidence writer serves at most 256 of its 10,000 queued commands per pass. The two media recipients own separate history and withdrawal inputs. The PNG owner keeps publication and deduplication. The Frames owner applies verified video replacements. The package owner installs final corrections and checks the sealed revision. Live corrections change references. Final cleanup removes unreferenced PNG files. P6/14 includes elevated and ordinary segments in the same correction inventory. P6/15 removes FrameCoverage. Capture and video retain their own policy views. PNG refreshes its prohibitions before publication. The journal owner applies changes to pending halves before joining them. No common cancellation flag is required for PNG. A completed still can outlive its pixel buffer and a trimmed prohibition snapshot. The pre-submit check alone cannot prove this case. Mixed MP4 parts and changes after segment closure also depend on live and final correction.
 
+**Live PNG journal readers.** Each PNG owner lazily opens one independent read handle for image provenance and one for the ordinary evidence shortcut. Both journals are append-only for that attempt. Each pass creates a fresh buffered reader and seeks to the required committed boundary, including retries, withdrawals and admission changes. Dropping the owner releases both handles. Full ordering and sealed replay retain their existing readers.
+
+**Live PNG permission checks.** The PNG owner uses the refreshed evidence prefix after withdrawals, admission lookup and capture fences. It retains a cursor and three timestamps for one ordinary admission. An uncertain observation clears the allowed interval. A new read must start strictly after all applicable uncertainty and its grant must start strictly after any applicable prohibition. Only the end of that read can start a new allowed interval. A late observation can invalidate an earlier permission. The cursor and timestamps advance together after a successful read.
+
+The first batch for a newer ordinary admission replays the prefix to include attempt-wide prohibitions. Later batches read only appended evidence. Every capture in a group must fit entirely inside the proven interval and the current admission. The existing per-row source and permission checks still run. Older admissions, elevated capture requests and ambiguous groups use the full ordered calculation. Legacy elevated records retain their existing handling. Read errors propagate. The package owner still verifies sealed evidence independently.
+
 The [consolidated current architecture](SCREEN_FIX_ARCHITECTURE.md) is the entry point
 for implemented ownership, Stop/repair lifecycle, optimizations and current validation limits.
 Project: screen_fix / Intercall Recorder
@@ -205,8 +211,8 @@ Use standard Rust threads and bounded channels for these native workloads. No as
 - UI thread renders snapshots and sends commands. It performs no capture, database transaction, hashing, PNG encoding, manifest flush or blocking adapter request.
 - The controller retains one thread across attempts, including while idle. It owns transitions and does not write files directly.
 - A single capture owner services per-monitor WGC pools and GPU contexts, including native frame release. A separate capture-buffer loop owns per-monitor CPU state, classification and still selection.
-- Video/mux work is isolated from capture so synchronous Finalize cannot block frame collection. One worker per monitor initially is sufficient.
-- One PNG worker initially; increase up to the PDF limit only on measured need.
+- One video worker per monitor selects slots and encodes pictures. It hands completed recording sinks to the PNG owner for finalization. Synchronous repair stays local.
+- One PNG worker owns image deduplication, encoding, publication and live image correction. Runnable image jobs take priority over MP4 finish work. The monitor’s Frames lane receives the finish result.
 - Native producers run the required Raw Input and hook loops. Callbacks copy bounded evidence; matching stays on the Recorder Receiver.
 - Context has its main hidden-window loop, separate location-change callback loop and UIA worker. Optional clipboard reading has its own isolated worker; delayed rendering never runs in the journal writer.
 - One journal thread services the logical streams. The frames stream merges per-monitor record values without carrying GPU data.

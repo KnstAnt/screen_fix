@@ -1,7 +1,7 @@
 //! The PNG writer checks each new provenance suffix and revisits earlier uses
 //! when their permission or readiness changes. No historical dispositions are stored.
 use super::*;
-use crate::package::revocation::rows::Rows;
+use crate::package::revocation::rows::{PngReader, Rows};
 use crate::package::revocation::journal::{Ordered, SourceOrder};
 use repair::{ImageEvidence, ImageProvenance};
 
@@ -25,6 +25,12 @@ struct PassCounts {
     read_bytes: u64,
     selected: u64,
     checked: u64,
+    provenance_opens: u64,
+    evidence_opens: u64,
+    prefix_hits: u64,
+    prefix_captures: u64,
+    prefix_fallbacks: u64,
+    prefix_us: u128,
     rejected: u64,
     source_orders: u64,
     resolved_orders: u64,
@@ -38,6 +44,8 @@ pub struct Progress {
     pub(in crate::platform::windows) bans: Option<crate::platform::windows::context::MediaBans>,
     #[cfg(feature = "dev-log")] counts: PassCounts,
     epochs: Epochs,
+    provenance: PngReader,
+    png_prefix: crate::package::revocation::history::PngPrefix,
     ingress: Option<crate::platform::windows::pipeline::channel::Receiver<RepairUpdate>>,
     withdrawals: Option<crate::platform::windows::pipeline::channel::Receiver<Withdrawal>>,
     sequence: u64, offset: u64, wait: WaitFor,
@@ -180,6 +188,10 @@ struct PassOrder {
     #[cfg(feature = "dev-log")] sources: u64,
     #[cfg(feature = "dev-log")] resolutions: u64,
     #[cfg(feature = "dev-log")] checked: u64,
+    #[cfg(feature = "dev-log")] prefix_hits: u64,
+    #[cfg(feature = "dev-log")] prefix_captures: u64,
+    #[cfg(feature = "dev-log")] prefix_fallbacks: u64,
+    #[cfg(feature = "dev-log")] prefix_us: u128,
     #[cfg(feature = "dev-log")] source_rows: u64,
 }
 impl PassOrder {
@@ -217,7 +229,7 @@ impl PassOrder {
         Ok(())
     }
 }
-fn evaluate(snapshot: &Snapshot, rows: &mut [Occurrence], progress: &Progress, order: &mut PassOrder) -> io::Result<()> {
+fn evaluate(snapshot: &Snapshot, rows: &mut [Occurrence], progress: &mut Progress, order: &mut PassOrder) -> io::Result<()> {
     use crate::package::revocation::history::{Permission, PermissionBatch};
     let mut captures = Vec::new();
     for (position, occurrence) in rows.iter_mut().enumerate() {
@@ -266,12 +278,27 @@ fn evaluate(snapshot: &Snapshot, rows: &mut [Occurrence], progress: &Progress, o
     if requests.is_empty() { return Ok(()); }
     for group in requests.chunk_by(|a, b| a.0.epoch == b.0.epoch) {
         let domain = group[0].0;
-        let ordered = order.ordered(&current, domain.epoch)?;
-        let seeds = group.iter().map(|&(_, request, _)| request).collect();
+        let seeds: Vec<_> = group.iter().map(|&(_, request, _)| request).collect();
+        // Use the refreshed evidence, even when the pass began on an older
+        // notification. Both paths use the same domain and per-row checks.
+        #[cfg(feature = "dev-log")]
+        let started = Instant::now();
+        let fast = progress.png_prefix.batch(current.clock, &current.prefix, domain, &seeds, &|| current.check())?;
+        #[cfg(feature = "dev-log")]
+        {
+            order.prefix_us += started.elapsed().as_micros();
+            order.prefix_hits += u64::from(fast.is_some());
+            order.prefix_fallbacks += u64::from(fast.is_none());
+            if fast.is_some() { order.prefix_captures += group.len() as u64; }
+        }
+        let ordered = if fast.is_none() { Some(order.ordered(&current, domain.epoch)?) } else { None };
         #[cfg(feature = "dev-log")]
         let _permission = crate::platform::windows::video_diagnostics::owner_span(
             crate::platform::windows::video_diagnostics::Stage::CorrectionPermission, [0, domain.epoch, group.len() as u64]);
-        let batch = PermissionBatch::for_live_requests(domain, ordered, seeds, &|| current.check())?;
+        let batch = match fast {
+            Some(batch) => batch,
+            None => PermissionBatch::for_live_requests(domain, ordered.ok_or_else(invalid)?, seeds, &|| current.check())?,
+        };
         for &(_, request, position) in group {
             current.check()?;
             let ImageEvidence::Capture { source, .. } = rows[position].row.evidence else { return Err(invalid()); };
@@ -346,13 +373,20 @@ pub(super) fn correct(owner: &Handle, clock: crate::protocol::ClockOrigin, progr
             #[cfg(feature = "dev-log")] sources: 0,
             #[cfg(feature = "dev-log")] resolutions: 0,
             #[cfg(feature = "dev-log")] checked: 0,
+            #[cfg(feature = "dev-log")] prefix_hits: 0,
+            #[cfg(feature = "dev-log")] prefix_captures: 0,
+            #[cfg(feature = "dev-log")] prefix_fallbacks: 0,
+            #[cfg(feature = "dev-log")] prefix_us: 0,
             #[cfg(feature = "dev-log")] source_rows: 0,
         };
+        // Evaluation needs mutable Progress while this pass borrows the file.
+        let mut provenance = std::mem::take(&mut progress.provenance);
         let result = (|| -> io::Result<()> {
             let path = owner.root().join("raw/image_provenance.jsonl");
             #[cfg(feature = "dev-log")]
             let mut scanning = std::time::Instant::now();
-            let mut rows = Rows::resume_prefix(&path, sequence, offset, end)?;
+            let file = provenance.file(&path)?;
+            let mut rows = Rows::resume_file(file, sequence, offset, end)?;
             let mut last_epoch = None;
             let mut candidates = super::RevokedImages::default();
             let mut selected_rows = Vec::new();
@@ -406,7 +440,7 @@ pub(super) fn correct(owner: &Handle, clock: crate::protocol::ClockOrigin, progr
                     sequence = progress.sequence;
                     offset = progress.offset;
                     if sequence == end.rows { break; }
-                    rows = Rows::resume_prefix(&path, sequence, offset, end)?;
+                    rows = Rows::resume_file(file, sequence, offset, end)?;
                 }
                 let Some(value) = rows.next(&|| snapshot.check())? else { break; };
                 #[cfg(feature = "dev-log")]
@@ -468,12 +502,19 @@ pub(super) fn correct(owner: &Handle, clock: crate::protocol::ClockOrigin, progr
             }
             Ok(())
         })();
+        progress.provenance = provenance;
         #[cfg(feature = "dev-log")]
         {
             let counts = &mut progress.counts;
             let selected = progress.evaluated - selected_before;
             counts.selected += selected;
             counts.checked += order.checked;
+            counts.provenance_opens = progress.provenance.opens();
+            counts.evidence_opens = progress.png_prefix.opens();
+            counts.prefix_hits += order.prefix_hits;
+            counts.prefix_captures += order.prefix_captures;
+            counts.prefix_fallbacks += order.prefix_fallbacks;
+            counts.prefix_us += order.prefix_us;
             counts.selection_us += selection.as_micros();
             counts.read_rows += read_rows;
             counts.read_bytes += bytes_read;
@@ -485,6 +526,9 @@ pub(super) fn correct(owner: &Handle, clock: crate::protocol::ClockOrigin, progr
                     "history_rows":snapshot.prefix.readable_prefix().rows, "history_bytes":snapshot.prefix.readable_prefix().bytes,
                     "new_rows":end.rows.saturating_sub(progress.sequence), "retry":retry, "withdrawal":!withdrawals.is_empty(),
                     "changes":changes.is_some(), "selected":selected, "checked":order.checked, "rejected":rejected,
+                    "provenance_opens":counts.provenance_opens, "evidence_opens":counts.evidence_opens,
+                    "prefix_hits":order.prefix_hits, "prefix_captures":order.prefix_captures,
+                    "prefix_fallbacks":order.prefix_fallbacks, "prefix_us":order.prefix_us,
                     "selection_us":selection.as_micros(), "rewrites":rewrites
                 }));
             }

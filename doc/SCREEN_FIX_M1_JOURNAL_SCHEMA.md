@@ -506,6 +506,8 @@ distinguishes intent from confirmed publication; a failed elevated intent does n
 a digest from ordinary revocation. These are internal completion evidence, not new input
 or context observations, and do not claim delivery of all Windows notifications.
 
+Both journals are temporary and append-only during live reads. PNG resumes at a committed row boundary and may rewind when re-evaluating earlier uses. Reusing an open file does not extend the published prefix. The recording owner removes both journals after final processing of each attempt, including the error path. The native journal is the source for normalization. No separate normalized evidence journal is written.
+
 The `repair/` workspace is temporary and must be removed before successful publication.
 Replacement journals/media are checked under an in-memory strict candidate; disk manifest
 stays Incomplete until all installation, final checks and forbidden-copy cleanup succeed.

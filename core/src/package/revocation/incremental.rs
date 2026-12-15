@@ -2,7 +2,7 @@
 use super::*;
 use std::io::{Seek, SeekFrom};
 use crate::protocol::ClockOrigin;
-use super::super::{raw::Raw, timeline::Scope};
+use super::super::{raw::Raw, rows::PngReader, timeline::Scope};
 fn invalid() -> io::Error { technical_error(io::ErrorKind::InvalidData, "Invalid incremental accepted history") }
 #[cfg(feature = "dev-log")]
 pub(crate) enum GlobalReason { UnknownSourceTime, EventLoss }
@@ -33,6 +33,25 @@ impl Store {
     pub(crate) fn advance_with(&mut self, prefix: &Provisional<Raw>,
         prepare: &mut dyn FnMut(&mut dyn FnMut() -> io::Result<Option<Change>>) -> io::Result<()>,
         check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        self.advance_rows(prefix, None, prepare, check, Ok::<Raw, io::Error>)
+    }
+
+    // PNG replaces a source sort that also checked the journal sequence.
+    // Preserve that check without first materializing each row as JSON Value.
+    pub(crate) fn advance_png(&mut self, prefix: &Provisional<Raw>, reader: &mut PngReader,
+        prepare: &mut dyn FnMut(&mut dyn FnMut() -> io::Result<Option<Change>>) -> io::Result<()>,
+        check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        self.advance_rows(prefix, Some(reader), prepare, check, |row: super::super::raw::NativeRow| {
+            let seq = row.seq.ok_or_else(invalid)?;
+            let raw = Raw::try_from(row).map_err(|_| invalid())?;
+            if seq != raw.revision { return Err(invalid()); }
+            Ok(raw)
+        })
+    }
+
+    fn advance_rows<T: serde::de::DeserializeOwned>(&mut self, prefix: &Provisional<Raw>, reader: Option<&mut PngReader>,
+        prepare: &mut dyn FnMut(&mut dyn FnMut() -> io::Result<Option<Change>>) -> io::Result<()>,
+        check: &dyn Fn() -> io::Result<()>, decode: impl Fn(T) -> io::Result<Raw>) -> io::Result<()> {
         check()?;
         prefix.records.check()?;
         match &self.source {
@@ -46,12 +65,21 @@ impl Store {
         if revision == next.revision {
             return if next.offset == prefix.bytes { Ok(()) } else { Err(invalid()) };
         }
-        let mut rows = Records::<Raw>::open_checked(&prefix.records.path, check)?;
+        check()?;
+        let owned;
+        let file = match reader {
+            Some(reader) => reader.file(&prefix.records.path)?,
+            None => {
+                owned = File::open(&prefix.records.path)?;
+                &owned
+            }
+        };
+        let mut rows = Records::<T, _>::from_reader(file, check);
         rows.reader.seek(SeekFrom::Start(next.offset))?;
         prepare(&mut || {
             check()?;
             if next.revision == revision { return Ok(None); }
-            let raw = rows.read()?.ok_or_else(invalid)?;
+            let raw = decode(rows.read()?.ok_or_else(invalid)?)?;
             next.revision = next.revision.checked_add(1).ok_or_else(invalid)?;
             let change = Change::consume(raw, self.clock, next.revision, &mut next.previous)?;
             #[cfg(any(test, feature = "dev-log"))]

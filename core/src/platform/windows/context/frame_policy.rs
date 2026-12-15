@@ -1033,6 +1033,40 @@ mod tests {
     }
 
     #[test]
+    fn r17_preaction_switch_after_occurrence_preserves_before_and_seen() {
+        use crate::platform::windows::{readback, still_time::{Adjustment, preceding_records}};
+        let at = SessionTimeUs(100_000);
+        let frames = [90_000, 99_999, 100_000, 101_000].map(|time| {
+            let mut frame = readback::fixture_pixels(time as u64).metadata;
+            frame.source_t_us = SessionTimeUs(time);
+            frame.recv_t_us = SessionTimeUs(time + 1);
+            frame
+        });
+        for delay in [1_000, 5_000, 20_000, 50_000] {
+            let policy = FramePolicy::default();
+            let mut input = policy.connect_media(Default::default());
+            let first = window(1, 7);
+            let proof = ForegroundAtReceipt { window: first.window, process: first.process, focus: None };
+            let select = |snapshot: &MediaSnapshot| {
+                let interval = snapshot.action_interval(frames[0].geometry.id, frames[0].id.epoch,
+                    BOUNDARY.epoch, at, proof, None)?;
+                let pair = preceding_records(frames.iter().rev().map(|m| (m.source_t_us, m)),
+                    false, interval, Adjustment::provider(at), (100, 1));
+                Some((pair.before.unwrap(), pair.seen.unwrap()))
+            };
+            policy.publish(Some(first), SessionTimeUs(20), BOUNDARY, false);
+            let original = select(input.latest());
+            assert_eq!(original, Some((SessionTimeUs(99_999), SessionTimeUs(90_000))));
+            policy.publish(Some(window(2, 8)), SessionTimeUs(at.0 + delay), BOUNDARY, false);
+            assert_eq!(select(input.latest()), original, "switch +{delay} us");
+            policy.foreground_unavailable_at(Some(SessionTimeUs(at.0 + delay)));
+            assert_eq!(select(input.latest()), original, "later ban +{delay} us");
+            policy.foreground_unavailable_at(Some(at));
+            assert_eq!(select(input.latest()), None, "late ban at occurrence");
+        }
+    }
+
+    #[test]
     fn recognized_action_uses_its_receipt_across_an_ordinary_switch() {
         let policy = FramePolicy::default();
         let mut input = policy.connect_media(Default::default());

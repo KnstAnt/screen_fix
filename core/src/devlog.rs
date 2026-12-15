@@ -220,8 +220,8 @@ mod sink {
         rows: usize,
         bytes: usize,
         phases: std::collections::BTreeMap<String, String>,
-        started: std::collections::BTreeSet<String>,
-        released: std::collections::BTreeSet<String>,
+        started: std::collections::BTreeMap<String, String>,
+        released: std::collections::BTreeMap<String, String>,
         gaps: std::collections::BTreeSet<String>,
     }
 
@@ -237,7 +237,7 @@ mod sink {
 
     impl StopSummary {
         fn observe(&mut self, line: &str) {
-            let Some((_, body)) = line.split_once("] ") else { return };
+            let Some((prefix, body)) = line.split_once("] ") else { return };
             if body.starts_with("stop: phase=") || body.starts_with("manifest: phase=")
                 || matches!(body.strip_prefix("approval_repair: ").map(|row| field(row, "action")),
                     Some("stage_stills" | "closed_history" | "closed_png" | "overflow_compare" | "reuse_staged")) {
@@ -272,13 +272,23 @@ mod sink {
             if matches!(phase, "media_owner_started" | "media_owner_released") {
                 let id = field(data, "id");
                 let ids = if phase == "media_owner_started" { &mut self.started } else { &mut self.released };
-                if !id.starts_with("ThreadId(") || !ids.insert(id.to_owned()) { self.gaps.insert(phase.into()); }
+                let role = prefix.rsplit_once('[').map_or("", |(_, name)| name);
+                if role.is_empty() || !id.starts_with("ThreadId(") || ids.insert(id.to_owned(), role.to_owned()).is_some() {
+                    self.gaps.insert(phase.into());
+                }
                 return;
             }
             let key = if matches!(phase, "journal_begin" | "journal_end") {
                 format!("{phase}.{}", field(data, "stream"))
             } else { phase.to_owned() };
             self.phases.insert(key, data.to_owned());
+        }
+
+        fn check_delivery(&mut self, counts: fifo::Counts, failed_lines: u64) {
+            if counts.evicted != 0 || counts.disconnected != 0 || counts.depth != 0 || counts.submitted != counts.received {
+                self.gaps.insert("transport".into());
+            }
+            if failed_lines != 0 { self.gaps.insert("io".into()); }
         }
 
         fn summary(self) -> String {
@@ -297,11 +307,11 @@ mod sink {
             let outcome = get("controller_return", "outcome");
             let complete = outcome == "Some(Complete)";
             if complete || has("record_begin") {
-                require("record_begin record_return repair_decision fallback_close live_drop_begin orphan_cleanup_begin orphan_cleanup_end png_exit_wait png_exit_return");
+                require("record_begin record_return repair_decision fallback_close live_drop_begin orphan_cleanup_begin orphan_cleanup_end");
                 require("journal_begin.Input journal_end.Input journal_begin.Context journal_end.Context journal_begin.Stills journal_end.Stills");
                 if !timeout || has("prepare_manifest") { require("prepare_manifest inventory_begin inventory_end publication_end"); }
                 if complete || yes("record_return", "ok") || has("monitor_wait") {
-                    require("monitor_wait monitor_return report_wait report_return lanes_released still_wait still_return frames_finish_begin frames_finish_end");
+                    require("monitor_wait monitor_return lanes_released still_wait still_return frames_finish_begin frames_finish_end");
                 }
             }
             if complete || yes("controller_return", "requested") { require("admission_closed"); }
@@ -310,7 +320,7 @@ mod sink {
             if complete || yes("repair_decision", "requested") { require("repair_end");
                 if yes("repair_decision", "png_ready") { require("repair_wait"); } }
             if complete || yes("repair_end", "ok") {
-                require("live_finish_begin live_finish_end preliminary_begin preliminary_end observer_begin observer_end foreground_finish_begin foreground_released seal_begin seal_end compare_begin compare_end codec_join_begin codec_join_end install_begin png_cleanup_begin png_cleanup_end install_end validate_begin validate_end");
+                require("live_finish_begin live_finish_end preliminary_begin preliminary_end observer_begin observer_end foreground_finish_begin foreground_released seal_begin seal_end compare_begin compare_end install_begin png_cleanup_begin png_cleanup_end install_end validate_begin validate_end");
                 if yes("compare_end", "second_pass") { require("second_begin second_end"); }
                 if yes("install_begin", "overflow_cleanup") { require("overflow_cleanup_begin overflow_cleanup_end"); }
             }
@@ -318,7 +328,7 @@ mod sink {
             if has("seal_end") { require("seal_begin foreground_finish_begin foreground_released observer_begin observer_end"); }
             if has("observer_begin") { require("preliminary_begin preliminary_end"); }
             if has("validate_end") { require("validate_begin install_begin install_end"); }
-            if has("install_begin") { require("codec_join_begin codec_join_end compare_begin compare_end"); }
+            if has("install_begin") { require("compare_begin compare_end"); }
             if has("second_end") { require("second_begin"); }
             if complete || has("authorize_complete") { require("wait_authorization"); }
             if complete || has("wait_authorization") && !timeout { require("authorize_complete"); }
@@ -387,6 +397,63 @@ mod sink {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn r17_stop_tracks_real_owners_and_keeps_delivery_failures() {
+        let complete = |release: Option<&str>| {
+            let mut stop = StopSummary::default();
+            for phase in "record_begin wait_metadata monitor_wait monitor_return still_wait lanes_released
+                still_return frames_finish_begin frames_finish_end record_return repair_decision repair_wait
+                live_finish_begin live_finish_end preliminary_begin observer_end foreground_finish_begin
+                foreground_released seal_begin install_begin png_cleanup_begin install_end validate_begin
+                repair_end fallback_close live_drop_begin orphan_cleanup_begin orphan_cleanup_end
+                prepare_manifest inventory_begin inventory_end wait_authorization metadata_released
+                metadata_join_begin metadata_join_end result_sent".split_ascii_whitespace() {
+                stop.observe(&format!("[fixture] stop: phase={phase} qpc=QpcTick(1) ok=true sent=true start_available=true requested=true png_ready=true input_prefix=true foreground=false evidence=false overflow_cleanup=false"));
+            }
+            for stream in ["Input", "Stills", "Context"] {
+                for phase in ["journal_begin", "journal_end"] {
+                    stop.observe(&format!("[journals] stop: phase={phase} qpc=QpcTick(1) stream={stream} ok=true"));
+                }
+            }
+            for data in [
+                "admission_closed sampled=true stop=Some(QpcTick(0)) closed=Some(QpcTick(0))",
+                "preliminary_end revision=2 source_bytes=50 prepare_us=1 stage_us=1 images_in=1 images_out=1",
+                "observer_begin stop=QpcTick(0) frequency=1 remaining_ticks=0",
+                "seal_end revision=2 source_bytes=Some(50)",
+                "compare_begin provisional=2 sealed=2",
+                "compare_end provisional=2 sealed=2 second_pass=false compare_us=1",
+                "png_cleanup_end inventory=1 kept=1 removed=0 resident=0 elapsed_us=1",
+                "validate_end revision=2", "authorize_complete revision=Some(2) ok=true",
+                "publication_end disposition=Some(Recorded) ok=true",
+                "controller_return outcome=Some(Complete) requested=true request_qpc=Some(0) ok=true start_available=true",
+            ] {
+                stop.observe(&format!("[fixture] stop: phase={data} qpc=QpcTick(1)"));
+            }
+            stop.observe("[fixture] manifest: phase=replace_begin qpc=QpcTick(1)");
+            stop.observe("[fixture] manifest: phase=replace_end qpc=QpcTick(1) ok=true");
+            for (id, name) in ["journals", "live-media-repair", "capture", "video-monitor-0",
+                "recording-diagnostic-report", "native-png"].into_iter().enumerate() {
+                stop.observe(&format!("[{name}] stop: phase=media_owner_started id=ThreadId({id}) qpc=QpcTick(1)"));
+                if let Some(role) = if name == "native-png" { release } else { Some(name) } {
+                    stop.observe(&format!("[{role}] stop: phase=media_owner_released id=ThreadId({id}) qpc=QpcTick(2) start_available=false"));
+                }
+            }
+            stop
+        };
+        let report = complete(Some("native-png")).summary();
+        assert_eq!(field(&report, "gaps"), "none", "{report}");
+        for release in [None, Some("capture")] {
+            assert_eq!(field(&complete(release).summary(), "gaps"), "media_owners");
+        }
+        let (sender, receiver) = fifo::channel_with_capacity(Default::default(), 1);
+        sender.send(1);
+        sender.send(2);
+        let mut stop = complete(Some("native-png"));
+        stop.check_delivery(receiver.counts(), 1);
+        assert_eq!(field(&stop.summary(), "gaps"), "io,transport");
+    }
+
     struct LogFile {
         stop: Option<StopSummary>,
         file: LineWriter<File>,
@@ -413,10 +480,7 @@ mod sink {
 
     fn finish(mut log: LogFile, counts: fifo::Counts) {
         if let Some(mut stop) = log.stop.take() {
-            if counts.evicted != 0 || counts.disconnected != 0 || counts.depth != 0 || counts.submitted != counts.received {
-                stop.gaps.insert("transport".into());
-            }
-            if log.failed_lines != 0 { stop.gaps.insert("io".into()); }
+            stop.check_delivery(counts, log.failed_lines);
             if log.clock.is_none() && stop.phases.get("admission_closed").is_some_and(|row|
                 field(row, "stop").starts_with("Some(") || field(row, "closed").starts_with("Some(")) {
                 stop.gaps.insert("start_clock".into());

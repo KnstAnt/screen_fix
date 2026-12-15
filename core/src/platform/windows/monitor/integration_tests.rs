@@ -95,11 +95,14 @@ fn with_owner(software: bool, gate_png: bool, test: impl FnOnce(CaptureOwner<'_>
     let _ = with_owner_options(software, gate_png, false, |owner, cpu, open, receive, controls, gate, _, _| test(owner, cpu, open, receive, controls, gate));
 }
 struct LiveFixture {
+    #[cfg(feature = "dev-log")] finish: Option<super::super::mp4::handoff::Sender>,
+    #[cfg(feature = "dev-log")] events: Option<crate::package::journal::JournalIngress>,
     #[cfg(feature = "dev-log")] root: std::path::PathBuf,
     #[cfg(feature = "dev-log")] handle: super::super::live_repair::Handle,
     #[cfg(feature = "dev-log")] disk_gate: Arc<std::sync::Mutex<()>>,
 }
 struct OwnerResult {
+    #[cfg(feature = "dev-log")] published: Vec<(Instant, Instant)>,
     #[cfg(feature = "dev-log")] counters: crate::package::metadata::PngCounters,
     #[cfg(feature = "dev-log")] correction: Vec<(Instant, Instant)>,
     #[cfg(feature = "dev-log")] phases: Vec<(&'static str, usize)>,
@@ -139,11 +142,12 @@ fn with_owner_format(software: bool, gate_png: bool, joint: bool, format: Option
     policy.bind_origin(open.clock);
     let disk_gate = Arc::new(std::sync::Mutex::new(()));
     let _healthy = joint.then(|| super::super::live_repair::tests::HealthyDisk::for_worker(worker.clone(), disk_gate.clone()));
-    let live = evidence.as_ref().map(|evidence| {
+    #[allow(unused_mut)]
+    let mut live = evidence.as_ref().map(|evidence| {
         let handle = super::super::live_repair::Handle::fixture_create(&root, &worker, evidence.recorder()).unwrap();
         assert!(policy.attach_live(handle.clone()));
         handle.fixture_epoch(open.boundary, crate::package::metadata::SelectedSourceKind::Ordinary, None).unwrap_or_else(|e| panic!("{e}"));
-        LiveFixture { #[cfg(feature = "dev-log")] root: root.clone(), #[cfg(feature = "dev-log")] handle, #[cfg(feature = "dev-log")] disk_gate: disk_gate.clone() }
+        LiveFixture { #[cfg(feature = "dev-log")] finish: None, #[cfg(feature = "dev-log")] events: None, #[cfg(feature = "dev-log")] root: root.clone(), #[cfg(feature = "dev-log")] handle, #[cfg(feature = "dev-log")] disk_gate: disk_gate.clone() }
     });
     if joint { joint_refresh(&policy, &worker, open, &disk_gate); }
     else { policy.publish(Some(window()), SessionTimeUs(0), open.boundary, false); }
@@ -181,7 +185,18 @@ fn with_owner_format(software: bool, gate_png: bool, joint: bool, format: Option
     let (selection, input) = super::super::readback_selection::inputs(Default::default());
     selection.commands.send(StillCommand::Open(mode.clone(), inputs, png.clone(), clock.origin_qpc));
     let cpu = Cpu { history: Default::default(), input, requests };
-    let (ingress, journal) = writer.fixture_journal(root.join("raw/stills.jsonl"));
+    #[allow(unused_mut)]
+    let (mut ingress, journal) = writer.fixture_journal(root.join("raw/stills.jsonl"));
+    #[cfg(feature = "dev-log")]
+    let input_owner = if joint && software {
+        let stream = crate::protocol::StreamId::Input;
+        let (events, journal) = ingress.0.add(stream,
+            root.join(crate::package::ArtifactKind::Journal(stream).relative_uri()), |_| {});
+        live.as_mut().unwrap().events = Some(events);
+        Some(journal)
+    } else { None };
+    #[cfg(feature = "dev-log")]
+    let (port, port_rx) = sync_channel(1);
     let png_gate = gate_png.then(|| {
         let (entered, observed) = sync_channel(1); let (release, resumed) = sync_channel(1);
         writer.fixture_gate(entered, resumed, dispatcher.pipeline.notifier());
@@ -193,20 +208,31 @@ fn with_owner_format(software: bool, gate_png: bool, joint: bool, format: Option
     let writer_thread = thread::spawn(move || {
         #[cfg(feature = "dev-log")]
         if joint { super::super::video_diagnostics::fixture_begin(); }
+        #[cfg(feature = "dev-log")]
+        let (_counters, _, outcome) = writer.run_fixture(&layout, ingress, &writer_session, |sender| {
+            if joint && software { port.send(sender).map_err(|_| unavailable("Joint video exited before PNG setup"))?; }
+            Ok(())
+        });
+        #[cfg(not(feature = "dev-log"))]
         let (_counters, _, outcome) = writer.run(&layout, ingress, &writer_session);
         #[cfg(feature = "dev-log")]
-        let (correction, phases) = if joint {
+        let (correction, published, phases) = if joint {
             let intervals = super::super::video_diagnostics::fixture_intervals(super::super::video_diagnostics::Stage::PngCorrectionActive);
-            (intervals, super::super::video_diagnostics::fixture_end("joint_png", 600, 0))
-        } else { (Vec::new(), Vec::new()) };
+            let published = super::super::video_diagnostics::fixture_intervals(super::super::video_diagnostics::Stage::PngPublish);
+            (intervals, published, super::super::video_diagnostics::fixture_end("joint_png", if software { 150 } else { 600 }, 0))
+        } else { (Vec::new(), Vec::new(), Vec::new()) };
         #[cfg(feature = "dev-log")]
         if joint {
             eprintln!("PERF_JOINT_PNG_EXIT {}", serde_json::json!({"png":_counters,
                 "error":outcome.as_ref().err().map(|_| "worker_failure")}));
         }
-        let result = OwnerResult { #[cfg(feature = "dev-log")] counters: _counters, #[cfg(feature = "dev-log")] correction, #[cfg(feature = "dev-log")] phases };
+        let result = OwnerResult { #[cfg(feature = "dev-log")] published, #[cfg(feature = "dev-log")] counters: _counters, #[cfg(feature = "dev-log")] correction, #[cfg(feature = "dev-log")] phases };
         let _ = done.send((outcome.map_err(|e| e.to_string()), result));
     });
+    #[cfg(feature = "dev-log")]
+    if joint && software {
+        live.as_mut().unwrap().finish = Some(port_rx.recv().expect("PNG finish queue"));
+    }
     let mut converter = gpu::Converter::new(&device, encoding).unwrap_or_else(|e| panic!("{e}"));
     converter.completion = Some(completion.clone());
     let mut readbacks = readback::Readbacks::new(budget);
@@ -232,6 +258,14 @@ fn with_owner_format(software: bool, gate_png: bool, joint: bool, format: Option
     test(owner, cpu, open, receive, controls, png_gate, live, slots::CaptureMarks { receive: mark_receive, future: None });
     guard.0 = false;
     drop(png);
+    #[cfg(feature = "dev-log")]
+    if let Some(input) = input_owner {
+        let summary = input.finish().unwrap();
+        println!("PERF_JOINT_INPUT {}", serde_json::json!({"events":summary.data_rows,"dropped":summary.dropped}));
+        assert_eq!(summary.dropped, 0);
+        assert_eq!(summary.offered, summary.data_rows);
+        assert!(summary.data_rows > 0);
+    }
     let (outcome, result) = result.recv_timeout(Duration::from_secs(if joint { 300 } else { 5 })).expect("PNG worker exit notification");
     outcome.unwrap(); writer_thread.join().unwrap(); journal.finish().unwrap();
     if let Some(evidence) = evidence {
@@ -262,13 +296,17 @@ fn try_image(owner: &CaptureOwner<'_>, open: Receipt, sequence: u64, age: i64) -
     let source = pixels::texture(&owner.device, 128, 64, DXGI_FORMAT_B8G8R8A8_UNORM, 0, false).unwrap_or_else(|e| panic!("{e}"));
     let bytes = vec![sequence as u8; 128 * 64 * 4];
     unsafe { owner.images.native.context().UpdateSubresource(&source, 0, None, bytes.as_ptr().cast(), 128 * 4, 0); }
+    image_from_source(owner, open, sequence, age, &source)
+}
+fn image_from_source(owner: &CaptureOwner<'_>, open: Receipt, sequence: u64, age: i64,
+    source: &ID3D11Texture2D) -> Option<(Texture, FrameMetadata)> {
     let mut metadata = readback::fixture_pixels(sequence).metadata;
     metadata.extent = owner.images.extent; metadata.geometry = owner.mode.geometry;
     metadata.source_t_us = SessionTimeUs(current(open).0 - age); metadata.recv_t_us = metadata.source_t_us;
     let approval = owner.frame_policy.current(open.boundary.epoch, current(open)).expect("fixture policy");
     metadata.capture_source = if approval.elevated_visit().is_some() { crate::package::metadata::SelectedSourceKind::Elevated } else { crate::package::metadata::SelectedSourceKind::Ordinary };
     metadata.approval_generation = approval.elevated_visit().map(|_| approval.generation);
-    Some((owner.images.native.copy(&source, None).unwrap_or_else(|e| panic!("{e}"))?, metadata))
+    Some((owner.images.native.copy(source, None).unwrap_or_else(|e| panic!("{e}"))?, metadata))
 }
 fn wait_gpu(owner: &CaptureOwner<'_>) {
     wait_completions(owner, &owner.completion);

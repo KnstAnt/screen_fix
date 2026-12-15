@@ -3,7 +3,7 @@ use super::*;
 use super::super::super::{event_api_tests, gpu_diagnostics, gpu_completion::{Kind, Owner}};
 use serde_json::{Value, json};
 
-const UHD: SizeInt32 = SizeInt32 { Width: 3840, Height: 2160 };
+pub(super) const UHD: SizeInt32 = SizeInt32 { Width: 3840, Height: 2160 };
 const SECONDS: u32 = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -238,4 +238,4 @@ fn gpu_stage_stress_matrix() {
 }
 
 #[path = "nv12_map.rs"]
-mod nv12_map;
+pub(super) mod nv12_map;

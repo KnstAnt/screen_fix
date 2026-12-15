@@ -9,13 +9,15 @@ use crate::{
 
 use super::super::{native::FrameHistory, still_time::Interval};
 use super::{
-    NEXT_US, Stills,
+    Stills,
     private::Opening,
     slot::{DropReason, Public, Role, Selected, SlotOutcome, State, Trigger},
 };
 
 /// The quiet time after a scroll tick that ends its burst.
 pub(in crate::platform::windows) const SCROLL_US: i64 = 300_000;
+/// Time allowed to certify the input prefix after the burst ends.
+pub(super) const PREFIX_US: i64 = 1_000_000;
 pub(super) const MAX_SCROLLS: usize = 32;
 
 pub(super) struct Scroll {
@@ -61,7 +63,7 @@ impl Stills {
         while index < self.scrolls.len() {
             let burst = &self.scrolls[index];
             let pending_prefix = input_before.is_none_or(|before| before <= burst.end);
-            let can_wait = now.0.saturating_sub(burst.end.0) < NEXT_US;
+            let can_wait = now.0.saturating_sub(burst.end.0) < PREFIX_US;
             if burst.end > now || can_wait && pending_prefix {
                 // Both delayed links belong to the same original scroll tick.
                 if let Some(key) = &burst.links[0] { before = before.min(**key); }

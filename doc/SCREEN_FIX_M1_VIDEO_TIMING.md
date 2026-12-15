@@ -418,3 +418,40 @@ The ignored Windows test uses two alternating BGRA patterns and the production D
 - C4 and direct each submit 30 changing pictures at 1080p and 2160p. PERF_MF_M7_TIME includes fresh pictures only. Compare the same resolution across cases. C4 runs first. No performance threshold determines success. The test compares each native duration with the production diagnostic sample and checks native_fresh, native_repeats and pending against the fixture schedule. The unmodified RAM control must generate no native transfer metrics.
 - M7 mixes changing frames and repeats. Holding the sample for 80 ms at indices 8, 14 and 18 must keep the next repeat pending. Withdraw repeat 9 before ProcessInput and supply a fresh picture at that same PTS. Rotate at IDR 15 and request Stop during pending repeat 19. Expect 11 fresh pictures, nine submitted repeats, 20 outputs, all native frames retired and two published temporary MP4 segments of 15 and five samples.
 - The recording fixture supplies the schedule, withdrawal and Stop and services the existing finish queue as in M6. It does not drive WGC, UI input, admission policy or a concurrent PNG workload. Use normal recording and the E5 capture tests for those boundaries.
+
+
+### Joint 4K software recording stress
+
+```powershell
+cargo test -p screen-fix-core --release --lib --features dev-log joint_capture_registration_4k_stress -- --ignored --nocapture --test-threads=1
+```
+
+The `-Stress` matrix retains the original 128 × 64 registration-only test as a control.
+The 4K variant runs the same capture owner for ten seconds at 15 Hz. It offers 150
+source frames and up to 60 PNG selections in fixed windows. The two M7 BGRA
+checkerboards carry a changing counter patch. Missed source slots and skipped
+PNG windows remain visible. There is no catch-up burst.
+
+VideoFeed uses the normal software converter and a CPU download worker. Each consumed
+native NV12 observation supplies one picture to the synchronous software H.264 MFT.
+A fresh IDR starts each 30-picture segment. The PNG owner also finalizes, releases
+and syncs the MP4 parts through its normal handoff queue. The video thread collects
+replies while encoding and drains the last partial segment at shutdown. It checks
+output PTS, IDR and SPS/PPS at boundaries, rejects B slices, publishes nonempty files
+and reads back all registered frame rows. Two or more segments are required, with
+registration and a PNG publication during the feed. The test checks the actual
+MFT output dimensions and frame rate. A lossless run produces five segments of 30 frames.
+
+Each synthetic Next request enters the Input journal in the same journal group as
+Stills. The fixture records the source frame ID, timestamp and request index.
+It uses controlled admission and synthetic events. WGC, physical input hooks,
+the live slot decision and repeat policy, production rotation deadlines and
+decoding are outside this workload. The picture clock advances per consumed
+observation. Source losses are accounted separately.
+
+Read `PERF_JOINT_CODEC` for submitted, native, encoded, registered and per-segment
+counts and total published bytes. Compare `PERF_JOINT_INPUT` with the PNG offers.
+The `joint_register,150,0` rows include ready_to_process_input, mft_input, MP4
+publication and registration. The `joint_png,150,0` rows include PNG work and
+mp4_finalize, mp4_release and mp4_sync. The control retains its 600-slot keys.
+The runner checks completeness independently of the test exit status.
