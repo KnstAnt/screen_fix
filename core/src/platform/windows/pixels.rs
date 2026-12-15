@@ -9,7 +9,8 @@ use windows::{
     core::{PCSTR, s},
 };
 
-use crate::protocol::FrameId;
+use crate::{capture::frame::FrameMetadata, protocol::FrameId};
+use std::sync::Arc;
 
 use super::{ProbeError, stage, unavailable};
 
@@ -234,7 +235,7 @@ pub(super) struct Thumbnails {
     shader: ID3D11PixelShader,
     target: ID3D11Texture2D,
     available: Vec<ID3D11Texture2D>,
-    pending: VecDeque<(FrameId, ID3D11Texture2D, Option<super::gpu_completion::Ticket>)>,
+    pending: VecDeque<(Arc<FrameMetadata>, ID3D11Texture2D, Option<super::gpu_completion::Ticket>)>,
     previous: Option<(FrameId, Vec<u8>)>,
 }
 
@@ -251,7 +252,7 @@ impl Thumbnails {
 
     pub fn submit(
         &mut self, painter: &Painter, context: &ID3D11DeviceContext,
-        source: &ID3D11Texture2D, frame: FrameId,
+        source: &ID3D11Texture2D, frame: Arc<FrameMetadata>,
     ) -> Result<bool, ProbeError> {
         let prepared = if let Some(owner) = &self.completion {
             let Some(prepared) = owner.prepare(&self.device, super::gpu_completion::Kind::Thumbnail)? else { return Ok(false) };
@@ -283,9 +284,9 @@ impl Thumbnails {
         !self.pending.is_empty()
     }
 
-    pub fn poll(&mut self, context: &ID3D11DeviceContext) -> Result<Option<(FrameId, Option<f64>)>, ProbeError> {
+    pub fn poll(&mut self, context: &ID3D11DeviceContext) -> Result<Option<(Arc<FrameMetadata>, Option<f64>)>, ProbeError> {
         if let Some(owner) = &self.completion { owner.service()?; }
-        let Some(&(frame, ref staging, ref completion)) = self.pending.front() else { return Ok(None) };
+        let Some((_, staging, completion)) = self.pending.front() else { return Ok(None) };
         if completion.as_ref().is_some_and(|ticket| !ticket.ready()) { return Ok(None); }
         let mut luma = Vec::new();
         if !poll_rows(context, staging, THUMB_WIDTH as usize, THUMB_HEIGHT as usize, |row| {
@@ -298,18 +299,18 @@ impl Thumbnails {
             }
             return Ok(None);
         }
-        let (_, stage, _) = self.pending.pop_front().ok_or_else(|| unavailable("The thumbnail staging queue is empty"))?;
+        let (frame, stage, _) = self.pending.pop_front().ok_or_else(|| unavailable("The thumbnail staging queue is empty"))?;
         self.available.push(stage);
         #[cfg(feature = "dev-log")]
         let _cpu = super::gpu_diagnostics::Cpu::new("thumbnail_compare");
         let change = self.previous.take().and_then(|(previous_id, previous)| {
-            if previous_id.epoch != frame.epoch || previous_id.sequence.0.checked_add(1) != Some(frame.sequence.0) {
+            if previous_id.epoch != frame.id.epoch || previous_id.sequence.0.checked_add(1) != Some(frame.id.sequence.0) {
                 return None;
             }
             let difference: u32 = previous.iter().zip(&luma).map(|(a, b)| u32::from(a.abs_diff(*b))).sum();
             Some(f64::from(difference) / f64::from(255 * THUMB_WIDTH * THUMB_HEIGHT))
         });
-        self.previous = Some((frame, luma));
+        self.previous = Some((frame.id, luma));
         Ok(Some((frame, change)))
     }
 }

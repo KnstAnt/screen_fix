@@ -4,7 +4,7 @@
 
 use crate::{
     capture::input::WheelAxis,
-    protocol::{DeviceId, EventRef, Evidence, SessionTimeUs},
+    protocol::{DeviceId, Evidence, SessionTimeUs},
 };
 
 use super::super::{native::FrameHistory, still_time::Interval};
@@ -15,7 +15,7 @@ use super::{
 };
 
 /// The quiet time after a scroll tick that ends its burst.
-pub(super) const SCROLL_US: i64 = 300_000;
+pub(in crate::platform::windows) const SCROLL_US: i64 = 300_000;
 pub(super) const MAX_SCROLLS: usize = 32;
 
 pub(super) struct Scroll {
@@ -23,27 +23,19 @@ pub(super) struct Scroll {
     axis: WheelAxis,
     interval: Interval,
     pub(super) end: SessionTimeUs,
-    operation: crate::protocol::ObservationId,
-    links: [Option<std::sync::mpsc::Receiver<EventRef>>; 2],
+    links: [Option<crate::package::journal::EventKey>; 2],
     pub(super) next: Selected,
 }
 
 impl Scroll {
-    pub(super) fn protects(&self, frame: &super::super::native::HeldFrame) -> bool {
-        self.next.retained().is_some_and(|next| next.metadata.id == frame.metadata.id)
-            && self.interval.contains(&frame.metadata)
-    }
-
     #[cfg(test)]
-    pub(super) fn fixture(frame: std::rc::Rc<super::super::native::HeldFrame>) -> Self {
-        let meta = &frame.metadata;
+    pub(super) fn fixture(meta: &crate::capture::frame::FrameMetadata) -> Self {
         Self { device: None, axis: WheelAxis::Vertical,
             interval: Interval { geometry: meta.geometry.id, capture: meta.id.epoch, admission: meta.admission,
-                elevated_visit: meta.elevated_visit() },
+                elevated: meta.capture_source == crate::package::metadata::SelectedSourceKind::Elevated },
             end: SessionTimeUs(meta.source_t_us.0 - 1),
             links: [None, None],
-            operation: crate::protocol::ObservationId(1),
-            next: Selected::Retained(frame) }
+            next: Selected::Retained(meta.id) }
     }
 
     /// The next and settled slots of this burst, in `states` order.
@@ -52,7 +44,7 @@ impl Scroll {
         let [next, settled] = states;
         let mut links = self.links.into_iter();
         [(Trigger::Next, next), (Trigger::Settled, settled)].map(|(trigger, state)| Public {
-            operation: Some(self.operation), link: links.next().flatten(), interval: Some(self.interval), scroll_device: Some(device),
+            link: links.next().flatten(), interval: Some(self.interval), scroll_device: Some(device),
             ..Public::new(trigger, Role::Image, self.end, self.interval.geometry, self.interval.admission, state)
         })
     }
@@ -63,14 +55,16 @@ impl Scroll {
 }
 
 impl Stills {
-    pub(super) fn scroll_step(&mut self, history: &FrameHistory, now: SessionTimeUs, input_before: Option<SessionTimeUs>) {
+    pub(super) fn scroll_step(&mut self, history: &FrameHistory, now: SessionTimeUs, input_before: Option<SessionTimeUs>) -> SessionTimeUs {
+        let mut before = self.receipt;
         let mut index = 0;
         while index < self.scrolls.len() {
-            self.holds.resolve_buffer(&mut self.scrolls[index].next, history);
             let burst = &self.scrolls[index];
             let pending_prefix = input_before.is_none_or(|before| before <= burst.end);
             let can_wait = now.0.saturating_sub(burst.end.0) < NEXT_US;
             if burst.end > now || can_wait && pending_prefix {
+                // Both delayed links belong to the same original scroll tick.
+                if let Some(key) = &burst.links[0] { before = before.min(**key); }
                 if burst.end <= now && burst.next.needs_next(history) {
                     let (interval, end) = (burst.interval, burst.end);
                     let next = self.select_next(history, interval, end);
@@ -86,6 +80,7 @@ impl Stills {
                 self.finish_scroll(scroll, history);
             }
         }
+        before
     }
 
     /// All input preceding the exclusive boundary has now been consumed.
@@ -120,16 +115,15 @@ impl Stills {
     /// Join an approved scroll tick to its burst (ALG §8.3). False when the
     /// tick only extends a running burst, whose slots stand for it.
     pub(super) fn stage_scroll(&mut self, opening: &mut Opening, axis: WheelAxis,
-        interval: Interval, history: &FrameHistory,
+        interval: Interval, at: SessionTimeUs, history: &FrameHistory,
     ) -> bool {
-        let at = opening.request.time.recv_t_us;
         // Ticks without a device form one unknown-device burst per monitor and axis;
         // known devices are never merged with each other (ALG §8.3).
         let existing = self.scrolls.iter().position(|scroll| {
             scroll.interval == interval && scroll.device == opening.request.device && scroll.axis == axis
         });
         let end = SessionTimeUs(at.0.saturating_add(SCROLL_US));
-        let burst = Scroll { device: opening.request.device, axis, interval, end, operation: opening.request.id,
+        let burst = Scroll { device: opening.request.device, axis, interval, end,
             links: std::mem::take(&mut opening.scroll_links), next: Selected::Waiting };
         if let Some(index) = existing {
             let old = std::mem::replace(&mut self.scrolls[index], burst);
@@ -144,7 +138,7 @@ impl Stills {
             // Terminal rows need journal reservations, but no still job slots.
             let reason = DropReason::ScrollBurstCapacity;
             for mut slot in burst.dropped_observations(reason) {
-                if let Some(reservation) = self.rows.reserve_public(self.receipt, slot.fallback(reason), slot.link.take()) {
+                if let Some(reservation) = self.rows.reserve_public(self.receipt, slot.link.take()) {
                     reservation.finish(slot.row(&SlotOutcome::dropped(reason), &mut self.drop_log));
                 }
             }

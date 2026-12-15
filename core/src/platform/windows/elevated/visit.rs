@@ -125,7 +125,6 @@ impl Host {
         self.peer.send(Control::Stop { before_qpc, cleanup_deadline_qpc: Some(cleanup_deadline_qpc) })
     }
 
-    pub(super) fn admit_incoming(&mut self) { self.peer.admit_incoming(); }
 
     pub(super) fn next_status(&mut self) -> Result<Option<Status>> { self.peer.status() }
 
@@ -310,6 +309,23 @@ impl Host {
         })
     }
 
+    // Restriction of the original interval has already run in the selector.
+    // Grant numbers increase within this connection. Focus and resync advance
+    // independently within a grant and neither can move backwards.
+    pub(super) fn historical(&self, visit: VisitBinding) -> bool {
+        if visit.grant != visit.source_generation || visit.grant.get() > self.sequence { return false; }
+        let Some(current) = self.binding().or(self.last_closed) else { return false };
+        if visit.grant < current.grant { return true; }
+        if self.grant.is_none() && visit == current { return true; }
+        (VisitBinding {
+            focus_generation: visit.focus_generation, focus_revision: visit.focus_revision,
+            resync_revision: visit.resync_revision, ..current
+        }) == visit && visit.resync_revision <= current.resync_revision
+            && ((visit.focus_generation.0 < current.focus_generation.0 && visit.focus_revision < current.focus_revision)
+                || (visit.focus_generation == current.focus_generation && visit.focus_revision == current.focus_revision
+                    && visit.resync_revision < current.resync_revision))
+    }
+
     pub(super) fn status(&mut self, status: Status, now: QpcTick) -> Result<Change> {
         match status {
             Status::Configured if !self.configured => {
@@ -328,6 +344,15 @@ impl Host {
             Status::ReadRejected { read, reason } if self.optional_reads.contains(&read) => {
                 self.optional_reads.retain(|pending| *pending != read);
                 return Ok(Change::ReadRejected { read, reason });
+            }
+            Status::Invalidated { visit, before_qpc, reason }
+                if before_qpc <= now && self.historical(visit) =>
+            {
+                return match reason {
+                    Revocation::LateNotice => Ok(Change::None),
+                    Revocation::WitnessLost => Err(Failure::Witness),
+                    _ => Err(Failure::Protocol),
+                };
             }
             Status::Stopped => return Ok(Change::Stopped),
             Status::Failed(failure) => return Err(Failure::NativeProducer(failure)),
@@ -542,9 +567,7 @@ impl Host {
         });
         if self.optional_reads.len() == OPTIONAL_READ_CAPACITY { return Ok(None); }
         binding.request = next_request(self.request)?;
-        if !self.peer.try_query(ContextCommand::Read { query: build(binding), secondary })? {
-            return Ok(None);
-        }
+        self.peer.query(ContextCommand::Read { query: build(binding), secondary })?;
         self.request = binding.request.0;
         self.optional_reads.push_back(binding);
         Ok(Some(binding))

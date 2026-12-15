@@ -45,6 +45,9 @@ impl Controller<'_> {
         let facts = &mut *self.facts;
         if lifecycle.closing() { return Ok(()); }
         let changed = if active { facts.pause.reasons.insert(reason) } else { facts.pause.reasons.remove(&reason) };
+        #[cfg(feature = "dev-log")]
+        devlog!("pause_change", "reason={reason:?} active={active} observed={observed:?} applied={:?} changed={changed} current={:?} closed={:?}",
+            clock::qpc().ok(), facts.pause.reasons, facts.bounds.closed);
         if !changed {
             return Ok(());
         }
@@ -85,7 +88,7 @@ impl Controller<'_> {
             clear_source_status(facts);
             facts.pause.prefix = PausePrefix { reasons: facts.pause.reasons.clone(), ..PausePrefix::default() };
             let started = controller_qpc()?;
-            facts.pause.prefix.started = Some(AwakeMark { qpc: started, suspends: lifecycle.environment.power.snapshot().sequence });
+            facts.pause.prefix.started = Some(AwakeMark { qpc: started, suspends: lifecycle.environment.power.controller.receive(&mut facts.clock.power).sequence });
             devlog!("session", "phase Recording -> Paused closed={closed:?} reasons={:?}", facts.pause.reasons);
         }
         lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
@@ -126,14 +129,19 @@ impl Controller<'_> {
         if facts.pause.prefix.input == facts.bounds.closed
             && facts.pause.prefix.video_ranges.len() == monitors.len()
             && facts.pause.prefix.finished.len() == pause_producer_count(monitors.len()) {
+            #[cfg(feature = "dev-log")]
+            if facts.pause.prefix.started.is_some() {
+                devlog!("pause_prefix", "complete cutoff={:?} qpc={:?} producers={} reasons={:?}",
+                    facts.bounds.closed, clock::qpc().ok(), facts.pause.prefix.finished.len(), facts.pause.prefix.reasons);
+            }
             self.pause_finished = facts.bounds.closed;
             facts.pause.prefix.started = None;
         }
     }
 
     /// The pause prefix has stayed open for the Stop budget, sleep excluded.
-    pub(super) fn pause_overdue(&self) -> Result<bool, CaptureError> {
-        let facts = &*self.facts;
+    pub(super) fn pause_overdue(&mut self) -> Result<bool, CaptureError> {
+        let facts = &mut *self.facts;
         let now = controller_qpc()?;
         let finished = &facts.pause.prefix.finished;
         let unrelated_finished = finished.contains(&PauseProducer::Input)
@@ -142,7 +150,7 @@ impl Controller<'_> {
                     || facts.still_drains.get(&monitor.id).is_some_and(|until| Instant::now() < *until)));
         if unrelated_finished && facts.still_drains.values().any(|until| Instant::now() < *until) { return Ok(false); }
         Ok(facts.pause.prefix.started.is_some_and(|started| matches!(
-            self.session.suspend_marks().since(started, now, self.frequency),
+            self.lifecycle.environment.power.controller.receive(&mut facts.clock.power).since(started, now, self.frequency),
             AwakeElapsed::Known(elapsed) if elapsed >= STOP_BUDGET)))
     }
 
@@ -196,16 +204,16 @@ impl Controller<'_> {
         let change = select_source(facts, epoch, selected);
         facts.status.phase = SessionPhase::Recording;
         facts.status.countdown_seconds = None;
+        #[cfg(feature = "dev-log")]
+        crate::devlog::mark_start(boundary, self.frequency);
         lifecycle.publish_correction_limits(facts);
         publish_epoch(lifecycle, boundary, facts.source.elevated_epoch, None);
         frames.send(super::super::video::FramesAdmission::Recording(boundary));
         lifecycle.pipeline_notify().publish_boundaries(super::super::pipeline::Boundaries {
-            cancelled_preparation: Some(epoch), source_change: Some(change),
+            origin: Some(origin), cancelled_preparation: Some(epoch), source_change: Some(change),
             input_opening: Some(super::super::pipeline::InputOpening { boundary, elevated: facts.source.elevated_epoch == Some(boundary.epoch), tick_anchor: Some(tick_anchor) }), ..Default::default()
         });
-        devlog!("session", "phase Starting -> Recording opened={boundary:?} qpc_frequency={}", self.frequency.0);
         lifecycle.close_startup_checks();
-        lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
         Ok(true)
     }
 
@@ -241,6 +249,8 @@ impl Controller<'_> {
         let frames = frames_opening(lifecycle)?;
         if selected.is_some() {
             facts.pause.reasons.remove(&PauseReason::ElevationTransition);
+            #[cfg(feature = "dev-log")]
+            devlog!("pause_change", "handoff reopened={reopened:?} current={:?}", facts.pause.reasons);
         }
         if facts.pause.prefix.reasons.contains(&PauseReason::ElevationTransition) {
             let reason = pause_blind_reason(&facts.pause.prefix.reasons);
@@ -267,7 +277,6 @@ impl Controller<'_> {
             reopened: Some((finished, reopened)), ..Default::default()
         });
         devlog!("session", "phase Paused -> Recording finished={finished:?} opened={reopened:?}");
-        lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
         Ok(true)
     }
 }
@@ -290,13 +299,17 @@ pub(super) fn stop(lifecycle: &Lifecycle, facts: &mut Facts, environment: &super
     let sampled = (|| {
         if let (Some(origin), Some(opened)) = (facts.bounds.origin.get().copied(), facts.bounds.opened) {
             let cutoff = match lifecycle.environment.session_end.get() {
-                Some(end) => end.cutoff.clone().map_err(CaptureError::from)?,
-                None => controller_qpc()?,
+                Some(end) => end.cutoff.clone().map_err(CaptureError::from),
+                None => controller_qpc(),
             };
+            // Stop can overtake track_environment, including during an existing pause.
+            let pending = environment.pending_stop_limits(&mut facts.pause.suspend.cleanup);
+            let cutoff = cutoff?;
             let stopped = boundary(origin, cutoff, opened.epoch)?;
             facts.bounds.stop = Some(stopped);
             if was_recording {
-                let admission = boundary(origin, environment.stop_admission_qpc(opened.qpc, cutoff), opened.epoch)?;
+                let at = super::environment::stop_admission_qpc(pending, opened.qpc, cutoff);
+                let admission = boundary(origin, at, opened.epoch)?;
                 facts.close_source_interval(admission);
                 publish_epoch(lifecycle, opened, facts.source.elevated_epoch, Some(admission.time));
                 facts.pause.prefix.input = None;
@@ -326,16 +339,22 @@ pub(super) fn stop(lifecycle: &Lifecycle, facts: &mut Facts, environment: &super
         drain_limits: Some(facts.drain_limits()),
         stop_receipt: facts.bounds.stop, stopped: Some(facts.clock.failed), ..Default::default()
     });
+    #[cfg(feature = "dev-log")]
+    devlog!("stop", "phase=admission_closed request={:?} qpc={:?} sampled={} stop={:?} closed={:?}",
+        lifecycle.stop_request.get(), clock::qpc().ok(), sampled.is_ok(), facts.bounds.stop, facts.bounds.closed);
     devlog!("session", "phase -> Stopping was_recording={was_recording} stop={:?} closed={:?} sampled={}",
         facts.bounds.stop, facts.bounds.closed, sampled.is_ok());
     lifecycle.close_startup_checks();
-    lifecycle.pipeline_notify().publish(super::super::pipeline::Event::Control);
     sampled
 }
 
 fn publish_epoch(lifecycle: &Lifecycle, opening: AdmissionBoundary, elevated: Option<AdmissionEpoch>,
     end: Option<crate::protocol::SessionTimeUs>) {
-    if let Some(send) = lifecycle.fixture_opening.get() { send.send(end.is_none().then_some(opening)); }
+    if let Some(send) = lifecycle.fixture_opening.get() {
+        // The latest boundary may supersede an unread Start. Its clock
+        // already belongs to this attempt and survives every transition.
+        send.send(end.is_none().then_some(opening));
+    }
     if let Some(events) = lifecycle.repair_epochs.get() {
         use crate::package::metadata::SelectedSourceKind;
         let source = if elevated == Some(opening.epoch) { SelectedSourceKind::Elevated } else { SelectedSourceKind::Ordinary };
@@ -399,13 +418,14 @@ fn fixture_save_admission_follows_the_published_epoch_while_facts_are_locked() {
     let (send, receive) = super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
     assert!(lifecycle.fixture_opening.set(send).is_ok());
     let control = Control { lifecycle: lifecycle.clone(), commands: super::super::pipeline::channel::channel(Default::default()).0,
-        wake: std::sync::mpsc::sync_channel(1).0, fixture_openings: receive.into(),
+        wake: std::sync::Arc::new(screen_fix_native_observation::wake::WakeEvent::new(false).unwrap()), fixture_openings: receive.into(),
         opening: Default::default(), next_save: Default::default() };
     let signal = FixtureSave { kind: SaveKind::Final, executable: ExecutableIdentity::new("fixture.exe").unwrap(), affected_monitors: None };
     let opening = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(0), time: crate::protocol::SessionTimeUs(0) };
-    lifecycle.origin.set(ClockOrigin { origin_qpc: opening.qpc, qpc_frequency: QpcFrequency(std::num::NonZeroU64::MIN) }).unwrap();
+    let clock = ClockOrigin { origin_qpc: opening.qpc, qpc_frequency: QpcFrequency(std::num::NonZeroU64::MIN) };
     let _guard = lifecycle.lock();
     assert!(matches!(control.confirm_fixture_save(signal.clone()), Err(FixtureSaveError::AdmissionClosed)));
+    lifecycle.origin.set(clock).unwrap();
     publish_epoch(&lifecycle, opening, None, None);
     for _ in 0..MAX_FIXTURE_SAVES { assert!(control.confirm_fixture_save(signal.clone()).is_ok()); }
     assert!(matches!(control.confirm_fixture_save(signal.clone()), Err(FixtureSaveError::Busy)));
@@ -423,12 +443,52 @@ fn fixture_save_admission_follows_the_published_epoch_while_facts_are_locked() {
     let resumed = control.confirm_fixture_save(signal.clone()).unwrap();
     let notice = lifecycle.fixture_saves.0.pop().unwrap();
     assert_eq!((notice.id, notice.receipt.boundary), (SaveId(MAX_FIXTURE_SAVES as u64 + 2), next));
+    assert_eq!(notice.receipt.clock, clock);
     notice.finish(Ok(SaveId(MAX_FIXTURE_SAVES as u64 + 2)));
     assert!(matches!(resumed.try_recv(), Ok(Ok(_))));
+    // The routing error must reach this caller unchanged, even as the notice is dropped.
+    let partial = control.confirm_fixture_save(signal.clone()).unwrap();
+    let notice = worker.take_fixture_saves().next().unwrap();
+    let error = FixtureSaveError::PartiallyRouted { id: notice.id, admitted: 1 };
+    notice.finish(Err(error));
+    assert_eq!(partial.try_recv(), Ok(Err(error)));
+    assert_eq!(partial.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
     let pending = control.confirm_fixture_save(signal.clone()).unwrap();
     worker.close_fixture_saves();
     assert!(matches!(pending.try_recv(), Ok(Err(FixtureSaveError::AdmissionClosed))));
     assert!(matches!(control.confirm_fixture_save(signal), Err(FixtureSaveError::AdmissionClosed)));
+}
+
+#[cfg(test)]
+#[test]
+fn first_fixture_save_after_unread_resume_uses_start_clock() {
+    use crate::{capture::save::{FixtureSave, FixtureSaveError, SaveKind}, config::ExecutableIdentity, protocol::QpcFrequency};
+    let worker = super::worker::WorkerSession::still_fixture(std::env::temp_dir());
+    let lifecycle = worker.lifecycle.clone();
+    let (send, receive) = super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+    assert!(lifecycle.fixture_opening.set(send).is_ok());
+    let control = super::lifecycle::Control { lifecycle: lifecycle.clone(),
+        commands: super::super::pipeline::channel::channel(Default::default()).0,
+        wake: std::sync::Arc::new(screen_fix_native_observation::wake::WakeEvent::new(false).unwrap()), fixture_openings: receive.into(),
+        opening: Default::default(), next_save: Default::default() };
+    let clock = ClockOrigin { origin_qpc: QpcTick(1), qpc_frequency: QpcFrequency(std::num::NonZeroU64::MIN) };
+    let first = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: clock.origin_qpc, time: crate::protocol::SessionTimeUs(0) };
+    let next = AdmissionBoundary { epoch: AdmissionEpoch(2), qpc: QpcTick(2), time: clock.time(QpcTick(2)).unwrap() };
+    lifecycle.origin.set(clock).unwrap();
+    publish_epoch(&lifecycle, first, None, None);
+    publish_epoch(&lifecycle, first, None, Some(first.time));
+    publish_epoch(&lifecycle, next, None, None);
+    let signal = FixtureSave { kind: SaveKind::Final, executable: ExecutableIdentity::new("fixture.exe").unwrap(), affected_monitors: None };
+    let pending = control.confirm_fixture_save(signal).unwrap();
+    let notice = lifecycle.fixture_saves.0.pop().unwrap();
+    assert_eq!((notice.receipt.clock, notice.receipt.boundary), (clock, next));
+    assert!(lifecycle.fixture_saves.0.pop().is_err());
+    // Closing the inbox cannot resolve a request already taken by the input owner.
+    worker.close_fixture_saves();
+    assert_eq!(pending.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    drop(notice);
+    assert_eq!(pending.try_recv(), Ok(Err(FixtureSaveError::AdmissionClosed)));
+    assert_eq!(pending.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
 }
 
 #[cfg(test)]
@@ -440,11 +500,19 @@ fn ui_pause_uses_the_latest_published_phase() {
 
     let lifecycle = std::sync::Arc::new(Lifecycle::new([0; 4]));
     let (commands, mut incoming) = channel(Default::default());
-    let control = Control { lifecycle: lifecycle.clone(), commands, wake: std::sync::mpsc::sync_channel(1).0,
+    let control = Control { lifecycle: lifecycle.clone(), commands, wake: std::sync::Arc::new(screen_fix_native_observation::wake::WakeEvent::new(false).unwrap()),
         fixture_openings: channel_with_capacity(Default::default(), 1).1.into(),
         opening: Default::default(), next_save: Default::default() };
     let (status, ui_status) = channel_with_capacity(Default::default(), 1);
     let handle = SessionHandle::new(std::sync::mpsc::channel().1, control, ui_status);
+    let (publish, started) = std::sync::mpsc::sync_channel(1);
+    let start = super::super::hotkeys::StartResult::new(started);
+    assert!(publish.send(Ok(handle)).is_ok());
+    let indicator = start.observe().unwrap();
+    let handle = start.take().unwrap().unwrap();
+    assert!(std::rc::Rc::ptr_eq(&indicator, &handle));
+    assert!(start.observe().is_none());
+    drop(indicator);
     let pause = SessionCommand::Pause(PauseReason::User);
     let _guard = lifecycle.lock();
     for phase in [SessionPhase::Starting, SessionPhase::Recording, SessionPhase::Paused, SessionPhase::Stopping] {
@@ -458,11 +526,16 @@ fn ui_pause_uses_the_latest_published_phase() {
         }
         assert_eq!(handle.status().unwrap().phase, phase);
     }
+    drop(incoming);
+    assert_eq!(handle.submit(SessionCommand::Resume(PauseReason::User)), Err(CommandError::ControllerUnavailable));
+    assert!(!lifecycle.stop_requested());
+    assert_eq!(handle.submit(SessionCommand::Stop), Ok(()));
+    assert!(lifecycle.stop_requested());
 }
 
 #[cfg(test)]
 #[test]
-fn user_command_batch_keeps_every_fifo_survivor_in_order() {
+fn user_command_turn_keeps_every_fifo_survivor_in_order() {
     use super::super::pipeline::channel::{channel, CAPACITY};
     use crate::session::SessionCommand;
     let (send, mut incoming) = channel(Default::default());
@@ -471,10 +544,29 @@ fn user_command_batch_keeps_every_fifo_survivor_in_order() {
     let expected: Vec<_> = (0..CAPACITY).map(|i| if i % 3 == 0 { resume } else { pause }).collect();
     send.send(pause);
     for &command in &expected { send.send(command); }
-    let batch = super::take_user_commands(&mut incoming);
-    assert_eq!(batch.into_iter().flatten().collect::<Vec<_>>(), expected);
+    let mut turn = super::take_user_commands(&mut incoming);
+    assert_eq!(turn.next(), Some(expected[0]));
+    send.send(resume);
+    assert_eq!(turn.collect::<Vec<_>>(), expected[1..]);
+    assert_eq!(incoming.try_recv(), Ok(resume));
+    assert_eq!(incoming.depth(), 0);
+    #[cfg(feature = "dev-log")]
     assert_eq!(incoming.counts().evicted, 1);
     assert!(incoming.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_command_turn_leaves_unread_commands_in_the_fifo() {
+    use super::super::pipeline::channel::channel;
+    use crate::session::SessionCommand;
+    let (send, mut incoming) = channel(Default::default());
+    let pause = SessionCommand::Pause(PauseReason::User);
+    let resume = SessionCommand::Resume(PauseReason::User);
+    send.send(pause);
+    send.send(resume);
+    assert_eq!(super::take_user_commands(&mut incoming).next(), Some(pause));
+    assert_eq!(incoming.try_recv(), Ok(resume));
 }
 
 #[cfg(test)]
@@ -510,11 +602,11 @@ fn controller_publishes_only_the_current_input_completion_to_both_owners() {
     facts.bounds.closed = Some(cut);
     facts.accept_input_prefix(old, &notify);
     for prefix in [&mut video, &mut capture] {
-        assert!(matches!(prefix.input_processed(old), Ok(false)));
+        assert_eq!(prefix.processed_boundary(), None);
     }
     facts.accept_input_prefix(cut, &notify);
     assert_eq!(facts.pause.prefix.input, Some(cut));
     for prefix in [&mut video, &mut capture] {
-        assert!(matches!(prefix.input_processed(cut), Ok(true)));
+        assert_eq!(prefix.processed_boundary(), Some(cut));
     }
 }

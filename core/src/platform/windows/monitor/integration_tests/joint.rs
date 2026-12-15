@@ -116,10 +116,10 @@ fn joint_capture_registration_stress() {
     let mut selection_rejected = 0_u64;
     let mut violations: Vec<&str> = Vec::new();
     let mut video_accounting = None;
-    let (result, capture) = with_owner_options(false, false, true, |mut owner, open, mut receive, _, _, live, mut marks| {
+    let (result, capture) = with_owner_options(false, false, true, |mut owner, mut cpu, open, mut receive, _, _, live, mut marks| {
         let live = live.unwrap();
         let disk_gate = live.disk_gate.clone();
-        println!("PERF_ENV {}", serde_json::json!({"case":"joint","repeat":0,"fixture_root":live.root,
+        println!("PERF_ENV {}", serde_json::json!({"case":"joint","repeat":0,"fixture_root":"redacted",
             "fps":FPS,"scheduled":SCHEDULED,"registration_batch":BATCH,"queue_capacity":pipeline::channel::CAPACITY,
             "png_offer_window_slots":10,"png_planned_windows":60,"png_offer_policy":"first_available_frame_no_catchup","pixels":"128x64","pattern":"sequence_mod_256","clock":"live_qpc",
             "codec":"excluded","verifier":"excluded","final_video_slot_verdicts":"excluded"}));
@@ -164,7 +164,8 @@ fn joint_capture_registration_stress() {
                 // then account the schedule independently of consumer progress.
                 owner.pipeline.as_ref().unwrap().service();
                 owner.completion.service().unwrap_or_else(|e| panic!("{e}"));
-                owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), SIZE, now, current(open)).unwrap_or_else(|e| panic!("{e}"));
+                owner.service_ready(open, now).unwrap_or_else(|e| panic!("{e}"));
+                cpu.service(&mut owner, open);
                 diag.elapsed(0, work_begin);
                 // Ready-work service can consume an entire scheduled interval.
                 // Reobserve the schedule before refreshing policy or generating.
@@ -181,8 +182,7 @@ fn joint_capture_registration_stress() {
                     // Match CaptureOwner::run: retire/transfer old native history
                     // before copying another source. A busy pool misses this fixed
                     // offer slot; do not extend/replay the workload or wait for GPU.
-                    let ready = owner.observations.prepare_capture(&owner.device, &mut owner.images.native,
-                        &mut owner.readbacks, owner.png, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
+                    let ready = owner.images.native.free_destinations() != 0;
                     let image = if ready { try_image(&owner, open, due + 1, 0) }
                         else { diag.prepare_blocked += 1; None };
                     diag.elapsed(2, work_begin);
@@ -190,15 +190,16 @@ fn joint_capture_registration_stress() {
                         metadata.source_uncertainty_us = Some(UncertaintyUs(0));
                         let work_begin = Instant::now();
                         diag.phase = "publication";
-                        owner.images.publish(texture, metadata.clone(), &owner.painter, &mut owner.video,
-                            SIZE, Instant::now(), owner.counters, &open).unwrap_or_else(|e| panic!("{e}"));
+                        let frame = owner.images.publish(texture, metadata.clone(), &owner.painter, &mut owner.video,
+                            SIZE, Instant::now(), owner.counters, &open, &owner.media.latest().bans).unwrap_or_else(|e| panic!("{e}"));
+                        owner.still_event(frame.expect("admitted fixture frame"));
                         diag.elapsed(3, work_begin);
                         diag.generated += 1;
                         // Attribute selection to actual wall time after potentially
                         // expensive service/publication, never to a stale due slot.
                         let png_slot = (begin.elapsed().as_nanos() * u128::from(FPS) / 1_000_000_000) as u64;
                         if let Some(quarter) = diag.schedule.offer(png_slot) {
-                            if owner.observations.fixture_try_select(&owner.images.native, &metadata) {
+                            if cpu.select(&mut owner, &metadata) {
                                 diag.schedule.retained[quarter] += 1;
                             } else { selection_rejected += 1; }
                             selected += 1;
@@ -212,9 +213,14 @@ fn joint_capture_registration_stress() {
             diag.phase = "drain";
             let watchdog = Instant::now() + Duration::from_secs(300);
             let mut next_read = Instant::now();
-            while owner.video.pending.is_some() || owner.readbacks.has_pending() || !owner.observations.drained() {
+            while owner.video.pending.is_some() || owner.readbacks.has_pending() || !cpu.drained() {
                 diag.phase = "drain";
-                assert!(Instant::now() < watchdog, "joint drain watchdog, not a throughput threshold");
+                let now = Instant::now();
+                if now >= watchdog {
+                    eprintln!("PERF_LAST phase=joint_drain expected=drained actual=pending reason=watchdog video={} readback={} observations={} generated={} missed={}",
+                        owner.video.pending.is_some(), owner.readbacks.has_pending(), !cpu.drained(), diag.generated, diag.missed);
+                }
+                assert!(now < watchdog, "joint drain watchdog, not a throughput threshold");
                 owner.pipeline.as_ref().unwrap().service();
                 owner.completion.service().unwrap_or_else(|e| panic!("{e}"));
                 if Instant::now() >= next_read {
@@ -224,11 +230,13 @@ fn joint_capture_registration_stress() {
                     diag.elapsed(4, work_begin);
                     next_read = Instant::now() + Duration::from_millis(100);
                 }
-                owner.service_ready(open, owner.worker.elevated_epoch(open.boundary.epoch), SIZE, Instant::now(), current(open)).unwrap_or_else(|e| panic!("{e}"));
+                owner.service_ready(open, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
+                cpu.service(&mut owner, open);
                 owner.pipeline.as_ref().unwrap().wait(Some((Instant::now() + Duration::from_millis(10)).min(watchdog)));
             }
             diag.phase = "consumer_join";
             drop(stop);
+            eprintln!("PERF_LAST phase=joint_feed_drained generated={} missed={} reads={}", diag.generated, diag.missed, diag.reads);
             let (consumed, intervals) = consumer.join().unwrap();
             (consumed, intervals, feed_end)
         });
@@ -243,9 +251,9 @@ fn joint_capture_registration_stress() {
         if diag.schedule.offered.iter().any(|n| *n == 0) { violations.push("workload_png_offer_coverage"); }
         if diag.schedule.retained.iter().any(|n| *n == 0) { violations.push("workload_png_retained_coverage"); }
         if !registrations.iter().any(|(start, _)| *start < feed_end) { violations.push("workload_registration_outside_feed"); }
-        let timeline = slots::Timeline::new(SessionTimeUs(0), 30).unwrap();
+        let timeline = slots::Timeline::new(SessionTimeUs(0), 30).unwrap_or_else(|e| panic!("{e}"));
         let evidence = slots::Evidence::new(256);
-        marks.apply(open.boundary.epoch, timeline, &evidence).unwrap();
+        marks.apply(open.boundary.epoch, timeline, &evidence).unwrap_or_else(|e| panic!("{e}"));
         let latest = timeline.containing(current(open)).unwrap_or_else(|e| panic!("{e}"));
         let first = latest.saturating_add(1).saturating_sub(evidence.slots());
         let mut pressure_slots = [0_u64; 2];
@@ -263,13 +271,15 @@ fn joint_capture_registration_stress() {
             "evidence_window_first":first,"evidence_window_last":latest,"evidence_queue_slots":pressure_slots[0],
             "evidence_conversion_slots":pressure_slots[1],"evidence_scope":"current_ring_only_not_whole_run"}));
         diag.phase = "owner_finish";
+        eprintln!("PERF_LAST phase=joint_consumer_closed consumed={consumed}");
         owner.finish(Ok(None)).unwrap_or_else(|e| panic!("{e}"));
         diag.phase = "closed";
     });
     let (generated, consumed, sent) = video_accounting.unwrap();
-    if generated != consumed + capture.video_pressure + capture.video_discarded
+    // A successful replacement admits one frame and removes one from the FIFO.
+    // Conversion pressure is counted before submission and cannot include it.
+    if generated != consumed + sent[1] + capture.video_pressure + capture.video_discarded
         + capture.rejected_approval { violations.push("video_accounting"); }
-    if capture.video_pressure < sent[1] { violations.push("queue_loss_accounting"); }
     // Outcome contracts survive implementations that eliminate correction work.
     // Do not require a particular internal phase or a minimum processing duration.
     if result.counters.new_images + result.counters.deduplicated_jobs == 0 { violations.push("workload_no_published_png"); }
@@ -288,6 +298,10 @@ fn joint_capture_registration_stress() {
     println!("PERF_JOINT_RESULT {}", serde_json::json!({"case":"joint","repeat":0,"png":result.counters,"capture":capture,"capture_scope":"after_owner_finish",
         "register_calls":registrations.len(),"correction_calls":result.correction.len(),"observed_overlap_us":overlap,
         "overlap_requirement":"observational_zero_allowed_after_optimization","png_selected":selected,"phase_counts":result.phases,"violations":violations}));
+    if let Some(first) = violations.first() {
+        eprintln!("PERF_LAST phase=joint_verify expected_violations=0 actual={} reason={first} generated={generated} consumed={consumed} evicted={} pending={} failed={}",
+            violations.len(), sent[1], result.counters.pending_at_exit, result.counters.failed_jobs);
+    }
     assert!(violations.is_empty(), "joint contracts failed: {} (see PERF_JOINT records)", violations.join(","));
 }
 

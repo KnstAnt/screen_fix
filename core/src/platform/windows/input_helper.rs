@@ -31,11 +31,12 @@ use windows_sys::Win32::{
 
 use screen_fix_native_observation::{channel::{EVIDENCE_SLOTS, RecorderEndpoint}, wake::WakeEvent};
 
-use crate::devlog::devlog;
+#[cfg(feature = "dev-log")]
+use crate::{devlog::devlog, protocol::{DeviceId, ipc::EnvironmentChange}};
 
 use crate::protocol::{
-    DeviceId, QpcTick, SourceSequence,
-    ipc::{ConfigureInput, CoreToHelper, EnvironmentChange, HelperFailure, HelperFailureStage, HelperToCore,
+    QpcTick, SourceSequence,
+    ipc::{ConfigureInput, CoreToHelper, HelperFailure, HelperFailureStage, HelperToCore,
         InputRegistration, PacketError, Producer},
 };
 
@@ -71,9 +72,20 @@ pub(super) struct HelperShutdown {
     deadline: Instant,
 }
 
+#[cfg(feature = "dev-log")]
+type BatchEntry = (Instant, HelperToCore);
+#[cfg(not(feature = "dev-log"))]
+type BatchEntry = HelperToCore;
+
 pub(super) struct InputHelper {
     channel: RecorderEndpoint,
-    batch: VecDeque<HelperToCore>,
+    batch: VecDeque<BatchEntry>,
+    #[cfg(feature = "dev-log")]
+    traffic: crate::devlog::traffic::Counts,
+    #[cfg(feature = "dev-log")]
+    deferred: u64,
+    #[cfg(feature = "dev-log")]
+    invalidated: usize,
     wake: WakeEvent,
     process: std::sync::Arc<OwnedHandle>,
     // Closing this is the last-resort process cleanup, including parent crash.
@@ -83,6 +95,7 @@ pub(super) struct InputHelper {
     registration: Option<InputRegistration>,
     /// Devices already logged as present (`dev-log` only): the helper repeats
     /// its inventory, and dev.log names each device once while it is present.
+    #[cfg(feature = "dev-log")]
     logged_devices: std::collections::BTreeSet<DeviceId>,
 }
 
@@ -99,6 +112,16 @@ fn stage_batch<T>(batch: &mut VecDeque<T>, mut receive: impl FnMut() -> Result<O
         batch.push_back(record);
     }
     Ok(if dispatch() { state } else { Intake::Deferred })
+}
+
+#[cfg(feature = "dev-log")]
+impl Drop for InputHelper {
+    fn drop(&mut self) {
+        self.traffic.abandoned.fetch_add(self.invalidated as u64, std::sync::atomic::Ordering::Relaxed);
+        self.traffic.report("input_local_batch", "record", "drop", EVIDENCE_SLOTS);
+        crate::devlog::devlog!("fifo", "input_local_pending={} deferred={} invalidated={} ipc_sender_counts=NA",
+            self.batch.len(), self.deferred, self.invalidated);
+    }
 }
 
 impl InputHelper {
@@ -160,6 +183,13 @@ impl InputHelper {
         let process = std::sync::Arc::new(process);
         Ok((HelperExit(process.clone()), Self {
             channel, batch: VecDeque::new(), wake, process, job: Some(job), received: [None; Producer::ALL.len()], progress: [None; Producer::ALL.len()], registration: None,
+            #[cfg(feature = "dev-log")]
+            traffic: Default::default(),
+            #[cfg(feature = "dev-log")]
+            deferred: 0,
+            #[cfg(feature = "dev-log")]
+            invalidated: 0,
+            #[cfg(feature = "dev-log")]
             logged_devices: Default::default(),
         }))
     }
@@ -190,15 +220,34 @@ impl InputHelper {
 
     fn drain(&mut self, dispatch: impl FnOnce() -> bool, mut consume: impl FnMut(HelperToCore))
         -> Result<Intake, HelperError> {
+        #[cfg(not(feature = "dev-log"))]
         let intake = stage_batch(&mut self.batch, || self.channel.receive(), dispatch);
+        #[cfg(feature = "dev-log")]
+        let intake = {
+            use std::sync::atomic::Ordering::Relaxed;
+            let before = self.batch.len();
+            let result = stage_batch(&mut self.batch, || self.channel.receive().map(|record|
+                record.map(|value| (Instant::now(), value))), dispatch);
+            let added = (self.batch.len() - before) as u64;
+            self.traffic.attempts.fetch_add(added, Relaxed);
+            self.traffic.accepted.fetch_add(added, Relaxed);
+            self.traffic.peak(self.batch.len() as u64);
+            if matches!(result, Ok(Intake::Deferred)) { self.deferred += 1; }
+            result
+        };
         if matches!(intake, Ok(Intake::Deferred)) { return Ok(Intake::Deferred); }
         // On protocol failure still dispatch the valid prefix before reporting it.
         while let Some(record) = self.batch.pop_front() {
+            #[cfg(feature = "dev-log")]
+            let record = { self.traffic.received(record.0.elapsed()); record.1 };
             if let Err(error) = self.validate(&record) {
+                #[cfg(feature = "dev-log")]
+                { self.invalidated += self.batch.len(); }
                 self.batch.clear();
                 return Err(error);
             }
-            if crate::devlog::ENABLED { devlog_record(&record, &mut self.logged_devices); }
+            #[cfg(feature = "dev-log")]
+            devlog_record(&record, &mut self.logged_devices);
             consume(record);
         }
         intake.map_err(HelperError::Protocol)
@@ -296,6 +345,7 @@ impl InputHelper {
 /// A brief dev.log line for a status-like helper record. Input and progress
 /// records are not logged; a device logs its id and kind only, never its
 /// descriptor strings, and only when it becomes present.
+#[cfg(feature = "dev-log")]
 fn devlog_record(record: &HelperToCore, logged_devices: &mut std::collections::BTreeSet<DeviceId>) {
     match record {
         HelperToCore::DeviceArrived { descriptor, .. } => if logged_devices.insert(descriptor.id) {
@@ -508,6 +558,8 @@ fn resume_during_intake_keeps_the_batch_in_fifo_order() {
         if item == Some(2) { paused.set(false); }
         Ok(item)
     }, || paused.get()).unwrap();
+    #[cfg(feature = "dev-log")]
+    println!("PERF_FIFO input_batch capacity={EVIDENCE_SLOTS} intake={intake:?} retained={}", batch.len());
     assert_eq!(intake, Intake::Deferred);
     assert_eq!(batch.len(), 2);
 

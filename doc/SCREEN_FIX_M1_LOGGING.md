@@ -1,5 +1,27 @@
 # Still pipeline logging and diagnostics
 
+## Monitor pressure
+
+The dev-log monitor records conversion busy and missing encoder input. The still_buffer series are promote, evict_unconfirmed and evict_selected. The physical allocation count includes the two arrival places. No video queue-full series is maintained. Ordinary FIFO eviction does not generate an extra journal row. The controller’s dedicated hotkey result path retains its own terminal outcome and loss evidence.
+
+## Controller lifetime · R17 v7
+
+The controller has a fresh thread-local diagnostic producer per attempt. Release it after the last attempt log line on success, failed setup, cancellation, timeout, controller error and shutdown, including unwinding. Release is local and nonblocking. Clear the clock with the producer. Do not retain it until another Start or thread exit. The writer drains after all actual producers leave and emits devlog_end once. Delayed owners retain only their original sender. Neither UI nor the controller joins the writer or waits for closure. A stalled producer can still delay the end of its own file.
+
+Remove diagnostics for the deleted native hotkey FIFO and its claim/return. Required control loss evidence belongs to Context with or without dev-log. Transport diagnostics cannot govern admission, prove delivery or substitute for recorder_control_gap.
+
+## Input, Done and Append, 14 December 2026
+
+These FIFO routes silently discard the oldest packet under pressure. No per-operation displacement report, gap, receipt, retry or inferred loss is produced. Existing generic transport instrumentation stays isolated behind its build flag and has no bearing on delivery. Evidence diagnostics describe records read by the writer, prefix processing and the actual seal. A successful seal describes the surviving records only. Closing the Prefix reply terminates that request.
+
+## Diagnostics through P6/08, 13 December 2026
+
+The [M1 decisions of 13 December 2026](SCREEN_FIX_M1_SPEC_ADDENDUM.md#m1-decisions-of-13-december-2026) preserve mandatory output accounting. The dev-log build alone adds transport measurements, loss detail and diagnostic clock work in production. Existing native unit tests can observe their own test counters. The producer preserves the original QPC, UTC and thread details. The writer derives session time from the typed accepted Start marker in its FIFO. Show a dash before the marker, without a tick or for a pre-origin tick. A lost marker is never replayed. A direct session_us request uses its local binding or returns None. Never use disk-write time as the observed time.
+
+At an actual reason or power eviction log channel, recipient, kind, source QPC if available, detection QPC and loss count. Reasons include direction and count by kind. Power includes the cycle, monitor where applicable and count for that FIFO. For the four correction queues detect returned losses after dispatching direct deadlines. Detection can be later than eviction. A weak sender keeps callbacks independent of thread-local producer setup. When available the loss path samples QPC twice, UTC and current thread, formats the record and submits it to the bounded log. That record can itself be lost. Logging never executes evicted work.
+
+For measurement separate exit status from output completeness, startup from steady service and unavailable stages from measured zero. Check the final log drain and required signal rows. Preserve redaction. Attribute FIFO operations separately to history, direct withdrawals and publication. Keep the PNG stress matrix of nine cases at prefixes 1, 20 and 80 with three repetitions each. Separate per-epoch readiness, link changes, comparison and cleanup. Nested durations cannot be added to their parent measurement. The FIFO pressure checks inspect surviving messages, sealed revision, installed rows and files. Windows execution and performance qualification remain outstanding.
+
 Date: 2026-12-02. Implementation prepared; static review recorded separately.
 No assistant build or test run.
 
@@ -18,12 +40,15 @@ incompatible at compile time. No runtime configuration switch was added.
 
 ## Coverage and rate limits
 
-- Resource configuration logs native extent, GPU4/RAM20/staging1 capacity and
-  allocated native/RAM bytes once per successful resource epoch.
-- `still_buffer` uses bounded RunLog series: spill, promotion, eviction/rejection
-  for each category, GPU/readback wait, readback submission, retired-owner wait,
-  and certified irrelevant release without copying. First occurrence is written;
-  subsequent repetitions are counted per second and flushed at boundaries/drop.
+- The `still_buffer` configuration record reports the native extent, four GPU
+  slots, 22 allocated CPU buffers (`ram_slots`), one staging slot and allocated
+  bytes per resource epoch. The working burst limit (`ram_limit`) is 20.
+  The two remaining buffers support incoming copies. A resize can leave older
+  buffers in use while the new allocation is active.
+- `still_buffer` emits `promote`, `evict_selected` and `evict_unconfirmed`.
+  Each RunLog writes the first occurrence and summarizes repetitions at
+  one-second intervals and on flush. Spill and rejection counts are separate
+  numeric metrics.
 - Readback refusal/expiry/cancellation logs its stage and typed reason through
   one bounded path. Failed preparation is never labelled successful submission.
   Map errors include component, stage and the existing full error/native message.
@@ -64,7 +89,6 @@ swap without fictitious peaks; stale allocation tokens; and independent pools.
 The existing burst fixtures remain the data-path regression with logging enabled.
 Static review is not evidence that these tests passed or that hardware timing
 meets T22. The logging sink is optional: write failure still cannot fail recording.
-
 
 ## E2 pipeline readiness diagnostics
 
@@ -158,7 +182,7 @@ rebuilt, negative and changed-query paths have no unconditional positive result.
 They distinguish the repeated identical-query path from Exact/negative/Pending paths;
 they do not count unrelated final verifier or displayed-interval queries. Epoch and
 snapshot/transaction IDs retain the lookup identity; caller items are frame sequences.
-Withdrawal and pre/post-PNG publication checks remain unchanged.
+This measurement did not change publication checks. The current withdrawal and cleanup rules are specified above.
 
 `repair_scan` emits one compact aggregate for each `stage_video` grouping lifecycle,
 never per frame. `scope=final_global` is the final path whose input root is also its

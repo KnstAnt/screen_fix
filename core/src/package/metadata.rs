@@ -2,4 +2,4 @@
 //! type, the live publisher and the read-only view.
 
 pub use super::{error::*, manifest::*, reader::PackageReader};
-pub(crate) use super::owner::{AttemptFaults, AttemptLayout, MetadataOwner};
+pub(crate) use super::owner::{AttemptFaults, AttemptLayout, MetadataOwner, PreparedRecording};

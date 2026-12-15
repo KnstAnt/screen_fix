@@ -21,7 +21,7 @@ pub(super) use startup::CheckReply;
 mod transitions;
 mod worker;
 
-pub(super) use environment::{CorrectionOwner, AwakeElapsed, AwakeMark, BufferRequest, SuspendMarks, SuspendWatch};
+pub(super) use environment::{PowerState, MonitorPower, CorrectionOwner, AwakeElapsed, AwakeMark, BufferRequest, SuspendMarks, SuspendWatch};
 pub(super) use facts::{ControlInbox, ControlPrefix};
 pub(crate) use lifecycle::Control;
 pub(super) use source::{ActiveSourceProof, SourceChange, SourceDispatch, SourcePreparation, VisitCoverage};
@@ -30,17 +30,18 @@ pub(super) use worker::{
     Admission, FixtureNotice, InputFailure, PauseProducer, PausedVideo, Receipt, VideoFailure, WorkerSession,
 };
 
+#[cfg(feature = "dev-log")]
+use std::sync::atomic::Ordering;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::AtomicBool,
         mpsc::{self, Receiver},
     },
-    thread,
     time::{Duration, Instant},
 };
 
-use screen_fix_native_observation::StaticLease;
+use screen_fix_native_observation::{StaticLease, wake::WakeEvent};
 
 use crate::{
     CaptureError,
@@ -50,13 +51,13 @@ use crate::{
     protocol::{QpcFrequency, QpcTick, UtcAnchor},
     session::{
         AdmissionBoundary, PauseReason, SessionCommand, SessionHandle, SessionPhase, SessionResult, SessionStatus, StartupStep,
-        fault::{FaultOutcome, FaultReport, PendingFaults},
-        hotkey::{ControlLoss, ControlNotice, ControlOutcome, HotkeyActivation, RecorderAction},
+        fault::{FaultLog, FaultOutcome, FaultReport, PendingFaults},
+        hotkey::{ControlNotice, ControlOutcome, HotkeyActivation, HotkeyBindings, RecorderAction},
     },
     util::keep_earlier,
 };
 
-use super::{ProbeError, clock, hotkeys::ActiveHotkeys};
+use super::{ProbeError, clock, hotkeys::{ControllerInput, NATIVE_TURN}};
 
 use facts::{CompletePublication, Facts};
 use lifecycle::Lifecycle;
@@ -74,7 +75,6 @@ const HOTKEY_PROGRESS_GAP: Duration = Duration::from_millis(250);
 static RECORDING_OWNED: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct MonitorLaunch {
-    pub start: mpsc::SyncSender<media::LaunchRequest>,
     pub ready: Vec<mpsc::SyncSender<super::monitor::Ready>>,
     pub admitted: Receiver<Vec<super::monitor::Ready>>,
 }
@@ -130,34 +130,41 @@ impl PackageLimits {
 pub(super) struct PublicationDecision {
     pub health: crate::package::journal::CaptureHealthReceiver,
     pub monitors: MonitorLaunch,
-    pub repair: Receiver<std::io::Result<RepairStart>>,
-    pub complete: Receiver<std::io::Result<()>>,
+    pub events: Receiver<MetadataEvent>,
 }
 
-pub(crate) fn spawn(
+// The owner can run one attempt without making its state live as long as the owner.
+pub(super) fn prepare_attempt(
     config: ResolvedCaptureConfig,
-    hotkeys: ActiveHotkeys,
+    keys: [u16; 4],
+    wake: Arc<WakeEvent>,
     trigger: Option<HotkeyActivation>,
-) -> Result<SessionHandle, CaptureError> {
+) -> Result<(SessionHandle, impl FnOnce(&mut ControllerInput) -> Option<HotkeyBindings>), CaptureError> {
     let lease = StaticLease::claim(&RECORDING_OWNED)
         .ok_or_else(|| failure("Start recording", "The previous recording still owns capture or output resources."))?;
     let mut facts = Facts::default();
-    let lifecycle = Arc::new(Lifecycle::for_controller(hotkeys.virtual_keys(), &facts));
+    let lifecycle = Arc::new(Lifecycle::for_controller(keys, &facts, config.monitors().iter().map(|m| m.id)));
     let (fixture_opening, fixture_openings) = super::pipeline::channel::channel_with_capacity(Default::default(), 1);
     lifecycle.fixture_opening.set(fixture_opening).map_err(|_| failure("Initialize fixture saves", "Duplicate admission channel"))?;
     let (commands, incoming) = super::pipeline::channel::channel(Default::default());
+    #[cfg(feature = "dev-log")]
+    commands.classify(&["Pause", "Resume", "Stop"], |command| match command {
+        SessionCommand::Pause(_) => 0, SessionCommand::Resume(_) => 1, SessionCommand::Stop => 2,
+    });
     let (status, ui_status) = super::pipeline::channel::channel_with_capacity(Default::default(), 1);
     let initial = facts.status_view();
     status.send(initial.clone());
-    let (wake, woken) = mpsc::sync_channel(1);
     let (complete, result) = mpsc::sync_channel(1);
     let (ready, initialized) = mpsc::sync_channel(1);
-    let (reports, report_inbox) = super::pipeline::channel::channel_with_capacity(Default::default(), 1);
-    let (updates, update_inbox) = super::pipeline::channel::channel_with_capacity(Default::default(), 1);
-    let (publication, complete_decision) = mpsc::sync_channel(1);
-    let (repair_command, repair_decision) = mpsc::sync_channel(1);
+    let (reports, report_inbox) = super::pipeline::channel::channel(Default::default());
+    let (updates, update_inbox) = super::pipeline::channel::channel(Default::default());
+    // Each next milestone is emitted by the owner after consuming the previous event.
+    let (publication, events) = mpsc::sync_channel(1);
     let lease = Arc::new(lease);
-    let (start, media_request) = mpsc::sync_channel(1);
+    // Journals, live repair and PNG can queue together. PNG submits Media
+    // only after its own launch request has been consumed. The same route
+    // carries the metadata owner's finalization milestones afterwards.
+    let (start, media_request) = mpsc::sync_channel(3);
     let media = media::MediaOwners::new(media_request, lease.clone());
     let (release, admitted) = mpsc::sync_channel(1);
     let (ready_monitors, inputs) = config.monitors().iter().map(|_| {
@@ -165,26 +172,28 @@ pub(crate) fn spawn(
         (ready, (receive, None))
     }).unzip();
     let monitors = MonitorStartup { inputs, release: Some(release) };
-    let (health_sender, health) = crate::package::journal::capture_health_channel(config.monitors().len());
-    let decision = PublicationDecision { health, monitors: MonitorLaunch { start: start.clone(), ready: ready_monitors, admitted }, repair: repair_decision, complete: complete_decision };
-    let (snapshot, snapshot_requests) = mpsc::sync_channel(1);
+    let (health_sender, health) = crate::package::journal::capture_health_channel();
+    let decision = PublicationDecision { health, monitors: MonitorLaunch { ready: ready_monitors, admitted }, events };
     let endpoint = WorkerSession {
         health: Some(health_sender.clone()),
         launch: Some(start),
         correction: None,
-        encoder_history: None,
-        updates: Some(updates), reports: Some(reports), snapshot: Some(snapshot),
+        updates: Some(updates), reports: Some(reports),
         lifecycle: Arc::clone(&lifecycle),
         config: Arc::new(config),
         ready,
         wake: wake.clone(),
     };
     let controller_lifecycle = Arc::clone(&lifecycle);
-    thread::Builder::new().name("session-controller".into()).spawn(move || {
+    let control = Control {
+        lifecycle, commands, wake, fixture_openings: fixture_openings.into(),
+        opening: Default::default(), next_save: Default::default(),
+    };
+    let attempt = move |hotkeys: &mut ControllerInput| {
         facts.reports.context_health = Some(health_sender);
-        let log_input = crate::devlog::begin_attempt(&controller_lifecycle.origin);
+        let (_log_scope, log_input) = crate::devlog::begin_attempt();
         let config = endpoint.config.clone();
-        let inbox = Inbox { media, monitors, repair_command: Some(repair_command), repair_ready: false, publication: Some(publication), manifest_ready: false, activities: Default::default(), source_at: None, coverage: Default::default(), disk: None, video_times: Default::default(), updates: update_inbox, status: status.clone(), last_status: initial, reports: report_inbox, snapshot_requests, commands: incoming, wake: woken, ready: initialized };
+        let inbox = Inbox { media, monitors, repair_ready: false, publication: Some(publication), manifest_ready: false, activities: Default::default(), source_at: None, coverage: Default::default(), disk: None, video_times: Default::default(), updates: update_inbox, status: status.clone(), last_status: initial, reports: report_inbox, commands: incoming, ready: initialized };
         let result = run(&controller_lifecycle, &mut facts, inbox, endpoint, hotkeys, trigger, decision, lease, log_input)
             .map_err(|error| {
                 source::receive_source_failure(&controller_lifecycle, &mut facts);
@@ -216,16 +225,26 @@ pub(crate) fn spawn(
                 error.additional_failures().iter()
                     .map(|failure| (failure.component().label(), failure.operation(), failure.native_code())).collect::<Vec<_>>()),
         }
+        #[cfg(feature = "dev-log")]
+        devlog!("stop", "phase=controller_return request={:?} requested={} request_qpc={:?} outcome={:?} ok={} qpc={:?} start_available={}",
+            controller_lifecycle.stop_request.get(), controller_lifecycle.stop_requested(),
+            controller_lifecycle.stop_request.get().and_then(|(_, tick)| tick.map(|qpc| qpc.0)),
+            result.as_ref().ok().map(|message| message.outcome), result.is_ok(), clock::qpc().ok(), !RECORDING_OWNED.load(Ordering::Acquire));
         status.send(final_status);
+        #[cfg(feature = "dev-log")]
+        devlog!("fifo", "controller_status={:?}", status.counts());
         controller_lifecycle.close_startup_checks();
         controller_lifecycle.pipeline_notify().publish(super::pipeline::Event::Control);
+        let pending = hotkeys.retire();
+        #[cfg(not(feature = "dev-log"))]
         let _ = complete.try_send(result);
-    }).map_err(|error| CaptureError::owned(FailureComponent::Controller, "Start the session controller", None, error.to_string()))?;
-    let control = Control {
-        lifecycle, commands, wake, fixture_openings: fixture_openings.into(),
-        opening: Default::default(), next_save: Default::default(),
+        #[cfg(feature = "dev-log")]
+        let sent = complete.try_send(result).is_ok();
+        #[cfg(feature = "dev-log")]
+        devlog!("stop", "phase=result_sent sent={} qpc={:?} start_available={}", sent, clock::qpc().ok(), !RECORDING_OWNED.load(Ordering::Acquire));
+        pending
     };
-    Ok(SessionHandle::new(result, control, ui_status))
+    Ok((SessionHandle::new(result, control, ui_status), attempt))
 }
 
 #[derive(Default, Clone, Copy)]
@@ -266,20 +285,16 @@ pub(super) enum ActivityUpdate {
     Input(usize, InputFailure),
     VideoReport(crate::session::VideoReport),
     InputReport(InputFailure, crate::package::diagnostics::ReportOutcome),
-    Finished,
 }
 
 #[derive(Default)]
 struct ActivityReports {
     inputs: std::collections::BTreeMap<usize, InputFailure>,
     input_results: std::collections::BTreeMap<(&'static str, crate::protocol::SessionTimeUs), crate::package::diagnostics::ReportOutcome>,
-    finished: bool,
 }
 
 impl ActivityReports {
     fn apply(&mut self, events: Vec<ActivityUpdate>, status: &mut SessionStatus) {
-        use crate::package::diagnostics::ReportOutcome;
-        use crate::session::VideoReport;
         if events.is_empty() { return; }
         for event in events {
             match event {
@@ -294,28 +309,57 @@ impl ActivityReports {
                 ActivityUpdate::InputReport(loss, outcome) => {
                     self.input_results.insert((loss.operation, loss.at), outcome);
                 }
-                ActivityUpdate::Finished => self.finished = true,
             }
         }
-        let unavailable = || ReportOutcome::Unavailable { native_code: None };
         if let Some((_, last)) = self.inputs.last_key_value() {
             status.input_unavailable = Some(last.operation);
-            status.input_report = self.input_results.get(&(last.operation, last.at)).cloned()
-                .or_else(|| self.finished.then(unavailable));
+            status.input_report = self.input_results.get(&(last.operation, last.at)).cloned();
         }
-        if self.finished {
-            for id in &status.video_unavailable {
-                if !status.video_reports.iter().any(|r| r.monitor == *id) {
-                    status.video_reports.push(VideoReport { monitor: *id, outcome: unavailable() });
-                }
+    }
+
+    fn finish(&self, status: &mut SessionStatus) {
+        use crate::package::diagnostics::ReportOutcome;
+        use crate::session::VideoReport;
+        let unavailable = || ReportOutcome::Unavailable { native_code: None };
+        if !self.inputs.is_empty() && status.input_report.is_none() {
+            status.input_report = Some(unavailable());
+        }
+        for id in &status.video_unavailable {
+            if !status.video_reports.iter().any(|r| r.monitor == *id) {
+                status.video_reports.push(VideoReport { monitor: *id, outcome: unavailable() });
             }
         }
     }
 }
 
-pub(super) struct ReportRequest {
-    close_health: bool,
-    reply: mpsc::SyncSender<ReportSnapshot>,
+pub(super) enum Milestone {
+    CaptureEnded,
+    CleanupFinished,
+}
+
+pub(super) enum MetadataEvent {
+    Journals(JournalReport),
+    Repair(std::io::Result<RepairStart>),
+    Package(ReportSnapshot),
+    Complete(std::io::Result<()>),
+}
+
+pub(in crate::platform::windows) struct JournalReport {
+    pub origin: Option<crate::protocol::ClockOrigin>,
+    pub limits: PackageLimits,
+    pub cutoff: Option<AdmissionBoundary>,
+    pub inputs: Vec<InputFailure>,
+    pub registration: Option<crate::protocol::ipc::InputRegistration>,
+}
+
+impl JournalReport {
+    fn from_facts(facts: &Facts, activities: &ActivityReports) -> Self {
+        Self {
+            limits: PackageLimits::from_facts(facts), registration: facts.status.input_ready,
+            origin: facts.bounds.origin.get().copied(), cutoff: facts.bounds.closed,
+            inputs: activities.inputs.values().copied().collect(),
+        }
+    }
 }
 
 pub(in crate::platform::windows) struct ReportSnapshot {
@@ -323,8 +367,6 @@ pub(in crate::platform::windows) struct ReportSnapshot {
     pub limits: PackageLimits,
     pub faults: FaultOutcome,
     pub clock: Option<crate::package::metadata::AttemptClock>,
-    pub inputs: Vec<InputFailure>,
-    pub registration: Option<crate::protocol::ipc::InputRegistration>,
     pub video_reports: Vec<crate::session::VideoReport>,
     pub input_report: Option<crate::package::diagnostics::ReportOutcome>,
     pub source: Option<crate::package::metadata::SourceEvidence>,
@@ -344,7 +386,6 @@ pub(super) struct StillDrainUpdate {
 pub(super) struct ControllerUpdates {
     omitted_health: u64,
     completed_prefix: Option<AdmissionBoundary>,
-    repair_ready: bool,
     repaired: Option<u64>,
     manifest_ready: bool,
     pause: Vec<PauseUpdate>,
@@ -366,6 +407,14 @@ pub(super) struct ControllerUpdates {
 }
 
 impl ControllerUpdates {
+    fn drain(receive: &mut super::pipeline::channel::Receiver<Self>) -> Option<Self> {
+        (0..receive.depth()).map_while(|_| receive.try_recv().ok()).reduce(|earlier, mut later| {
+            later.merge(earlier);
+            later
+        })
+    }
+
+
     fn merge(&mut self, mut older: Self) {
         self.visit_cuts.extend(older.visit_cuts);
         older.visits.append(&mut self.visits);
@@ -386,7 +435,6 @@ impl ControllerUpdates {
         self.completed_prefix = self.completed_prefix.or(older.completed_prefix);
         self.repaired = self.repaired.or(older.repaired);
         self.omitted_health = self.omitted_health.saturating_add(older.omitted_health);
-        self.repair_ready |= older.repair_ready;
         self.manifest_ready |= older.manifest_ready;
         older.stills.append(&mut self.stills);
         self.stills = older.stills;
@@ -414,9 +462,8 @@ impl ControllerUpdates {
 struct Inbox {
     media: media::MediaOwners,
     monitors: MonitorStartup<super::monitor::Ready>,
-    repair_command: Option<mpsc::SyncSender<std::io::Result<RepairStart>>>,
     repair_ready: bool,
-    publication: Option<mpsc::SyncSender<std::io::Result<()>>>,
+    publication: Option<mpsc::SyncSender<MetadataEvent>>,
     manifest_ready: bool,
     activities: ActivityReports,
     source_at: Option<Instant>,
@@ -427,37 +474,40 @@ struct Inbox {
     status: super::pipeline::channel::Sender<SessionStatus>,
     last_status: SessionStatus,
     reports: super::pipeline::channel::Receiver<PendingFaults>,
-    snapshot_requests: Receiver<ReportRequest>,
     commands: super::pipeline::channel::Receiver<SessionCommand>,
-    wake: Receiver<()>,
     /// The recording worker's readiness.
     ready: Receiver<()>,
 }
 
-/// Collect this turn's FIFO survivors before executing any lifecycle transition.
+/// Keep the turn bounded even if another command arrives during a transition.
+/// Only remove the next survivor when the controller is ready to handle it.
 fn take_user_commands(
     incoming: &mut super::pipeline::channel::Receiver<SessionCommand>,
-) -> [Option<SessionCommand>; super::pipeline::channel::CAPACITY] {
-    let mut commands = [None; super::pipeline::channel::CAPACITY];
-    for slot in &mut commands {
-        let Ok(command) = incoming.try_recv() else { break; };
-        *slot = Some(command);
-    }
-    commands
+) -> impl Iterator<Item = SessionCommand> + '_ {
+    (0..incoming.depth()).map_while(move |_| incoming.try_recv().ok())
 }
 
 impl Facts {
     fn accept_input_prefix(&mut self, cutoff: AdmissionBoundary, notify: &super::pipeline::Notify) {
         if self.bounds.closed == Some(cutoff) && self.pause.prefix.input != Some(cutoff) {
             self.pause.prefix.input = Some(cutoff);
+            #[cfg(feature = "dev-log")]
+            devlog!("pause_prefix", "receive input cutoff={cutoff:?} qpc={:?}", clock::qpc().ok());
             notify.input_processed(cutoff);
         }
     }
 }
 
 impl Inbox {
+    #[cfg(feature = "dev-log")]
+    fn report_transport(&self) {
+        devlog!("fifo", "controller_updates={:?} faults={:?} commands={:?}",
+            self.updates.counts(), self.reports.counts(), self.commands.counts());
+        for op in self.commands.operation_counts() { devlog!("fifo", "controller_command={op:?}"); }
+    }
+
     fn receive_updates(&mut self, lifecycle: &Lifecycle, facts: &mut Facts) {
-        if let Ok(batch) = self.updates.try_recv() {
+        if let Some(batch) = ControllerUpdates::drain(&mut self.updates) {
             facts.reports.omitted_health = facts.reports.omitted_health.saturating_add(batch.omitted_health);
             if let Some(cutoff) = batch.completed_prefix
                 && facts.status.phase == SessionPhase::Stopping && facts.bounds.closed == Some(cutoff) {
@@ -466,7 +516,7 @@ impl Inbox {
             if let Some(revision) = batch.repaired && let Some(repair) = &mut facts.repair {
                 repair.verified_revision.get_or_insert(revision);
             }
-            self.repair_ready |= batch.repair_ready;
+            self.repair_ready |= batch.completed_prefix.is_some();
             self.manifest_ready |= batch.manifest_ready;
             let previous = facts.still_finalization_until;
             for update in batch.stills { facts.apply_still_drain(update); }
@@ -477,12 +527,20 @@ impl Inbox {
                 match update {
                     PauseUpdate::Range(cut, range) if facts.bounds.closed == Some(cut) => {
                         facts.pause.prefix.video_ranges.insert(range.monitor);
+                        #[cfg(feature = "dev-log")]
+                        devlog!("pause_prefix", "receive range monitor={:?} cutoff={cut:?} qpc={:?}", range.monitor, clock::qpc().ok());
                     }
                     PauseUpdate::Segment(cut, id, at) if facts.bounds.closed == Some(cut) => {
                         facts.pause.prefix.video.entry(id).or_insert(at);
+                        #[cfg(feature = "dev-log")]
+                        devlog!("pause_prefix", "receive segment monitor={id:?} cutoff={cut:?} qpc={:?}", clock::qpc().ok());
                     }
                     PauseUpdate::Finished(cut, producer) if facts.bounds.closed == Some(cut)
-                        && facts.status.phase == SessionPhase::Paused => { facts.pause.prefix.finished.insert(producer); }
+                        && facts.status.phase == SessionPhase::Paused => {
+                        facts.pause.prefix.finished.insert(producer);
+                        #[cfg(feature = "dev-log")]
+                        devlog!("pause_prefix", "receive finished producer={producer:?} cutoff={cut:?} qpc={:?}", clock::qpc().ok());
+                    }
                     _ => {}
                 }
             }
@@ -535,41 +593,74 @@ impl Inbox {
         }
     }
 
-    fn receive_faults(&mut self, lifecycle: &Lifecycle, facts: &mut Facts) {
-        // Acquire the snapshot request before draining: all reports preceding
-        // the request must already be visible in the report channel.
-        let snapshot = self.snapshot_requests.try_recv().ok();
-        if snapshot.is_some() { self.receive_updates(lifecycle, facts); }
-        let batch = self.reports.try_recv().ok();
-        if !self.repair_ready && !self.manifest_ready && snapshot.is_none() && batch.is_none() && lifecycle.first_attempt.get().is_none() { return; }
+    fn receive_faults(&mut self, lifecycle: &Lifecycle, facts: &mut Facts, milestone: Option<Milestone>) {
+        let batch = (0..self.reports.depth()).map_while(|_| self.reports.try_recv().ok())
+            .reduce(|earlier, mut later| { later.merge(earlier); later });
         source::receive_source_failure(lifecycle, facts);
         facts.receive_first_attempt();
         if let Some(mut batch) = batch {
             for report in batch.reports.drain(..) { facts.record_fault(report); }
             batch.finish(&mut facts.reports.faults);
         }
-        if std::mem::take(&mut self.repair_ready) && let Some(command) = self.repair_command.take() {
+        if std::mem::take(&mut self.repair_ready) && let Some(events) = &self.publication {
             let decision = lifecycle.begin_repair(facts).map(|()| RepairStart {
                 clock: facts.attempt_clock(), limits: PackageLimits::from_facts(facts),
             });
-            let _ = command.try_send(decision);
+            let _ = events.try_send(MetadataEvent::Repair(decision));
         }
         if std::mem::take(&mut self.manifest_ready) && let Some(publication) = self.publication.take() {
             let decision = lifecycle.authorize_complete_publication(facts);
-            let _ = publication.try_send(decision);
+            #[cfg(feature = "dev-log")]
+            devlog!("stop", "phase=authorize_complete ok={} revision={:?} qpc={:?}",
+                decision.is_ok(), facts.repair.as_ref().and_then(|repair| repair.verified_revision), clock::qpc().ok());
+            let _ = publication.try_send(MetadataEvent::Complete(decision));
         }
-        if let Some(request) = snapshot {
-            if request.close_health { facts.reports.context_health.take(); }
-            let _ = request.reply.try_send(ReportSnapshot {
-                omitted_health: facts.reports.omitted_health,
-                limits: PackageLimits::from_facts(facts),
-                faults: facts.reports.faults.outcome(), registration: facts.status.input_ready, clock: facts.attempt_clock(),
-                inputs: self.activities.inputs.values().copied().collect(),
-                input_report: facts.status.input_report.clone(), video_reports: facts.status.video_reports.clone(),
-                source: source::source_evidence(facts),
-            });
+        match (milestone, &self.publication) {
+            (Some(Milestone::CaptureEnded), Some(events)) => {
+                // Input and capture have ended. The controller produces suspend health
+                // only during Pause. Context still drains its existing input.
+                facts.reports.context_health.take();
+                let _ = events.try_send(MetadataEvent::Journals(JournalReport::from_facts(facts, &self.activities)));
+            }
+            (Some(Milestone::CleanupFinished), Some(events)) => {
+                self.activities.finish(&mut facts.status);
+                let _ = events.try_send(MetadataEvent::Package(ReportSnapshot {
+                    omitted_health: facts.reports.omitted_health,
+                    limits: PackageLimits::from_facts(facts),
+                    faults: facts.reports.faults.outcome(), clock: facts.attempt_clock(),
+                    input_report: facts.status.input_report.clone(), video_reports: facts.status.video_reports.clone(),
+                    source: source::source_evidence(facts),
+                }));
+            }
+            _ => {}
         }
     }
+}
+
+fn overdue_hotkeys(elapsed: AwakeElapsed) -> bool {
+    matches!(elapsed, AwakeElapsed::Known(gap) if gap > HOTKEY_PROGRESS_GAP)
+}
+
+#[cfg(test)]
+#[test]
+fn hotkey_gaps_only_cover_known_awake_time_above_the_limit() {
+    let frequency = QpcFrequency(std::num::NonZeroU64::new(1_000).unwrap());
+    let last = AwakeMark { qpc: QpcTick(10), suspends: 0 };
+    let awake = SuspendMarks::default();
+    for (delta, overdue) in [(50, false), (200, false), (250, false), (251, true)] {
+        assert_eq!(overdue_hotkeys(awake.since(last, QpcTick(10 + delta), frequency)), overdue);
+    }
+    let mut slept = SuspendMarks { sequence: 1, suspend: Some(QpcTick(20)), resume: Some(QpcTick(1020)) };
+    assert!(!overdue_hotkeys(slept.since(last, QpcTick(1260), frequency)));
+    assert!(overdue_hotkeys(slept.since(last, QpcTick(1261), frequency)));
+    slept.resume = None;
+    assert!(!overdue_hotkeys(slept.since(last, QpcTick(1261), frequency)));
+}
+
+fn wait_for_events(input: &ControllerInput, wait: Duration) -> Result<(), CaptureError> {
+    let millis = wait.as_nanos().div_ceil(1_000_000).min(u128::from(u32::MAX - 1)) as u32;
+    input.wake.wait_messages(millis).map_err(|error|
+        CaptureError::owned(FailureComponent::Controller, "Wait for controller events", error.raw_os_error(), error.to_string()))
 }
 
 fn run(
@@ -577,7 +668,7 @@ fn run(
     facts: &mut Facts,
     mut inbox: Inbox,
     endpoint: WorkerSession,
-    hotkeys: ActiveHotkeys,
+    hotkeys: &mut ControllerInput,
     trigger: Option<HotkeyActivation>,
     decision: PublicationDecision,
     lease: Arc<StaticLease>,
@@ -592,33 +683,36 @@ fn run(
     let (environment, notifications_ready) =
         environment::Notifications::spawn(Arc::clone(&lifecycle.environment), endpoint.wake.clone(), lifecycle.pipeline_notify())?;
     let session = endpoint.clone();
-    let (controls, receive) = super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+    let (mut controls, receive) = facts::ControlSender::channel();
     if let Some(activation) = trigger {
-        ControlPrefix::from(ControlNotice { activation, outcome: ControlOutcome::StartRequested }).publish(&controls);
+        controls.publish(Some(ControlNotice { activation, outcome: ControlOutcome::StartRequested }), None)?;
     }
-    let mut worker = MetadataWorker::spawn(endpoint, ControlInbox::new(receive), decision, lease, log_input)?;
+    let mut worker = MetadataWorker::spawn(endpoint, receive, decision, lease, log_input)?;
     let result = Controller {
-        lifecycle, facts, session: &session, hotkeys: &hotkeys, environment: &environment, notifications_ready, frequency,
-        controls, hotkey_suspends: 0, countdown: None, countdown_wait: None, admission_reply: None, pause_finished: None, disk_resume: None, disk_sample: None, subscribed: false,
+        lifecycle, facts, session: &session, hotkeys: &mut *hotkeys, environment: &environment, notifications_ready, frequency,
+        controls: &mut controls, hotkey_before: None, countdown: None, countdown_wait: None, admission_reply: None, pause_finished: None, disk_resume: None, disk_sample: None, subscribed: false,
     }.coordinate(&mut inbox, &mut worker);
     inbox.receive_updates(lifecycle, facts);
-    inbox.receive_faults(lifecycle, facts);
+    inbox.receive_faults(lifecycle, facts, None);
     if let Err(error) = &result {
         devlog!("session", "controller failed: operation={:?} message={:?}", error.operation(), error.to_string());
         facts.record_fault(FaultReport::attempt(error));
         // A failed controller still closes admission and releases startup
         // waiters. A failed QPC sample may prevent a certified prefix.
         lifecycle.latch_stop("controller failure");
+        if let Err(loss) = controls.publish(None, None) {
+            facts.record_fault(FaultReport::attempt(&loss));
+        }
         let _ = transitions::stop(lifecycle, facts, &environment);
     }
     inbox.monitors.poll(true);
+    #[cfg(feature = "dev-log")]
+    devlog!("stop", "phase=wait_metadata qpc={:?}", clock::qpc().ok());
     while !worker.finished() {
-        inbox.media.service(&session);
+        let milestone = inbox.media.service(&session, facts.reports.context_health.is_some());
         inbox.receive_updates(lifecycle, facts);
-        inbox.receive_faults(lifecycle, facts);
+        inbox.receive_faults(lifecycle, facts, milestone);
         let (remaining, release_session_end_wait) = {
-            source::receive_source_failure(lifecycle, facts);
-            facts.receive_first_attempt();
             lifecycle.apply_session_end_deadlines(facts);
             let remaining = facts.finalization_deadline().map(|deadline| deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|| if facts.repair.is_some() { CONTROL_WAIT } else { Duration::ZERO });
@@ -626,12 +720,16 @@ fn run(
                 if worker.finished() {
                     break;
                 }
+                #[cfg(feature = "dev-log")]
+                inbox.report_transport();
+                #[cfg(feature = "dev-log")]
+                devlog!("stop", "phase=metadata_timeout qpc={:?} start_available={}", clock::qpc().ok(), !RECORDING_OWNED.load(Ordering::Acquire));
                 facts.complete_publication = CompletePublication::Expired;
                 // The retained primary cause is never replaced by the deadline (§6.2 rule 2).
                 let timeout = failure("Finish recording",
                     "The recording could not finish before its deadline. An active owner may still hold capture or output resources.");
                 facts.record_fault(FaultReport::attempt(&timeout));
-                return Err(retained_cause(facts.reports.faults.outcome(), timeout));
+                return Err(retained_cause(&facts.reports.faults, timeout));
             }
             inbox.publish_status(facts.status_view());
             (remaining, remaining.is_zero() && lifecycle.session_ending())
@@ -642,20 +740,35 @@ fn run(
         // The worker wakes the controller when it exits. Not every writer of
         // the stop deadline wakes it, so every wait stays bounded.
         let wait = if remaining.is_zero() { CONTROL_WAIT } else { remaining.min(CONTROL_WAIT) };
-        let _ = inbox.wake.recv_timeout(wait);
+        let mut remaining = NATIVE_TURN;
+        while remaining > 0 {
+            match hotkeys.next(&mut remaining) {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => {
+                    facts.record_fault(FaultReport::attempt(&error));
+                    break;
+                }
+            }
+        }
+        wait_for_events(hotkeys, wait)?;
     }
+    #[cfg(feature = "dev-log")]
+    devlog!("stop", "phase=metadata_join_begin qpc={:?}", clock::qpc().ok());
     let worker_result = worker.join();
+    #[cfg(feature = "dev-log")]
+    devlog!("stop", "phase=metadata_join_end qpc={:?} ok={}", clock::qpc().ok(), worker_result.is_ok());
     inbox.receive_updates(lifecycle, facts);
-    inbox.receive_faults(lifecycle, facts);
-    facts.receive_first_attempt();
+    inbox.receive_faults(lifecycle, facts, None);
+    #[cfg(feature = "dev-log")]
+    inbox.report_transport();
     let reconcile = |result: Result<SessionResult, CaptureError>| {
-        let outcome = facts.reports.faults.outcome();
-        let Some(first) = outcome.error else { return result };
+        let (Some(first), remaining) = facts.reports.faults.attempt_causes() else { return result };
         let mut error = match result {
             Ok(_) => first,
             Err(error) => error.with_first_attempt(first),
         };
-        for additional in outcome.additional {
+        for additional in remaining {
             if !additional.same_cause(&error.failure()) && !error.additional_failures().iter().any(|cause| cause.same_cause(&additional)) {
                 error = error.with_additional_failure(additional);
             }
@@ -681,7 +794,7 @@ fn run(
         facts.record_fault(FaultReport::attempt(&late));
         return Err(match worker_result {
             Err(error) => error.with_additional_failure(late.failure()),
-            Ok(_) => retained_cause(facts.reports.faults.outcome(), late),
+            Ok(_) => retained_cause(&facts.reports.faults, late),
         });
     }
     let message = worker_result?;
@@ -690,15 +803,15 @@ fn run(
     {
         let unfinished = failure("Finish recording", "The recording worker did not finish the admitted producer prefixes.");
         facts.record_fault(FaultReport::attempt(&unfinished));
-        return Err(retained_cause(facts.reports.faults.outcome(), unfinished));
+        return Err(retained_cause(&facts.reports.faults, unfinished));
     }
     Ok(message)
 }
 
 /// The primary cause with every other retained cause attached for diagnostics.
-fn retained_cause(outcome: FaultOutcome, fallback: CaptureError) -> CaptureError {
-    let FaultOutcome { error, additional, .. } = outcome;
-    additional.into_iter().fold(error.unwrap_or(fallback), CaptureError::with_additional_failure)
+fn retained_cause(log: &FaultLog, fallback: CaptureError) -> CaptureError {
+    let (error, additional) = log.attempt_causes();
+    additional.fold(error.unwrap_or(fallback), CaptureError::with_additional_failure)
 }
 
 /// The controller loop and the state its steps share. The pause reasons are
@@ -707,10 +820,10 @@ struct Controller<'a> {
     facts: &'a mut Facts,
     lifecycle: &'a Lifecycle,
     session: &'a WorkerSession,
-    hotkeys: &'a ActiveHotkeys,
-    /// Suspend sequence observed when the controller last drained its hotkeys.
-    hotkey_suspends: u64,
-    controls: super::pipeline::channel::Sender<ControlPrefix>,
+    hotkeys: &'a mut ControllerInput,
+    /// Last completed native drain, including its suspend sequence.
+    hotkey_before: Option<AwakeMark>,
+    controls: &'a mut facts::ControlSender,
     environment: &'a environment::Notifications,
     /// The Windows notification owner's subscription result.
     notifications_ready: Receiver<Result<(), CaptureError>>,
@@ -737,43 +850,43 @@ impl Controller<'_> {
         let lifecycle = self.lifecycle;
         loop {
             inbox.receive_updates(lifecycle, self.facts);
-            inbox.receive_faults(lifecycle, self.facts);
+            inbox.receive_faults(lifecycle, self.facts, None);
             if lifecycle.session_ending() {
                 lifecycle.latch_stop("session end");
             }
-            self.route_hotkeys()?;
-            inbox.media.service(self.session);
+            if self.hotkeys.closed() { lifecycle.latch_stop("interface closed"); }
+            let finished = worker.finished();
+            if !finished { self.route_hotkeys()?; }
+            if let Some(milestone) = inbox.media.service(self.session, self.facts.reports.context_health.is_some()) {
+                // A failed startup can reach finalization before the Stop loop.
+                inbox.receive_updates(lifecycle, self.facts);
+                inbox.receive_faults(lifecycle, self.facts, Some(milestone));
+            }
             inbox.monitors.poll(lifecycle.closing());
-            if lifecycle.stop_requested() || worker.finished() {
+            if lifecycle.stop_requested() || finished {
                 self.end_wait(lifecycle.stop_requested());
                 devlog!("session", "stopping: stop_requested={}", lifecycle.stop_requested());
+                self.controls.publish(None, None)?;
                 transitions::stop(lifecycle, self.facts, self.environment)?;
                 if let Some(&failure) = lifecycle.first_source_failure.get() {
                     return Err(CaptureError::elevated(failure));
                 }
                 return Ok(self.pause_finished);
             }
-            lifecycle.controller_qpc.store(controller_qpc()?.0, Ordering::Release);
+            let _ = lifecycle.controller_progress.0.force_push(controller_qpc()?);
             self.watch_notifications()?;
             self.track_environment()?;
-            let startup_hotkeys_lost = {
-                let facts = &*self.facts;
-                facts.status.hotkeys_unavailable && facts.status.phase == SessionPhase::Starting
-            };
-            if startup_hotkeys_lost {
-                return Err(failure("Verify recorder hotkey availability", "The registered recorder hotkeys became unavailable before recording started."));
-            }
             if self.subscribed && self.countdown.is_none() && inbox.ready.try_recv().is_ok() {
                 self.facts.status.startup = StartupStep::Ready;
                 self.countdown = Some(controller_qpc()?);
             }
-            for command in take_user_commands(&mut inbox.commands).into_iter().flatten() {
-                if lifecycle.stop_requested() {
+            for command in take_user_commands(&mut inbox.commands) {
+                if lifecycle.closing() {
                     break;
                 }
                 self.user_command(command)?;
             }
-            if lifecycle.stop_requested() {
+            if lifecycle.closing() {
                 continue;
             }
             self.update_disk(inbox.disk)?;
@@ -798,7 +911,7 @@ impl Controller<'_> {
             };
             transitions::sample_anchors(lifecycle, self.facts)?;
             inbox.publish_status(self.facts.status_view());
-            let _ = inbox.wake.recv_timeout(wait);
+            wait_for_events(self.hotkeys, wait)?;
         }
     }
 
@@ -830,13 +943,13 @@ impl Controller<'_> {
     fn track_environment(&mut self) -> Result<(), CaptureError> {
         for _ in 0..environment::REASON_CAPACITY {
             let Some(state) = self.environment.next_reason() else { break; };
-            if let Some(marks) = state.suspend {
+            if let Some(deadline) = state.suspend {
                 let facts = &mut *self.facts;
                 if !facts.pause.reasons.contains(&PauseReason::Sleep)
                     && matches!(facts.status.phase, SessionPhase::Recording | SessionPhase::Paused)
                 {
                     facts.pause.suspend.watch_segments = true;
-                    keep_earlier(&mut facts.pause.suspend.cleanup, marks.cleanup_deadline());
+                    keep_earlier(&mut facts.pause.suspend.cleanup, SuspendMarks::cleanup_deadline(state.observed, deadline));
                     self.lifecycle.publish_correction_limits(facts);
                     self.lifecycle.pipeline_notify().publish_suspend_limits(facts.drain_limits());
                 }
@@ -896,24 +1009,39 @@ impl Controller<'_> {
     }
 
     fn route_hotkeys(&mut self) -> Result<(), CaptureError> {
-        let (lifecycle, hotkeys) = (self.lifecycle, self.hotkeys);
-        let batch = hotkeys.drain();
-        let before = batch.before;
-        let loss = batch.loss;
+        let lifecycle = self.lifecycle;
         let detected_at = controller_qpc()?;
-        // A progress gap over 250 ms, sleep excluded, is a recorded control loss;
-        // later activations are processed normally. The suspend sequence was read
-        // at the previous drain, before the progress mark, so a missed suspend
-        // makes the gap unknown rather than overdue.
-        let marks = lifecycle.environment.power.snapshot();
-        let since = std::mem::replace(&mut self.hotkey_suspends, marks.sequence);
-        let overdue = before.is_some_and(|last| matches!(
-            marks.since(AwakeMark { qpc: last, suspends: since }, detected_at, self.frequency),
-            AwakeElapsed::Known(gap) if gap > HOTKEY_PROGRESS_GAP));
-        // Only a stopped hotkey thread makes the hotkeys unavailable.
-        let failed = batch.failed;
-        for activation in batch.into_events() {
+        let marks = lifecycle.environment.power.controller.receive(&mut self.facts.clock.power);
+        if let Some(previous) = self.hotkey_before
+            && overdue_hotkeys(marks.since(previous, detected_at, self.frequency))
+        {
+            self.controls.stall(previous.qpc, detected_at);
+            // A partial turn cannot certify a new bound or report this same gap twice.
+            self.hotkey_before = None;
+        }
+        let mut remaining = NATIVE_TURN;
+        while remaining > 0 {
+            let activation = match self.hotkeys.next(&mut remaining) {
+                Ok(Some(activation)) => activation,
+                Ok(None) => {
+                    if remaining > 0 {
+                        self.hotkey_before = Some(AwakeMark { qpc: detected_at, suspends: marks.sequence });
+                        if !lifecycle.closing() && self.facts.bounds.origin.get().is_some() {
+                            self.controls.publish(None, Some(detected_at))?;
+                        }
+                    }
+                    break;
+                }
+                Err(error) => {
+                    self.facts.status.hotkeys_unavailable = true;
+                    return Err(error);
+                }
+            };
             let outcome = if lifecycle.stop_requested() {
+                ControlOutcome::AlreadyStopping
+            } else if lifecycle.session_ending() {
+                // WM_ENDSESSION may have arrived while dispatching this turn.
+                lifecycle.latch_stop("session end");
                 ControlOutcome::AlreadyStopping
             } else {
                 match activation.action {
@@ -943,29 +1071,15 @@ impl Controller<'_> {
                         }
                     }
                     RecorderAction::Stop => {
-                        lifecycle.latch_stop("stop hotkey");
-                        ControlOutcome::StopRequested
+                        if lifecycle.latch_stop("stop hotkey") { ControlOutcome::StopRequested }
+                        else { ControlOutcome::AlreadyStopping }
                     }
                 }
             };
-            ControlPrefix::from(ControlNotice { activation, outcome }).publish(&self.controls);
+            self.controls.publish(Some(ControlNotice { activation, outcome }), None)?;
             self.facts.status.last_hotkey = Some(outcome);
+            if lifecycle.stop_requested() { break; }
         }
-        let mut controls = ControlPrefix::default();
-        controls.before = before;
-        if let Some(loss) = loss {
-            ControlLoss::merge(&mut controls.loss, loss);
-        }
-        if failed || overdue {
-            ControlLoss::merge(&mut controls.loss, ControlLoss {
-                first: before.unwrap_or(detected_at), last: detected_at, count: None,
-            });
-        }
-        if failed {
-            controls.failed = true;
-            self.facts.status.hotkeys_unavailable = true;
-        }
-        controls.publish(&self.controls);
         Ok(())
     }
 }

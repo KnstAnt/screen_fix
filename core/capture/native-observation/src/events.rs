@@ -33,10 +33,10 @@ pub use screen_fix_protocol::ipc::elevated::WindowNotice as Notice;
 
 /// The ordinary authorization consumer. Called on the foreground owner, outside
 /// Windows callbacks. Must not perform enrichment, filesystem IO or long/native
-/// waits. Only a separate event thread requires a transferable observer.
+/// waits. The observer remains local to the buffer thread.
 pub trait ForegroundObserver {
     fn notice(&self, notice: Notice);
-    /// Native observation failure before delivery. FIFO eviction is accounted in Context.
+    /// Native observation failure before delivery. Excludes later receipt FIFO eviction.
     fn source_lost(&self, span: LossSpan);
     fn closed(&self, exit: ForegroundExit);
 }
@@ -77,11 +77,27 @@ impl Pending {
     fn new() -> Self {
         Self { notices: [EMPTY; RING_LENGTH], used: 0, head: 0, overflow: None, lost: None }
     }
+
+    fn push(&mut self, notice: Notice) {
+        let slot = if self.used == RING_LENGTH {
+            let oldest = self.head;
+            let lost = self.notices[oldest].receipt;
+            match &mut self.overflow {
+                Some(span) => span.note(lost),
+                None => self.overflow = Some(LossSpan::at(lost)),
+            }
+            self.head = (oldest + 1) % RING_LENGTH;
+            oldest
+        } else {
+            self.used += 1;
+            self.used - 1
+        };
+        self.notices[slot] = notice;
+    }
 }
 
 thread_local! {
     static BUFFER_DISPLAY: RefCell<Option<DisplayNotices>> = const { RefCell::new(None) };
-    static MAIN_PROCESS_DISPLAY: Cell<bool> = const { Cell::new(false) };
     static LOCAL_CONTEXT: Cell<*mut Pending> = const { Cell::new(null_mut()) };
     static ACTIVE: Cell<*mut Pending> = const { Cell::new(null_mut()) };
 }
@@ -110,8 +126,7 @@ enum Loop {
     Foreground,
 }
 
-/// Enrichment subscriptions retain their existing progress contract. The
-/// independent foreground subscription is owned by the recording finalizer.
+/// Native window and location subscriptions for independent capture scopes.
 pub struct Notifications {
     stop: Arc<AtomicBool>,
     lost: Arc<LossCounter>,
@@ -123,13 +138,10 @@ pub struct Notifications {
 }
 
 impl Notifications {
-    pub fn start() -> Result<Self, StartError> { Self::open(false, false) }
-    pub fn start_scoped() -> Result<Self, StartError> { Self::open(true, false) }
+    pub fn start() -> Result<Self, StartError> { Self::open(false) }
+    pub fn start_scoped() -> Result<Self, StartError> { Self::open(true) }
 
-    /// Use only with a separately owned ForegroundNotifications subscription.
-    pub fn start_enrichment() -> Result<Self, StartError> { Self::open(false, true) }
-
-    fn open(scoped: bool, split_foreground: bool) -> Result<Self, StartError> {
+    fn open(scoped: bool) -> Result<Self, StartError> {
         let notices = Arc::new(ConcurrentQueue::bounded(QUEUE_LENGTH));
         let send = Arc::clone(&notices);
         let stop = Arc::new(AtomicBool::new(false));
@@ -137,10 +149,10 @@ impl Notifications {
         let progress = Arc::new([const { AtomicI64::new(0) }; 2]);
         let main_loss = lost.clone();
         let location_loss = lost.clone();
-        let (main, main_thread) = start(Loop::Main, Arc::clone(&stop), move |span| main_loss.note(span),
-            LoopWait::Progress(progress.clone()), send.clone(), scoped, split_foreground, None)?;
-        let (locations, locations_thread) = match start(Loop::Locations, Arc::clone(&stop), move |span| location_loss.note(span),
-            LoopWait::Progress(progress.clone()), send, scoped, split_foreground, None) {
+        let (main, main_thread) = start(false, Arc::clone(&stop), move |span| main_loss.note(span),
+            LoopWait::Progress(progress.clone()), send.clone(), scoped)?;
+        let (locations, locations_thread) = match start(true, Arc::clone(&stop), move |span| location_loss.note(span),
+            LoopWait::Progress(progress.clone()), send, scoped) {
             Ok(worker) => worker,
             Err(error) => {
                 stop.store(true, Release);
@@ -168,8 +180,7 @@ impl Notifications {
             && self.locations.as_ref().is_some_and(|owner| !owner.is_finished())
     }
 
-    /// Progress of the existing enrichment loops only. The optional event-only
-    /// foreground owner does not certify time by waking periodically.
+    /// Progress shared by the independent window and location loops.
     pub fn before_qpc(&self) -> QpcTick {
         QpcTick(self.progress[0].load(Acquire).min(self.progress[1].load(Acquire)))
     }
@@ -240,8 +251,8 @@ impl BufferContext {
         let pending = ContextRing(pending);
         let hooks = Hooks::open(Loop::Main, true, false)?;
         let stop_wake = Arc::new(WakeEvent::new(false).map_err(StartError::Spawn)?);
-        let (locations, _) = start(Loop::Locations, stop.clone(), move |span| location_loss.send_merged(span, merge_location_loss),
-            LoopWait::Messages(stop_wake.clone()), notices.clone(), false, true, None)?;
+        let (locations, _) = start(true, stop.clone(), move |span| location_loss.send(span),
+            LoopWait::Messages(stop_wake.clone()), notices.clone(), false)?;
         Ok(Self { hooks: Some(hooks), pending, notices, lost: LossCounter::default(), location_losses, stop, locations, stop_wake })
     }
 
@@ -283,7 +294,6 @@ struct ForegroundReceipts {
     notices: Arc<ConcurrentQueue<Notice>>,
     lost: Arc<LossCounter>,
     alive: AtomicBool,
-    orderly_exit: AtomicBool,
 }
 
 /// The buffer window delivers display notices directly into the Context receipt FIFO.
@@ -299,11 +309,7 @@ impl DisplayNotices {
             return;
         };
         let notice = Notice { event: DISPLAY_CHANGE, window, object: 0, thread: 0, source_tick: None, receipt };
-        match self.notices.force_push(notice) {
-            Ok(Some(old)) => self.lost.note(LossSpan::at(old.receipt)),
-            Err(_) => self.lost.note(LossSpan::at(receipt)),
-            Ok(None) => {}
-        }
+        let _ = self.notices.force_push(notice);
     }
 }
 
@@ -315,15 +321,6 @@ impl ForegroundInbox {
         self.0.lost.take()
     }
     pub fn running(&self) -> bool { self.0.alive.load(Acquire) }
-}
-
-pub struct ForegroundNotifications {
-    stop: Arc<AtomicBool>,
-    stop_wake: Arc<WakeEvent>,
-    owner: Option<JoinHandle<()>>,
-    thread: u32,
-    receipts: Arc<ForegroundReceipts>,
-    inbox: Option<ForegroundInbox>,
 }
 
 struct ObservedForeground<T: ?Sized> {
@@ -343,7 +340,6 @@ impl<T: ForegroundObserver + ?Sized> ForegroundObserver for ObservedForeground<T
         let _ended = Ended(&self.receipts);
         // Even a panicking observer must not leave the inbox reporting alive.
         self.observer.closed(exit);
-        self.receipts.orderly_exit.store(exit == ForegroundExit::Stopped, Release);
     }
 }
 
@@ -371,7 +367,7 @@ impl BufferForeground {
         let lost = Arc::new(LossCounter::default());
         let send = Arc::new(ConcurrentQueue::bounded(QUEUE_LENGTH));
         let inbox = ForegroundInbox(Arc::new(ForegroundReceipts {
-            notices: send.clone(), lost: lost.clone(), alive: AtomicBool::new(true), orderly_exit: AtomicBool::new(false),
+            notices: send.clone(), lost: lost.clone(), alive: AtomicBool::new(true),
         }), Default::default());
         let observer = Arc::new(ObservedForeground { observer, receipts: inbox.0.clone() });
         let hooks = Hooks::open(Loop::Foreground, true, true)?;
@@ -390,43 +386,15 @@ impl Drop for BufferForeground {
     fn drop(&mut self) {
         BUFFER_DISPLAY.with(|target| target.borrow_mut().take());
         drop(self.hooks.take());
+        // A failed final delivery must still close the inbox as unexpected.
+        struct ObserverClosed<'a> { observer: &'a dyn ForegroundObserver, exit: ForegroundExit }
+        impl Drop for ObserverClosed<'_> {
+            fn drop(&mut self) { self.observer.closed(self.exit); }
+        }
+        let mut closed = ObserverClosed { observer: self.observer.as_ref(), exit: ForegroundExit::Unexpected };
         self.flush();
-        self.observer.closed(if self.orderly { ForegroundExit::Stopped } else { ForegroundExit::Unexpected });
+        if self.orderly { closed.exit = ForegroundExit::Stopped; }
     }
-}
-
-impl ForegroundNotifications {
-    pub fn start(observer: Arc<dyn ForegroundObserver + Send + Sync>) -> Result<Self, StartError> {
-        let wake = Arc::new(WakeEvent::new(false).map_err(StartError::Spawn)?);
-        let stop_wake = wake;
-        let stop = Arc::new(AtomicBool::new(false));
-        let lost = Arc::new(LossCounter::default());
-        let notices = Arc::new(ConcurrentQueue::bounded(QUEUE_LENGTH));
-        let send = Arc::clone(&notices);
-        let inbox = ForegroundInbox(Arc::new(ForegroundReceipts {
-            notices, lost: lost.clone(), alive: AtomicBool::new(true), orderly_exit: AtomicBool::new(false),
-        }), Default::default());
-        let observer = Arc::new(ObservedForeground { observer, receipts: inbox.0.clone() });
-        let (owner, thread) = start(Loop::Foreground, stop.clone(), move |span| lost.note(span), LoopWait::Messages(stop_wake.clone()), send,
-            false, true, Some(observer))?;
-        Ok(Self { stop, stop_wake, owner: Some(owner), thread, receipts: inbox.0.clone(), inbox: Some(inbox) })
-    }
-    pub fn take_inbox(&mut self) -> Option<ForegroundInbox> { self.inbox.take() }
-    fn request_stop(&self) {
-        self.stop.store(true, Release);
-        let _ = self.stop_wake.set();
-        wake(self.thread);
-    }
-    /// Unsubscribe, finish accepted callbacks, then allow the final receipt drain.
-    /// This is not a barrier proving that Windows delivered every physical change.
-    pub fn stop_producer(&mut self) -> bool {
-        self.request_stop();
-        let joined = self.owner.take().is_none_or(|owner| owner.join().is_ok());
-        joined && self.receipts.orderly_exit.load(Acquire)
-    }
-}
-impl Drop for ForegroundNotifications {
-    fn drop(&mut self) { self.request_stop(); }
 }
 
 /// End a loop's idle wait, so that it observes a stop request at once. After
@@ -447,21 +415,25 @@ fn flush_pending(storage: &UnsafeCell<Pending>, send: &ConcurrentQueue<Notice>, 
         if ring.used == 0 && ring.lost.is_none() && ring.overflow.is_none() { return; }
         std::mem::replace(ring, Pending::new())
     };
-    if let Some(span) = pending.lost {
-        lost(span);
-        if let Some(observer) = observer { observer.source_lost(span); }
+    // Publish a single count and interval for this callback batch. The policy
+    // observer also needs the original unknown timestamp when QPC failed.
+    match (pending.lost, pending.overflow) {
+        (Some(mut span), Some(overflow)) => {
+            merge_location_loss(&mut span, overflow);
+            lost(span);
+        }
+        (Some(span), None) | (None, Some(span)) => lost(span),
+        (None, None) => {}
     }
-    if let Some(span) = pending.overflow { lost(span); }
+    if let Some(observer) = observer {
+        for span in pending.lost.into_iter().chain(pending.overflow) {
+            observer.source_lost(span);
+        }
+    }
     let (wrapped, tail) = pending.notices[..pending.used].split_at(pending.head);
     for notice in tail.iter().chain(wrapped) {
         if let Some(observer) = observer { observer.notice(*notice); }
-        let discarded = match send.force_push(*notice) {
-            Ok(displaced) => displaced,
-            Err(_) => Some(*notice),
-        };
-        if let Some(discarded) = discarded {
-            lost(LossSpan::at(discarded.receipt));
-        }
+        let _ = send.force_push(*notice);
     }
 }
 
@@ -472,10 +444,10 @@ enum LoopWait {
 
 /// Start a loop thread; returns its owner and its thread ID.
 fn start(
-    kind: Loop, stop: Arc<AtomicBool>, lost: impl Fn(LossSpan) + Send + 'static, wait: LoopWait, send: Arc<ConcurrentQueue<Notice>>,
-    scoped: bool, split_foreground: bool, observer: Option<Arc<dyn ForegroundObserver + Send + Sync>>,
+    locations: bool, stop: Arc<AtomicBool>, lost: impl Fn(LossSpan) + Send + 'static, wait: LoopWait,
+    send: Arc<ConcurrentQueue<Notice>>, scoped: bool,
 ) -> Result<(JoinHandle<()>, u32), StartError> {
-    let name = match kind { Loop::Main => "context-window", Loop::Locations => "context-location", Loop::Foreground => "foreground-events" };
+    let name = if locations { "context-location" } else { "context-window" };
     let worker_stop = Arc::clone(&stop);
     // A loop that has not reported ready observes the stop flag before its first wait.
     let failure_wake = match &wait { LoopWait::Messages(wake) => Some(wake.clone()), LoopWait::Progress(_) => None };
@@ -484,30 +456,19 @@ fn start(
         if let Some(wake) = &failure_wake { let _ = wake.set(); }
     };
     let started = owner::spawn(name, scoped, on_failure, move |ready| {
-        let observer: Option<Arc<dyn ForegroundObserver>> = observer.map(|value| value as Arc<dyn ForegroundObserver>);
-        struct ObserverClosed { observer: Option<Arc<dyn ForegroundObserver>>, exit: ForegroundExit }
-        impl Drop for ObserverClosed {
-            fn drop(&mut self) { if let Some(observer) = &self.observer { observer.closed(self.exit); } }
-        }
-        let mut observer_closed = ObserverClosed { observer: observer.clone(), exit: ForegroundExit::Unexpected };
         let storage = UnsafeCell::new(Pending::new());
         let _binding = Binding::install(&storage);
         struct FinalDrain<'a> {
             storage: &'a UnsafeCell<Pending>, send: &'a ConcurrentQueue<Notice>, lost: &'a dyn Fn(LossSpan),
-            observer: Option<&'a Arc<dyn ForegroundObserver>>,
         }
         impl Drop for FinalDrain<'_> {
-            fn drop(&mut self) { flush_pending(self.storage, self.send, self.lost, self.observer); }
+            fn drop(&mut self) { flush_pending(self.storage, self.send, self.lost, None); }
         }
         // Declared before hooks: unsubscribe first, then drain accepted callbacks,
         // then clear TLS. This also covers WM_QUIT and failed waits.
-        let _final_drain = FinalDrain { storage: &storage, send: &send, lost: &lost, observer: observer.as_ref() };
-        MAIN_PROCESS_DISPLAY.with(|flag| flag.set(split_foreground));
-        let hooks = Hooks::open(kind, split_foreground, false);
-        let window = match kind {
-            Loop::Main => HiddenWindow::open().map(Some),
-            Loop::Locations | Loop::Foreground => Ok(None),
-        };
+        let _final_drain = FinalDrain { storage: &storage, send: &send, lost: &lost };
+        let hooks = Hooks::open(if locations { Loop::Locations } else { Loop::Main }, false, false);
+        let window = if locations { Ok(None) } else { HiddenWindow::open().map(Some) };
         let (_hooks, _window) = match hooks.and_then(|hooks| window.map(|window| (hooks, window))) {
             Ok(owners) => owners,
             Err(error) => {
@@ -537,13 +498,9 @@ fn start(
                 busy = true;
                 unsafe { DispatchMessageW(&message) };
             }
-            flush_pending(&storage, &send, &lost, observer.as_ref());
+            flush_pending(&storage, &send, &lost, None);
             if exhausted && let LoopWait::Progress(progress) = &wait {
-                match kind {
-                    Loop::Main => progress[0].store(before, Release),
-                    Loop::Locations => progress[1].store(before, Release),
-                    Loop::Foreground => {},
-                }
+                progress[usize::from(locations)].store(before, Release);
             }
             if !busy {
                 // Wait for new messages, a stop wake or the next progress update.
@@ -553,7 +510,6 @@ fn start(
                     == windows_sys::Win32::Foundation::WAIT_FAILED { return; }
             }
         }
-        observer_closed.exit = ForegroundExit::Stopped;
     });
     match started {
         Ok((worker, ())) => Ok((worker.handle, worker.thread_id)),
@@ -654,22 +610,9 @@ fn enqueue(event: u32, window: HWND, object: i32, thread: u32, source_tick: Opti
             }
             return;
         }
-        let slot = if pending.used == RING_LENGTH {
-            let oldest = pending.head;
-            let receipt = pending.notices[oldest].receipt;
-            match &mut pending.overflow {
-                Some(span) => span.note(receipt),
-                None => pending.overflow = Some(LossSpan::at(receipt)),
-            }
-            pending.head = (oldest + 1) % RING_LENGTH;
-            oldest
-        } else {
-            pending.used += 1;
-            pending.used - 1
-        };
-        pending.notices[slot] = Notice {
+        pending.push(Notice {
             event, window: WindowId(window as usize as u64), object, thread, source_tick, receipt: QpcTick(qpc),
-        };
+        });
     });
 }
 
@@ -729,7 +672,7 @@ pub fn buffer_desktop_switch(window: WindowId, object: i32, thread: u32, tick: u
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let event = match message {
-        WM_DISPLAYCHANGE if !MAIN_PROCESS_DISPLAY.with(Cell::get) => DISPLAY_CHANGE,
+        WM_DISPLAYCHANGE => DISPLAY_CHANGE,
         WM_SETTINGCHANGE => SETTINGS_CHANGE,
         _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     };
@@ -759,11 +702,73 @@ mod foreground_tests {
         assert!(ACTIVE.with(|active| active.get().is_null()));
     }
 
-    struct Observer { closed: AtomicUsize }
+    #[derive(Default)]
+    struct Observer { closed: Cell<Option<ForegroundExit>> }
     impl ForegroundObserver for Observer {
         fn notice(&self, _: Notice) {}
         fn source_lost(&self, _: LossSpan) {}
-        fn closed(&self, _: ForegroundExit) { self.closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+        fn closed(&self, exit: ForegroundExit) { assert_eq!(self.closed.replace(Some(exit)), None); }
+    }
+
+    fn local_foreground(observer: Arc<dyn ForegroundObserver>) -> (BufferForeground, ForegroundInbox) {
+        let pending = Box::new(UnsafeCell::new(Pending::new()));
+        let binding = Binding::install(&pending);
+        let lost = Arc::new(LossCounter::default());
+        let send = Arc::new(ConcurrentQueue::bounded(QUEUE_LENGTH));
+        let receipts = Arc::new(ForegroundReceipts { notices: send.clone(), lost: lost.clone(), alive: AtomicBool::new(true) });
+        let inbox = ForegroundInbox(receipts.clone(), Default::default());
+        let observer = Arc::new(ObservedForeground { observer, receipts });
+        (BufferForeground { hooks: None, _local: Default::default(), _binding: binding, pending,
+            send, lost, observer, orderly: false }, inbox)
+    }
+
+    #[test]
+    fn native_overflow_records_each_original_receipt_before_reuse() {
+        let mut ring = Pending::new();
+        let dropped = RING_LENGTH * 2 + 3;
+        for i in 1..=RING_LENGTH + dropped {
+            ring.push(Notice { receipt: QpcTick(i as i64), ..EMPTY });
+            if i == RING_LENGTH { assert_eq!(ring.overflow, None); }
+            if i == RING_LENGTH + 1 { assert_eq!(ring.overflow, Some(LossSpan::at(QpcTick(1)))); }
+        }
+        let ring = UnsafeCell::new(ring);
+        let send = ConcurrentQueue::bounded(RING_LENGTH);
+        let loss = LossCounter::default();
+        for _ in 0..2 { flush_pending(&ring, &send, &|span| loss.note(span), None); }
+        assert_eq!(loss.take(), Some(LossSpan { first: QpcTick(1), last: QpcTick(dropped as i64), count: dropped as u64 }));
+        for i in dropped + 1..=RING_LENGTH + dropped { assert_eq!(send.pop().unwrap().receipt, QpcTick(i as i64)); }
+        assert!(send.is_empty());
+    }
+
+    #[test]
+    fn callback_loss_with_missing_stamp_and_reentrant_notice_reaches_the_next_batch() {
+        struct Reenter(Cell<u64>);
+        impl ForegroundObserver for Reenter {
+            fn notice(&self, _: Notice) {}
+            fn source_lost(&self, span: LossSpan) {
+                let count = self.0.get();
+                assert_eq!(span, LossSpan::at(QpcTick(if count == 0 { 0 } else { 17 })));
+                self.0.set(count + span.count);
+                if span.first == QpcTick(0) {
+                    enqueue(EVENT_SYSTEM_FOREGROUND, 42_usize as HWND, 0, 7, None);
+                }
+            }
+            fn closed(&self, _: ForegroundExit) {}
+        }
+        let observer = Arc::new(Reenter(Cell::new(0)));
+        let (mut owner, inbox) = local_foreground(observer.clone());
+        let ring = owner.pending.get_mut();
+        ring.lost = Some(LossSpan::at(QpcTick(0)));
+        ring.overflow = Some(LossSpan::at(QpcTick(17)));
+        owner.flush();
+        assert_eq!(inbox.take_loss(), Some(LossSpan { first: QpcTick(17), last: QpcTick(17), count: 2 }));
+        assert!(inbox.drain().is_empty());
+        owner.finish();
+        assert_eq!(observer.0.get(), 2);
+        let notices = inbox.drain();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].window, WindowId(42));
+        assert_eq!(inbox.take_loss(), None);
     }
 
     #[test]
@@ -796,17 +801,28 @@ mod foreground_tests {
         let late = LossSpan::at(QpcTick(30));
         for drain_early in [false, true] {
             let (send, mut receive) = fifo::channel_with_capacity(Default::default(), 1);
-            send.send_merged(early, merge_location_loss);
+            send.send(early);
             if drain_early { assert_eq!(receive.try_recv().unwrap(), early); }
             let mut final_batch = Pending::new();
             final_batch.lost = Some(late);
             flush_pending(&UnsafeCell::new(final_batch), &ConcurrentQueue::bounded(1),
-                &|span| send.send_merged(span, merge_location_loss), None);
+                &|span| send.send(span), None);
             drop(send);
-            let expected = if drain_early { late } else { LossSpan { first: early.first, last: late.last, count: 2 } };
-            assert_eq!(receive.try_recv().unwrap(), expected);
+            // The one-slot FIFO holds the final batch whether or not the
+            // consumer took the preceding one. Only flush_pending merges
+            // the two sources within one batch.
+            assert_eq!(receive.try_recv().unwrap(), late);
             assert!(receive.is_drained());
         }
+        let (send, mut receive) = fifo::channel_with_capacity(Default::default(), 1);
+        let mut final_batch = Pending::new();
+        final_batch.lost = Some(LossSpan::at(QpcTick(0)));
+        final_batch.overflow = Some(LossSpan { first: early.first, last: late.last, count: 2 });
+        flush_pending(&UnsafeCell::new(final_batch), &ConcurrentQueue::bounded(1),
+            &|span| send.send(span), None);
+        drop(send);
+        assert_eq!(receive.try_recv().unwrap(), LossSpan { first: early.first, last: late.last, count: 3 });
+        assert!(receive.is_drained());
         let missing = LossSpan::at(QpcTick(0));
         for (mut new, old) in [(missing, early), (early, missing)] {
             merge_location_loss(&mut new, old);
@@ -829,7 +845,7 @@ mod foreground_tests {
     }
 
     #[test]
-    fn queue_overflow_is_counted_without_notifying_the_foreground_observer() {
+    fn queue_eviction_does_not_extend_native_source_loss() {
         #[derive(Default)]
         struct LossObserver { source: std::sync::Mutex<Vec<LossSpan>>, accepted: AtomicUsize }
         impl ForegroundObserver for LossObserver {
@@ -848,42 +864,54 @@ mod foreground_tests {
         let original = LossSpan { first: QpcTick(10), last: QpcTick(15), count: 2 };
         pending.overflow = Some(original);
         flush_pending(&UnsafeCell::new(pending), &send, &|span| lost.note(span), Some(&delivery));
-        assert!(observer.source.lock().unwrap().is_empty());
+        assert_eq!(observer.source.lock().unwrap().as_slice(), &[original]);
         assert_eq!(observer.accepted.load(Acquire), 1);
-        assert_eq!(lost.take(), Some(LossSpan { first: QpcTick(5), last: original.last, count: 3 }));
+        assert_eq!(lost.take(), Some(original));
         assert_eq!(send.pop().unwrap().receipt, QpcTick(20));
     }
 
     #[test]
     fn foreground_unexpected_return_is_not_a_successful_stop() {
-        for stopped_before_callback in [false, true] {
-            let stop = Arc::new(AtomicBool::new(stopped_before_callback));
-            let lost = Arc::new(LossCounter::default());
-            let receive = Arc::new(ConcurrentQueue::bounded(QUEUE_LENGTH));
-            let send = Arc::clone(&receive);
-            let inbox = ForegroundInbox(Arc::new(ForegroundReceipts {
-                notices: receive, lost, alive: AtomicBool::new(true),
-                orderly_exit: AtomicBool::new(false),
-            }), Default::default());
-            let observer = Arc::new(Observer { closed: AtomicUsize::new(0) });
-            let observed = ObservedForeground { observer: observer.clone(), receipts: inbox.0.clone() };
-            let (ready, entered) = std::sync::mpsc::sync_channel(1);
-            let owner = std::thread::spawn(move || {
-                // The native path already selected an error return. A racing
-                // Stop must not rewrite its cause merely because its flag is set.
-                observed.closed(ForegroundExit::Unexpected);
-                ready.send(()).unwrap();
-                drop(send);
-            });
-            entered.recv().unwrap();
-            let mut notifications = ForegroundNotifications {
-                stop, stop_wake: Arc::new(WakeEvent::new(false).unwrap()),
-                owner: Some(owner), thread: 0, receipts: inbox.0.clone(), inbox: Some(inbox),
-            };
-            assert!(!notifications.stop_producer());
-            assert!(!notifications.stop_producer(), "the failed outcome is sticky");
-            assert!(!notifications.take_inbox().unwrap().running());
-            assert_eq!(observer.closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let observer = Arc::new(Observer::default());
+        let (mut foreground, inbox) = local_foreground(observer.clone());
+        let ring = foreground.pending.get_mut();
+        ring.push(Notice { receipt: QpcTick(20), ..EMPTY });
+        ring.overflow = Some(LossSpan::at(QpcTick(10)));
+        assert!(inbox.running());
+        // Dropping the active owner without servicing finish is an abnormal exit.
+        drop(foreground);
+        assert_eq!(observer.closed.get(), Some(ForegroundExit::Unexpected));
+        assert!(!inbox.running());
+        assert_eq!(inbox.take_loss(), Some(LossSpan::at(QpcTick(10))));
+        let tail = inbox.drain();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].receipt, QpcTick(20));
+        drop(inbox);
+        assert_eq!(observer.closed.get(), Some(ForegroundExit::Unexpected));
+    }
+
+    #[test]
+    fn panicking_final_observer_leaves_no_live_inbox() {
+        struct Broken { at: &'static str, closed: Cell<Option<ForegroundExit>> }
+        impl ForegroundObserver for Broken {
+            fn notice(&self, _: Notice) { assert_ne!(self.at, "notice"); }
+            fn source_lost(&self, _: LossSpan) { assert_ne!(self.at, "loss"); }
+            fn closed(&self, exit: ForegroundExit) {
+                assert_eq!(self.closed.replace(Some(exit)), None);
+                assert_ne!(self.at, "close");
+            }
+        }
+        for at in ["notice", "loss", "close"] {
+            let observer = Arc::new(Broken { at, closed: Cell::new(None) });
+            let (mut foreground, inbox) = local_foreground(observer.clone());
+            let ring = foreground.pending.get_mut();
+            ring.push(EMPTY);
+            ring.overflow = Some(LossSpan::at(QpcTick(10)));
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| foreground.finish())).is_err());
+            assert!(!inbox.running());
+            let expected = if at == "close" { ForegroundExit::Stopped } else { ForegroundExit::Unexpected };
+            assert_eq!(observer.closed.get(), Some(expected));
+            assert!(ACTIVE.with(|active| active.get().is_null()));
         }
     }
 
@@ -894,9 +922,8 @@ mod foreground_tests {
         let send = Arc::clone(&receive);
         let inbox = ForegroundInbox(Arc::new(ForegroundReceipts {
             notices: receive, lost: lost.clone(), alive: AtomicBool::new(true),
-            orderly_exit: AtomicBool::new(false),
         }), Default::default());
-        let observer = Arc::new(Observer { closed: AtomicUsize::new(0) });
+        let observer = Arc::new(Observer::default());
         let observed: Arc<dyn ForegroundObserver> = Arc::new(ObservedForeground {
             observer: observer.clone(), receipts: inbox.0.clone(),
         });
@@ -913,13 +940,13 @@ mod foreground_tests {
         assert_eq!(inbox.take_loss(), Some(LossSpan::at(QpcTick(15))));
         assert!(inbox.drain().is_empty());
         assert_eq!(inbox.take_loss(), None);
-        assert_eq!(observer.closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(observer.closed.get(), Some(ForegroundExit::Stopped));
     }
 
     #[test]
     #[ignore = "manual Windows buffer subscription/idle-stop probe"]
     fn buffer_context_stop_wakes_the_location_loop() {
-        let observer = Arc::new(Observer { closed: AtomicUsize::new(0) });
+        let observer = Arc::new(Observer::default());
         let (foreground, _inbox) = BufferForeground::open(observer).unwrap();
         let context = BufferContext::open().unwrap();
         let stop = context.stop.clone();
@@ -951,18 +978,20 @@ mod foreground_tests {
     #[test]
     #[ignore = "manual Windows event-owner subscription/idle-stop probe"]
     fn event_foreground_owner_stops_without_a_periodic_wake() {
-        let observer = Arc::new(Observer { closed: AtomicUsize::new(0) });
-        let mut notifications = ForegroundNotifications::start(observer.clone()).expect("foreground subscription");
-        let inbox = notifications.take_inbox().unwrap();
+        let observer = Arc::new(Observer::default());
+        let (foreground, inbox) = BufferForeground::open(observer.clone()).expect("foreground subscription");
         assert!(inbox.running());
         // Context/enrichment may end while the foreground owner stays alive.
-        let enrichment = Notifications::start_enrichment().expect("context enrichment");
-        assert!(enrichment.join());
-        assert!(notifications.take_inbox().is_none());
+        let mut enrichment = BufferContext::open().expect("context enrichment");
+        enrichment.request_stop();
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        assert_eq!(unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(
+            enrichment.locations.as_handle().as_raw_handle(), 2000) }, windows_sys::Win32::Foundation::WAIT_OBJECT_0);
+        drop(enrichment);
         assert!(inbox.running());
-        assert!(notifications.stop_producer());
+        foreground.finish();
         let _accepted_tail = inbox.drain();
-        assert_eq!(observer.closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(observer.closed.get(), Some(ForegroundExit::Stopped));
         assert!(!inbox.running());
     }
 }

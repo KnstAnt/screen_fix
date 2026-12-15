@@ -18,7 +18,7 @@ use crate::{
     },
     package::{
         diagnostics::Failure,
-        journal::{HealthRecord, Submit},
+        journal::HealthRecord,
         outcome::{HealthKind, LossCount, LossEvidence, LossProducer, LossReason, LossScope, SuppressionClass},
         row::RowEnvelope,
     },
@@ -31,13 +31,12 @@ use crate::{
         },
     },
     platform::windows::controller::Receipt,
-    util::widen,
 };
 
 use super::super::{ProbeError, clock, unavailable, context::{ConfirmedText, Context, HookReceipt, ImeState, ReceiptFocus, Visit}};
 use crate::capture::input::{
     blind::Blinds, hid::{self, HidPublication}, loss::{is_key, record_loss},
-    publication::{ModifierKnowledge, MotionCounts, Outcomes, modifier_bits, per_second},
+    publication::{ModifierKnowledge, MotionCounts, Outcomes, per_second},
 };
 use super::{
     provisional::ProvisionalRequests, text::{ImeRun, ImeRuns, KeyboardText, TextCommit, TextOrigin, TextStatus, Typing, text_key},
@@ -53,8 +52,6 @@ const MAX_WAIT_US: i64 = 500_000;
 const MAX_COMPLETED_REDACTIONS: usize = 64;
 /// A text key this long after the previous one of its visit starts a new burst.
 const TEXT_BURST_US: i64 = 500_000;
-/// A pointer move this long after the previous one of its visit can open an observation.
-const POINTER_MOVE_OBSERVATION_US: i64 = 300_000;
 
 pub(super) struct Gate {
     slots: VecDeque<Slot>,
@@ -67,12 +64,10 @@ pub(super) struct Gate {
     redactions: Redactions,
     motion: Option<MotionCounts>,
     // Close published holds at the first loss. Resynchronize after the last.
-    overflow_span: Option<(SessionTimeUs, SessionTimeUs)>,
     overflow: bool,
     active_key_visit: Option<VisitKey>,
     keyboard_text: KeyboardText,
     last_text_key: Option<(VisitKey, SessionTimeUs)>,
-    last_pointer_move: Option<(VisitKey, SessionTimeUs)>,
     confirmed_text: VecDeque<(SessionTimeUs, ConfirmedText)>,
     /// The unresolved IME composition run (INP-3).
     ime_runs: ImeRuns,
@@ -279,8 +274,8 @@ impl Gate {
             reference_key: reference_key(), touchpads: TouchpadInventory::default(),
             held: PublishedHeld::default(), modifier_knowledge: ModifierKnowledge::from_released(0),
             redactions: Redactions::new(),
-            motion: None, overflow_span: None, overflow: false, active_key_visit: None,
-            keyboard_text: KeyboardText::default(), last_text_key: None, last_pointer_move: None, confirmed_text: VecDeque::with_capacity(MAX_CONFIRMED_TEXT),
+            motion: None, overflow: false, active_key_visit: None,
+            keyboard_text: KeyboardText::default(), last_text_key: None, confirmed_text: VecDeque::with_capacity(MAX_CONFIRMED_TEXT),
             ime_runs: ImeRuns::default(),
             outcomes: Outcomes::default(), injector_hints, suppression_log: SuppressionLog::default(),
         }
@@ -322,15 +317,8 @@ impl Gate {
         let health = HealthRecord {
             kind, failure, detected, first_affected: Some(first_affected), ongoing: true, monitor: None, count: None,
         };
-        if self.outcomes.health.len() < MAX_PENDING_HEALTH {
-            self.outcomes.health.push(health);
-        } else if let Some(same) = self.outcomes.health.iter_mut().rev().find(|pending| pending.kind == kind) {
-            // Keep the bound: the latest pending condition of the same kind absorbs the count.
-            same.count = Some(same.count.unwrap_or(1).saturating_add(1));
-        } else {
-            // A condition of a kind with no pending record cannot be kept.
-            self.overflow = true;
-        }
+        if self.outcomes.health.len() == MAX_PENDING_HEALTH { self.outcomes.health.remove(0); }
+        self.outcomes.health.push(health);
     }
 
     /// Account each lost record once, by its producer and privacy class
@@ -399,23 +387,11 @@ impl Gate {
         Ok(())
     }
 
-    /// Closing boundaries are appended after all ordinary slots of this period.
-    /// The gap for a displaced prefix must precede every surviving slot.
+    // Release only the private reservations owned by the discarded slot.
+    // Leaving them pending would pin the input progress at its receipt.
     fn make_room(&mut self, requests: &mut ProvisionalRequests) {
-        if self.slots.len() < MAX_SLOTS { return; }
-        self.overflow = true;
-        let at = self.first_slot().expect("full input gate");
-        widen(&mut self.overflow_span, at);
-        match self.slots.pop_front().expect("full input gate") {
-            Slot::Input(input) => {
-                // A row is one item, including its partner and absorbed evidence.
-                self.note_records_lost(LossReason::StagingPressure, [input.input.first()], None);
-                requests.retire_input(input.input);
-            }
-            Slot::Synchronization { edges, .. } => self.note_edges_lost(LossReason::StagingPressure, edges.len(), at),
-            // The lost removal cannot witness which touchpad is still active.
-            Slot::Boundary { kind: HeldBoundary::DeviceRemoved, .. } => self.note_device_inventory_loss(),
-            Slot::Boundary { .. } => {}
+        if self.slots.len() == MAX_SLOTS && let Some(Slot::Input(input)) = self.slots.pop_front() {
+            requests.retire_input(input.input);
         }
     }
 
@@ -425,7 +401,7 @@ impl Gate {
     }
 
     pub fn boundary(&mut self, at: SessionTimeUs, kind: HeldBoundary, selection: Selection, requests: &mut ProvisionalRequests) {
-        if !is_closing(kind) { self.make_room(requests); }
+        self.make_room(requests);
         self.slots.push_back(Slot::Boundary { at, kind, selection });
     }
 
@@ -518,20 +494,13 @@ impl Gate {
     }
 
     pub fn unresolved_before(&self) -> Option<SessionTimeUs> {
-        [self.first_slot(), self.overflow_span.map(|span| span.0), self.confirmed_text.front().map(|(at, _)| *at)].into_iter().flatten().min()
+        [self.first_slot(), self.confirmed_text.front().map(|(at, _)| *at)].into_iter().flatten().min()
     }
 
     pub fn stage_confirmed(&mut self, text: ConfirmedText, receipt: Receipt) {
         if text.callback_at < receipt.boundary.qpc { return; }
         let Ok(at) = receipt.clock.time(text.observed_at) else { return };
-        if self.confirmed_text.len() >= MAX_CONFIRMED_TEXT {
-            let (lost_at, lost) = self.confirmed_text.pop_front().expect("full confirmed text queue");
-            // The loss row stands for the displaced IME commit.
-            let callback = receipt.clock.time(lost.callback_at).unwrap_or(lost_at);
-            self.ime_runs.commit(lost.visit.generation, callback, MAX_WAIT_US);
-            self.overflow = true;
-            self.note_loss(text_loss(LossReason::CommitCapacity, lost_at));
-        }
+        if self.confirmed_text.len() == MAX_CONFIRMED_TEXT { self.confirmed_text.pop_front(); }
         self.confirmed_text.push_back((at, text));
     }
 
@@ -555,14 +524,8 @@ impl Gate {
                 Some(ControlFlow::Break(())) => break,
                 None => {}
             }
-            let Some(at) = self.overflow_span.map(|span| span.0).or_else(|| self.first_slot()).filter(|at| *at <= through) else { break };
+            let Some(at) = self.first_slot().filter(|at| *at <= through) else { break };
             self.flush_motion(at, false, receipt, output)?;
-            if let Some((_, last)) = self.overflow_span {
-                self.close(at, HeldBoundary::InputGap, Selection::All, receipt, output)?;
-                self.overflow_span = None;
-                resync_after = Some(last);
-                continue;
-            }
             let Front::Publish { approval, ime, into_redaction, cause } = self.decide_front(context, receipt, observed, at, final_boundary)
             else { break };
             match self.slots.pop_front().expect("gate has a front slot") {
@@ -646,7 +609,7 @@ impl Gate {
         observed: SessionTimeUs, certified_before: Option<SessionTimeUs>, final_boundary: bool,
     ) -> Result<Option<ControlFlow<()>>, ProbeError> {
         let Some(&(at, ref text)) = self.confirmed_text.front() else { return Ok(None) };
-        if self.first_slot().is_some_and(|first| at >= first) || self.overflow_span.is_some_and(|(first, _)| at >= first) {
+        if self.first_slot().is_some_and(|first| at >= first) {
             return Ok(None);
         }
         if text.source_read.is_some() && let Some(last) = output.published().filter(|last| *last > at) {
@@ -876,7 +839,7 @@ impl Gate {
         };
         self.flush_redactions(at, receipt, output)?;
         let mut row = std::mem::take(&mut draft.row);
-        self.decorate(&mut row, &input, draft.source_time, proof, touchpad, approved_promotion, report_scope, receipt)?;
+        let event_time = self.decorate(&mut row, &input, draft.source_time, proof, touchpad, approved_promotion, report_scope, receipt)?;
         let pointer = input.normalized.pointer;
         let geometry = pointer.map_or(first.geometry, |pointer| pointer.points.geometry);
         let kind = match first.action {
@@ -892,13 +855,14 @@ impl Gate {
             let observation = requests.choose(&input, geometry, proof, kind);
             let device = pointer.map_or(input.normalized.origin.device, |pointer| pointer.points.device).observed();
             requests.retire_except(&input, observation);
-            requests.complete_action(observation, geometry, proof, device, at, kind, first.admission)
+            let monitor = pointer.map_or(first.monitor, |pointer| pointer.points.monitor).observed();
+            requests.complete_action(observation, geometry, monitor, proof, device, event_time, kind, first.admission)
         } else {
             requests.retire_except(&input, None);
             None
         };
-        let disposition = output.submit_linked(at, row, links)?;
-        self.after_submit(disposition, draft, &input, visit, proof, report_reference, context, output, requests, receipt)?;
+        output.submit_linked(at, row, links)?;
+        self.after_submit(draft, &input, visit, proof, report_reference, context, output, requests, receipt)?;
         Ok(())
     }
 
@@ -1068,12 +1032,12 @@ impl Gate {
             pointer.map_or(0, |pointer| pointer.raw_packets.saturating_sub(1))));
         counts.thinned = counts.thinned.saturating_add(u64::from(input.motion_thinned));
         requests.pointer_moved(at, first.admission, proof, visit.generation, pointer.map(|pointer| pointer.points));
-        let permit_observation = self.last_pointer_move.replace((visit, at)).is_none_or(|(previous, last)| {
-            previous != visit || at.0.saturating_sub(last.0) >= POINTER_MOVE_OBSERVATION_US
-        });
         if input.motion_thinned {
             return None;
         }
+        // Only the hook slot can carry a pre_motion request. Raw-only
+        // samples during hook loss still belong in Input.
+        let permit_observation = normal.correlated.slots().any(|slot| slot.observation.is_some());
         Some(RowDraft { permit_observation, ..RowDraft::new(json!({ "kind": "pointer_move" }), first) })
     }
 
@@ -1109,7 +1073,7 @@ impl Gate {
         &self, row: &mut Value, input: &HeldInput, source_time: Option<SessionTimeUs>, proof: ForegroundAtReceipt,
         touchpad: Option<(DeviceId, Value)>, approved_promotion: Option<&PenPromotion>, report_scope: Option<VisitBinding>,
         receipt: Receipt,
-    ) -> Result<(), ProbeError> {
+    ) -> Result<RecordTime, ProbeError> {
         let normal = &input.normalized;
         let first = &normal.correlated.first;
         let at = first.time.recv_t_us;
@@ -1161,7 +1125,8 @@ impl Gate {
         let late = coarse.filter(|_| !injected_hook(&tick_witness.packet.sample))
             .and_then(|tick| clock::message_tick_estimate(receipt.clock, tick_witness.tick_anchor, tick))
             .map(|estimate| estimate.is_late(at));
-        RowEnvelope::new(RecordTime { source_t_us: source_time, coarse, ..first.time }, late, first.admission)
+        let time = RecordTime { source_t_us: source_time, coarse, ..first.time };
+        RowEnvelope::new(time, late, first.admission)
             .write(row).map_err(|_| unavailable("Encode the input row envelope"))?;
         if let Some(pointer) = normal.pointer {
             // `held` and `mods` are the published state after this row (INP-5).
@@ -1190,58 +1155,37 @@ impl Gate {
             row["raw_move_flags"] = json!(pointer.raw_absolute_packet.map(|(_, flags)| flags));
             row["raw_packets"] = json!(pointer.raw_packets);
         }
-        Ok(())
+        Ok(time)
     }
 
-    /// Apply a submitted row: the state it publishes once queued, or the
-    /// state it leaves unknown once dropped.
     fn after_submit(
-        &mut self, disposition: Submit, draft: RowDraft, input: &HeldInput, visit: VisitKey, proof: ForegroundAtReceipt,
+        &mut self, draft: RowDraft, input: &HeldInput, visit: VisitKey, proof: ForegroundAtReceipt,
         report_reference: Option<String>,
         context: &mut Context<'_>, output: &mut InputWriter, requests: &mut ProvisionalRequests, receipt: Receipt,
     ) -> Result<(), ProbeError> {
         let first = input.first();
         let at = first.time.recv_t_us;
-        match disposition {
-            Submit::Queued => {
-                if let Some(knowledge) = draft.modifier_knowledge {
-                    self.modifier_knowledge = knowledge;
-                }
-                requests.activity(at);
-                if draft.publish_edge && let Some(edge) = input.edge {
-                    self.held.published(edge);
-                }
-                if let Some(generation) = visit.generation {
-                    context.note_approved_input(generation, first.packet.receipt.qpc);
-                }
-                if let InputSample::Hid(sample) = &first.packet.sample {
-                    if sample.is_touchpad() {
-                        self.hid.observe_touchpad(sample.device, at, proof, report_reference.as_deref(), draft.active_pad_contact);
-                    }
-                    self.hid.observe_published_ndof(sample, at, report_reference, proof);
-                    self.pen.observe(sample);
-                }
-                for commit in draft.commits {
-                    publish_text(output, at, receipt, visit.generation, None, commit)?;
-                }
+        if let Some(knowledge) = draft.modifier_knowledge {
+            self.modifier_knowledge = knowledge;
+        }
+        requests.activity(at);
+        if draft.publish_edge && let Some(edge) = input.edge {
+            self.held.published(edge);
+        }
+        if let Some(generation) = visit.generation {
+            context.note_approved_input(generation, first.packet.receipt.qpc);
+        }
+        if let InputSample::Hid(sample) = &first.packet.sample {
+            if sample.is_touchpad() {
+                self.hid.observe_touchpad(sample.device, at, proof, report_reference.as_deref(), draft.active_pad_contact);
             }
-            Submit::Dropped => {
-                if draft.modifier_knowledge.is_some() {
-                    self.conceal_modifier(input);
-                }
-                self.keyboard_text.reset();
-                if let InputSample::Hid(sample) = &first.packet.sample {
-                    self.hid.reset(Some(sample.device));
-                }
-            }
+            self.hid.observe_published_ndof(sample, at, report_reference, proof);
+            self.pen.observe(sample);
+        }
+        for commit in draft.commits {
+            publish_text(output, at, receipt, visit.generation, None, commit)?;
         }
         Ok(())
-    }
-
-    fn conceal_modifier(&mut self, input: &HeldInput) {
-        if let Action::Key(key) = input.first().action {
-            self.modifier_knowledge.conceal(modifier_bits(key));
-        }
     }
 
     fn hid_reference(&self, input: &crate::protocol::ipc::CollectedInput, visit: Option<VisitBinding>) -> Option<String> {
@@ -1364,7 +1308,7 @@ impl Gate {
             }
             HeldBoundary::Synchronization | HeldBoundary::HidReportUnavailable => {}
         }
-        let edges = self.held.close(at, kind, |held| selection.contains(held));
+        let edges = self.held.close(kind, |held| selection.contains(held));
         if kind == HeldBoundary::DeviceRemoved {
             self.modifier_knowledge.awaiting_confirmation &= self.held.modifiers_and_buttons().0;
         }
@@ -1765,7 +1709,7 @@ mod tests {
     };
 
     #[test]
-    fn confirmed_text_overflow_accounts_the_displaced_receipt() {
+    fn confirmed_text_overflow_leaves_ime_runs_untouched() {
         use crate::protocol::{AdmissionEpoch, ClockOrigin, FocusGeneration, QpcFrequency, QpcTick};
         use crate::session::AdmissionBoundary;
         let mut gate = Gate::new(Vec::new());
@@ -1783,9 +1727,9 @@ mod tests {
             gate.stage_confirmed(ConfirmedText { visit, revision: 1, source_read: None,
                 callback_at: at, observed_at: at, text: String::new(), valid: true }, receipt);
         }
-        assert!(!gate.ime_runs.commit(oldest, SessionTimeUs(1), MAX_WAIT_US));
+        assert!(gate.ime_runs.commit(oldest, SessionTimeUs(1), MAX_WAIT_US));
         assert!(gate.ime_runs.commit(newest, SessionTimeUs(MAX_CONFIRMED_TEXT as i64 + 1), MAX_WAIT_US));
-        assert_eq!(gate.outcomes.ordinary, [text_loss(LossReason::CommitCapacity, SessionTimeUs(1))]);
+        assert!(gate.outcomes.ordinary.is_empty());
         assert!(gate.confirmed_text.iter().map(|(at, _)| at.0).eq(2..=MAX_CONFIRMED_TEXT as i64 + 1));
     }
 
@@ -1805,14 +1749,28 @@ mod tests {
     }
 
     #[test]
-    fn full_gate_retires_the_oldest_slot_and_reserves_the_closing_boundary() {
+    fn full_gate_evicts_oldest_even_for_the_closing_boundary() {
         let (mut lanes, _journal) = crate::platform::windows::still_rows::StillJournal::new(1, Default::default());
         let mut requests = ProvisionalRequests::new(BTreeMap::new(), lanes.pop().unwrap());
         let mut gate = Gate::new(Vec::new());
-        let input = || ClassifiedControlInput {
-            input: touchpad_report(true), disposition: ControlDisposition::Application, boundary: None,
+        use crate::capture::{input::ProvisionalInputChange, observation::ProvisionalInputObservation};
+        use crate::protocol::ObservationId;
+        let mut input = touchpad_report(true);
+        let first = &mut input.normalized.correlated.first;
+        let proof = first.packet.foreground_at_receipt.unwrap();
+        let request = ProvisionalInputObservation {
+            id: ObservationId(1), admission: first.admission, time: first.time,
+            kind: ProvisionalInputKind::PreAction, geometry: Evidence::Unavailable(UnavailableReason::NotObserved),
+            device: None, foreground_at_receipt: Some(proof),
         };
-        gate.push(input(), &mut requests);
+        first.observation = Some(request.id);
+        requests.stage(ProvisionalInputChange::Opened(request), None, &[]);
+        let mut probe = touchpad_report(true);
+        probe.normalized.correlated.first.observation = Some(request.id);
+        assert_eq!(requests.choose(&probe, request.geometry, proof, request.kind), Some(request.id));
+        gate.push(ClassifiedControlInput {
+            input, disposition: ControlDisposition::Application, boundary: None,
+        }, &mut requests);
         let device = DeviceId(2);
         gate.touchpads.devices.insert(device);
         gate.boundary(SessionTimeUs(101), HeldBoundary::DeviceRemoved, Selection::Removed(device), &mut requests);
@@ -1824,18 +1782,16 @@ mod tests {
         gate.synchronize(last, visit, 0, 0, Vec::new(), &mut requests);
         assert_eq!(gate.touchpads.sole(), Some(device));
         gate.boundary(SessionTimeUs(last.0 + 1), HeldBoundary::InputGap, Selection::All, &mut requests);
-        assert!(gate.overflowed());
-        assert_eq!(gate.overflow_span, Some((SessionTimeUs(100), SessionTimeUs(101))));
-        assert!(gate.touchpads.uncertain);
-        assert_eq!(gate.touchpads.sole(), None);
+        assert_eq!(requests.choose(&probe, request.geometry, proof, request.kind), None);
+        assert!(!gate.overflowed());
+        assert_eq!(gate.touchpads.sole(), Some(device));
         assert_eq!(gate.slots.len(), MAX_SLOTS);
         assert_eq!(gate.first_slot(), Some(SessionTimeUs(102)));
-        assert_eq!(gate.unresolved_before(), Some(SessionTimeUs(100)));
-        assert_eq!(gate.outcomes.ordinary, [record_loss(LossReason::StagingPressure, Producer::OptionalHid,
-            false, SessionTimeUs(100), SessionTimeUs(100))]);
+        assert_eq!(gate.unresolved_before(), Some(SessionTimeUs(102)));
+        assert!(gate.outcomes.ordinary.is_empty());
         assert!(matches!(&gate.slots[MAX_SLOTS - 2], Slot::Synchronization { at, .. } if *at == last));
         gate.boundary(SessionTimeUs(last.0 + 2), HeldBoundary::Stop, Selection::All, &mut requests);
-        assert_eq!(gate.first_slot(), Some(SessionTimeUs(102)));
+        assert_eq!(gate.first_slot(), Some(SessionTimeUs(103)));
         assert!(matches!(gate.slots.back(), Some(Slot::Boundary { kind: HeldBoundary::Stop, .. })));
     }
 

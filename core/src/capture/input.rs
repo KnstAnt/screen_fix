@@ -46,6 +46,7 @@ pub(crate) struct PendingInput {
     pub packet: Arc<CollectedInput>,
     pub part: u8,
     pub action: Action,
+    pub monitor: Evidence<MonitorId>,
     pub geometry: Evidence<GeometryId>,
     pub observation: Option<ObservationId>,
     pub pen_transition: Option<bool>,

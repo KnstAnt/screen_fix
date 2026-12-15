@@ -8,10 +8,11 @@ pub use occurrences::Progress;
 pub(super) use occurrences::dirty_pending;
 
 /// Inclusive capture sequence ranges, ordered independently for each monitor and epoch.
+/// The timestamp belongs to the minute sweep. PNG keeps the accepted identity
+/// after that timestamp is cleared, through the final transfer to repair.
 #[derive(Debug, Default)]
 pub(in crate::platform::windows) struct Withdrawals {
-    cutoff: Option<SessionTimeUs>,
-    ranges: std::collections::BTreeMap<(crate::protocol::MonitorId, crate::protocol::CaptureEpoch, u64), (u64, SessionTimeUs)>,
+    ranges: std::collections::BTreeMap<(crate::protocol::MonitorId, crate::protocol::CaptureEpoch, u64), (u64, Option<SessionTimeUs>)>,
 }
 
 impl Withdrawals {
@@ -38,11 +39,9 @@ impl Withdrawals {
     }
     pub(super) fn is_empty(&self) -> bool { self.ranges.is_empty() }
     pub(in crate::platform::windows) fn expire(&mut self, cutoff: SessionTimeUs) {
-        let cutoff = self.cutoff.map_or(cutoff, |prior| prior.max(cutoff));
-        self.cutoff = Some(cutoff);
-        self.ranges.retain(|_, (_, captured)| *captured >= cutoff);
+        self.ranges.retain(|_, (_, captured)| captured.is_none_or(|at| at >= cutoff));
     }
-    fn preceding(&self, id: FrameId) -> Option<(u64, u64, SessionTimeUs)> {
+    fn preceding(&self, id: FrameId) -> Option<(u64, u64, Option<SessionTimeUs>)> {
         let key = |sequence| (id.monitor, id.epoch, sequence);
         self.ranges.range(key(0)..=key(id.sequence.0)).next_back()
             .map(|(key, &(end, captured))| (key.2, end, captured))
@@ -50,10 +49,9 @@ impl Withdrawals {
     pub(in crate::platform::windows) fn contains(&self, id: FrameId) -> bool {
         self.preceding(id).is_some_and(|(_, end, _)| id.sequence.0 <= end)
     }
-    pub(in crate::platform::windows) fn accept(&mut self, id: FrameId, captured: SessionTimeUs) -> bool {
-        self.cutoff.is_none_or(|cutoff| captured >= cutoff) && self.insert(id, captured)
-    }
-    fn insert(&mut self, id: FrameId, captured: SessionTimeUs) -> bool {
+    // Age is checked once at the source. Delivery may cross a cleanup tick.
+    pub(in crate::platform::windows) fn insert(&mut self, id: FrameId, captured: SessionTimeUs) -> bool {
+        let captured = Some(captured);
         let seq = id.sequence.0;
         let key = |sequence| (id.monitor, id.epoch, sequence);
         let start = match self.preceding(id) {
@@ -70,29 +68,29 @@ impl Withdrawals {
         true
     }
 }
-fn withdraw(owner: &Handle, id: FrameId, captured: SessionTimeUs) -> io::Result<bool> {
+pub(super) fn withdraw(owner: &Handle, origin: Option<ClockOrigin>, id: FrameId, captured: SessionTimeUs) -> io::Result<bool> {
     #[cfg(test)]
     let fixture_time = owner.0.fixture_withdrawal_time.get().copied();
     #[cfg(not(test))]
     let fixture_time = None;
     let now = match fixture_time {
         Some(now) => now,
-        None => owner.observation_time()?.ok_or_else(invalid)?,
+        None => Handle::observation_at(origin)?.ok_or_else(invalid)?,
     };
     if captured.0 < now.0.saturating_sub(CLEANUP_PERIOD.as_micros() as i64) {
         return Ok(false);
     }
     owner.0.frames_commands.send(super::super::video::JournalCommand::Withdrawal { id, captured });
     owner.0.worker.pipeline_notify().withdraw_video(super::super::video::Withdrawal { id, captured });
-    let update = MediaUpdate::Withdrawal { id, captured };
-    if let Some(mp4) = owner.0.mp4_updates.get() { mp4.send(BundleUpdate::Media(update)); }
-    if let Some(png) = owner.0.png_updates.get() { png.send(update); }
+    if let Some(mp4) = owner.0.mp4_withdrawals.get() { mp4.send(Withdrawal { id, captured }); }
+    if let Some(png) = owner.0.png_withdrawals.get() { png.send(Withdrawal { id, captured }); }
     Ok(true)
 }
 impl Handle {
     /// Pending names the evidence/epoch dependency. It must
     /// not create an irreversible withdrawal merely because time is pending.
-    pub fn withdraw_capture(&self, id: FrameId, captured: SessionTimeUs) -> io::Result<bool> { withdraw(self, id, captured) }
+    #[cfg(test)]
+    pub fn withdraw_capture(&self, id: FrameId, captured: SessionTimeUs) -> io::Result<bool> { withdraw(self, self.attempt_origin(), id, captured) }
     pub fn correct_current_stills(&self, writer: crate::package::journal::JournalFile, revoked: &RevokedImages)
         -> Result<crate::package::journal::JournalFile, crate::package::journal::JournalError> {
         // Standalone test journals do not enter through the Frames merge thread.
@@ -102,9 +100,9 @@ impl Handle {
             &mut |id| Ok(revoked.frames.contains(&id)), &|| self.check())
     }
 
-    pub fn correct_images(&self, progress: &mut Progress, committed: crate::package::journal::ReadablePrefix,
+    pub fn correct_images(&self, clock: ClockOrigin, progress: &mut Progress, committed: crate::package::journal::ReadablePrefix,
         reconcile: impl FnMut(RevokedImages) -> io::Result<()>) -> io::Result<ImageCorrection> {
-        match occurrences::correct(self, progress, committed, reconcile) {
+        match occurrences::correct(self, clock, progress, committed, reconcile) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted && self.0.worker.stop_requested() => Ok(ImageCorrection::Stopped),
             result => result,
         }

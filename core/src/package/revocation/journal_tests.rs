@@ -55,42 +55,57 @@ fn accepted_journal_keeps_source_order_distinct_from_receipt_order() {
 }
 
 #[test]
-fn evidence_eviction_prevents_sealing_even_when_surviving_rows_are_contiguous() {
+fn evidence_fifo_drops_oldest_without_failing_the_sender() {
     for request_prefix in [false, true] {
         let dir = Directory::new();
         let mut group = JournalGroup::default();
         let owner = Owner::in_group(&mut group, dir.path("overflow.jsonl"), |_| {});
         let recorder = owner.recorder();
-        for n in 0..JOURNAL_CAPACITY {
+        for n in 0..EVIDENCE_CAPACITY {
             assert!(recorder.append(event(0, n as i64, Eligibility::Allowed)));
         }
+        let (reply, result) = mpsc::sync_channel(1);
         if request_prefix {
-            assert!(recorder.snapshot(Flush::Buffered, &|| Ok(())).is_err());
+            assert!(recorder.send(Command::Prefix { kind: Flush::Buffered, published: None, reply }));
         } else {
-            assert!(!recorder.append(event(0, JOURNAL_CAPACITY as i64, Eligibility::Forbidden)));
+            assert!(recorder.append(event(0, EVIDENCE_CAPACITY as i64, Eligibility::Forbidden)));
         }
-        assert!(recorder.failed());
+        assert!(!recorder.failed());
         recorder.input.close();
         group.finish();
-        assert!(owner.seal().is_err());
+        let sealed = owner.seal().unwrap();
+        let rows = EVIDENCE_CAPACITY - usize::from(request_prefix);
+        assert_eq!(sealed.revision(), rows as u64);
+        if request_prefix {
+            let prefix = result.try_recv().unwrap();
+            assert_eq!(prefix.rows, sealed.revision());
+            assert_eq!(prefix.bytes, fs::metadata(&sealed.path).unwrap().len());
+        }
+        let mut records = Records::<Evidence>::open(&sealed.path).unwrap();
+        for n in 1..=rows {
+            let record = records.read().unwrap().unwrap();
+            assert_eq!(record.bounds.earliest, SessionTimeUs(n as i64));
+            assert_eq!(record.revision, n as u64);
+        }
+        assert!(records.read().unwrap().is_none());
     }
 }
 
 #[test]
-fn evicted_prefix_request_leaves_evidence_complete() {
+fn displaced_prefix_closes_its_reply_and_preserves_surviving_appends() {
     let dir = Directory::new();
     let mut group = JournalGroup::default();
     let owner = Owner::in_group(&mut group, dir.path("evicted-request.jsonl"), |_| {});
     let recorder = owner.recorder();
     let (reply, result) = mpsc::sync_channel(1);
     assert!(recorder.send(Command::Prefix { kind: Flush::Buffered, published: None, reply }));
-    for n in 0..JOURNAL_CAPACITY {
+    for n in 0..EVIDENCE_CAPACITY {
         assert!(recorder.append(event(0, n as i64, Eligibility::Allowed)));
     }
     assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     recorder.input.close();
     group.finish();
-    assert_eq!(owner.seal().unwrap().revision(), JOURNAL_CAPACITY as u64);
+    assert_eq!(owner.seal().unwrap().revision(), EVIDENCE_CAPACITY as u64);
 }
 
 #[test]
@@ -138,6 +153,53 @@ fn native_journal_preserves_source_qpc_through_normalization() {
         if checks.get() == 3 { Err(io::Error::other("injected shutdown deadline")) } else { Ok(()) }
     }).is_err());
     assert!(!dir.path("interrupted.jsonl").exists());
+}
+
+#[test]
+fn exact_admission_boundaries_keep_source_order_across_prefix_and_seal() {
+    use super::super::raw::{Capture, Raw, Source};
+    use crate::protocol::{ClockOrigin, QpcFrequency, QpcTick};
+    let dir = Directory::new();
+    let frequency = QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap());
+    let clock = ClockOrigin { origin_qpc: QpcTick(100), qpc_frequency: frequency };
+    let owner = Owner::start(dir.path("native.jsonl"), |_| {}).unwrap();
+    let capture = Capture { observer_qpc: QpcTick(90), frequency, recorder: owner.recorder() };
+    let boundary = |admission, at, allowed| Source::Boundary { admission, at: QpcTick(at), allowed };
+    for source in [boundary(0, 100, true), boundary(1, 101, false)] {
+        let row = Raw { legacy_frequency: None, observer_qpc: QpcTick(90), revision: 1, received: QpcTick(100), source };
+        assert!(row.normalize(clock).is_none());
+    }
+    // A delayed close, an old opening delivered again and conflicting
+    // events at one tick must not overwrite one another by delivery order.
+    for (epoch, at, received, allowed) in [
+        (1, 100, 110, true), (1, 140, 150, true), (2, 160, 165, true),
+        (1, 120, 180, false), (1, 100, 181, true), (1, 150, 182, false), (1, 150, 183, true),
+    ] {
+        capture.append(QpcTick(received), boundary(epoch, at, allowed));
+    }
+    let check = |source: &SourceOrder| -> io::Result<()> {
+        for (epoch, expected) in [(1, vec![span(0, 20), span(40, 50)]), (2, vec![span(0, 100)])] {
+            source.with_resolved(epoch, &dir.path("resolved"), &|| Ok(()), |ordered| {
+                let mut runs = Vec::new();
+                ordered.emit_allowed_checked(epoch, span(0, 100), |run| { runs.push(run); Ok(()) }, &|| Ok(()))?;
+                assert_eq!(runs, expected);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    };
+    let prefix = capture.recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap();
+    prefix.with_source(clock, &dir.path("prefix"), &|| Ok(()), |source| check(&source)).unwrap();
+    let sealed = owner.seal().unwrap();
+    let normalized = sealed.normalize(clock, &dir.path("normalized.jsonl"), || Ok(())).unwrap();
+    let mut records = Records::<Observation>::open(&normalized.path).unwrap();
+    let rows = records.by_ref().collect::<Vec<_>>();
+    records.check().unwrap();
+    assert_eq!(rows[3].evidence.bounds, Bounds { earliest: SessionTimeUs(20), latest: SessionTimeUs(20) });
+    assert_eq!(rows[3].evidence.received, SessionTimeUs(80));
+    assert_eq!(rows[3].evidence.scope, Scope::Admission(1));
+    assert!(rows[3].approval_generation.is_none());
+    check(&normalized.sources(&dir.path("sealed")).unwrap()).unwrap();
 }
 
 #[test]
@@ -379,7 +441,7 @@ fn canceled_external_sort_cannot_produce_a_final_index() {
 }
 
 #[test]
-fn durable_snapshot_reuse_requires_ack_and_rejects_closed_or_invalidated_ingress() {
+fn durable_snapshot_reuses_flushed_prefix_and_rejects_closed_or_invalidated_ingress() {
     for invalidate in [false, true] {
         let dir = Directory::new();
         let owner = Owner::<Evidence>::start(dir.path("durable.jsonl"), |_| {}).unwrap();
@@ -398,8 +460,11 @@ fn durable_snapshot_reuse_requires_ack_and_rejects_closed_or_invalidated_ingress
             assert!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).is_err());
             assert!(owner.seal().is_err());
         } else {
-            owner.seal().unwrap();
+            let sealed = owner.seal().unwrap();
             assert!(recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).is_err());
+            assert!(sealed.check().is_ok());
+            recorder.invalidate();
+            assert!(sealed.check().is_err());
         }
     }
 }
@@ -449,6 +514,11 @@ fn buffered_prefix_has_exact_rows_and_bytes_without_claiming_durability() {
     assert!(recorder.append(event(0, 20, Eligibility::Forbidden)));
     let second = recorder.snapshot(Flush::Buffered, &|| Ok(())).unwrap();
     assert_eq!((first.revision(), second.revision()), (1, 2));
+    // A caller can still hold the previous boundary. Reuse the writer's
+    // current one without another flush or a false durability claim.
+    let reused = recorder.snapshot_from(Flush::Buffered, Some(first.readable_prefix()), &|| Ok(())).unwrap();
+    assert_eq!((reused.revision(), reused.bytes), (second.revision(), second.bytes));
+    assert_eq!(recorder.snapshot_counts(), (3, 2));
     assert!(first.bytes < second.bytes);
     assert_eq!(recorder.state().0, Some(1));
     owner.seal().unwrap();
@@ -551,7 +621,7 @@ fn durable_reply_cannot_evict_evidence_from_full_input() {
         });
         notice.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
         let _ = group.service();
-        for n in 0..JOURNAL_CAPACITY {
+        for n in 0..EVIDENCE_CAPACITY {
             assert!(recorder.append(event(0, n as i64, Eligibility::Allowed)));
         }
         resume.send(()).unwrap();
@@ -559,7 +629,7 @@ fn durable_reply_cannot_evict_evidence_from_full_input() {
     });
     recorder.input.close();
     group.finish();
-    assert_eq!(owner.seal().unwrap().revision(), JOURNAL_CAPACITY as u64);
+    assert_eq!(owner.seal().unwrap().revision(), EVIDENCE_CAPACITY as u64);
 }
 
 #[test]
@@ -761,8 +831,125 @@ fn correction_permissions_retain_only_seeded_runs_and_preserve_endpoint_rules() 
     assert!(!batch.permits(1, domain.source, Permission::Display(span(20, 41))).unwrap());
     assert!(batch.permits(2, domain.source, requests[0]).is_err());
     let elevated = Domain { source: SelectedSourceKind::Elevated, ..domain };
-    let batch = PermissionBatch::build(elevated, None, requests.to_vec(), &|| Ok(())).unwrap();
-    assert_eq!(batch.retained_runs(), 0);
-    assert!(batch.permits(1, elevated.source, Permission::Display(span(20, 41))).unwrap());
+    assert!(PermissionBatch::build(elevated, None, requests.to_vec(), &|| Ok(())).is_err());
+    let batch = PermissionBatch::build(elevated, Some(&ordered), requests.to_vec(), &|| Ok(())).unwrap();
+    assert_eq!(batch.retained_runs(), 2);
+    assert!(batch.permits(1, elevated.source, Permission::Display(span(20, 30))).unwrap());
+    assert!(!batch.permits(1, elevated.source, Permission::Display(span(20, 41))).unwrap());
+    assert!(batch.permits(1, elevated.source, point).unwrap());
+    assert!(!batch.permits(1, elevated.source, Permission::Capture(Bounds::new(SessionTimeUs(30), SessionTimeUs(30)).unwrap())).unwrap());
     assert!(!batch.permits(1, elevated.source, Permission::Capture(Bounds { earliest: SessionTimeUs(i64::MAX), latest: SessionTimeUs(i64::MAX) })).unwrap());
+}
+
+#[test]
+fn raw_bursts_preserve_fifo_and_prefix_boundaries() {
+    use super::super::raw::{Raw, Source};
+    use crate::protocol::QpcTick;
+    assert_eq!((EVIDENCE_CAPACITY, EVIDENCE_BATCH), (10_000, 256));
+    for n in [255usize, 256, 257, 1_000, 5_000, 9_999, 10_000, 10_001] {
+        for mixed in [false, true] {
+            let dir = Directory::new();
+            let path = dir.path("burst.jsonl");
+            let mut group = JournalGroup::default();
+            let owner = Owner::<Raw>::in_group(&mut group, path.clone(), |e| panic!("{e}"));
+            let recorder = owner.recorder();
+            println!("PERF_LAST phase=evidence_burst n={n} mixed={mixed}");
+            let overflow = n > EVIDENCE_CAPACITY;
+            let lost_row = overflow && !mixed;
+            let mut survivors = Vec::new();
+            let mut replies = Vec::new();
+            // The group is parked by construction. Prefix occupies an input
+            // position of its own, including either side of the batch limit.
+            for i in 0..n {
+                if mixed && (i == 0 || i % 256 == 255 || i % 256 == 0 || i + 1 == n) {
+                    let (reply, result) = mpsc::sync_channel(1);
+                    let kind = if i == 255 { Flush::Os } else { Flush::Buffered };
+                    assert!(recorder.send(Command::Prefix { kind, published: None, reply }));
+                    replies.push((i, survivors.len(), result));
+                } else {
+                    let ok = recorder.append(Raw { legacy_frequency: None, revision: 0,
+                        observer_qpc: QpcTick(0), received: QpcTick(i as i64), source: Source::Barrier });
+                    assert!(ok);
+                    if !lost_row || i != 0 { survivors.push(i); }
+                }
+            }
+            let mut remaining = n.min(EVIDENCE_CAPACITY);
+            assert_eq!(recorder.input.counts().depth, remaining);
+            assert!(!recorder.failed());
+            // Exercise both an open idle producer and Stop with a long tail.
+            let stop = n >= 1_000;
+            if stop { recorder.input.close(); }
+            assert!(group.wake.take());
+            let mut visits = 0;
+            while remaining != 0 {
+                let _ = group.service();
+                visits += 1;
+                remaining = remaining.saturating_sub(256);
+                let actual = recorder.input.counts().depth;
+                let pending = group.wake.take();
+                if actual != remaining || pending != (remaining != 0) {
+                    println!("PERF_LAST phase=evidence_tail n={n} mixed={mixed} expected_depth={remaining} actual_depth={actual} pending={pending}");
+                }
+                assert_eq!(actual, remaining);
+                assert_eq!(pending, remaining != 0);
+            }
+            if !stop { recorder.input.close(); }
+            group.finish();
+            let sealed = owner.seal().unwrap();
+            assert_eq!(sealed.revision(), survivors.len() as u64);
+            println!("PERF_LAST phase=evidence_verify n={n} mixed={mixed} expected_rows={} expected_failed=false actual_failed={}", survivors.len(), recorder.failed());
+            let data = fs::read_to_string(path).unwrap();
+            let mut bytes = vec![0u64];
+            for (row, line) in data.split_inclusive('\n').enumerate() {
+                let parsed: Raw = serde_json::from_str(line).unwrap();
+                if survivors.get(row).copied() != usize::try_from(parsed.received.0).ok() || parsed.revision != row as u64 + 1 {
+                    println!("PERF_LAST phase=evidence_row expected_qpc={:?} actual_qpc={} expected_revision={} actual_revision={}",
+                        survivors.get(row), parsed.received.0, row + 1, parsed.revision);
+                }
+                assert_eq!(parsed.received, QpcTick(survivors[row] as i64));
+                assert_eq!(parsed.revision, row as u64 + 1);
+                bytes.push(bytes[row] + line.len() as u64);
+            }
+            assert_eq!(bytes.len(), survivors.len() + 1);
+            let prefixes = replies.len();
+            for (index, rows, result) in replies {
+                if overflow && index == 0 {
+                    assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+                } else {
+                    let actual = result.try_recv().ok();
+                    let expected = ReadablePrefix { rows: rows as u64, bytes: bytes[rows] };
+                    if actual != Some(expected) {
+                        println!("PERF_LAST phase=evidence_prefix index={index} expected_rows={rows} expected_bytes={} actual_rows={:?} actual_bytes={:?}",
+                            expected.bytes, actual.map(|p| p.rows), actual.map(|p| p.bytes));
+                    }
+                    assert_eq!(actual, Some(expected));
+                    assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+                }
+            }
+            println!("PERF_FIFO evidence n={n} mixed={mixed} visits={visits} rows={} prefixes={prefixes} displaced_data={lost_row} failed=false stop={stop}", survivors.len());
+        }
+    }
+}
+
+#[test]
+fn evidence_tail_yields_to_stills_in_the_same_group() {
+    let dir = Directory::new();
+    let mut group = JournalGroup::default();
+    let owner = Owner::in_group(&mut group, dir.path("source.jsonl"), |e| panic!("{e}"));
+    let recorder = owner.recorder();
+    let path = dir.path("stills.jsonl");
+    let (mut ingress, stills) = group.add(StreamId::Stills, path.clone(),
+        |e| panic!("{e}"));
+    let rotate = group.connect_rotation();
+    for i in 0..1000 { assert!(recorder.append(event(0, i, Eligibility::Allowed))); }
+    ingress.try_submit(SessionTimeUs(1), serde_json::json!({"n": 1})).unwrap();
+    rotate.send(());
+    let _ = group.service();
+    assert_eq!(recorder.input.counts().depth, 744);
+    assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 1);
+    drop(ingress);
+    recorder.input.close();
+    group.finish();
+    assert_eq!(stills.finish().unwrap().data_rows, 1);
+    assert_eq!(owner.seal().unwrap().revision(), 1000);
 }

@@ -38,7 +38,7 @@ fn elevated_capture_tracks_the_original_visit_cutoff() {
     let visit = VisitBinding { epoch: frame.receipt.boundary.epoch, source_generation: NonZeroU64::MIN,
         grant: NonZeroU64::MIN, witness_revision: 0, foreground: window().into(), focus_generation: FocusGeneration(1),
         focus_revision: 0, resync_revision: NonZeroU64::MIN };
-    policy.publish_elevated(visit, SessionTimeUs(500), SessionTimeUs(500), SessionTimeUs(500),
+    policy.publish_elevated(visit, QpcTick(500), QpcTick(500), SessionTimeUs(500),
         frame.receipt.boundary, frame.receipt.clock);
     let mut updates = policy.connect_media(Default::default());
     let binding = updates.latest().elevated().unwrap().clone();
@@ -52,11 +52,11 @@ fn elevated_capture_tracks_the_original_visit_cutoff() {
     });
     let issued = video.latest().clone();
     policy.restrict_elevated(visit, QpcTick(900));
-    assert!(issued.video_source(epoch, SessionTimeUs(900), SessionTimeUs(1_100)).is_none());
+    assert!(issued.video_source(epoch, SessionTimeUs(900), SessionTimeUs(1_100)).is_some(), "issued snapshots are immutable");
     for consumer in [&mut video, &mut delayed] {
         assert!(consumer.latest().video_source(epoch, SessionTimeUs(500), SessionTimeUs(800)).is_none());
     }
-    assert!(!binding.capture_visit_at(frame.receipt.boundary.epoch, frame.source_time, frame.recv_time));
+    assert!(updates.latest().bans.prohibited(epoch, crate::package::revocation::timeline::Bounds { earliest: frame.source_time, latest: frame.source_time }));
     assert!(updates.latest().elevated().is_none());
 }
 

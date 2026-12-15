@@ -69,17 +69,16 @@ impl Scan {
             if self.cursor.seq == prefix.rows && self.cursor.bytes != prefix.bytes { return Err(invalid()); }
             if row.get("encoded").is_none() && row["kind"].as_str().is_some() { continue; }
             if !row["encoded"].as_bool().ok_or_else(invalid)? { continue; }
-            let source: SelectedSourceKind = serde_json::from_value(row["capture_source"].clone()).map_err(io::Error::other)?;
             let monitor: MonitorId = serde_json::from_value(row["monitor"].clone()).map_err(io::Error::other)?;
             let segment: SegmentId = serde_json::from_value(row["segment"].clone()).map_err(io::Error::other)?;
+            let _source: SelectedSourceKind = serde_json::from_value(row["capture_source"].clone()).map_err(io::Error::other)?;
             // The readable journal prefix can outlive an evicted inventory
             // message. Only Frames owns the complete publication inventory.
-            let Some(summary) = inventory.get(&(monitor, segment))
-                .filter(|_| source == SelectedSourceKind::Ordinary) else {
+            let Some(summary) = inventory.get(&(monitor, segment)) else {
                 let id = serde_json::from_value(row["frame_id"].clone()).map_err(io::Error::other)?;
                 if withdrawn(id) {
                     let captured = serde_json::from_value(row["source_t_us"].clone()).map_err(io::Error::other)?;
-                    self.sealed_withdrawals.accept(id, captured);
+                    self.sealed_withdrawals.insert(id, captured);
                 }
                 continue;
             };
@@ -106,7 +105,7 @@ impl Scan {
                 let id = serde_json::from_value(row["frame_id"].clone()).map_err(io::Error::other)?;
                 if withdrawn(id) {
                     let captured = serde_json::from_value(row["source_t_us"].clone()).map_err(io::Error::other)?;
-                    group.withdrawn.accept(id, captured);
+                    group.withdrawn.insert(id, captured);
                 }
             }
             if group.count == group.summary.frame_count {
@@ -213,6 +212,11 @@ impl InstallationBudget {
 }
 
 impl Progress {
+    #[cfg(test)]
+    pub(super) fn fixture_installation(&mut self, owner: &Handle) -> io::Result<Option<WaitFor>> {
+        Ok(self.installation_pending(owner)?.then_some(self.pending.wait))
+    }
+
     pub(super) fn installation_pending(&mut self, owner: &Handle) -> io::Result<bool> {
         let Some(installation) = &mut self.installation else { return Ok(false); };
         let result = installation.result.try_recv();
@@ -248,8 +252,6 @@ impl Progress {
             }
             BundleUpdate::Prefix { version, prefix } => self.receive_prefix(version, prefix),
             BundleUpdate::PublishedWithdrawal { id, captured, through } => self.published_withdrawal(id, captured, through),
-            BundleUpdate::Media(MediaUpdate::Withdrawal { id, captured }) => self.receive_withdrawal(id, captured),
-            BundleUpdate::Media(MediaUpdate::Repair(_)) => (),
         }
     }
 
@@ -260,11 +262,11 @@ impl Progress {
     }
 
     pub(super) fn receive_withdrawal(&mut self, id: crate::protocol::FrameId, captured: SessionTimeUs) {
-        self.received.accept(id, captured);
-        self.active.accept(id, captured);
+        self.received.insert(id, captured);
+        self.active.insert(id, captured);
     }
     pub(super) fn published_withdrawal(&mut self, id: crate::protocol::FrameId, captured: SessionTimeUs, through: u64) {
-        self.received.accept(id, captured);
+        self.received.insert(id, captured);
         self.issued_through = self.issued_through.max(through);
     }
 
@@ -298,7 +300,7 @@ impl Progress {
     }
 }
 pub(super) fn process(owner: &Handle, snapshot: &Snapshot, progress: &mut Progress, epochs: &mut Epochs) -> io::Result<WaitFor> {
-    if progress.installation_pending(owner)? { return Ok(progress.pending.wait); }
+    // The owner resolves the previous installation before dispatching this pass.
     let (version, prefix, changes) = {
         let Some((version, prefix)) = progress.prefix else { return Ok(WaitFor::default()); };
         // Finish a finite correction before taking the next invalidation. The
@@ -468,7 +470,7 @@ impl Handle {
             if segments.peek().is_none() { return Err(invalid()); }
             for (summary, index) in segments.clone() {
                 self.check()?;
-                if !media(self.root(), summary.monitor, summary.segment).is_file() { return Err(invalid()); }
+                if !repair::segment_input(self.root(), summary).is_file() { return Err(invalid()); }
                 let epoch = summary.encoding.as_ref().ok_or_else(invalid)?.admission_epoch;
                 let source = index.first().and_then(|row| row.capture_source).ok_or_else(invalid)?;
                 if index.len() as u64 != summary.frame_count
@@ -509,8 +511,11 @@ impl Handle {
         self.0.worker.bind_correction_input(super::super::controller::CorrectionOwner::Video);
         let (send, mut input) = super::super::pipeline::channel::channel(Default::default());
         assert!(self.0.mp4_updates.set(send).is_ok());
+        let (direct, mut withdrawals) = super::super::pipeline::channel::channel(Default::default());
+        assert!(self.0.mp4_withdrawals.set(direct).is_ok());
         let mut progress = Progress::default();
         move |monitor, segment| {
+            while let Ok(update) = withdrawals.try_recv() { progress.receive_withdrawal(update.id, update.captured); }
             while let Ok(update) = input.try_recv() { progress.receive(update); }
             self.fixture_segment_rows(&progress, monitor, segment)
         }
@@ -546,7 +551,7 @@ fn process_one(numbers: &mut BTreeMap<MonitorId, u32>, owner: &Handle, snapshot:
     let monitor = original.monitor;
     let repaired = repair::stage_current_segment(owner.root(), &stage, pictures, original, domain,
         |requests| crate::package::revocation::history::PermissionBatch::for_live_requests(domain, ordered, requests, &|| snapshot.check()),
-        &snapshot.worker, |id, captured| owner.withdraw_capture(id, captured), &mut issued)?;
+        &snapshot.worker, |id, captured| super::images::withdraw(owner, Some(snapshot.clock), id, captured), &mut issued)?;
     let Some(mut replacements) = repaired.segments else {
         fs::remove_dir_all(&stage)?;
         return Ok(None);
@@ -635,13 +640,13 @@ impl Prepared {
             repair::count_frame(row, video)
         }, &check).map_err(io::Error::other)?;
         let summary = &mut video[lane];
-        summary.segments.remove(obsolete);
+        let original = summary.segments.remove(obsolete);
         summary.segments.extend(self.replacements.iter().cloned());
         summary.segments.sort_by_key(|item| item.segment);
         summary.repaired_samples = Some(summary.encoded);
         let prefix = corrected.readable_prefix().map_err(io::Error::other)?;
         check()?;
-        fs::remove_file(media(owner.root(), monitor, self.obsolete))?;
+        fs::remove_file(repair::segment_input(owner.root(), &original))?;
         fs::remove_dir_all(&self.stage)?;
         let version = corrected.rewrite_version();
         #[cfg(test)]
@@ -651,7 +656,6 @@ impl Prepared {
             state.frames_version = version;
         }
         self.reply.send(BundleUpdate::Installed { monitor, obsolete: self.obsolete, replacements: self.replacements, version, prefix });
-        owner.wake();
         Ok((corrected, prefix))
     }
 }

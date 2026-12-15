@@ -3,34 +3,16 @@
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(super) enum Event {
-    Spill,
-    #[cfg(feature = "dev-log")]
     Promote,
-    #[cfg(feature = "dev-log")]
     EvictUnconfirmed,
-    #[cfg(feature = "dev-log")]
     EvictSelected,
-    #[cfg(feature = "dev-log")]
-    RejectUnconfirmed,
-    #[cfg(feature = "dev-log")]
-    RejectSelected,
-    #[cfg(feature = "dev-log")]
-    GpuWait,
-    #[cfg(feature = "dev-log")]
-    ReadbackWait,
-    #[cfg(feature = "dev-log")]
-    ReadbackSubmit,
-    #[cfg(feature = "dev-log")]
-    RetiredOwnerWait,
 }
 #[cfg(any(feature = "dev-log", test))]
-const NAMES: [&str; 10] = ["spill", "promote", "evict_unconfirmed", "evict_selected",
-    "reject_unconfirmed", "reject_selected", "gpu_wait", "readback_wait", "readback_submit",
-    "retired_owner_wait"];
+const NAMES: [&str; 3] = ["promote", "evict_unconfirmed", "evict_selected"];
 
 pub(super) struct Diagnostics {
     #[cfg(feature = "dev-log")]
-    runs: [crate::devlog::RunLog; 10],
+    runs: [crate::devlog::RunLog; NAMES.len()],
 }
 impl Default for Diagnostics {
     fn default() -> Self {
@@ -61,7 +43,9 @@ mod tests {
     use super::*;
     #[test]
     fn closed_log_vocabulary_has_no_private_payload() {
-        assert_eq!(NAMES.len(), 10);
+        assert_eq!(NAMES[Event::Promote as usize], "promote");
+        assert_eq!(NAMES[Event::EvictUnconfirmed as usize], "evict_unconfirmed");
+        assert_eq!(NAMES[Event::EvictSelected as usize], "evict_selected");
         assert_eq!(detail(Some(20)), "ram_used=20 ram_limit=20 gpu_limit=4");
         assert!(!NAMES.iter().any(|name| name.contains("key") || name.contains("text")));
     }
@@ -70,10 +54,7 @@ mod tests {
     fn enabled_diagnostics_write_first_repeat_summary_and_flush() {
         let output = crate::devlog::capture_fixture(|| {
             let mut diagnostics = Diagnostics::default();
-            for event in [Event::Spill, Event::Promote, Event::EvictUnconfirmed, Event::EvictSelected,
-                Event::RejectUnconfirmed, Event::RejectSelected, Event::GpuWait, Event::ReadbackWait,
-                Event::ReadbackSubmit, Event::RetiredOwnerWait]
-            {
+            for event in [Event::Promote, Event::EvictUnconfirmed, Event::EvictSelected] {
                 diagnostics.note(event, Some(20));
                 diagnostics.note(event, Some(20));
             }
@@ -91,8 +72,9 @@ mod tests {
     #[test]
     fn disabled_diagnostics_have_no_runtime_state() {
         assert_eq!(std::mem::size_of::<Diagnostics>(), 0);
+        assert_eq!(std::mem::size_of::<super::super::DropLog>(), 0);
         let mut log = Diagnostics::default();
-        log.note(Event::Spill, Some(20));
+        log.note(Event::Promote, Some(20));
         log.flush();
     }
 }

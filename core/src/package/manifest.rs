@@ -295,6 +295,7 @@ impl MonitorVideo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PngCounters {
+    #[cfg(any(test, feature = "dev-log"))]
     #[serde(default)]
     pub jobs_accepted: u64,
     #[serde(default)]
@@ -305,7 +306,11 @@ pub struct PngCounters {
     pub publication_delay_reused_max_us: u64,
     #[serde(default)]
     pub publication_delay_new_histogram: [u64; 10],
+    #[cfg(any(test, feature = "dev-log"))]
+    #[serde(default)]
     pub jobs_offered: u64,
+    #[cfg(any(test, feature = "dev-log"))]
+    #[serde(default)]
     pub jobs_rejected: u64,
     pub jobs_evicted: u64,
     pub queue_peak: usize,
@@ -321,6 +326,22 @@ pub struct PngCounters {
     pub unreferenced_images: u64,
 }
 
+#[test]
+fn png_reader_accepts_recordings_without_ingress_diagnostics() {
+    let recorded = PngCounters { jobs_accepted: 3, jobs_offered: 4, jobs_rejected: 1,
+        new_images: 2, deduplicated_jobs: 1, queue_peak: 3, ..Default::default() };
+    let mut value = serde_json::to_value(recorded).unwrap();
+    let counters = value.as_object_mut().unwrap();
+    for field in ["jobs_accepted", "jobs_offered", "jobs_rejected"] {
+        assert!(counters.remove(field).is_some());
+    }
+    let parsed: PngCounters = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!((parsed.jobs_accepted, parsed.jobs_offered, parsed.jobs_rejected), (0, 0, 0));
+    assert_eq!((parsed.new_images, parsed.deduplicated_jobs, parsed.queue_peak), (2, 1, 3));
+    assert!(value.as_object_mut().unwrap().remove("new_images").is_some());
+    assert!(serde_json::from_value::<PngCounters>(value).is_err());
+}
+
 /// One image file published by its owner. The canonical file name is its digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageFile {
@@ -333,14 +354,18 @@ pub struct ImageFile {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CaptureCounters {
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub still_buffer: StillBufferCounters,
+    #[cfg(any(test, feature = "dev-log"))]
     #[serde(default)]
     pub still_cpu_bytes_reserved_peak: u64,
+    #[cfg(any(test, feature = "dev-log"))]
     #[serde(default)]
     pub still_readbacks_completed: u64,
+    #[cfg(any(test, feature = "dev-log"))]
     #[serde(default)]
     pub still_readback_max_us: u64,
+    #[cfg(any(test, feature = "dev-log"))]
     #[serde(default)]
     pub still_map_copy_max_us: u64,
     pub captured: u64,

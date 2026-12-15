@@ -1,7 +1,7 @@
 # Manual large-frame stress matrix
 
 `large_frame_stress_matrix` is an ignored Windows hardware test. It reuses the
-admitted-frame/approved-event fixture, real D3D GPU4/RAM20 readback and production
+admitted-frame/approved-event fixture, real D3D four-texture, 22-buffer readback and production
 PNG queue, hashing, encoding, synchronization and file publication. PNG processing
 runs on a separate thread. Production behavior and the six-new-PNG/s pacing policy
 are unchanged; sustained overload losses are measured, not considered a failure.
@@ -56,7 +56,7 @@ the system temporary drive, so results characterize that drive. Large images,
 compression and hashing can heavily load CPU/GPU/disk for minutes.
 
 The fixture checks every generated frame reaches a terminal result, retains its
-source/receipt timestamps, respects RAM20, and matches saved outcomes against the
+source/receipt timestamps, respects the 20-image working set, and matches saved outcomes against the
 real PNG file count and worker counters. File failures and stalled drain fail the
 test; ordinary overload drops are allowed only in sustained runs. Peak runs
 require zero drops. Full decoded pixel comparison remains in
@@ -67,9 +67,6 @@ exercise H.264 or validate AMD video encoder negotiation. Synthetic pixel creati
 and CPU-to-GPU upload are included in source performance; missing source slots
 must be considered when interpreting achieved load. All events are approved by
 the fixture. Existing production readback, admission and PNG work are reused.
-
-Status: statically reviewed only; this new matrix has not been compiled or run by
-the assistant. The preceding 103-test result supplied by the user predates it.
 
 ## Full-resolution isolated peak runs
 

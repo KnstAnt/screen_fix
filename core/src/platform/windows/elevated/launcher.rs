@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     mem::size_of,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{FromRawHandle, OwnedHandle},
     sync::{
         Arc, mpsc,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -18,8 +18,7 @@ use super::{super::wide, visit::matches_target};
 
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows_sys::Win32::{
-    Foundation::{ERROR_CANCELLED, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
-    System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+    Foundation::{ERROR_CANCELLED, GetLastError, INVALID_HANDLE_VALUE},
     UI::{
         Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
         WindowsAndMessaging::SW_SHOWNORMAL,
@@ -251,21 +250,24 @@ fn attach(permit: &Arc<Permit>, events: &mpsc::SyncSender<LaunchEvent>, flight: 
     permit.cancellation.check()?;
     events.try_send(LaunchEvent::Binding(returned)).map_err(|_| Failure::Cancelled)?;
     Phase::Binding(returned + READINESS).check(Instant::now())?;
-    let watch = if crate::devlog::ENABLED { child.try_clone().ok() } else { None };
+    #[cfg(feature = "dev-log")]
+    let watch = child.try_clone().ok();
     let result = bootstrap.authenticate(child, returned, &permit.cancellation);
+    #[cfg(feature = "dev-log")]
     if let (Err(failure), Some(watch)) = (&result, watch) {
         log_collector_exit(*failure, &watch);
     }
     result
 }
 
-/// dev.log: the collector's exit code after a failed authentication
-/// (`screen_fix_protocol::exit`), waiting briefly for its exit.
+/// Sample an already terminated collector without delaying failure delivery.
+#[cfg(feature = "dev-log")]
 fn log_collector_exit(failure: Failure, process: &OwnedHandle) {
-    const EXIT_WAIT_MS: u32 = 100;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{GetExitCodeProcess, WaitForSingleObject}};
     let handle = process.as_raw_handle();
     let mut code = 0;
-    let exit_code = (unsafe { WaitForSingleObject(handle, EXIT_WAIT_MS) } == WAIT_OBJECT_0
+    let exit_code = (unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0
         && unsafe { GetExitCodeProcess(handle, &mut code) } != 0).then_some(code);
     crate::devlog::devlog!("elevated", "authentication failed failure={failure:?} collector_exit_code={exit_code:?}");
 }

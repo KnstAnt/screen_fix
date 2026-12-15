@@ -4,7 +4,7 @@ use crate::{
     capture::observation::{ProvisionalInputKind, ProvisionalInputObservation},
     package::outcome::{LossCount, LossEvidence, LossRange, LossReason, LossScope},
     protocol::{
-        AdmissionEpoch, DeviceId, Evidence, GeometryId, MessageTickAnchor, ObservationId, PhysicalPoint, QpcTick, RecordTime, RequestId,
+        AdmissionEpoch, DeviceId, Evidence, GeometryId, MessageTickAnchor, MonitorId, ObservationId, PhysicalPoint, QpcTick, RecordTime, RequestId,
         SessionTimeUs, SourceSequence, UnavailableReason,
         ipc::{CollectedInput, HookKey, InputSample, Producer, RawKey, Receipt},
     },
@@ -321,19 +321,13 @@ impl InputMatcher {
     }
 
     /// Return whether a pending removal was lost, invalidating the device inventory.
-    pub fn remove_device(&mut self, id: DeviceId, receipt: Receipt, time: SessionTimeUs) -> bool {
+    pub fn remove_device(&mut self, id: DeviceId, receipt: Receipt, time: SessionTimeUs) {
         self.pen.forget_device(id);
         let producer = Producer::DeviceNotifications;
-        let full = self.removals.len() == crate::protocol::ipc::MAX_INPUT_DEVICES;
-        if full {
-            // Device notifications come from one producer in receipt order.
-            let (oldest, _) = self.removals.pop_first().expect("full removal queue");
-            self.gap(InputGap::logical(producer, LossReason::MatcherCapacity, oldest.time));
-        }
+        if self.removals.len() == crate::protocol::ipc::MAX_INPUT_DEVICES { self.removals.pop_first(); }
         self.removals.insert(Order {
             time, qpc: receipt.qpc.0, producer: producer.index(), source: receipt.sequence, part: 0,
         }, id);
-        full
     }
 
     pub fn stage_synchronization(&mut self, qpc: QpcTick, at: SessionTimeUs, state: HeldSynchronization) {
@@ -356,8 +350,8 @@ impl InputMatcher {
         time: RecordTime,
         tick_anchor: Option<MessageTickAnchor>,
         fallback_scan: impl FnOnce(u16) -> Option<ScanCode>,
-        pointer_geometry: impl Fn(PhysicalPoint) -> Evidence<GeometryId>,
-        window_geometry: Evidence<GeometryId>,
+        pointer_route: impl Fn(PhysicalPoint) -> (Evidence<MonitorId>, Evidence<GeometryId>),
+        window_route: (Evidence<MonitorId>, Evidence<GeometryId>),
         mut stage: impl FnMut(ProvisionalInputChange),
     ) -> Result<(), InputIdExhausted> {
         let producer = packet.sample.producer();
@@ -381,17 +375,23 @@ impl InputMatcher {
             _ => None,
         };
         let packet = Arc::new(packet);
-        let direct_point = match packet.sample {
+        let point = match packet.sample {
             InputSample::HookPointer(hook) => Some(hook.point),
             _ => packet.position_at_receipt,
         };
+        // One original display snapshot for every part of this packet.
+        let route = point.filter(|_| !matches!(packet.sample, InputSample::RawKey(_) | InputSample::HookKey(_)))
+            .map(pointer_route).unwrap_or((
+                Evidence::Unavailable(UnavailableReason::NotObserved),
+                Evidence::Unavailable(UnavailableReason::NotObserved),
+            ));
         for (part, action) in parts.into_iter().enumerate().filter_map(|(part, action)| {
             action.map(|action| (part as u8, action))
         }) {
             self.next_id = self.next_id.checked_add(1).filter(|id| *id < (1 << 63)).ok_or(InputIdExhausted)?;
             let id = RequestId(self.next_id);
             let kind = match action {
-                Action::Motion(_) => Some(ProvisionalInputKind::PreMotion),
+                Action::Motion(Motion::HookPoint) => Some(ProvisionalInputKind::PreMotion),
                 Action::Hid if pen_transition == Some(true) => Some(ProvisionalInputKind::PreAction),
                 Action::Key(key) if key.down => Some(ProvisionalInputKind::PreAction),
                 Action::Button { down: true, .. } => Some(ProvisionalInputKind::PreAction),
@@ -400,10 +400,10 @@ impl InputMatcher {
                 Action::Hid if pen_transition == Some(false) => Some(ProvisionalInputKind::Next),
                 _ => None,
             };
-            let geometry = if matches!(action, Action::Key(_)) {
-                window_geometry
+            let (monitor, geometry) = if matches!(action, Action::Key(_)) {
+                window_route
             } else {
-                direct_point.map_or(Evidence::Unavailable(UnavailableReason::NotObserved), &pointer_geometry)
+                route
             };
             let observation = kind.map(|kind| ProvisionalInputObservation {
                 id: ObservationId(id.0),
@@ -411,16 +411,8 @@ impl InputMatcher {
                 time,
                 kind,
                 foreground_at_receipt: packet.foreground_at_receipt,
-                producer,
-                source_sequence: packet.receipt.sequence,
-                packet_part: part,
                 geometry,
                 device,
-                position: match (&packet.sample, direct_point) {
-                    (InputSample::HookPointer(_), Some(point)) => Evidence::Observed(point),
-                    (_, Some(value)) => Evidence::Uncertain { value, reason: UnavailableReason::NotObserved },
-                    _ => Evidence::Unavailable(UnavailableReason::NotObserved),
-                },
             });
             if self.slots.len() == MAX_PENDING {
                 // IDs follow arrival. Order follows receipt time across independent producers.
@@ -443,7 +435,7 @@ impl InputMatcher {
                 part,
             };
             self.slots.insert(order, PendingInput {
-                id, admission, time, tick_anchor, packet: Arc::clone(&packet), part, action, geometry,
+                id, admission, time, tick_anchor, packet: Arc::clone(&packet), part, action, monitor, geometry,
                 observation: observation.map(|item| item.id), pen_transition,
             });
         }
@@ -1052,7 +1044,8 @@ mod tests {
         let mut changes = Vec::new();
         matcher.push(
             collected(sample, at, None), AdmissionEpoch(1), time(at), None, |_| None,
-            |_| Evidence::Unavailable(UnavailableReason::NotObserved), Evidence::Unavailable(UnavailableReason::NotObserved),
+            |_| (Evidence::Unavailable(UnavailableReason::NotObserved), Evidence::Unavailable(UnavailableReason::NotObserved)),
+            (Evidence::Unavailable(UnavailableReason::NotObserved), Evidence::Unavailable(UnavailableReason::NotObserved)),
             |change| changes.push(change),
         ).expect("an id");
         changes
@@ -1089,16 +1082,57 @@ mod tests {
     }
 
     #[test]
-    fn removal_pressure_reports_the_displaced_receipt_and_keeps_the_newest() {
+    fn only_hook_motion_opens_pre_motion_in_either_delivery_order() {
+        use super::super::test_support::{hook_pointer, raw_pointer};
+        for raw_first in [true, false] {
+            let mut matcher = InputMatcher::new();
+            let mut raw = raw_pointer();
+            raw.x = 1;
+            let mut opened = Vec::new();
+            for is_raw in [raw_first, !raw_first] {
+                let changes = if is_raw {
+                    push(&mut matcher, InputSample::RawPointer(raw), 1_000)
+                } else {
+                    push(&mut matcher, hook_pointer(0x0200, 0), 2_000)
+                };
+                if is_raw { assert!(changes.is_empty()); }
+                opened.extend(changes);
+            }
+            let [ProvisionalInputChange::Opened(request)] = opened.as_slice() else { panic!("expected one hook request") };
+            assert_eq!(request.kind, ProvisionalInputKind::PreMotion);
+            assert_eq!(request.time.recv_t_us, SessionTimeUs(2_000));
+            let result = steps(&mut matcher, 100_000);
+            assert_eq!(rows(&result), [Some((Correlation::Matched, 2))]);
+            let InputStep::Record(row) = &result[0] else { panic!("expected motion") };
+            assert!(row.slots().filter_map(|s| s.observation).eq([request.id]));
+        }
+    }
+
+    #[test]
+    fn pointer_keeps_the_display_without_a_capture_route() {
+        use super::super::{NormalizedInput, test_support::hook_pointer};
+        let mut matcher = InputMatcher::new();
+        let missing = Evidence::Unavailable(UnavailableReason::UnselectedMonitor);
+        matcher.push(collected(hook_pointer(0x0201, 0), 10, None), AdmissionEpoch(1), time(10), None,
+            |_| None, |_| (Evidence::Observed(MonitorId(6)), missing),
+            (Evidence::Unavailable(UnavailableReason::NotObserved), Evidence::Unavailable(UnavailableReason::NotObserved)), |_| {}).unwrap();
+        let mut records = steps(&mut matcher, 100_000).into_iter();
+        let Some(InputStep::Record(row)) = records.next() else { panic!("missing button"); };
+        let points = NormalizedInput::new(row, false, |_, _| None).pointer.unwrap().points;
+        assert_eq!(points.monitor, Evidence::Observed(MonitorId(6)));
+        assert_eq!(points.geometry, missing);
+    }
+
+    #[test]
+    fn removal_pressure_keeps_the_newest_without_synthetic_gaps() {
         let mut matcher = InputMatcher::new();
         let limit = crate::protocol::ipc::MAX_INPUT_DEVICES as i64;
         for at in 0..=limit {
             let receipt = Receipt { sequence: SourceSequence(at as u64), qpc: QpcTick(at), message_tick_ms: None };
-            assert_eq!(matcher.remove_device(DeviceId(1), receipt, SessionTimeUs(at)), at == limit);
+            matcher.remove_device(DeviceId(1), receipt, SessionTimeUs(at));
         }
         assert!(matcher.removals.keys().map(|order| order.time.0).eq(1..=limit));
-        assert!(matches!(matcher.discard().gaps.as_slice(), [gap] if gap.producer == Producer::DeviceNotifications
-            && gap.reason == LossReason::MatcherCapacity && gap.first() == SessionTimeUs(0)));
+        assert!(matcher.discard().gaps.is_empty());
     }
 
     #[test]

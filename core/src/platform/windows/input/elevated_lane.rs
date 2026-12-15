@@ -46,7 +46,7 @@ fn report_coverage_loss(receiver: &mut Receiver, context: &mut ContextWriter, lo
     Ok(())
 }
 
-/// A closing poll can be the first consumer after local FIFO pressure.
+/// A closing poll can be the first consumer of a coverage loss report.
 pub(super) fn close_context_losses(source: &mut Selector<'_>, receiver: &mut Receiver,
     context: &mut ContextWriter, receipt: Receipt, cutoff: AdmissionBoundary,
 ) -> Result<(), ProbeError> {
@@ -54,13 +54,6 @@ pub(super) fn close_context_losses(source: &mut Selector<'_>, receiver: &mut Rec
         report.binding.epoch == cutoff.epoch && report.before <= cutoff.qpc)
     {
         report_coverage_loss(receiver, context, report, receipt, cutoff.qpc)?;
-    }
-    let (notice_lost, loss) = source.take_context_losses(Some(cutoff.qpc));
-    if notice_lost { receiver.note_native_gap(); }
-    if let Some(span) = loss && let Some(gap) = super::super::context::admitted_gap(
-        LossReason::StagingPressure, span, receipt, cutoff.qpc,
-    ) {
-        context.record_loss(gap, cutoff.time)?;
     }
     Ok(())
 }
@@ -75,15 +68,9 @@ impl Pump<'_> {
         self.check_open_visit(receipt);
         let loss = self.source.take_loss();
         let staging_loss = self.source.take_staging_loss();
-        let (notice_lost, context_loss) = self.source.take_context_losses(None);
-        let overflowed = staging_loss.is_some() || notice_lost;
+        let overflowed = staging_loss.is_some();
         if overflowed { self.receiver.note_native_gap(); }
         note_input_losses(&mut self.source, &mut self.receiver, staging_loss.as_ref(), receipt)?;
-        // Elevated context evidence the Recorder's staging could not hold is a
-        // typed context loss (E3, D-1).
-        if let Some(span) = context_loss {
-            self.native_context.note_loss(LossReason::StagingPressure, span);
-        }
         if let Some(loss) = staging_loss && let Some(timing) = ContextWriter::timing(receipt, observed_at)? {
             publish_staging_loss(&mut self.context, &loss, timing)?;
         }
@@ -136,7 +123,7 @@ impl Pump<'_> {
                 return Ok(());
             }
             Err(failure) => {
-                self.env.fail_source(&mut self.source, failure);
+                self.env.fail_source(&mut self.source, &mut self.native_context, failure);
                 return Ok(());
             }
         };
@@ -145,14 +132,14 @@ impl Pump<'_> {
         let certificate = self.source.input_certificate(None);
         let certified = certificate.map(|certificate| receipt.clock.time(certificate.before)).transpose()?;
         if observed.0.saturating_sub(certified.unwrap_or(since).0) >= MAX_ELEVATED_CERTIFICATION_LAG_US {
-            self.env.fail_source(&mut self.source, screen_fix_elevated::Failure::Witness);
+            self.env.fail_source(&mut self.source, &mut self.native_context, screen_fix_elevated::Failure::Witness);
             return Ok(());
         }
         let frames = self.env.frame_policy;
         let (Some(certificate), Some(through)) = (certificate, certified) else {
             if self.visit_live(receipt) {
                 if self.source.media_open() {
-                    frames.publish_elevated(opened.binding, since, observed, since, receipt.boundary, receipt.clock);
+                    frames.publish_elevated(opened.binding, opened.coverage.before_qpc, observed_at, since, receipt.boundary, receipt.clock);
                 }
                 if let Some(timing) = ContextWriter::timing(receipt, observed_at)? {
                     for row in rows {
@@ -160,7 +147,7 @@ impl Pump<'_> {
                     }
                 }
             } else {
-                frames.clear();
+                self.leave_visit();
             }
             return Ok(());
         };
@@ -193,7 +180,7 @@ impl Pump<'_> {
         // A delivered certificate can still contain records awaiting correlation.
         let frame_before = self.receiver.frame_before().map_or(since, |before| before.min(through));
         if self.source.media_open() {
-            frames.publish_elevated(opened.binding, since, observed, frame_before, receipt.boundary, receipt.clock);
+            frames.publish_elevated(opened.binding, opened.coverage.before_qpc, observed_at, frame_before, receipt.boundary, receipt.clock);
             self.receiver.open_elevated_stills(opened.binding, frame_before);
         }
         self.stage_confirmed_text(receipt, observed_at);
@@ -222,7 +209,7 @@ impl Pump<'_> {
     /// The visit is no longer live: no frame or clipboard evidence is kept for it.
     fn leave_visit(&mut self) {
         self.env.frame_policy.clear();
-        self.native_context.discard_elevated_clipboard();
+        self.native_context.discard_elevated_clipboard(None);
     }
 
     /// Close, suspend or fail the open visit on the context's invalidation;
@@ -233,7 +220,8 @@ impl Pump<'_> {
             return;
         };
         match self.native_context.elevated_invalidation(opened.binding, opened.focus, opened.completed, receipt) {
-            Ok(Some(Invalidation::Foreground(before))) => {
+            Ok(Some(change @ Invalidation::Foreground(before))) => {
+                self.native_context.discard_elevated_clipboard(Some(change));
                 let closed = self.source.close(before.max(receipt.boundary.qpc));
                 self.source.require_source_change(receipt.boundary.epoch);
                 self.env.frame_policy.clear();
@@ -242,8 +230,11 @@ impl Pump<'_> {
                     self.source.cancel();
                 }
             }
-            Ok(Some(Invalidation::Focus(before))) => self.source.observe_focus_loss(before),
-            Err(failure) => self.env.fail_source(&mut self.source, failure),
+            Ok(Some(change @ Invalidation::Focus(before))) => {
+                self.native_context.discard_elevated_clipboard(Some(change));
+                self.source.observe_focus_loss(before);
+            }
+            Err(failure) => self.env.fail_source(&mut self.source, &mut self.native_context, failure),
             Ok(None) => {}
         }
     }
@@ -287,7 +278,7 @@ impl Pump<'_> {
         let boundary = if loss.is_some() || overflowed { HeldBoundary::InputGap } else { HeldBoundary::FocusChanged };
         self.receiver.interrupt_certified(cutoff, through, boundary);
         self.receiver.publish(&mut self.native_context, &mut self.input, receipt, through, true)?;
-        self.receiver.finish_still_prefix(through);
+        self.receiver.finish_still_prefix(through, false);
         self.native_context.pause(interrupted)?;
         if let Some(timing) = ContextWriter::timing(receipt, observed_at)? {
             for event in self.native_context.paused_cursor_rows(interrupted, receipt.clock) {
@@ -345,7 +336,7 @@ fn close_failed_hooks(
 ) -> Result<Option<QpcTick>, ProbeError> {
     let Some((visit, before)) = receiver.elevated_hook_cutoff() else { return Ok(None); };
     source.cancel_before(visit, before);
-    native.discard_elevated_clipboard();
+    native.discard_elevated_clipboard(None);
     native.truncate_elevated_input(before);
     if let Some(certificate) = source.input_certificate(Some(before)) {
         receiver.adopt_elevated_certificate(certificate, receipt, native);
@@ -367,6 +358,7 @@ fn accept_elevated_certificate(
     });
     accepted?;
     receiver.finish_elevated_delivery(receipt)?;
+    source.coverage.delivered_input(certificate.visit, certificate.opening, certificate.before);
     Ok(true)
 }
 

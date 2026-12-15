@@ -8,7 +8,6 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
     thread,
@@ -16,7 +15,7 @@ use std::{
 };
 
 #[cfg(test)]
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc;
 
 use screen_fix_native_observation::StaticLease;
 use screen_fix_protocol::ipc::InputRegistration;
@@ -41,7 +40,7 @@ use crate::{
 };
 
 use super::{
-    SuspendMarks, disk, failure,
+    PowerState, disk, failure,
     facts::{CompletePublication, Facts},
     lifecycle::{FramesOpening, Lifecycle, request_stop},
 };
@@ -55,6 +54,7 @@ pub(super) struct CorrectionInput {
 // WorkerSession clones used by codec callbacks share their thread's last
 // delivery. A weak identity prevents carrying state into another attempt.
 struct LocalCorrection {
+    power: PowerState,
     attempt: std::sync::Weak<Lifecycle>,
     owner: super::CorrectionOwner,
     input: CorrectionInput,
@@ -69,14 +69,13 @@ pub(crate) struct WorkerSession {
     pub(super) health: Option<crate::package::journal::CaptureHealthSender>,
     pub(super) launch: Option<SyncSender<super::media::LaunchRequest>>,
     pub(super) correction: Option<(Arc<std::sync::OnceLock<Instant>>, Option<Instant>)>,
-    pub(in crate::platform::windows) encoder_history: Option<(SyncSender<crate::package::metadata::MonitorEncoderAttempt>, Arc<std::sync::atomic::AtomicU64>)>,
+
     pub(super) updates: Option<super::super::pipeline::channel::Sender<super::ControllerUpdates>>,
     pub(super) reports: Option<super::super::pipeline::channel::Sender<PendingFaults>>,
-    pub(super) snapshot: Option<SyncSender<super::ReportRequest>>,
     pub(super) lifecycle: Arc<Lifecycle>,
     pub(super) config: Arc<ResolvedCaptureConfig>,
     pub(super) ready: SyncSender<()>,
-    pub(super) wake: SyncSender<()>,
+    pub(super) wake: Arc<screen_fix_native_observation::wake::WakeEvent>,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +112,7 @@ pub(crate) struct InputFailure {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "dev-log", derive(Debug))]
 pub(in crate::platform::windows) enum PauseProducer {
     Input,
     Capture(MonitorId),
@@ -170,8 +170,8 @@ impl WorkerSession {
         let config = ResolvedCaptureConfig::new(root, vec![SelectedMonitor {
             id: MonitorId(1), key: DisplayKey::new("still-burst-fixture").unwrap(),
         }], profile, vec![]).unwrap();
-        Self { health: None, launch: None, correction: None, encoder_history: None, updates: None, reports: None, snapshot: None, lifecycle: Arc::new(Lifecycle::new([0; 4])), config: Arc::new(config),
-            ready: mpsc::sync_channel(1).0, wake: mpsc::sync_channel(1).0 }
+        Self { health: None, launch: None, correction: None, updates: None, reports: None, lifecycle: Arc::new(Lifecycle::new([0; 4])), config: Arc::new(config),
+            ready: mpsc::sync_channel(1).0, wake: std::sync::Arc::new(screen_fix_native_observation::wake::WakeEvent::new(false).unwrap()) }
     }
 
     #[cfg(test)]
@@ -187,6 +187,14 @@ impl WorkerSession {
         drop(facts);
         self.fixture_repair_disk();
     }
+    // A standalone fixture can transfer a role to another thread or run
+    // consecutive owners inline. Publish a fresh controller sample at handoff.
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_repair_handoff(&self) {
+        self.lifecycle.publish_correction_limits(&self.lifecycle.lock());
+        self.fixture_repair_disk();
+    }
+
     #[cfg(test)]
     pub(in crate::platform::windows) fn fixture_repair_disk(&self) {
         self.disk_sample(disk::Reading { latest: disk::Sample { started: Instant::now(), available_bytes: Some(u64::MAX) }, last_low: None, answer: None });
@@ -203,6 +211,7 @@ impl WorkerSession {
         let previous = facts.bounds.closed;
         let prior_open = facts.bounds.opened.filter(|open| open.epoch == receipt.boundary.epoch);
         facts.clock.tick_anchor = receipt.tick_anchor;
+        let initial = facts.bounds.origin.get().is_none();
         assert_eq!(*facts.bounds.origin.get_or_init(|| receipt.clock), receipt.clock);
         facts.bounds.opened = Some(if closed { prior_open.unwrap_or(receipt.boundary) } else { receipt.boundary });
         if closed {
@@ -213,6 +222,7 @@ impl WorkerSession {
             facts.bounds.closing_tick_anchor = None;
         }
         self.pipeline_notify().publish_boundaries(super::super::pipeline::Boundaries {
+            origin: initial.then_some(receipt.clock),
             source_change: (!closed).then(|| facts.source.open_change_input(receipt.boundary.epoch)),
             input_opening: (!closed).then_some(super::super::pipeline::InputOpening { elevated: facts.source.elevated_epoch == Some(receipt.boundary.epoch), ..receipt.into() }),
             cutoff: closed.then_some((receipt.boundary, super::super::pipeline::InputOpening { boundary: prior_open.unwrap_or(receipt.boundary), tick_anchor: receipt.tick_anchor, elevated: facts.source.elevated_epoch == Some(receipt.boundary.epoch) })),
@@ -240,8 +250,8 @@ impl WorkerSession {
         self.pipeline_notify().publish(super::super::pipeline::Event::Control);
     }
     #[cfg(test)]
-    pub(in crate::platform::windows) fn fixture_control_receiver(&mut self) -> Receiver<()> {
-        let (send, receive) = mpsc::sync_channel(16); self.wake = send; receive
+    pub(in crate::platform::windows) fn fixture_control_receiver(&self) -> Arc<screen_fix_native_observation::wake::WakeEvent> {
+        self.wake.clone()
     }
     #[cfg(test)]
     pub(in crate::platform::windows) fn fixture_capture_paused(&self, id: MonitorId) -> bool {
@@ -257,13 +267,13 @@ impl WorkerSession {
         self.lifecycle.pipeline_notify()
     }
 
-    /// Wake the controller. A full wake slot already guarantees that it wakes up.
+    /// Wake the controller. The auto-reset event coalesces consecutive signals.
     pub(in crate::platform::windows) fn wake(&self) {
-        let _ = self.wake.try_send(());
+        let _ = self.wake.set();
     }
 
-    pub(in crate::platform::windows) fn controller_qpc(&self) -> QpcTick {
-        QpcTick(self.lifecycle.controller_qpc.load(Ordering::Acquire))
+    pub(in crate::platform::windows) fn controller_progress(&self) -> Option<QpcTick> {
+        self.lifecycle.controller_progress.0.pop().ok()
     }
 
     pub(in crate::platform::windows) fn bind_correction_input(&self, owner: super::CorrectionOwner) {
@@ -271,7 +281,7 @@ impl WorkerSession {
             let mut slot = slot.borrow_mut();
             if slot.as_ref().is_some_and(|local| local.attempt.as_ptr() == Arc::as_ptr(&self.lifecycle)
                 && local.owner as usize == owner as usize) { return; }
-            *slot = Some(LocalCorrection {
+            *slot = Some(LocalCorrection { power: PowerState::default(),
                 attempt: Arc::downgrade(&self.lifecycle), owner, input: Default::default(),
             });
         });
@@ -283,7 +293,7 @@ impl WorkerSession {
             // Standalone fixtures run repair inline without the package thread.
             #[cfg(test)]
             if self.launch.is_none() && slot.as_ref().is_none_or(|local| local.attempt.as_ptr() != Arc::as_ptr(&self.lifecycle)) {
-                *slot = Some(LocalCorrection {
+                *slot = Some(LocalCorrection { power: PowerState::default(),
                     attempt: Arc::downgrade(&self.lifecycle),
                     owner: super::CorrectionOwner::Final, input: Default::default(),
                 });
@@ -300,7 +310,7 @@ impl WorkerSession {
     pub(super) fn disk_sample(&self, reading: disk::Reading) {
         let sample = reading.latest;
         if let Some(updates) = &self.updates {
-            updates.send_merged(super::ControllerUpdates { disk: Some(reading), ..Default::default() }, super::ControllerUpdates::merge);
+            updates.send(super::ControllerUpdates { disk: Some(reading), ..Default::default() });
         }
         for inbox in &self.lifecycle.corrections { let _ = inbox.disk.force_push(sample); }
         self.pipeline_notify().correction_changed();
@@ -332,8 +342,8 @@ impl WorkerSession {
             report
         };
         if let Some(input) = &self.reports {
-            input.send_merged(PendingFaults::one(report), PendingFaults::merge);
-            let _ = self.wake.try_send(());
+            input.send(PendingFaults::one(report));
+            let _ = self.wake.set();
             return;
         }
         #[cfg(test)]
@@ -344,35 +354,32 @@ impl WorkerSession {
         self.lifecycle.first_attempt.get().is_some()
     }
 
-    pub(in crate::platform::windows) fn report_snapshot(&self) -> Result<super::ReportSnapshot, CaptureError> {
-        self.request_report(false)
-    }
-
-    pub(in crate::platform::windows) fn close_context_health(&self) -> Result<super::ReportSnapshot, CaptureError> {
-        self.request_report(true)
-    }
-
-    fn request_report(&self, close_health: bool) -> Result<super::ReportSnapshot, CaptureError> {
-        if let Some(snapshot) = &self.snapshot {
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
-            if snapshot.send(super::ReportRequest { close_health, reply: send }).is_ok() {
-                let _ = self.wake.try_send(());
-                if let Ok(outcome) = receive.recv() { return Ok(outcome); }
-            }
+    pub(in crate::platform::windows) fn milestone(&self, milestone: super::Milestone) -> Result<(), CaptureError> {
+        if let Some(launch) = &self.launch
+            && launch.try_send(super::media::LaunchRequest::Finalize(milestone)).is_ok()
+        {
+            self.wake();
+            Ok(())
+        } else {
+            Err(self.report_disconnected())
         }
-        #[cfg(test)]
-        if self.snapshot.is_none() { return Ok(self.fixture_report()); }
+    }
 
+    pub(in crate::platform::windows) fn first_attempt_error(&self) -> Option<CaptureError> {
+        self.lifecycle.first_attempt.get().map(FaultReport::error)
+    }
+
+    pub(in crate::platform::windows) fn report_disconnected(&self) -> CaptureError {
         // A missing controller cannot supply the input losses, health totals
         // or publication limits. Never reconstruct its report from worker state.
         let error = failure("Receive recording report", "The controller closed before returning the recording report.");
         self.report_fault(FaultReport::attempt(&error));
-        if let Some(first) = self.lifecycle.first_attempt.get().map(FaultReport::error)
+        if let Some(first) = self.first_attempt_error()
             && !first.failure().same_cause(&error.failure())
         {
-            return Err(first.with_additional_failure(error.failure()));
+            return first.with_additional_failure(error.failure());
         }
-        Err(error)
+        error
     }
 
     #[cfg(test)]
@@ -383,12 +390,12 @@ impl WorkerSession {
         if outcome.error.is_none() {
             outcome.error = self.lifecycle.first_attempt.get().map(FaultReport::error);
         }
-        super::ReportSnapshot { omitted_health: facts.reports.omitted_health, limits: super::PackageLimits::from_facts(&facts), registration: facts.status.input_ready, faults: outcome, clock: facts.attempt_clock(), inputs: Vec::new(), input_report: None, video_reports: Vec::new(),
+        super::ReportSnapshot { omitted_health: facts.reports.omitted_health, limits: super::PackageLimits::from_facts(&facts), faults: outcome, clock: facts.attempt_clock(), input_report: None, video_reports: Vec::new(),
             source: super::source::source_evidence(&facts) }
     }
 
     #[cfg(test)]
-    pub(in crate::platform::windows) fn fault_outcome(&self) -> crate::session::fault::FaultOutcome { self.report_snapshot().unwrap().faults }
+    pub(in crate::platform::windows) fn fault_outcome(&self) -> crate::session::fault::FaultOutcome { self.fixture_report().faults }
 
     #[cfg(test)]
     pub(in crate::platform::windows) fn finalization_deadline(&self) -> Option<Instant> {
@@ -422,13 +429,13 @@ impl WorkerSession {
         self.send_update(super::ControllerUpdates { stills: vec![event], ..Default::default() });
     }
 
-    /// The latest suspend and resume QPC marks, for excluding sleep from QPC intervals.
+    /// Retain the first suspend deadline for both installation participants.
     pub(in crate::platform::windows) fn watch_installation_suspend(&self, recipients: [super::super::pipeline::channel::Sender<Instant>; 2]) {
         self.lifecycle.environment.power.watch_installation(recipients);
     }
 
-    pub(in crate::platform::windows) fn suspend_marks(&self) -> SuspendMarks {
-        self.lifecycle.environment.power.snapshot()
+    pub(in crate::platform::windows) fn power(&self) -> &super::environment::PowerChannels {
+        &self.lifecycle.environment.power
     }
 
     #[cfg(test)]
@@ -437,6 +444,8 @@ impl WorkerSession {
     }
 
     pub(in crate::platform::windows) fn mark_input_prefix(&self, cutoff: AdmissionBoundary) {
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("pause_prefix", "send input cutoff={cutoff:?} qpc={:?}", crate::platform::windows::clock::qpc().ok());
         #[cfg(test)]
         if self.updates.is_none() {
             self.lifecycle.lock().accept_input_prefix(cutoff, &self.pipeline_notify());
@@ -446,12 +455,16 @@ impl WorkerSession {
     }
 
     pub(in crate::platform::windows) fn segment_closed_at_pause(&self, cutoff: AdmissionBoundary, monitor: MonitorId, closed: Instant) {
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("pause_prefix", "send segment monitor={monitor:?} cutoff={cutoff:?} qpc={:?}", crate::platform::windows::clock::qpc().ok());
         self.send_update(super::ControllerUpdates {
             pause: vec![super::PauseUpdate::Segment(cutoff, monitor, closed)], ..Default::default()
         });
     }
 
     pub(in crate::platform::windows) fn video_boundary(&self, cutoff: AdmissionBoundary, range: PausedVideo) {
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("pause_prefix", "send range monitor={:?} cutoff={cutoff:?} qpc={:?}", range.monitor, crate::platform::windows::clock::qpc().ok());
         self.pipeline_notify().video_boundary(cutoff, range);
         self.send_update(super::ControllerUpdates {
             pause: vec![super::PauseUpdate::Range(cutoff, range)], ..Default::default()
@@ -459,6 +472,8 @@ impl WorkerSession {
     }
 
     pub(in crate::platform::windows) fn finish_pause(&self, cutoff: AdmissionBoundary, producer: PauseProducer) {
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("pause_prefix", "send finished producer={producer:?} cutoff={cutoff:?} qpc={:?}", crate::platform::windows::clock::qpc().ok());
         #[cfg(test)]
         if self.updates.is_none() {
             let mut facts = self.lifecycle.lock();
@@ -501,14 +516,14 @@ impl WorkerSession {
 
     fn send_coverage(&self, coverage: super::CoverageUpdates) {
         if let Some(updates) = &self.updates {
-            updates.send_merged(super::ControllerUpdates { coverage, ..Default::default() }, super::ControllerUpdates::merge);
+            updates.send(super::ControllerUpdates { coverage, ..Default::default() });
             self.wake();
         }
     }
 
     pub(super) fn send_update(&self, update: super::ControllerUpdates) {
         if let Some(updates) = &self.updates {
-            updates.send_merged(update, super::ControllerUpdates::merge);
+            updates.send(update);
             self.wake();
         }
     }
@@ -520,16 +535,16 @@ impl WorkerSession {
     pub(in crate::platform::windows) fn video_ready(&self, video: ReadyVideo) {
         if let Some(updates) = &self.updates {
             let batch = super::ControllerUpdates { video: std::collections::BTreeMap::from([(video.monitor, (Instant::now(), video))]), ..Default::default() };
-            updates.send_merged(batch, super::ControllerUpdates::merge);
+            updates.send(batch);
             self.wake();
         }
     }
 
     pub(in crate::platform::windows) fn input_ready(&self, registration: InputRegistration, required_ready: bool) {
         if let Some(updates) = &self.updates {
-            updates.send_merged(super::ControllerUpdates {
+            updates.send(super::ControllerUpdates {
                 registration: Some((registration, required_ready)), ..Default::default()
-            }, super::ControllerUpdates::merge);
+            });
             self.wake();
         }
     }
@@ -555,10 +570,6 @@ impl WorkerSession {
         self.send_update(super::ControllerUpdates { completed_prefix: Some(cutoff), ..Default::default() });
     }
 
-    pub(in crate::platform::windows) fn repair_ready(&self) {
-        self.send_update(super::ControllerUpdates { repair_ready: true, ..Default::default() });
-    }
-
     #[cfg(test)]
     pub(in crate::platform::windows) fn begin_repair(&self) -> io::Result<()> {
         self.lifecycle.begin_repair(&mut self.lifecycle.lock())
@@ -576,7 +587,14 @@ impl WorkerSession {
 
     pub(in crate::platform::windows) fn start_correction(&self, owner: super::CorrectionOwner) -> io::Result<Self> {
         let mut operation = self.clone();
-        operation.correction = Some(self.lifecycle.environment.power.watch_correction(owner));
+        // Binding is idempotent for this owner and attempt, including
+        // standalone inline repairs. Keep its power cursor across operations.
+        self.bind_correction_input(owner);
+        operation.correction = Some(CORRECTION.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let local = slot.as_mut().expect("correction input just bound");
+            self.power().watch_correction(owner, &mut local.power)
+        }));
         operation.check_media_repair()?;
         Ok(operation)
     }
@@ -651,19 +669,22 @@ impl WorkerSession {
     }
 
     pub(in crate::platform::windows) fn request_stop(&self) {
-        request_stop(&self.lifecycle, &self.wake, "worker request or attempt failure");
-    }
-
-    pub(in crate::platform::windows) fn session_time(&self) -> Option<SessionTimeUs> {
-        self.attempt_origin()?.time(clock::qpc().ok()?).ok()
+        let _ = request_stop(&self.lifecycle, &self.wake, "worker request or attempt failure");
     }
 
     pub(in crate::platform::windows) fn video_failed(&self, monitor: MonitorId, failure: Failure,
         prefix: &mut super::super::pipeline::InputPrefix) -> VideoFailure {
-        let at = self.session_time();
+        prefix.refresh();
+        self.video_failure(monitor, failure, Some(prefix))
+    }
+
+    pub(in crate::platform::windows) fn video_failure(&self, monitor: MonitorId, failure: Failure,
+        prefix: Option<&mut super::super::pipeline::InputPrefix>) -> VideoFailure {
+        let at = prefix.as_ref().and_then(|p| p.origin()).or_else(|| self.attempt_origin())
+            .and_then(|clock| clock.time(clock::qpc().ok()?).ok());
         let entry = VideoFailure { monitor, at, failure };
         if let Some(at) = at {
-            self.send_health(crate::package::finalize::video_failure_health(failure, monitor, at), Some(prefix));
+            self.send_health(crate::package::finalize::video_failure_health(failure, monitor, at), prefix);
         }
         self.send_activity(super::ActivityUpdate::Video(monitor));
         self.report_fault(FaultReport::activity(LostActivity::Required, failure, Some(monitor), at));
@@ -683,9 +704,15 @@ impl WorkerSession {
     /// manifest. Conditions beyond the bound are counted as `omitted_health`.
     pub(in crate::platform::windows) fn report_health(
         &self, kind: HealthKind, failure: Failure, monitor: Option<MonitorId>, ongoing: bool,
-        prefix: Option<&mut super::super::pipeline::InputPrefix>,
+        mut prefix: Option<&mut super::super::pipeline::InputPrefix>,
     ) {
-        let Some(detected) = self.session_time() else {
+        // Initial negotiation can report before the prefix is connected.
+        // Refresh the existing owner input before sampling the local tick.
+        let origin = prefix.as_deref_mut().and_then(|input| {
+            input.refresh();
+            input.origin()
+        });
+        let Some(detected) = origin.and_then(|clock| clock.time(clock::qpc().ok()?).ok()) else {
             devlog!("health", "dropped before the session clock {kind:?} monitor={:?} operation={:?}",
                 monitor.map(|monitor| monitor.0), failure.operation());
             return;
@@ -705,16 +732,12 @@ impl WorkerSession {
     }
 
     pub(in crate::platform::windows) fn report_encoder_attempt(
-        &self, monitor: MonitorId, attempt: crate::package::metadata::EncoderAttempt,
+        &self, history: &mut crate::package::metadata::EncoderNegotiation, monitor: MonitorId, attempt: crate::package::metadata::EncoderAttempt,
     ) {
         devlog!("video", "encoder negotiation m{} name={:?} software={} source={:?} size={:?} fps={} strategy={:?} type_index={:?} qualified={} cause={:?} hresult={:?}",
             monitor.0, attempt.name, attempt.software, attempt.source, attempt.size, attempt.fps,
             attempt.strategy, attempt.type_index, attempt.qualified, attempt.cause, attempt.native_code);
-        if let Some((send, omitted)) = &self.encoder_history {
-            if send.try_send(crate::package::metadata::MonitorEncoderAttempt { monitor, attempt }).is_err() {
-                omitted.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        history.push(monitor, attempt);
     }
 
 
@@ -725,10 +748,6 @@ impl WorkerSession {
 
     pub(in crate::platform::windows) fn set_input_report_for(&self, failure: InputFailure, outcome: ReportOutcome) {
         self.send_activity(super::ActivityUpdate::InputReport(failure, outcome));
-    }
-
-    pub(in crate::platform::windows) fn finish_activity_reports(&self) {
-        self.send_activity(super::ActivityUpdate::Finished);
     }
 
     pub(in crate::platform::windows) fn hotkey_keys(&self) -> [u16; 4] { self.lifecycle.hotkey_keys }
@@ -763,17 +782,16 @@ impl WorkerSession {
     /// environment record attests the result (E4).
     pub(in crate::platform::windows) fn request_input_check(&self) {
         let bit = crate::protocol::ipc::EnvironmentChange::Settings.bit();
-        if self.lifecycle.environment.input.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
-            self.pipeline_notify().wake_buffer();
-        }
+        self.lifecycle.environment.input.send(bit);
+        self.pipeline_notify().wake_buffer();
     }
 
     pub(in crate::platform::windows) fn take_input_environment(&self) -> u32 {
-        self.lifecycle.environment.input.swap(0, Ordering::AcqRel)
+        self.lifecycle.environment.input.take()
     }
 
     pub(in crate::platform::windows) fn take_elevated_environment(&self) -> u32 {
-        let bits = self.lifecycle.environment.elevated.swap(0, Ordering::AcqRel);
+        let bits = self.lifecycle.environment.elevated.take();
         // The terminal revision is sent once by begin_stop, even if the
         // live selector never runs again. It supersedes pending checks.
         if bits & crate::protocol::ipc::EnvironmentChange::SessionEnding.bit() != 0 { 0 } else { bits }
@@ -781,6 +799,13 @@ impl WorkerSession {
 
     pub(in crate::platform::windows) fn session_end_qpc(&self, fallback: QpcTick) -> Option<QpcTick> {
         self.lifecycle.environment.session_end.get().map(|end| end.cutoff.as_ref().copied().unwrap_or(fallback))
+    }
+
+    /// One local slot per correction owner and attempt. A pre-Start miss
+    /// leaves it empty so the next service pass can observe admission.
+    pub(in crate::platform::windows) fn correction_origin(&self, local: &mut Option<ClockOrigin>) -> Option<ClockOrigin> {
+        if local.is_none() { *local = self.attempt_origin(); }
+        *local
     }
 
     pub(in crate::platform::windows) fn attempt_origin(&self) -> Option<ClockOrigin> {
@@ -809,12 +834,13 @@ impl Lifecycle {
         {
             return Err(technical_error(io::ErrorKind::Other, "Recording owners did not finish in time to enter repair"));
         }
-        let (first_suspend, initial) = self.environment.power.watch_correction(super::CorrectionOwner::Final);
-        let marks = self.environment.power.snapshot();
+        let mut power = PowerState::default();
+        let (first_suspend, initial) = self.environment.power.watch_correction(super::CorrectionOwner::Final, &mut power);
+        let marks = power.marks;
         let stop_qpc = facts.bounds.stop.map(|boundary| boundary.qpc);
         let unhandled_suspend = marks.sequence != 0 && (marks.resume.is_none()
             || marks.suspend.zip(stop_qpc).is_none_or(|(suspended, stopped)| suspended >= stopped));
-        let hard_deadline = initial.into_iter().chain(unhandled_suspend.then(|| marks.cleanup_deadline())).min();
+        let hard_deadline = initial.into_iter().chain(unhandled_suspend.then(|| power.cleanup_deadline())).min();
         // Keep the ordinary Stop bound until admission. Installing the watch can
         // expose a suspend or shutdown that was absent from the first check.
         self.apply_session_end_deadlines(facts);
@@ -848,24 +874,22 @@ impl Lifecycle {
         {
             return Err(technical_error(io::ErrorKind::Other, "The recording worker did not finish the admitted producer prefixes"));
         }
-        // Read the notification timestamp directly at admission, even if the
-        // controller has yet to observe the wake. A notification published after
-        // this decision can shorten later waits, but cannot revoke authorization.
-        let now = Instant::now();
-        self.apply_session_end_deadlines(facts);
         if facts.repair.as_ref().is_some_and(|repair| repair.verified_revision.is_none()) {
             return Err(technical_error(io::ErrorKind::Other, "The final foreground revision was not repaired and verified"));
         }
+        // Read the notification timestamp directly at admission, even if the
+        // controller has yet to observe the wake. A notification published after
+        // this decision can shorten later waits, but cannot revoke authorization.
+        self.apply_session_end_deadlines(facts);
         let deadline = facts.finalization_deadline();
         if deadline.is_none() && facts.repair.is_none() {
             return Err(technical_error(io::ErrorKind::Other, "The recording Stop deadline is missing"));
         }
-        if deadline.is_some_and(|deadline| now >= deadline) {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             facts.complete_publication = CompletePublication::Expired;
             return Err(publication_timeout());
         }
-        // The Windows replacement runs after this guard is released. Neither
-        // the normal timeout nor a later session-end deadline revokes admission.
+        // The metadata owner applies this one decision. A later deadline cannot revoke it.
         facts.complete_publication = CompletePublication::Authorized;
         Ok(())
     }
@@ -882,18 +906,15 @@ pub(super) type WorkerOutcome = (Instant, Result<SessionResult, CaptureError>);
 /// The metadata owner returns its result directly on exit.
 pub(super) struct MetadataWorker {
     thread: thread::JoinHandle<WorkerOutcome>,
-    finished: Arc<AtomicBool>,
 }
 
 struct WorkerExit {
-    finished: Arc<AtomicBool>,
-    wake: SyncSender<()>,
+    wake: Arc<screen_fix_native_observation::wake::WakeEvent>,
 }
 
 impl Drop for WorkerExit {
     fn drop(&mut self) {
-        self.finished.store(true, Ordering::Release);
-        let _ = self.wake.try_send(());
+        let _ = self.wake.set();
     }
 }
 
@@ -902,22 +923,25 @@ impl MetadataWorker {
         endpoint: WorkerSession, controls: super::ControlInbox, decision: super::PublicationDecision, lease: Arc<StaticLease>,
         log_input: crate::devlog::LogInput,
     ) -> Result<Self, CaptureError> {
-        let finished = Arc::new(AtomicBool::new(false));
-        let completed = finished.clone();
         let thread = thread::Builder::new().name("recording-metadata".into())
             .spawn(crate::devlog::inherit(move || {
-                let _exit = WorkerExit { finished: completed, wake: endpoint.wake.clone() };
+                let _exit = WorkerExit { wake: endpoint.wake.clone() };
                 let _lease = lease;
                 let result = super::super::record_attempt(&endpoint, controls, decision, log_input);
-                (Instant::now(), result)
+                let outcome = (Instant::now(), result);
+                #[cfg(feature = "dev-log")]
+                {
+                    drop(_lease);
+                    crate::devlog::devlog!("stop", "phase=metadata_released qpc={:?} start_available={}",
+                        crate::platform::windows::clock::qpc().ok(), !super::RECORDING_OWNED.load(std::sync::atomic::Ordering::Acquire));
+                }
+                outcome
             }))
             .map_err(|error| CaptureError::owned(FailureComponent::Controller, "Start the metadata owner", None, error.to_string()))?;
-        Ok(Self { thread, finished })
+        Ok(Self { thread })
     }
 
-    pub(super) fn finished(&self) -> bool {
-        self.finished.load(Ordering::Acquire)
-    }
+    pub(super) fn finished(&self) -> bool { self.thread.is_finished() }
 
     pub(super) fn join(self) -> Result<WorkerOutcome, CaptureError> {
         self.thread.join().map_err(|_| failure("Record the display", "The metadata owner terminated unexpectedly."))
@@ -933,7 +957,7 @@ mod controller_update_tests {
     #[test]
     fn late_input_report_at_the_same_microsecond_keeps_the_newer_operation() {
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (send, mut receive) = channel_with_capacity(Default::default(), 1);
+        let (send, mut receive) = channel_with_capacity(Default::default(), super::super::super::pipeline::channel::CAPACITY);
         worker.updates = Some(send);
         let loss = |operation: &'static str| InputFailure {
             operation, at: SessionTimeUs(40), first_missing: SessionTimeUs(30),
@@ -947,22 +971,29 @@ mod controller_update_tests {
         worker.set_input_report_for(second, saved.clone());
         let mut reports = super::super::ActivityReports::default();
         let mut status = crate::session::SessionStatus::default();
-        reports.apply(receive.try_recv().unwrap().activities, &mut status);
+        reports.finish(&mut status);
+        assert!(status.input_report.is_none());
+        reports.apply(super::super::ControllerUpdates::drain(&mut receive).unwrap().activities, &mut status);
         assert_eq!(status.input_report.as_ref(), Some(&saved));
 
         worker.set_input_report_for(first, ReportOutcome::Unavailable { native_code: Some(5) });
-        worker.finish_activity_reports();
-        reports.apply(receive.try_recv().unwrap().activities, &mut status);
+        reports.apply(super::super::ControllerUpdates::drain(&mut receive).unwrap().activities, &mut status);
+        reports.finish(&mut status);
         assert_eq!(status.input_unavailable, Some(second.operation));
         assert_eq!(status.input_report, Some(saved));
         assert_eq!(reports.inputs[&1].first_missing, SessionTimeUs(30));
+        worker.input_failed(3, loss("Pen"));
+        reports.apply(super::super::ControllerUpdates::drain(&mut receive).unwrap().activities, &mut status);
+        assert!(status.input_report.is_none());
+        reports.finish(&mut status);
+        assert_eq!(status.input_report, Some(ReportOutcome::Unavailable { native_code: None }));
         assert!(!worker.stop_requested());
     }
 
     #[test]
     fn partial_registration_survives_startup_failure_before_controller_receipt() {
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (send, mut receive) = channel_with_capacity(Default::default(), 1);
+        let (send, mut receive) = channel_with_capacity(Default::default(), super::super::super::pipeline::channel::CAPACITY);
         worker.updates = Some(send);
         let registration = InputRegistration {
             raw_keyboard: true, raw_pointer: true, keyboard_hook: true, pointer_hook: false,
@@ -975,7 +1006,7 @@ mod controller_update_tests {
         worker.report_fault(FaultReport::attempt(&failure("Register input", "Missing pointer hook")));
         assert!(worker.stop_requested());
         drop(worker);
-        let batch = receive.try_recv().unwrap();
+        let batch = super::super::ControllerUpdates::drain(&mut receive).unwrap();
         assert_eq!(batch.startup, Some(StartupStep::InputHelper));
         assert_eq!(batch.registration, Some((registration, false)));
         assert!(receive.try_recv().is_err());
@@ -989,7 +1020,7 @@ mod still_drain_tests {
     #[test]
     fn merged_still_drains_finish_independently_and_ignore_late_progress() {
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (send, mut receive) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+        let (send, mut receive) = super::super::super::pipeline::channel::channel(Default::default());
         worker.updates = Some(send);
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
@@ -1003,14 +1034,14 @@ mod still_drain_tests {
         report(2, 19, false);
         report(1, 5, true);
         report(1, 50, false);
-        for event in receive.try_recv().unwrap().stills { facts.apply_still_drain(event); }
+        for event in super::super::ControllerUpdates::drain(&mut receive).unwrap().stills { facts.apply_still_drain(event); }
         assert_eq!(facts.still_drains.len(), 1);
         assert_eq!(facts.still_drains[&MonitorId(2)], at(19));
         assert_eq!(facts.finalization_deadline(), Some(at(19)));
 
         report(2, 16, true);
         report(2, 18, true);
-        for event in receive.try_recv().unwrap().stills { facts.apply_still_drain(event); }
+        for event in super::super::ControllerUpdates::drain(&mut receive).unwrap().stills { facts.apply_still_drain(event); }
         assert!(facts.still_drains.is_empty());
         assert_eq!(facts.finalization_deadline(), Some(at(26)));
         assert_eq!(facts.stop_deadline, Some(at(10)));
@@ -1019,7 +1050,7 @@ mod still_drain_tests {
     #[test]
     fn pending_activity_and_close_errors_cannot_replace_the_stop_cause() {
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (reports, mut inbox) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
+        let (reports, mut inbox) = super::super::super::pipeline::channel::channel(Default::default());
         worker.reports = Some(reports);
         let mut facts = worker.lifecycle.lock();
         worker.report_fault(FaultReport::activity(LostActivity::Auxiliary,
@@ -1030,9 +1061,11 @@ mod still_drain_tests {
         for operation in ["Close segment", "Close journal"] {
             worker.report_fault(FaultReport::attempt(&failure(operation, "Close failed")));
         }
-        assert_eq!(inbox.counts().evicted, 2);
-        let mut batch = inbox.try_recv().unwrap();
+        assert_eq!(inbox.depth(), 3);
+        let mut batch = (0..inbox.depth()).map_while(|_| inbox.try_recv().ok())
+            .reduce(|earlier, mut later| { later.merge(earlier); later }).unwrap();
         facts.receive_first_attempt();
+        assert_eq!(facts.reports.faults.outcome().error.unwrap().operation(), "Write journal");
         for report in batch.reports.drain(..) { facts.record_fault(report); }
         batch.finish(&mut facts.reports.faults);
         let outcome = facts.reports.faults.outcome();
@@ -1050,23 +1083,25 @@ mod still_drain_tests {
     fn disconnected_report_keeps_first_failure_without_reading_controller_facts() {
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
         let (send, receive) = mpsc::sync_channel(1);
-        worker.snapshot = Some(send);
+        worker.launch = Some(send);
         drop(receive);
         let (reports, _inbox) = super::super::super::pipeline::channel::channel_with_capacity(Default::default(), 1);
         worker.reports = Some(reports);
         let _busy = worker.lifecycle.lock();
-        assert!(worker.report_snapshot().is_err());
+        assert!(worker.milestone(super::super::Milestone::CleanupFinished).is_err());
         assert!(worker.attempt_failed());
         assert!(worker.closing());
-        assert!(worker.close_context_health().is_err());
+        assert_eq!(worker.attempt_origin(), None);
+        assert!(worker.first_attempt_error().is_some());
+        assert!(worker.milestone(super::super::Milestone::CaptureEnded).is_err());
     }
 
     #[test]
     fn report_disconnect_does_not_replace_an_earlier_attempt_fault() {
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
         worker.report_fault(FaultReport::attempt(&failure("First cause", "Earlier failure")));
-        worker.snapshot = Some(mpsc::sync_channel(1).0);
-        let Err(error) = worker.report_snapshot() else { panic!("missing controller report"); };
+        worker.launch = Some(mpsc::sync_channel(1).0);
+        let Err(error) = worker.milestone(super::super::Milestone::CleanupFinished) else { panic!("missing controller report"); };
         assert_eq!(error.operation(), "First cause");
         assert_eq!(error.additional_failures().len(), 1);
     }
@@ -1095,18 +1130,38 @@ mod still_drain_tests {
         let signals = &worker.lifecycle.environment;
         let display = EnvironmentChange::Display.bit();
         assert_eq!(worker.session_end_qpc(QpcTick(10)), None);
-        signals.elevated.store(display, Ordering::Release);
+        signals.elevated.send(display);
         assert_eq!(worker.take_elevated_environment(), display);
         signals.session_end.get_or_init(|| super::super::environment::SessionEnd {
             started: Instant::now(), cutoff: Ok(QpcTick(5)),
         });
         let changes = display | EnvironmentChange::SessionEnding.bit();
-        signals.input.store(changes, Ordering::Release);
-        signals.elevated.store(changes, Ordering::Release);
+        signals.input.send(changes);
+        signals.elevated.send(changes);
         assert_eq!(worker.session_end_qpc(QpcTick(10)), Some(QpcTick(5)));
         assert_eq!(worker.take_elevated_environment(), 0);
         assert_eq!(worker.session_end_qpc(QpcTick(10)), Some(QpcTick(5)));
         assert_eq!(EnvironmentChange::pending_checks(worker.take_input_environment()), EnvironmentChange::SessionEnding.bit());
+    }
+
+    #[test]
+    fn ordinary_stop_progress_reserves_two_seconds_after_a_late_session_end() {
+        use crate::platform::windows::{input::certification_until, pipeline::DrainLimits};
+        let worker = WorkerSession::still_fixture(std::env::temp_dir());
+        let start = Instant::now();
+        let fallback = start + Duration::from_millis(250);
+        let mut limits = DrainLimits::default();
+        assert_eq!(certification_until(&worker, limits, fallback), fallback);
+        limits.stop = Some(start + Duration::from_secs(10));
+        let until = start + Duration::from_secs(8);
+        assert_eq!(certification_until(&worker, limits, until), until);
+        worker.lifecycle.environment.session_end.get_or_init(|| super::super::environment::SessionEnd {
+            started: start + Duration::from_millis(250), cutoff: Ok(QpcTick(5)),
+        });
+        assert_eq!(certification_until(&worker, limits, until), start + Duration::from_secs(2));
+        assert_eq!(certification_until(&worker, DrainLimits::default(), fallback), fallback);
+        limits.stop = Some(start + Duration::from_secs(3));
+        assert_eq!(certification_until(&worker, limits, until), start + Duration::from_secs(1));
     }
 
     #[test]
@@ -1121,7 +1176,7 @@ mod still_drain_tests {
         assert_eq!(limits.stop, limits.forced);
         assert_eq!(limits.finalization, limits.forced);
         assert_eq!(limits.segment, worker.lifecycle.session_end_segment_deadline());
-        assert_eq!(worker.still_cleanup_deadline(&worker.report_snapshot().unwrap().limits), limits.forced);
+        assert_eq!(worker.still_cleanup_deadline(&worker.fixture_report().limits), limits.forced);
         {
             let mut facts = worker.lifecycle.lock();
             assert!(facts.stop_deadline.is_none());
@@ -1129,7 +1184,7 @@ mod still_drain_tests {
             assert!(facts.session_end_deadline.is_none());
             facts.pause.suspend.cleanup = Some(started);
         }
-        assert_eq!(worker.still_cleanup_deadline(&worker.report_snapshot().unwrap().limits), Some(started));
+        assert_eq!(worker.still_cleanup_deadline(&worker.fixture_report().limits), Some(started));
     }
 
     #[test]
@@ -1155,6 +1210,51 @@ mod still_drain_tests {
 #[cfg(test)]
 mod repair_publication_tests {
     use super::*;
+    #[test]
+    fn correction_owners_share_start_even_when_final_report_disconnects() {
+        use crate::protocol::{AdmissionEpoch, QpcFrequency};
+        for (start, hz) in [(7_000_000_000_000_i64, 10_000_000_u64), (420_000, 1_000_000)] {
+            let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
+            let mut history = None;
+            let mut video = None;
+            assert_eq!(worker.correction_origin(&mut history), None);
+            assert_eq!(worker.correction_origin(&mut video), None);
+            let clock = ClockOrigin { origin_qpc: QpcTick(start), qpc_frequency: QpcFrequency(hz.try_into().unwrap()) };
+            let receipt = Receipt { clock, qpc: clock.origin_qpc, tick_anchor: None, boundary: AdmissionBoundary {
+                epoch: AdmissionEpoch(1), qpc: clock.origin_qpc, time: SessionTimeUs(0),
+            }};
+            worker.fixture_boundary(receipt, false);
+            assert_eq!(worker.correction_origin(&mut history), Some(clock));
+            worker.fixture_boundary(receipt, true);
+            let report = super::super::JournalReport::from_facts(&worker.lifecycle.lock(), &Default::default());
+            assert_eq!(report.cutoff, Some(receipt.boundary));
+            assert_eq!(report.origin, Some(clock));
+            worker.fixture_suspend_resume();
+            let reopened = AdmissionBoundary { epoch: AdmissionEpoch(2),
+                qpc: QpcTick(start + hz as i64), time: SessionTimeUs(1_000_000) };
+            worker.fixture_boundary(Receipt { boundary: reopened, qpc: reopened.qpc, ..receipt }, false);
+            assert_eq!(worker.correction_origin(&mut video), Some(clock));
+            assert_eq!(worker.correction_origin(&mut history), Some(clock));
+
+            // Disconnect without fabricating a controller snapshot or a RepairStart.
+            worker.launch = Some(mpsc::sync_channel(1).0);
+            assert!(worker.milestone(super::super::Milestone::CleanupFinished).is_err());
+            assert!(worker.attempt_failed());
+            let fallback = worker.attempt_origin();
+            let early = QpcTick(start - (hz / 1_000_000) as i64);
+            let final_clock = fallback.unwrap();
+            println!("PERF_STOP correction_clock start={start} hz={hz} early_us={} early_100ns={} resume_us={} report=disconnected",
+                final_clock.time(early).unwrap().0, final_clock.offset_100ns(early).unwrap(), final_clock.time(reopened.qpc).unwrap().0);
+            for local in [history, video, fallback] {
+                assert_eq!(local, Some(receipt.clock));
+                let local = local.unwrap();
+                assert_eq!(local.time(early).unwrap(), SessionTimeUs(-1));
+                assert_eq!(local.offset_100ns(early).unwrap(), -10);
+                assert_eq!(local.time(reopened.qpc).unwrap(), reopened.time);
+            }
+        }
+    }
+
     #[test]
     fn correction_requires_admission_and_keeps_disk_and_limits_independent() {
         let worker = WorkerSession::still_fixture(std::env::temp_dir());
@@ -1216,7 +1316,7 @@ mod repair_publication_tests {
         let worker = WorkerSession::still_fixture(std::env::temp_dir());
         worker.fixture_repair_ready();
         worker.begin_repair().unwrap();
-        let limits = worker.report_snapshot().unwrap().limits;
+        let limits = worker.fixture_report().limits;
         assert_eq!(worker.package_deadline(&limits), None);
         assert_eq!(worker.finalization_deadline(), None);
         worker.fixture_suspend_resume();
@@ -1228,6 +1328,22 @@ mod repair_publication_tests {
     }
 
     #[test]
+    fn complete_reads_shutdown_even_before_the_controller_processes_the_wake() {
+        let worker = WorkerSession::still_fixture(std::env::temp_dir());
+        worker.fixture_repair_ready();
+        worker.begin_repair().unwrap();
+        worker.repaired(17).unwrap();
+        worker.lifecycle.environment.session_end.get_or_init(|| super::super::environment::SessionEnd {
+            started: Instant::now() - Duration::from_secs(4), cutoff: Ok(QpcTick(5)),
+        });
+        let mut facts = worker.lifecycle.lock();
+        assert!(facts.session_end_deadline.is_none());
+        let error = worker.lifecycle.authorize_complete_publication(&mut facts).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(facts.complete_publication == CompletePublication::Expired);
+    }
+
+    #[test]
     fn complete_requires_the_final_repair_receipt_and_keeps_shutdown_bound() {
         for shutdown in [false, true] {
             let worker = WorkerSession::still_fixture(std::env::temp_dir());
@@ -1235,10 +1351,22 @@ mod repair_publication_tests {
             worker.begin_repair().unwrap();
             worker.lifecycle.lock().stop_deadline = Some(Instant::now());
             assert!(worker.check_repair().is_ok(), "ordinary Stop expiry cannot abort repair");
-            assert!(worker.lifecycle.authorize_complete_publication(&mut worker.lifecycle.lock()).is_err(), "preliminary work cannot publish Complete");
+            let preliminary = worker.lifecycle.authorize_complete_publication(&mut worker.lifecycle.lock()).is_ok();
+            println!("PERF_STOP preliminary shutdown={shutdown} authorized={preliminary}");
+            assert!(!preliminary, "preliminary work cannot publish Complete");
             worker.repaired(17).unwrap();
             if shutdown { worker.lifecycle.lock().session_end_deadline = Some(Instant::now()); }
-            assert_eq!(worker.lifecycle.authorize_complete_publication(&mut worker.lifecycle.lock()).is_ok(), !shutdown);
+            let revision = worker.lifecycle.lock().repair.as_ref().and_then(|repair| repair.verified_revision);
+            let authorized = worker.lifecycle.authorize_complete_publication(&mut worker.lifecycle.lock()).is_ok();
+            println!("PERF_STOP final shutdown={shutdown} verified={revision:?} authorized={authorized}");
+            assert_eq!(authorized, !shutdown);
+            // Neither a late deadline after authorization nor an expired
+            // decision may admit a second replacement.
+            worker.lifecycle.lock().session_end_deadline = Some(Instant::now());
+            let repeated = worker.lifecycle.authorize_complete_publication(&mut worker.lifecycle.lock());
+            assert!(repeated.is_err());
+            let expected = if authorized { CompletePublication::Authorized } else { CompletePublication::Expired };
+            assert!(worker.lifecycle.lock().complete_publication == expected);
         }
     }
 }

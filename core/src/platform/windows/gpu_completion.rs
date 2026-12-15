@@ -1,7 +1,9 @@
 //! Destination completion registrations, owned by the existing capture executor.
 //! Cancelling an image never cancels the independent kernel event registration.
 use std::{cell::{Cell, RefCell}, ffi::c_void, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    rc::Rc, sync::atomic::{AtomicU64, Ordering}};
+    rc::Rc};
+#[cfg(feature = "dev-log")]
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(test, feature = "dev-log"))]
 use std::time::Instant;
 use windows::{core::Interface, Win32::{Foundation::HANDLE, Graphics::Direct3D11::*, System::Threading::{
@@ -26,15 +28,14 @@ impl Kind {
 struct Callback {
     notify: Notify,
     #[cfg(feature = "dev-log")] start: Instant,
-    observed: AtomicU64,
+    #[cfg(feature = "dev-log")] observed: AtomicU64,
 }
 unsafe extern "system" fn ready(_: PTP_CALLBACK_INSTANCE, context: *mut c_void, _: PTP_WAIT, _: u32) {
     // Stable Box, drained before destruction. No D3D, allocation, locks or logging.
     let state = unsafe { &*context.cast::<Callback>() };
     #[cfg(feature = "dev-log")]
     let stamp = state.start.elapsed().as_micros().min(u128::from(u64::MAX - 1)) as u64 + 1;
-    #[cfg(not(feature = "dev-log"))]
-    let stamp = 1;
+    #[cfg(feature = "dev-log")]
     state.observed.store(stamp, Ordering::Release);
     state.notify.publish(Event::Gpu);
 }
@@ -53,6 +54,7 @@ struct Record {
     registered: bool,
     done: Rc<Cell<bool>>,
     #[cfg(feature = "dev-log")] kind: Kind,
+    #[cfg(feature = "dev-log")] slot: usize,
 }
 impl Record {
     fn handle(&self) -> HANDLE { HANDLE(self.event.as_raw_handle()) }
@@ -60,21 +62,66 @@ impl Record {
     fn drain_callbacks(&self) {
         #[cfg(feature = "dev-log")]
         let _cpu = super::gpu_diagnostics::Cpu::new("completion_retire");
-        unsafe {
-        SetThreadpoolWait(self.wait, None, None);
-        WaitForThreadpoolWaitCallbacks(self.wait, true);
-    } }
+        unsafe { SetThreadpoolWait(self.wait, None, None); }
+        #[cfg(all(test, feature = "dev-log"))]
+        if self.registered && !self.done.get() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "PERF_LAST phase=gpu_wait_disarmed kind={} slot={} fence={}",
+                self.kind.name(), self.slot, self.value);
+        }
+        #[cfg(feature = "dev-log")]
+        let start = Instant::now();
+        unsafe { WaitForThreadpoolWaitCallbacks(self.wait, true); }
+        #[cfg(feature = "dev-log")]
+        super::gpu_diagnostics::record_wait("completion_callback_drain", start.elapsed());
+    }
 }
 impl Drop for Record {
     fn drop(&mut self) {
         // Normally removed only after signalled(). Terminal cleanup deliberately
         // retains the executor/recording lease if a driver never resolves it.
-        if self.registered && unsafe { WaitForSingleObject(self.event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+        #[cfg(feature = "dev-log")]
+        if self.registered && !self.done.get() {
+            let observed = self._callback.observed.load(Ordering::Acquire).checked_sub(1);
+            let elapsed = self._callback.start.elapsed().as_micros();
+            crate::devlog::devlog!("gpu_completion", "phase=registered_before_terminal_wait kind={} slot={} fence={} callback_us={observed:?} elapsed_us={elapsed}",
+                self.kind.name(), self.slot, self.value);
+            #[cfg(test)]
+            {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "PERF_LAST phase=gpu_registered kind={} slot={} fence={} callback_us={observed:?} elapsed_us={elapsed}",
+                    self.kind.name(), self.slot, self.value);
+            }
+        }
+        #[cfg(feature = "dev-log")]
+        let wait_start = (self.registered && !self.done.get()).then(Instant::now);
+        if self.registered && !self.done.get() && unsafe { WaitForSingleObject(self.event.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
             // No evidence of retirement: retain this entire stack/record. The
             // terminal guard has already requested Stop. Never close the handle.
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("gpu_completion", "phase=terminal_wait_failed kind={} slot={} fence={}",
+                self.kind.name(), self.slot, self.value);
             loop { std::thread::park(); }
         }
-        self.drain_callbacks();
+        #[cfg(feature = "dev-log")]
+        if let Some(start) = wait_start {
+            super::gpu_diagnostics::record_wait("completion_event", start.elapsed());
+        }
+        #[cfg(feature = "dev-log")]
+        if self.registered && !self.done.get() {
+            crate::devlog::devlog!("gpu_completion", "phase=terminal_event_signalled kind={} slot={} fence={} elapsed_us={}",
+                self.kind.name(), self.slot, self.value, self._callback.start.elapsed().as_micros());
+            #[cfg(test)]
+            {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "PERF_LAST phase=gpu_event_signalled kind={} slot={} fence={}",
+                    self.kind.name(), self.slot, self.value);
+            }
+        }
+        // service drained the callback before making the ticket ready.
+        if self.registered && !self.done.get() { self.drain_callbacks(); }
+        #[cfg(feature = "dev-log")]
+        let _cpu = super::gpu_diagnostics::Cpu::new("completion_close_wait");
         unsafe { CloseThreadpoolWait(self.wait); }
     }
 }
@@ -99,12 +146,15 @@ impl Owner {
         let mut records = self.records.borrow_mut();
         for cell in records.iter_mut() {
             let Some(record) = cell.as_ref() else { continue };
+            let signalled = record.signalled();
             let value = unsafe { record.fence.GetCompletedValue() };
             if value == u64::MAX { return Err(unavailable("The GPU device failed during destination completion")); }
-            if !record.signalled() { continue; }
-            let value = unsafe { record.fence.GetCompletedValue() };
-            if value == u64::MAX { return Err(unavailable("The GPU device failed during destination completion")); }
+            if !signalled { continue; }
             if value < record.value { return Err(unavailable("The GPU completion event preceded its fence")); }
+            #[cfg(feature = "dev-log")]
+            let ready_us = record._callback.start.elapsed().as_micros();
+            #[cfg(all(test, feature = "dev-log"))]
+            super::video_diagnostics::fixture_sample(super::video_diagnostics::Stage::GpuReady, ready_us);
             record.drain_callbacks();
             record.done.set(true);
             // service can run inside another domain consumer; its callback may
@@ -114,8 +164,10 @@ impl Owner {
             {
                 let observed = record._callback.observed.load(Ordering::Acquire).checked_sub(1);
                 let serviced = record._callback.start.elapsed().as_micros();
-                self.metrics.borrow_mut().record(record.kind, observed, serviced);
+                self.metrics.borrow_mut().record(record.kind, observed, ready_us, serviced);
             }
+            #[cfg(feature = "dev-log")]
+            let _slot = super::gpu_diagnostics::Cpu::new("completion_slot_release");
             *cell = None;
         }
         Ok(())
@@ -143,12 +195,13 @@ impl Owner {
         let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if raw.is_null() { return Err(unavailable("Create the destination GPU completion event")); }
         let event = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let mut callback = Box::new(Callback { notify: self.notify.clone(), observed: AtomicU64::new(0),
+        let mut callback = Box::new(Callback { notify: self.notify.clone(), #[cfg(feature = "dev-log")] observed: AtomicU64::new(0),
             #[cfg(feature = "dev-log")] start: Instant::now(), });
         let wait = stage(unsafe { CreateThreadpoolWait(Some(ready), Some((&mut *callback as *mut Callback).cast()), None) },
             "Create the destination GPU wait")?;
         let record = Record { event, wait, _callback: callback, fence, value, registered: false, done: Rc::new(Cell::new(false)),
-            #[cfg(feature = "dev-log")] kind: _kind };
+            #[cfg(feature = "dev-log")] kind: _kind,
+            #[cfg(feature = "dev-log")] slot: index };
         // Reserve the slot before returning preparation to the caller.
         self.records.borrow_mut()[index] = Some(record);
         Ok(Prepared { owner: self.clone(), index, submitted: false,
@@ -157,21 +210,26 @@ impl Owner {
     /// Terminal path only: the caller has requested Stop/failure first. No
     /// polling, detached reaper, abort or replacement pool can release this owner.
     pub fn drain(&self) {
-        for cell in self.records.borrow_mut().iter_mut() { *cell = None; }
+        for cell in self.records.borrow_mut().iter_mut() {
+            #[cfg(feature = "dev-log")]
+            let _slot = cell.as_ref().map(|_| super::gpu_diagnostics::Cpu::new("completion_terminal_slot_release"));
+            *cell = None;
+        }
     }
 }
 
 #[cfg(feature = "dev-log")]
 #[derive(Default, Clone, Copy)]
-struct Sample { count: u64, without_callback: u64, callback_max: u64, service_max: u128, total_max: u128 }
+struct Sample { count: u64, without_callback: u64, callback_max: u64, ready_max: u128, service_max: u128, total_max: u128 }
 #[cfg(feature = "dev-log")]
 #[derive(Default)]
 struct Metrics { samples: [Sample; 3], last: Option<Instant> }
 #[cfg(feature = "dev-log")]
 impl Metrics {
-    fn record(&mut self, kind: Kind, callback: Option<u64>, total: u128) {
+    fn record(&mut self, kind: Kind, callback: Option<u64>, ready_us: u128, total: u128) {
         let sample = &mut self.samples[kind.index()];
         sample.count = sample.count.saturating_add(1);
+        sample.ready_max = sample.ready_max.max(ready_us);
         sample.total_max = sample.total_max.max(total);
         if let Some(at) = callback {
             sample.callback_max = sample.callback_max.max(at);
@@ -184,9 +242,9 @@ impl Metrics {
             let sample = std::mem::take(&mut self.samples[kind.index()]);
             if sample.count == 0 { continue; }
             let observed = sample.count > sample.without_callback;
-            crate::devlog::devlog!("gpu_completion", "stage={} count={} event_without_callback={} submit_to_callback_max_us={:?} callback_to_service_max_us={:?} submit_to_service_max_us={}",
+            crate::devlog::devlog!("gpu_completion", "stage={} count={} event_without_callback={} submit_to_callback_max_us={:?} callback_to_service_max_us={:?} submit_to_service_max_us={} submit_to_event_observed_max_us={}",
                 kind.name(), sample.count, sample.without_callback, observed.then_some(sample.callback_max),
-                observed.then_some(sample.service_max), sample.total_max);
+                observed.then_some(sample.service_max), sample.total_max, sample.ready_max);
         }
         self.last = Some(Instant::now());
     }
@@ -262,6 +320,8 @@ pub(super) mod tests {
         let source = super::super::pixels::texture(&device, 128, 64, DXGI_FORMAT_B8G8R8A8_UNORM, 0, false).unwrap_or_else(|e| panic!("{e}"));
         let target = super::super::pixels::texture(&device, 128, 64, DXGI_FORMAT_B8G8R8A8_UNORM, 0, true).unwrap_or_else(|e| panic!("{e}"));
         let expected: Vec<u8> = (0..128 * 64 * 4).map(|i| (i * 47 % 251) as u8).collect();
+        #[cfg(feature = "dev-log")]
+        super::super::video_diagnostics::fixture_begin();
         let kinds = [Kind::Conversion, Kind::Thumbnail, Kind::Thumbnail, Kind::Thumbnail, Kind::Still];
         let prepared: Vec<_> = kinds.into_iter().map(|kind| owner.prepare(&device, kind).unwrap_or_else(|e| panic!("{e}")).unwrap()).collect();
         for kind in [Kind::Conversion, Kind::Thumbnail, Kind::Still] { assert!(!owner.available(kind)); }
@@ -276,6 +336,7 @@ pub(super) mod tests {
         assert!(owner.retiring());
         assert!(!owner.available(Kind::Still));
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        eprintln!("PERF_LAST phase=e4_slots_submitted registered=5 cancelled=1");
         while owner.has_pending() {
             assert!(Instant::now() < deadline, "production completion notification missed its deadline");
             route.service();
@@ -291,17 +352,33 @@ pub(super) mod tests {
         for kind in [Kind::Conversion, Kind::Thumbnail, Kind::Still] { assert!(owner.available(kind)); }
         let mut actual = Vec::new();
         let mut map_retries = 0;
+        let mut checked_disconnect = false;
         let map_started = Instant::now();
         loop {
             assert!(Instant::now() < deadline,
                 "production readback missed its original deadline after {map_retries} map retries");
-            if super::super::pixels::poll_rows(&context, &target, 128 * 4, 64,
-                |row| actual.extend_from_slice(row),
+            if actual.is_empty() {
+                if super::super::pixels::poll_rows(&context, &target, 128 * 4, 64,
+                    |row| actual.extend_from_slice(row),
+                    #[cfg(feature = "dev-log")] ["e4_owner_map", "e4_owner_rows", "e4_owner_unmap"])
+                    .unwrap_or_else(|e| panic!("{e}")) {
+                    assert_eq!(actual, expected);
+                    continue;
+                }
+                assert!(actual.is_empty(), "an unavailable Map must not expose rows");
+            } else if let Some((mapped, rows)) = super::super::pixels::map_rows(&context, &target, 128 * 4, 64,
                 #[cfg(feature = "dev-log")] ["e4_owner_map", "e4_owner_rows", "e4_owner_unmap"])
-                .unwrap_or_else(|e| panic!("{e}")) { break; }
+                .unwrap_or_else(|e| panic!("{e}")) {
+                if !checked_disconnect {
+                    super::super::readback::check_closed_download(mapped, rows, expected.len());
+                    checked_disconnect = true;
+                    continue;
+                }
+                super::super::readback::check_cancelled_copy(mapped, rows, expected.len());
+                break;
+            }
             // Match Readbacks::poll: a completion notification permits a nonblocking
             // Map attempt; WAS_STILL_DRAWING requires another one-shot GPU wake.
-            assert!(actual.is_empty(), "an unavailable Map must not expose rows");
             map_retries += 1;
             let prepared = owner.prepare(&device, Kind::Still)
                 .unwrap_or_else(|e| panic!("{e}")).expect("the retired still slot is reusable");
@@ -320,6 +397,8 @@ pub(super) mod tests {
         }
         assert!(Instant::now() < deadline, "pixel readback exceeded its original deadline");
         println!("E4 readback: map_retries={map_retries} map_elapsed_us={}", map_started.elapsed().as_micros());
+        #[cfg(feature = "dev-log")]
+        super::super::video_diagnostics::fixture_end("e4_slots", 5, 0);
         assert_eq!(actual, expected);
         println!("E4 production owner: five bounded slots, cancelled ticket retained, GPU wake, exact pixels, registrations retired");
     }
@@ -332,6 +411,8 @@ pub(super) mod tests {
         let dispatcher = super::super::pipeline::Dispatcher::start([crate::protocol::MonitorId(1)].into_iter()).unwrap();
         let route = dispatcher.pipeline.register(crate::protocol::MonitorId(1)).unwrap();
         let owner = Owner::new(dispatcher.pipeline.notifier());
+        #[cfg(feature = "dev-log")]
+        super::super::video_diagnostics::fixture_begin();
         for failure in [InjectFailure::Signal, InjectFailure::Registration] {
             // Prepare both slots before submitting so prepare cannot retire the
             // successful neighbour as a side effect of its initial service call.
@@ -343,6 +424,7 @@ pub(super) mod tests {
             assert!(owner.available(Kind::Still));
             assert!(owner.has_pending(), "failure must not destroy another registration");
             let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            eprintln!("PERF_LAST phase=e4_neighbour_registered available_still=true");
             while !ticket.ready() {
                 assert!(Instant::now() < deadline, "neighbour registration did not retire after failure");
                 route.service(); owner.service().unwrap_or_else(|e| panic!("{e}"));
@@ -352,6 +434,8 @@ pub(super) mod tests {
             assert!(!owner.has_pending());
             assert!(owner.available(Kind::Thumbnail));
         }
+        #[cfg(feature = "dev-log")]
+        super::super::video_diagnostics::fixture_end("e4_failure", 2, 0);
         println!("E4 production failure: Signal and registration errors release only their own unregistered slot");
     }
 

@@ -1,5 +1,27 @@
 # M1 journal schema (package format v7; v6 reader compatibility)
 
+## Pointer timing and routing
+
+Pointer motion retains pos from the hook and pos_recv from the receipt sample. A raw-only sample cannot trigger pre_motion. A synthetic key or button transition uses the boundary or synchronization time of the operation. Internal provisional request fields are not journal fields.
+
+The pointer_rest trigger time is the Input decision time. Its element link can identify an eligible cached, pending or newly requested UIA read for the same target. If a different read occupies the pointer slot, request_id is null with pointer_query_busy. A routing failure before dispatch has no UIA link. Use §6 for monitor identity and paired outcomes. Multiple selected monitors intersecting the original keyboard window produce separate target operations sharing the causal event when delivered.
+
+## R17 journal semantics · 14 December 2026
+
+The schema and reader versions stay unchanged. Discard evicted Input, Done and Append messages silently. Do not generate a gap, counter, synthetic completion or failure from the eviction. Keep real source gaps and actual write failures. A sealed revision describes the records written. It cannot prove delivery of every offered message. An accepted withdrawal remains effective for both file and seen_file, even when the row is first published after a minute sweep.
+
+## M1 writer clarification · 13 December 2026
+
+The format version is unchanged. The journal thread resolves event_ref from a successful Input append by operation identity. Equal timestamps never establish identity. A missing Input row leaves a null link. For an incomplete pair the received side retains its own frame and file. A missing before side has null source fields and an explicit seen_file when the seen image survived. A missing seen side has null seen_obs_id and seen_frame. No completed side means no synthetic row. Legacy fallback fields remain readable.
+
+## Time semantics, 13 December 2026
+
+The [M1 decisions of 13 December 2026](SCREEN_FIX_M1_SPEC_ADDENDUM.md#m1-decisions-of-13-december-2026) retain the current row format. Convert WGC present time once to source_t_us. The frame receipt is max(dequeue, present), carried in capture_recv_t_us for video and in the nested frame receipt for stills. A fresh video row uses the capture receipt. A repeat or empty row advances ordering using the later of previous row receipt and slot end, or slot end when first. The row receipt, slot decision, PTS and time of writing never replace the capture stamp. Keep event occurrence and actual receipt separate, even across a source change.
+
+Under CLK-2/6 keep recv_t_us and reliable source_t_us or null. Order by (recv_t_us, seq). For PNG selection use reliable occurrence time directly. Only without it apply the applicable receiver rule once, including IMG-2 keyboard T8 or mouse T20 p99.9 subtraction from receipt. PRIV-2 compares the cutoff with frame capture and input receipt. Use mapped tick_ms minus 16 ms only for its specified pause cutoff. No added delivery interval, second correction or required third timestamp.
+
+Full internal PNG provenance supplies FrameId, source kind, admission and original time for each occurrence. Validate explicit bounds. A legacy elevated entry lacking all identity, epoch and capture time can protect a published digest under its old rule, but cannot prove a timed withdrawal. Reject partial timing evidence. Temporary Raw accepts Source::Boundary with admission, exact QPC at and allowed, retaining the existing separate received QPC. Published rows are unchanged. Read both file and seen_file, including implicit sharing. Removing the before use may require making seen_file explicit. Keep a digest if either allowed use survives, even without video. P6/14 applies the same capture permissions to both source types in live and closed correction. P6/15 removes FrameCoverage without adding a field to the journal. Both saved halves are checked before implicit digest sharing. A completed still can outlive its pixel buffer and a trimmed prohibition snapshot. The pre-submit check alone cannot prove this case. Mixed MP4 parts and changes after segment closure also depend on live and final correction.
+
 Date: 2026-11-18 (Europe/Moscow)
 Project: screen_fix / Intercall Recorder
 
@@ -24,9 +46,9 @@ Each journal is UTF-8 JSON Lines with LF endings, at most 1 MiB per row.
 
 | Field | Mark | Rule |
 | --- | --- | --- |
-| `seq` | PDF | Written first. Starts at 1 and increases by one per row of the stream. |
+| `seq` | PDF | Starts at 1 and increases by one per row of the stream. Rewrites preserve sequence numbers. JSON key order may change. |
 | `recv_t_us` | PDF | Present on every row. Never decreases within a stream; ties keep `seq` order. |
-| `source_t_us` | PDF | Present on every row; `null` when the provider has no session-clock time. |
+| `source_t_us` | PDF | Omitted on `deleted` (§4.7). Required on all other rows, with `null` when the provider has no session-clock time. |
 | `kind` | PDF | Present on every row except in `frames.jsonl`. |
 
 The order of the other fields is not significant.
@@ -195,13 +217,13 @@ Key, pointer, scroll, pen and HID rows carry:
 | Field | Mark | Content |
 | --- | --- | --- |
 | `pos`, `pos_recv` | PDF | Evidence of a point: the event's hook point, and `GetCursorPos` at receipt. |
-| `monitor` | PDF | Evidence of the monitor id. |
+| `monitor` | PDF | Evidence of the display ID from the original point, independent of capture selection. A receipt-only point can yield uncertain evidence. |
 | `held` | PDF | Buttons (1–5) held after the row. |
 | `mods` | PDF | Side names held after the row. |
 | `delta` | PDF | Evidence of the summed raw `[dx, dy]`. |
 | `coalesced` | PDF | Raw packets merged into the row, minus one. |
 | `warp` | PDF | Evidence of a position jump. |
-| `geometry` | ext | Evidence of the geometry id. |
+| `geometry` | ext | Capture geometry evidence. On a non-selected display this is unavailable with reason `unselected_monitor` even when `monitor` is observed. |
 | `pos_receipt_t_us`, `pos_recv_receipt_t_us` | ext | Receipts of the records that carry the two points. |
 | `raw_absolute`, `raw_absolute_xy`, `raw_move_flags`, `raw_packets` | ext | Absolute-mode evidence and packet count. |
 
@@ -233,6 +255,29 @@ Synthetic edges close or reopen held state at a boundary. They carry `synthetic:
 | `blind` | PDF | `reason`, `start_us`, `end_us` (PDF); `producers` (ext, present only when the interval covers some producers). `reason` is an input blind reason (`helper_exited`, `registration_lost`, `hook_lost`, `helper_communication_failed`, `helper_cleanup_failed`, `producer_stall`, `resync_unavailable`, `elevated_window`, `foreground_inaccessible`, `device_removed`) or, for a pause interval, `secure_desktop`, `elevation_transition`, `user`, `sleep` or `low_disk`. |
 | `input_health` | PDF kind | A health condition (§2.3), or per-second counts (ext): `session_second`, `raw_packets_coalesced`, `motion_rows_thinned`, `suppressed` (`{class: count}`; an AltGr companion key is counted only in the stream summary), `raw_motion[{device, packets, delta}]`, `admission_epoch`. |
 | `gap` | ext | §2.1. |
+
+### 4.7 Deleted input events
+
+Before final publication, correction replaces a revoked event in the closed input
+prefix with a row containing exactly four fields.
+
+```json
+{"seq":2,"recv_t_us":10,"kind":"deleted","was_action":true}
+```
+
+Keep the original sequence number and receipt time. Remove all payload and
+identifiers. Even a null `source_t_us` is invalid here. The boolean `was_action`
+is true only for an original non-synthetic `key_down`, `key_up`, `pointer_down`,
+`pointer_up`, `pointer_move`, `scroll` or `pen`. It preserves eligibility as a
+Still `event_ref` target. Never replay a deleted event.
+
+Match the original `admission_epoch` and receipt time. For a covered QPC tick
+range `[first, end)`, include whole session microseconds in
+`[time(first), time(end - 1) + 1)`. Preserve `gap`, `blind`, `input_health`,
+`suppressed_interval`, `input_source_loss` and existing `deleted` rows.
+A surviving non-synthetic release whose press was removed carries
+`press_unavailable`. This describes successful correction before publication.
+It gives no crash recovery guarantee.
 
 ## 5. context.jsonl
 
@@ -275,14 +320,14 @@ Kinds are ext unless marked; fields are ext unless marked.
 | `app_hung` (PDF) | `window`, `process`, `thread_id`, `active`, `reason` (`detected`, `responsive`, `observation_ended`), `native_hung`, `ghost_replacement`. |
 | `app_hung_ghost` | `active`, `association` (`unknown`, `confirmed` or `null`); confirmed rows add `window`, `process`. |
 | `app_hung_coverage` | `complete`; elevated rows add `source: "elevated"`. |
-| `display` | `available`; when available, `monitors[{display_key, selected_monitor, geometry, bounds, dpi_x, dpi_y, refresh, rotation, hdr, primary, unavailable}]`. |
+| `display` | `available`; when available, `monitors[{display_key, monitor, selected_monitor, geometry, bounds, dpi_x, dpi_y, refresh, rotation, hdr, primary, unavailable}]`. `monitor` identifies the device path within the attempt, including non-selected outputs. Older rows may omit it. `selected_monitor` is null outside the capture set. |
 | `monitor_missing`, `monitor_returned`, `display_reconfiguring` | `monitor`, `geometry`. |
 | `clipboard_change` | `approved`, `reason` (`too_large` or `null`), `text`, `sequence`, `owner_verified`, `notification_receipt_t_us`, `completed_t_us`. |
 | `pause` (PDF) | `reason` (PDF; the first of `reasons`, `null` when empty), `reasons` (`user`, `lock_screen`, `sleep`, `secure_desktop`, `low_disk`, `elevation_transition`), `cutoff_t_us`, `uncertified_input_tail`, `paused_slots`, `paused_slots_all_monitors`, optional `required_hook_first_uncovered_qpc`. |
-| `resume` (PDF) | `reason` (PDF), `reasons`, `paused_start_t_us`, `paused_slots`, `suppressed_context_notifications`, `suppressed_health` (`{HealthKind: count}` for context and input). A native notification overflow contributes its entire count only if its first and last receipts both fall in [Pause, Resume). Its gap keeps the original QPC bounds. |
+| `resume` (PDF) | `reason` (PDF), `reasons`, `paused_start_t_us`, `paused_slots`, `suppressed_context_notifications`, `suppressed_health` (`{HealthKind: count}` for context and input). The count reflects information available when the Resume row is submitted. Each known foreground, enrichment or deferred notification overflow contributes its count only if entirely inside [Pause, Resume), evaluated before merging sources. A crossing span is indivisible and contributes zero. The gap retains the full count and original QPC bounds. An overflow observed later enters the ledger once without revising Resume. Unflushed losses with the same key can share a gap. Stop during pause seals the pending ledger without a Resume row. |
 | `discontinuity` | `start_t_us`, `end_t_us`, `gap_us`, `previous_admission_epoch`, `reasons`. |
 | `recorder_control` | `index`, `admitted_100ns`, `command`, `outcome`, `request_id`, `save_context`, `control_receipt_t_us`. The Stop row is `command: "stop_boundary"` with `cutoff_t_us`, `stop_t_us`, `paused_slots` and optional `required_hook_first_uncovered_qpc`. |
-| `recorder_control_gap` | `index`, `admitted_100ns`, `dropped`, `first_control_receipt_t_us`, `last_control_receipt_t_us`. |
+| `recorder_control_gap` | `index`, `admitted_100ns`, `dropped`, `first_control_receipt_t_us`, `last_control_receipt_t_us`. Under [REL-2 for hotkeys](SCREEN_FIX_M1_SPEC_ADDENDUM.md#controller-and-hotkeys) keep the exact rejected outcome count and original bounds. An independent progress gap may have unknown count. Emit pending evidence before the next retained outcome or at final drain. |
 | `checkpoint_context` | `request_id`, `control_receipt_t_us`, `save_context`, `status` (`observed`, `unavailable`), `reason` (`queue_full`, `timed_out`, `admission_closed` or `null`). |
 | `input_source_loss` | `source: "elevated"`, `visit`, `first_uncovered_qpc`, `cause`; then `native_gap`, or for `cause: "recorder_staging"` `native_gaps` and `malformed`. |
 | `input_source_coverage` | `source: "elevated"`, `coverage`, `admission_epoch`, `registration`. |
@@ -292,7 +337,7 @@ Blind rows are in `input.jsonl`.
 
 ## 6. stills.jsonl
 
-One row per trigger. `recv_t_us` is the trigger receipt. A pre-motion or pre-action row joins its `before` and `seen` frames (IMG-2).
+One row per trigger and target monitor. A keyboard action spanning multiple selected monitors can have multiple rows with the same trigger, receipt and `event_ref`. The monitor and geometry identify the target. Each monitor resolves its own images. `recv_t_us` is the trigger receipt. A pre-motion or pre-action row joins its `before` and `seen` frames (IMG-2).
 
 | Field | Mark | Content |
 | --- | --- | --- |
@@ -300,18 +345,18 @@ One row per trigger. `recv_t_us` is the trigger receipt. A pre-motion or pre-act
 | `source_t_us` | PDF | Present time (WGC `SystemRelativeTime`) of the chosen frame, or `null`. |
 | `monitor`, `trigger` | PDF | `trigger`: `start`, `pre_motion`, `pointer_rest`, `pre_action`, `next`, `settled`, `observe`, `checkpoint`, `final`. |
 | `frame_obs_id` | PDF | Sequence of the chosen frame, or `null`. |
-| `event_ref` | PDF | Causal input row `{stream: "input", seq}`, or `null`. A recordable still keeps a null reference when overflow loses its causal input row; the input stream accounts for that loss. |
+| `event_ref` | PDF | Causal input row `{stream: "input", seq}`, or `null`. A deleted target remains valid only with `was_action` set to true (§4.7). A recordable still keeps a null reference when overflow loses its causal input row; silent eviction creates no additional loss row. |
 | `file` | PDF | `images/<digest>.png` relative to `raw/`, or `null`. |
 | `width`, `height` | PDF | Image size, or `null`. |
 | `seen_obs_id` | PDF | `pre_motion` and `pre_action` rows; may be `null`. |
 | `seen_file` | PDF | Only when the seen image differs from `file`. |
 | `role` | ext | `before`, `image` or `final_save_settled`. |
-| `trigger_t_us`, `reason`, `geometry`, `admission_epoch`, `scroll_device`, `settled_confirmed_t_us`, `adjustment`, `element` | ext | `reason` explains a `still_dropped` row. For input-trigger routing it is `unselected_monitor` when the trigger lies only on non-selected displays and `monitor_routing_unknown` otherwise (a window spanning monitors, unknown geometry). |
+| `trigger_t_us`, `reason`, `geometry`, `admission_epoch`, `scroll_device`, `settled_confirmed_t_us`, `adjustment`, `element` | ext | `reason` explains a `still_dropped` row. Input on a known non-selected display creates no Stills row. The former `unselected_monitor` drop label is historical. `monitor_routing_unknown` denotes unresolved placement. |
 | `frame` | ext | `{id, source_t_us, recv_t_us, approval_generation, width, height, color, source_uncertainty_us}`. `approval_generation` identifies the frame approval in force. An ordinary approval is per approved process instance: the generation changes when the approved process or the admission epoch changes, when an interruption occurs (lost notice, desktop switch, a foreground notice for another process, an unreadable window or a Ghost window), on a stale observation, or after the approval was cleared. Another window of the same process keeps it. An elevated approval has its own generation per visit (ALG §13.14). |
 | `outcome` | ext | `{kind: saved, image, deduplicated}`, `{kind: dropped, reason}`, `{kind: failed, operation, native_code}` or `{kind: unavailable, reason}`. |
 | `save` | ext | `{id, kind, routing_basis}` for save-linked stills. |
 | `seen_frame`, `seen_outcome` | ext | Pre rows only. |
-| `fallback_reason`, `geometry_evidence` | ext | Approved fallback rows only: `geometry_evidence` on every approved fallback, `fallback_reason` when the slot expired (`reason` is then `still_ordered_deadline` or `still_owner_closed`). |
+| `fallback_reason`, `geometry_evidence` | ext | Routing failures carry `geometry_evidence` and null frame, image and geometry fields. Keep `monitor` null for `monitor_routing_unknown` and set it to the selected ID for `capture_geometry_unavailable`. A paired failure includes `seen_obs_id: null` with no independent half outcome. Legacy fallback rows also carry `geometry_evidence` and may have `fallback_reason` when the slot expired (`reason` is then `still_ordered_deadline` or `still_owner_closed`). |
 
 The v5 `schema_version` field is removed. The stream also carries gap and health rows (§2).
 
@@ -367,10 +412,9 @@ A repeated row keeps the `obs_id`, `source_t_us`, `frame_id`, `capture_recv_t_us
 
 Ordinary recording publishes the segment with the timing supplied to the sink writer. Before Submit, the closed-package gate compares each decoded picture with the Frames journal within 1 ms. The existing `verify_attempt` check performs this comparison after the row-level gates.
 
-
 ### Still burst diagnostics (2026-12-02)
 
-Additive manifest diagnostics; old packages default missing counters to zero.
+R15 records jobs_offered, jobs_rejected and jobs_accepted only in test or dev-log builds. In those builds the reader defaults missing values to zero. Normal recordings omit all three counters. R4 through R14 readers default jobs_accepted but require jobs_offered and jobs_rejected. A normal R15 or later manifest without those fields fails deserialization by those readers. From R15 on, test and dev-log readers default all three fields, while the normal reader ignores those extra diagnostics. No package version change was made.
 `png.jobs_accepted = jobs_offered - jobs_rejected` counts PNG admissions, including
 later evictions. `pending_at_exit` counts unfinished queued PNG jobs on worker exit;
 normal completion requires zero. These count physical jobs, not logical rows.
@@ -386,33 +430,34 @@ inclusive upper bounds 100000, 250000, 500000, 1000000, 2000000, 5000000, 100000
 30000000, 60000000 microseconds, then overflow. It reports a p95 bucket bound,
 not an exact percentile or a replacement for source/trigger timestamps.
 
-Per-monitor capture diagnostics add `still_cpu_bytes_reserved_peak` (preallocated
-raw RAM buffers, including old/new pool coexistence at a successful size change), `still_readbacks_completed` and `still_readback_max_us` (submission
+Per-monitor test and dev-log diagnostics include `still_cpu_bytes_reserved_peak`
+(maximum bytes reserved for one active stock, 22 × width × height × 4), `still_readbacks_completed` and `still_readback_max_us` (submission
 to completed packed RAM copy, including GPU readiness wait). Readbacks include
 private candidates without individual event disclosure; they are not saved-image
 counts. `native_texture_bytes_peak` still counts only the native texture pool;
 staging, video and encoder allocations are additional.
 
+### Aggregate diagnostics for the active stock (2026-12-14)
 
-### GPU4/shared RAM20 aggregate diagnostics (2026-12-02)
-
-`capture.counters.still_buffer` is an additive defaultable object. All values are
-nonnegative per-monitor aggregate counts, never private event rows: `ram_peak`,
-`selected_peak`, `unconfirmed_peak` count physical images (reserved readbacks,
-ready bytes and active/queued PNG); `spilled`, `promoted`, `unconfirmed_evicted`,
+The CPU owner samples StillBufferCounters in test and dev-log builds. The
+manifest reader accepts legacy `capture.counters.still_buffer` and defaults a
+missing object. The current writer omits this field. The per-monitor `ram_peak`,
+`selected_peak` and `unconfirmed_peak` measure the highest sampled numbers of
+Ready and Encoding images in one capture epoch, overall and by selection state.
+The two arrival places are outside the 20 retained places. `spilled`, `promoted`, `unconfirmed_evicted`,
 `selected_evicted`, `unconfirmed_rejected`, `selected_rejected` count image
 transitions; `opening_queue_max_us` measures monotonic enqueue-to-handle delay,
 `receipt_to_handle_max_us` measures original receipt-to-capture handling on the
 session clock. Existing `still_readback_max_us` measures submit-to-RAM completion.
-Independent peaks are not summed. Allocation peaks include transient old/new
-epoch coexistence; buffer capacity remains twenty active raw owners per monitor.
+Each peak is independent. No counter measures the transient total across sizes.
+For a static byte estimate add each still-held allocation at its original extent
+to the current stock, as specified in the algorithms addendum §5.2.
 
+### Historical still metric and current timings
 
-### Still diagnostic completion (2026-12-02)
+`still_buffer.retention_to_readback_max_us` is a legacy field. The current
+writer does not sample it. Its default value conveys no timing information.
 
-`still_buffer.retention_to_readback_max_us` is the maximum monotonic interval
-from creation of shared retained work to successful submission of its staging
-copy; failed preparation does not sample it. It is not the event receipt time.
 `still_buffer.receipt_to_dispatch_max_us` is optional (null without a valid sample):
 original request receipt to early dispatch on the session QPC origin. This extra
 clock sample is compiled only with `dev-log`; it includes helper delivery and
@@ -426,13 +471,8 @@ they belonged to the same event.
 packed row copy and Unmap call. `still_readback_max_us` starts before submission
 and includes GPU readiness wait plus row copying. Both are aggregate microseconds.
 
-RAM/category peaks are now recorded by the physical CPU pool on allocation and
-batched category changes, under its ownership lock; release cannot hide a brief
-allocation. Tokens follow actual readback/PNG owners, not metadata reference
-counts. Category updates are applied as one owner snapshot to avoid mixing old
-and new categories into a fictitious peak. A freed token cannot reclassify a reused
-slot. Epoch peaks are folded into per-monitor maxima before replacement/finish.
-Mandatory manifest counters remain available without `dev-log`.
+The CPU owner samples the active stock in each epoch as described above.
+These samples can miss transient peaks between observations.
 
 `dev.log` is separately opt-in and does not change the package schema or privacy
 rules. See SCREEN_FIX_M1_LOGGING.md for the closed message vocabulary and tests.
@@ -456,12 +496,10 @@ allowed seen occurrence shared the removed primary digest, its explicit `seen_fi
 retains the reference. Input/context sequence references are unchanged.
 
 Repair rebuilds stream row counts and monitor summaries using the existing shared tally
-rules. PNG `unreferenced_images` replaces the old listed-inventory contribution with the
-new one while retaining the owner's separate failed-removal count. Other PNG operation
+rules. Successful final repair sets PNG `unreferenced_images` to zero after cleanup and validation. Required cleanup failures prevent Complete. Other PNG operation
 counters describe the original execution, not a fictional second capture.
 
-Internal `raw/approval_evidence.jsonl` is normalized accepted timing; the raw staging
-journal retains source QPC/message timing. `raw/image_provenance.jsonl` is a sole-PNG-owner,
+The internal `raw/approval_native.jsonl` journal retains native QPC and message timing. Normalize acknowledged records with the accepted attempt clock for correction. `raw/image_provenance.jsonl` is a sole-PNG-owner,
 sequential durable intent/publication journal containing canonical file, source kind,
 admission, generation, frame identity, source/receipt times and uncertainty. `published`
 distinguishes intent from confirmed publication; a failed elevated intent does not protect
@@ -472,7 +510,6 @@ The `repair/` workspace is temporary and must be removed before successful publi
 Replacement journals/media are checked under an in-memory strict candidate; disk manifest
 stays Incomplete until all installation, final checks and forbidden-copy cleanup succeed.
 A failed/interrupted repair must not become Complete or exportable.
-
 
 ### Temporary evidence lifetime (2026-12-08)
 

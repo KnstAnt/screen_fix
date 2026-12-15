@@ -1,14 +1,16 @@
-//! Each selected monitor owns its encoder and locally verified MP4 files.
+//! Each monitor owns its encoder. PNG closes the writer and Frames publishes the result.
 
 mod frames;
 #[cfg(test)]
 pub(super) use frames::publish_fixture_rotation;
 mod segment;
 
+#[cfg(test)]
+use std::sync::Arc;
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::ControlFlow,
-    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, SyncSender}},
+    sync::mpsc::{self, SyncSender},
     time::{Duration, Instant},
 };
 
@@ -16,7 +18,7 @@ use windows::Win32::Media::MediaFoundation::*;
 
 use crate::{
     devlog::devlog,
-    capture::frame::{ApprovalGeneration, FrameMetadata},
+    capture::frame::FrameMetadata,
     config::SelectedMonitor,
     package::{
         ArtifactKind,
@@ -35,7 +37,22 @@ use super::{context::ELEVATED_FRAME_WAIT_US, ProbeError, ProbeKind, RecordingRep
 
 pub(super) use frames::{Frames, FramesAdmission, JournalCommand};
 use frames::{Lane, Mark};
-use segment::{Closed, Segment, Verifying, withdraw_revoked};
+use segment::{Closed, Segment, Verifying};
+
+/// Only ordinary message routes travel back with the segment.
+pub(super) struct FinishReply {
+    destination: channel::Sender<frames::Packet>,
+    id: SegmentId,
+    reports: Option<channel::Sender<RecordingReport>>,
+    probes: channel::Sender<encoder::Probe>,
+}
+
+impl FinishReply {
+    pub(super) fn deliver(self, result: super::still_png::FinishResult) {
+        self.destination.send(frames::Packet { progress: None, rows: Vec::new(), media: Vec::new(), live: None,
+            finished: Some((self.id, result, self.reports, self.probes)) });
+    }
+}
 
 const ROTATION_US: i64 = 60_000_000;
 const IDR_ALLOWANCE_US: i64 = 1_000_000;
@@ -46,7 +63,6 @@ const SEGMENT_PICTURE_MARGIN: u64 = 2;
 const STAGED_SLOT_MARGIN: u64 = 4;
 /// Existing Frames stall allowance, retained for the row-21 watchdog.
 const VERIFICATION_ALLOWANCE_US: u64 = (ROTATION_US + IDR_ALLOWANCE_US).unsigned_abs();
-const WORK_POLL: Duration = Duration::from_millis(5);
 
 /// Bounds for one encoder format. A segment spans at most the rotation
 /// period plus the IDR allowance at the effective frame rate.
@@ -101,13 +117,14 @@ pub(super) fn run(
     monitor: &SelectedMonitor, worker: &WorkerSession, layout: &AttemptLayout,
     frames: &Frames, policy: super::context::MediaPolicy, capture_policy: super::context::MediaPolicy, capture_setup: SyncSender<monitor::Setup>, ready: SyncSender<monitor::Ready>,
     reports: Option<channel::Sender<RecordingReport>>,
-    png: super::still_png::Inbox, still_rows: super::still_rows::Rows,
+    png: super::still_png::Inbox, finish: super::mp4::handoff::Sender, still_rows: super::still_rows::Rows,
+    history: &mut crate::package::metadata::EncoderNegotiation,
 ) -> Result<Finished, ProbeError> {
     #[cfg(feature = "dev-log")]
     let _diagnostics = crate::platform::windows::video_diagnostics::OwnerSession::start();
     let lane = frames.lane(monitor.id)?;
-    let _exit = ExitMark(&lane.mark);
-    let _apartment = super::com_apartment()?;
+    let exit = ExitMark(&lane.mark);
+    let finish = finish.bind()?;
     let display = display::resolve(&monitor.key)?;
     let luid = stage(unsafe { display.adapter.GetDesc1() }, "Read the display adapter")?.AdapterLuid;
     let device = capture_device(&display.adapter)?;
@@ -118,7 +135,7 @@ pub(super) fn run(
     // pictures are converted here, while this thread alone holds the device.
     let encoder = encoder::select(&display.adapter, luid, source, requested_fps,
         &mut |encoding| encoder::probe_input(&device, encoding),
-        &mut |attempt| worker.report_encoder_attempt(monitor.id, attempt))
+        &mut |attempt| worker.report_encoder_attempt(history, monitor.id, attempt))
         .map_err(|failure| {
             report_rejected(worker, monitor.id, &failure.rejected, None);
             failure.last
@@ -135,31 +152,29 @@ pub(super) fn run(
     let (send, receive) = channel::channel(wake.clone());
     let (geometry_updates, updates) = channel::channel_with_capacity(wake.clone(), 1);
     let (reconfigure, changes) = channel::channel(wake.clone());
-    let (probe, probes) = channel::channel(Default::default());
-    let video_unavailable = Arc::new(AtomicBool::new(false));
+    let (probe, probes) = channel::channel(worker.pipeline_notify().capture_wake()
+        .ok_or_else(|| unavailable("The capture owner has no pipeline endpoint"))?);
     // Every format this monitor can later activate, hardware or software,
     // is bounded by the highest qualifiable frame rate.
     let evidence = slots::Evidence::new(capacity_for(encoder::max_effective_fps(requested_fps)).staged_slots);
     let (mark_send, mark_receive) = channel::channel_with_capacity(wake.clone(), evidence.slots() as usize);
     let video_input = monitor::VideoTarget {
         send, geometry_updates, device, adapter: luid.into(), source_bounds: display.bounds, encoding: encoder.encoding(),
-        rejected: encoder.rejected.len(), unavailable: Arc::clone(&video_unavailable), evidence: mark_send, reconfigure, probes,
+        rejected: encoder.rejected.len(), evidence: mark_send, reconfigure, probes,
     };
-    let loss = VideoLoss { worker, id: monitor.id, unavailable: &video_unavailable, reports: reports.as_ref() };
+    let loss = VideoLoss { worker, id: monitor.id, probes: &probe, reports: reports.as_ref() };
     let (finished, capture) = mpsc::sync_channel(1);
-    capture_setup.send(monitor::Setup { media: capture_policy, selected: monitor.clone(), video: video_input, png: png.clone(), rows: still_rows, ready, finished })
+    capture_setup.send(monitor::Setup { media: capture_policy, selected: monitor.clone(), video: video_input, png, rows: still_rows, ready, finished })
         .map_err(|_| unavailable("The capture thread stopped during setup"))?;
     drop(capture_setup);
-    let mut owner_pressure = 0;
     let recording = record(monitor, layout, frames, lane, policy, CaptureGeometry { updates, current: None }, receive, changes, withdrawals, prefix,
-        slots::CaptureMarks { receive: mark_receive, future: None }, encoder, geometry, &mut summary, loss, &evidence, probe, &mut owner_pressure, &png);
+        slots::CaptureMarks { receive: mark_receive, future: None }, encoder, geometry, &mut summary, loss, &evidence, probe.clone(), &finish, history);
     // No further row of this worker can follow (§6.5 closing).
-    lane.mark.exit();
+    drop(exit);
     if let Err(error) = &recording {
         worker.report_fault(FaultReport::attempt(&error.to_error(FailureComponent::Video)));
     }
-    let mut capture = capture.recv().map_err(|_| unavailable("The monitor capture owner terminated unexpectedly"))?;
-    capture.counters.video_pressure = capture.counters.video_pressure.saturating_add(owner_pressure);
+    let capture = capture.recv().map_err(|_| unavailable("The monitor capture owner terminated unexpectedly"))?;
     let mut required_finalization_failure = None;
     let outcome = recording.and_then(|closing| {
         required_finalization_failure = closing.required_finalization_failure;
@@ -214,8 +229,7 @@ fn video_geometry(mut geometry: Geometry, format: gpu::VideoFormat) -> Geometry 
 }
 
 struct RecordedSlot {
-    withdrawn: bool,
-    row: slots::Row,
+    slot: u64,
     pts: i64,
     duration: i64,
     forced: bool,
@@ -234,22 +248,14 @@ struct Selection<'a> {
 
 impl Selection<'_> {
     /// Intake is independent of slot eligibility and can run while approval is pending.
-    fn intake(&mut self, epoch: AdmissionEpoch, timeline: slots::Timeline, evidence: &slots::Evidence,
-        pressure: &mut u64, closed: bool, other_epoch: &mut u64, active: &super::live_repair::Withdrawals) -> Result<(), ProbeError> {
+    fn intake(&mut self, epoch: AdmissionEpoch, closed: bool, other_epoch: &mut u64, active: &super::live_repair::Withdrawals) {
         for _ in 0..super::pipeline::channel::CAPACITY {
             match self.receive.try_recv() {
                 Ok(frame) if closed && frame.metadata.admission <= epoch => {
                     *other_epoch = other_epoch.saturating_add(1);
                 }
                 Ok(mut frame) => {
-                    if self.pending.len() == OBSERVATION_QUEUE {
-                        let lost = self.pending.pop_front().expect("full video observation queue");
-                        *pressure = pressure.saturating_add(1);
-                        let source = lost.metadata.source_t_us;
-                        if lost.metadata.admission == epoch && source >= timeline.slot(timeline.first())?.start {
-                            evidence.queue_pressure(timeline.containing(source)?);
-                        }
-                    }
+                    if self.pending.len() == OBSERVATION_QUEUE { self.pending.pop_front(); }
                     frame.withdrawn = active.contains(frame.metadata.id);
                     self.pending.push_back(frame);
                 }
@@ -260,28 +266,25 @@ impl Selection<'_> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Rebuilding the encoder drops its selection, including the deferred head.
     /// A later admission belongs to Resume and must follow the normal FIFO handoff.
-    fn before_format_change(&mut self, epoch: AdmissionEpoch, pressure: &mut u64, other_epoch: &mut u64) {
+    fn before_format_change(&mut self, epoch: AdmissionEpoch, other_epoch: &mut u64) {
         if self.future.as_ref().is_some_and(|head| head.metadata.admission > epoch) {
-            self.retain_later(epoch, pressure, other_epoch);
+            self.retain_later(epoch, other_epoch);
         }
     }
 
     /// On closing an epoch the watermark rejoins the waiting FIFO as its oldest item.
-    fn retain_later(&mut self, closed: AdmissionEpoch, pressure: &mut u64, other_epoch: &mut u64) {
+    fn retain_later(&mut self, closed: AdmissionEpoch, other_epoch: &mut u64) {
         let previous = self.pending.len();
         self.pending.retain(|frame| frame.metadata.admission > closed);
         *other_epoch = other_epoch.saturating_add((previous - self.pending.len()) as u64);
         if let Some(head) = self.future.take() {
             if head.metadata.admission <= closed {
                 *other_epoch = other_epoch.saturating_add(1);
-            } else if self.pending.len() == OBSERVATION_QUEUE {
-                *pressure = pressure.saturating_add(1);
-            } else {
+            } else if self.pending.len() < OBSERVATION_QUEUE {
                 self.pending.push_front(head);
             }
         }
@@ -302,18 +305,17 @@ impl Selection<'_> {
             self.candidate = None;
             count(&mut counters.frames_rejected);
         }
-        if let Some(head) = self.future.take() { self.pending.push_front(head); }
-        while let Some(frame) = self.pending.front() {
+        while let Some(frame) = self.future.take().or_else(|| self.pending.pop_front()) {
             let source = frame.metadata.source_t_us;
-            if frame.metadata.admission > epoch { break; }
+            if frame.metadata.admission > epoch || (frame.metadata.admission == epoch && source >= end) {
+                self.future = Some(frame);
+                break;
+            }
             if frame.metadata.admission != epoch {
                 count(&mut counters.frames_other_epoch);
             } else if source < start {
                 count(&mut counters.arrived_after_decision);
-            } else if source >= end {
-                break;
-            } else if frame.available < available_before && accepts(frame) {
-                let frame = self.pending.pop_front().expect("observed candidate");
+            } else if frame.available < available_before && accepts(&frame) {
                 if self.candidate.is_some() { count(&mut counters.frames_superseded); }
                 if self.candidate.as_ref().is_none_or(|old| source >= old.metadata.source_t_us) {
                     self.candidate = Some(frame);
@@ -322,9 +324,7 @@ impl Selection<'_> {
             } else {
                 count(&mut counters.frames_rejected);
             }
-            self.pending.pop_front();
         }
-        self.future = self.pending.pop_front();
     }
 }
 
@@ -341,28 +341,27 @@ impl VideoWithdrawals {
     }
 }
 
-fn source_permission(policy: &super::context::BanSnapshot, active: &super::live_repair::Withdrawals,
+// Selection::intake applies earlier individual withdrawals. receive_withdrawals
+// marks every held source in place, including the watermark and repeats.
+fn source_permission(policy: &super::context::BanSnapshot,
     frame: &FrameMetadata) -> std::io::Result<bool> {
     crate::platform::windows::trace_result!(VideoPermission, [frame.id.monitor.0 as u64, frame.id.epoch.0 as u64, frame.id.sequence.0], {
         let bounds = super::repair::capture_bounds(frame.source_t_us, frame.source_uncertainty_us)?;
-        Ok(!policy.ordinary_prohibited(frame.admission, bounds) && !active.contains(frame.id))
+        Ok(!policy.prohibited(frame.admission, bounds))
     })
 }
 
 #[cfg(test)]
 pub(super) fn fixture_source_permission(policy: &FramePolicy, frame: &FrameMetadata) -> std::io::Result<Option<bool>> {
-    source_permission(&policy.fixture_bans(), &Default::default(), frame).map(Some)
+    source_permission(&policy.fixture_bans(), frame).map(Some)
 }
 
-/// The frames-lane publication state of one worker. It carries across
-/// format changes and pauses: rows awaiting verification stay staged under
-/// the bound they were staged with.
+/// The video owner retains unresolved encoder rows across format and epoch boundaries.
 #[derive(Default)]
 struct Publication {
     /// The first slot not yet in the frames lane.
     published_through: u64,
-    /// Decided rows not yet in the lane: unresolved, or resolved while the
-    /// lane is full.
+    /// Rows still dependent on an earlier unresolved encoder output.
     staged: BTreeMap<u64, slots::Row>,
     /// The staged row bound: this format's, or a larger earlier one while
     /// rows staged under it remain.
@@ -371,22 +370,28 @@ struct Publication {
     last_receipt: Option<SessionTimeUs>,
     /// Paused slot ranges that the publication prefix skips.
     paused_slots: VecDeque<(u64, u64)>,
-    /// Finalized segments waiting for their contiguous Frames rows, oldest first.
-    verifying: VecDeque<Verifying>,
 
 }
 
 impl Publication {
-    /// Begin an epoch at slot `next` under a format bound of `staged_slots`.
-    /// With nothing staged, the prefix restarts there.
-    fn begin_epoch(&mut self, next: u64, staged_slots: u64) {
+    /// A format change within an epoch only updates the staging capacity.
+    fn begin_epoch(&mut self, next: u64, opening: AdmissionBoundary, mark: &Mark) {
         if self.staged.is_empty() {
-            self.staging_bound = staged_slots;
             self.published_through = next;
             self.paused_slots.clear();
-        } else {
-            self.staging_bound = self.staging_bound.max(staged_slots);
         }
+        self.publish_mark(opening, mark);
+    }
+
+    fn floor(&self, opening: AdmissionBoundary) -> SessionTimeUs {
+        self.last_receipt.map_or(opening.time, |last| last.max(opening.time))
+    }
+
+    /// The first unresolved row bounds future packets. Without one the
+    /// next receipt follows the last row and the current epoch's opening.
+    fn publish_mark(&self, opening: AdmissionBoundary, mark: &Mark) {
+        let receipt = self.staged.values().next().map_or_else(|| self.floor(opening), |row| row.receipt);
+        mark.publish(opening.epoch, receipt, self.published_through);
     }
 }
 
@@ -409,15 +414,17 @@ struct Progress {
 struct VideoLoss<'a> {
     worker: &'a WorkerSession,
     id: MonitorId,
-    unavailable: &'a AtomicBool,
+    probes: &'a channel::Sender<encoder::Probe>,
     reports: Option<&'a channel::Sender<RecordingReport>>,
 }
 
 impl VideoLoss<'_> {
     /// This monitor's video can no longer be produced.
     fn lose(&self, summary: &mut MonitorVideo, error: &ProbeError, prefix: &mut super::pipeline::InputPrefix) {
+        if summary.unavailable { return; }
         summary.unavailable = true;
-        if self.unavailable.swap(true, Ordering::AcqRel) { return; }
+        // A terminal loss also ends encoder probe requests for this monitor.
+        self.probes.close();
         let code = error.source.as_ref().map(|source| source.code().0);
         devlog!("video", "lost m{} stage={:?} kind={:?} error={:?} hresult={}", self.id.0, error.stage, error.kind, error.to_string(),
             crate::devlog::native_code(code));
@@ -433,16 +440,10 @@ impl VideoLoss<'_> {
     }
 }
 
-struct FinishingSegment {
-    entry: Verifying,
-    suppressed: Option<slots::Row>,
-    result: channel::Receiver<super::still_png::FinishResult>,
-}
-
 struct Video<'a> {
+    power: &'a mut super::controller::MonitorPower,
     input_prefix: &'a mut super::pipeline::InputPrefix,
-    png: &'a super::still_png::Inbox,
-    finishing: Option<FinishingSegment>,
+    finish: &'a super::mp4::handoff::VideoPort,
     id: MonitorId,
     worker: &'a WorkerSession,
     layout: &'a AttemptLayout,
@@ -459,7 +460,6 @@ struct Video<'a> {
     timeline: slots::Timeline,
     opening: AdmissionBoundary,
     cutoff: Option<AdmissionBoundary>,
-    owner_pressure: &'a mut u64,
     selection: Selection<'a>,
     outstanding: VecDeque<RecordedSlot>,
     headers: h264::Headers,
@@ -470,9 +470,7 @@ struct Video<'a> {
     progress: &'a mut Progress,
     clock: ClockOrigin,
     preserve_rotation_part: bool,
-    approval_generation: Option<ApprovalGeneration>,
     approval_break: bool,
-    repair_event_revision: u64,
     withdrawals: &'a mut VideoWithdrawals,
     elevated: bool,
     geometry: Geometry,
@@ -546,27 +544,26 @@ const ROTATION_IDR_MISSING: &str = "The H.264 encoder did not produce a verified
 /// A segment interrupted during IDR rotation was not published by Stop.
 const ROTATION_PART_UNPUBLISHED: &str = "Publish the segment interrupted during IDR rotation";
 const ADMISSION_UNCLOSED: &str = "Video admission changed without closing its slot prefix";
-/// The wait of an elevated segment for its input prefix closer, sleep excluded.
-const INPUT_PREFIX_WAIT: Duration = Duration::from_secs(3);
-/// The longest wait for a facts change while that prefix is open: the former
-/// poll period, which also bounds how late a suspend-mark change is seen.
-
 /// One self-check picture converted by the capture owner (VID-12). An
 /// admission change while waiting supersedes the format request.
 fn capture_probe(
-    worker: &WorkerSession, probe: &channel::Sender<encoder::Probe>, prefix: &mut super::pipeline::InputPrefix, opening: AdmissionBoundary, encoding: gpu::Encoding,
+    worker: &WorkerSession, monitor: MonitorId, probe: &channel::Sender<encoder::Probe>, prefix: &mut super::pipeline::InputPrefix, opening: AdmissionBoundary, encoding: gpu::Encoding,
 ) -> Result<encode::Input, ProbeError> {
-    let (reply, result) = mpsc::sync_channel(1);
+    let wake = worker.pipeline_notify().video_wake(monitor).ok_or_else(encoder::interruption)?;
+    let (reply, mut result) = channel::channel_with_capacity(wake, 1);
     if matches!(probe.send_counted(encoder::Probe { encoding, reply }, |_| ()), channel::Delivery::Closed) {
         return Err(encoder::interruption());
     }
-    worker.pipeline_notify().publish(super::pipeline::Event::Video);
     loop {
-        match result.recv_timeout(WORK_POLL) {
+        match result.try_recv() {
             Ok(input) => return input,
-            Err(mpsc::RecvTimeoutError::Timeout) if prefix.epoch_cutoff(opening, ADMISSION_UNCLOSED)?.is_none() => {}
-            Err(_) => return Err(encoder::interruption()),
+            Err(error) if error.is_closed() => return Err(encoder::interruption()),
+            Err(_) => {}
         }
+        if prefix.epoch_cutoff(opening, ADMISSION_UNCLOSED)?.is_some() {
+            return Err(encoder::interruption());
+        }
+        result.wait(None);
     }
 }
 
@@ -575,10 +572,11 @@ fn record(
     mut policy: super::context::MediaPolicy, mut capture_geometry: CaptureGeometry, mut receive: channel::Receiver<Observation>, mut changes: channel::Receiver<monitor::FormatRequest>, withdrawals: channel::Receiver<Withdrawal>,
     mut prefix: super::pipeline::InputPrefix, mut marks: slots::CaptureMarks, encoder: encoder::Encoder, mut geometry: Geometry,
     summary: &mut MonitorVideo, loss: VideoLoss<'_>, evidence: &slots::Evidence,
-    probe: channel::Sender<encoder::Probe>, owner_pressure: &mut u64, png: &super::still_png::Inbox,
+    probe: channel::Sender<encoder::Probe>, finish: &super::mp4::handoff::VideoPort,
+    history: &mut crate::package::metadata::EncoderNegotiation,
 ) -> Result<Closing, ProbeError> {
     let worker = loss.worker;
-    let Some(mut start) = prefix.wait_for_start(|| worker.attempt_origin())? else {
+    let Some(mut start) = prefix.wait_for_start()? else {
         encoder.finish()?;
         return Ok(Closing { cutoff: None, required_finalization_failure: None });
     };
@@ -589,37 +587,38 @@ fn record(
     let mut progress = Progress::default();
     let mut publication = Publication::default();
     let mut withdrawals = VideoWithdrawals::new(withdrawals);
+    let mut power = worker.power().monitor(id, true).ok_or_else(|| unavailable("Connect video suspend events"))?;
     let mut pending = VecDeque::with_capacity(OBSERVATION_QUEUE);
+    publication.begin_epoch(progress.next, start.boundary, &lane.mark);
     loop {
         let capacity = capacity_for(fps);
         // The slot evidence is sized for the highest qualifiable frame rate.
         if capacity.staged_slots > evidence.slots() {
             return Err(unavailable("The video format exceeds the monitor's slot evidence bound"));
         }
-        publication.begin_epoch(progress.next, capacity.staged_slots);
+        publication.staging_bound = if publication.staged.is_empty() { capacity.staged_slots }
+            else { publication.staging_bound.max(capacity.staged_slots) };
         let timeline = slots::Timeline::new(origin, fps)?.with_first(progress.next);
-        let revision = policy.latest().revision;
+        let initial = power.receive();
         let mut state = Video {
-            input_prefix: &mut prefix, png, finishing: None, id, worker, layout, frames, lane, policy: &mut policy, capture_geometry: &mut capture_geometry, changes: &mut changes, change: None, change_ready: false,
+            power: &mut power, input_prefix: &mut prefix, finish, id, worker, layout, frames, lane, policy: &mut policy, capture_geometry: &mut capture_geometry, changes: &mut changes, change: None, change_ready: false,
             marks: &mut marks, evidence, loss, timeline,
             opening: start.boundary, cutoff: None,
-            owner_pressure: &mut *owner_pressure,
             selection: Selection {
                 receive: &mut receive, pending: &mut pending, future: None, candidate: None, previous: None, missing: false,
             },
             grace: decision_grace(worker, fps),
-            suspends: SuspendWatch::new(worker.suspend_marks()),
+            suspends: SuspendWatch::new(initial),
             outstanding: VecDeque::with_capacity(4), headers: h264::Headers::default(), current: None,
             force_pending: false, summary: &mut *summary, geometry: geometry.clone(),
             publication: &mut publication, progress: &mut progress, clock: start.clock,
             preserve_rotation_part: false,
-            approval_generation: None, approval_break: false, repair_event_revision: revision,
+            approval_break: false,
             withdrawals: &mut withdrawals, elevated: start.elevated,
             encoding: encoder.as_ref().map(encoder::Encoder::encoding),
             rejected_encoders: encoder.as_ref().map(|encoder| encoder.rejected.clone()).unwrap_or_default(),
             capacity,
         };
-        // The mark of this epoch lets the other monitors' rows below it pass.
         state.publish_resolved()?;
         if let Some(active) = &encoder {
             state.run_encoder(active)?;
@@ -631,11 +630,6 @@ fn record(
             Some((cut, boundary))
         } else { None };
         state.close_open_segment()?;
-        let segment_cutoff = state.cutoff;
-        let segment_closed = Instant::now();
-        if let Some(cutoff) = segment_cutoff {
-            worker.segment_closed_at_pause(cutoff, id, segment_closed);
-        }
         if state.summary.unavailable && let Some(active) = encoder.take() {
             loss.release(active, state.summary, state.input_prefix);
         }
@@ -648,18 +642,19 @@ fn record(
             state.change.take()
         } else {
             if let Some(change) = state.change.take() {
-                let _ = change.reply.try_send(monitor::FormatReply::ChangedAgain);
-                worker.pipeline_notify().publish(super::pipeline::Event::Video);
+                if change.reply.try_send(monitor::FormatReply::ChangedAgain).is_ok() {
+                    worker.pipeline_notify().publish(super::pipeline::Event::Video);
+                }
             }
             None
         };
         let feedback = transition.as_ref().map(|_| state.timeline.slot(state.progress.next)).transpose()?;
         if let Some((change, boundary)) = transition.zip(feedback) {
-            state.selection.before_format_change(state.opening.epoch, state.owner_pressure,
+            state.selection.before_format_change(state.opening.epoch,
                 &mut state.summary.counters.frames_other_epoch);
             drop(state);
             origin = boundary.start;
-            let mut target = FormatOwner { prefix: &mut prefix, monitor, opening: start.boundary, probe: &probe, loss };
+            let mut target = FormatOwner { history, prefix: &mut prefix, monitor, opening: start.boundary, probe: &probe, loss };
             if let Some(next_geometry) = target.change_format(change, &mut encoder, summary)? {
                 geometry = next_geometry;
                 fps = summary.fps;
@@ -667,7 +662,6 @@ fn record(
             continue;
         }
         let Some(closed) = cutoff else { return Err(unavailable("The video owner did not receive its closing boundary")) };
-        if segment_cutoff.is_none() { worker.segment_closed_at_pause(closed, id, segment_closed); }
         let boundary = match known_boundary {
             Some((cut, boundary)) if cut == closed => boundary,
             _ => {
@@ -680,22 +674,20 @@ fn record(
         // keeps constraining at the first that is not (§6.5 closing).
         state.publish_resolved()?;
         if state.publication.staged.is_empty() {
-            lane.mark.close(state.opening.epoch);
+            lane.mark.close(closed);
         }
-        // A pause reports its decided prefix.
-        worker.finish_pause(closed, super::controller::PauseProducer::Video(id));
         // A Resume already delivered with the close must carry the same waiting frames.
-        state.selection.retain_later(closed.epoch, state.owner_pressure, &mut state.summary.counters.frames_other_epoch);
+        state.selection.retain_later(closed.epoch, &mut state.summary.counters.frames_other_epoch);
         // Drain staged rows while waiting for Resume or Stop.
         let reopened = if state.input_prefix.pending(closed) {
             let mut pending = !state.publication.staged.is_empty();
             loop {
-                state.selection.intake(state.opening.epoch, state.timeline, state.evidence, state.owner_pressure,
-                    true, &mut state.summary.counters.frames_other_epoch, &state.withdrawals.active)?;
+                state.selection.intake(state.opening.epoch,
+                    true, &mut state.summary.counters.frames_other_epoch, &state.withdrawals.active);
                 state.receive_withdrawals()?;
                 if let Some(reopened) = state.input_prefix.try_reopen(closed, state.clock)? { break reopened; }
-                if pending { pending = state.publish_paused()?; }
-                state.selection.receive.wait(Some(if pending { state.withdrawals.cleanup_at.min(Instant::now() + WORK_POLL) } else { state.withdrawals.cleanup_at }));
+                if pending { pending = state.publish_paused(closed)?; }
+                state.selection.receive.wait(Some(state.withdrawals.cleanup_at));
             }
         } else {
             state.input_prefix.try_reopen(closed, state.clock)?.flatten()
@@ -705,6 +697,9 @@ fn record(
             let complete = state.publication.published_through == state.progress.next && state.publication.staged.is_empty();
             state.summary.close_interval();
             drop(state);
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("fifo", "video_monitor={id:?} observations={:?} geometry={:?} formats={:?} marks={:?} withdrawals={:?} probe={:?}",
+                receive.counts(), capture_geometry.updates.counts(), changes.counts(), marks.receive.counts(), withdrawals.receive.counts(), probe.counts());
             if !complete {
                 return Err(unavailable("The video slot journal does not cover the complete admitted prefix"));
             }
@@ -724,12 +719,14 @@ fn record(
         publication.paused_slots.push_back((boundary.first_paused_slot, progress.next));
         start = opened;
         origin = start.boundary.time;
+        publication.begin_epoch(progress.next, start.boundary, &lane.mark);
     }
 }
 
 /// The parties of a format change (VID-9): the video owner of one monitor
 /// and the capture owner that requested it.
 struct FormatOwner<'a> {
+    history: &'a mut crate::package::metadata::EncoderNegotiation,
     prefix: &'a mut super::pipeline::InputPrefix,
     monitor: &'a SelectedMonitor,
     opening: AdmissionBoundary,
@@ -747,8 +744,9 @@ impl FormatOwner<'_> {
     ) -> Result<Option<Geometry>, ProbeError> {
         let monitor::FormatRequest { output, device, reply, .. } = change;
         let (decided, geometry) = self.decide(output, device, encoder, summary)?;
-        let _ = reply.try_send(decided);
-        self.loss.worker.pipeline_notify().publish(super::pipeline::Event::Video);
+        if reply.try_send(decided).is_ok() {
+            self.loss.worker.pipeline_notify().publish(super::pipeline::Event::Video);
+        }
         Ok(geometry)
     }
 
@@ -774,7 +772,7 @@ impl FormatOwner<'_> {
         let Some(actual) = display::resolve_matching(&self.monitor.key, &output) else {
             return Ok((FormatReply::ChangedAgain, None));
         };
-        if self.loss.unavailable.load(Ordering::Acquire) {
+        if summary.unavailable {
             // A known encoder failure cannot be retried by topology.
             // The WGC owner can still rebuild its native-only resources.
             return Ok((FormatReply::Ready { device, encoding: None, output }, None));
@@ -784,8 +782,8 @@ impl FormatOwner<'_> {
         let requested_fps = worker.config().profile().capture_pace().frames_per_second();
         // The matching output carries the adapter LUID read from `actual`.
         let selected = encoder::select(&actual.adapter, output.adapter.into(), source, requested_fps,
-            &mut |encoding| capture_probe(worker, self.probe, self.prefix, self.opening, encoding),
-            &mut |attempt| worker.report_encoder_attempt(id, attempt));
+            &mut |encoding| capture_probe(worker, id, self.probe, self.prefix, self.opening, encoding),
+            &mut |attempt| worker.report_encoder_attempt(self.history, id, attempt));
         let activated = match selected {
             Ok(activated) => activated,
             Err(failure) if failure.last.kind() == ProbeKind::ProbeInterrupted => {
@@ -815,12 +813,20 @@ impl encode::EncodeOwner for Video<'_> {
     fn observe_admission(&mut self) -> Result<bool, ProbeError> {
         self.intake()?;
         // A pause boundary can span sleep (D-5 A); the encoder watchdog restarts.
-        let slept = self.suspends.slept(self.worker.suspend_marks());
+        let slept = self.suspends.slept(self.power.receive());
         if self.change.is_none() {
             self.change = self.changes.try_recv().ok();
         }
         let at = match self.admission(ADMISSION_UNCLOSED)? {
-            EpochAdmission::Open(now) => now,
+            EpochAdmission::Open(now) => {
+                // Frames already reported the terminal loss. A normal capture
+                // shutdown can also close the receiver after the cutoff.
+                if self.loss.probes.is_closed() {
+                    self.summary.unavailable = true;
+                    return Err(unavailable("Video output closed during recording"));
+                }
+                now
+            }
             EpochAdmission::Closed(boundary) => {
                 if self.stop_expired() {
                     return Err(unavailable("The video segment drain deadline expired"));
@@ -837,13 +843,7 @@ impl encode::EncodeOwner for Video<'_> {
     fn next_frame(&mut self) -> Result<encode::Next, ProbeError> {
         crate::platform::windows::trace_result!(VideoNext, [self.id.0 as u64, self.opening.epoch.0, self.progress.next], {
         self.receive_withdrawals()?;
-        self.finish_reply(false)?;
         let slot = self.timeline.slot(self.progress.next)?;
-        let mut held = self.selection.previous.iter().chain(self.selection.candidate.iter())
-            .chain(self.selection.future.iter()).chain(self.selection.pending.iter())
-            .filter_map(|frame| frame.metadata.retained_source())
-            .filter(|(_, bounds)| bounds.earliest < slot.start).collect();
-        self.policy.media_progress(self.opening.epoch, slot.start, &mut held);
         if self.change_at_slot(slot) {
             return Ok(encode::Next::End);
         }
@@ -853,20 +853,10 @@ impl encode::EncodeOwner for Video<'_> {
         };
         let SlotDecision { at, end, cutoff, .. } = decision;
         let expiry = SessionTimeUs(end.0.saturating_add(ELEVATED_FRAME_WAIT_US));
-        let snapshot = self.policy.latest();
-        let approval = if self.elevated {
-            snapshot.video_source(self.opening.epoch, slot.start, end).filter(|grant| grant.elevated_visit().is_some())
-        } else { None };
-        let revision = snapshot.revision;
-        let bans = snapshot.bans.clone();
-        if !self.elevated && revision != self.repair_event_revision {
-            self.approval_break |= self.current.is_some() || !self.outstanding.is_empty();
-            self.repair_event_revision = revision;
-        }
-        if self.approval_generation != approval.as_ref().map(|approval| approval.generation) {
-            self.approval_break |= self.approval_generation.is_some();
-            self.approval_generation = approval.as_ref().map(|approval| approval.generation);
-        }
+        let bans = self.policy.latest().bans.clone();
+        let display_allowed = !slots::display_prohibited(&bans, self.opening.epoch, slot.start, end)
+            .map_err(|error| io_error("Check video display interval", error))?;
+        self.approval_break |= !display_allowed && (self.current.is_some() || !self.outstanding.is_empty());
         if self.approval_break {
             if !self.outstanding.is_empty() {
                 return Ok(encode::Next::DrainPrefix);
@@ -880,23 +870,17 @@ impl encode::EncodeOwner for Video<'_> {
         let current = self.capture_geometry.latest();
         let geometry = current.map(|current| current.id);
         let source_error = std::cell::RefCell::new(None);
-        let approved = |frame: &Observation| if self.elevated {
-            !frame.withdrawn && !self.withdrawals.active.contains(frame.metadata.id)
-                && approval.as_ref().is_some_and(|binding| binding.contains_video_frame(&frame.metadata))
-        } else {
-            if frame.withdrawn || frame.metadata.admission != self.opening.epoch || frame.metadata.capture_source == crate::package::metadata::SelectedSourceKind::Elevated {
+        let approved = |frame: &Observation| {
+            if frame.withdrawn
+                || (frame.metadata.capture_source == crate::package::metadata::SelectedSourceKind::Elevated) != self.elevated {
                 return false;
             }
-            match source_permission(&bans, &self.withdrawals.active, &frame.metadata) {
+            match source_permission(&bans, &frame.metadata) {
                 Ok(decision) => decision,
                 Err(error) => { *source_error.borrow_mut() = Some(error); false },
             }
         };
-        let accepts = |frame: &Observation| {
-            if geometry != Some(frame.metadata.geometry.id)
-                || self.publication.last_receipt.is_some_and(|last| frame.metadata.recv_t_us < last) { false }
-            else { approved(frame) }
-        };
+        let accepts = |frame: &Observation| geometry == Some(frame.metadata.geometry.id) && approved(frame);
         let available_before = if self.elevated { cutoff.map_or(expiry, |cut| cut.min(expiry)) } else { at };
         // Within one video format, a geometry epoch change keeps the pixel size
         // and format (DPI or position, ALG §9.3), so the repeat source survives
@@ -909,9 +893,7 @@ impl encode::EncodeOwner for Video<'_> {
         let retained_candidate = self.selection.candidate.as_ref().map(|frame| frame.metadata.id);
         self.selection.collect(self.opening.epoch, slot.start, end, available_before, accepts, &mut self.summary.counters);
         if self.selection.candidate.as_ref().is_some_and(|frame| {
-            // collect already approved a newly selected ordinary frame in this pass.
-            // Elevated coverage can change independently of the live revisions.
-            (self.elevated || retained_candidate == Some(frame.metadata.id)) && !accepts(frame)
+            retained_candidate == Some(frame.metadata.id) && !accepts(frame)
         }) {
             self.selection.candidate = None;
             self.summary.counters.frames_rejected = self.summary.counters.frames_rejected.saturating_add(1);
@@ -945,12 +927,6 @@ impl encode::EncodeOwner for Video<'_> {
         // Capture eligibility does not authorize displaying that picture through
         // a known foreground gap. Keep its provenance/selection for later allowed
         // slots, but close the encoded prefix and suppress this entire slot.
-        let display_allowed = if self.elevated { approval.is_some() } else {
-            let display = crate::package::revocation::timeline::Bounds {
-                earliest: slot.start, latest: SessionTimeUs(end.0.saturating_sub(1)),
-            };
-            !self.policy.latest().bans.ordinary_prohibited(self.opening.epoch, display)
-        };
         self.classify(&mut row, decision, display_allowed, geometry.is_some(), decision_due, expiry, repeated);
         if row.reason.is_some() {
             self.stage_slot(row)?;
@@ -968,16 +944,17 @@ impl encode::EncodeOwner for Video<'_> {
         let pending = self.outstanding.back()
             .filter(|slot| slot.pts == pts)
             .ok_or_else(|| unavailable("The retained encoder input has no matching video slot"))?;
-        let prohibited = pending.row.revoked() || !self.elevated && pending.row.ordinary_prohibited(&self.policy.latest().bans)
+        let row = &self.publication.staged[&pending.slot];
+        let prohibited = row.prohibited(&self.policy.latest().bans)
             .map_err(|error| io_error("Check retained video slot before encoder submission", error))?;
-        if !prohibited && !pending.withdrawn { return Ok(false); }
+        if !prohibited && !row.withdrawn_for_repair { return Ok(false); }
 
-        let mut pending = self.outstanding.pop_back().expect("the retained video slot was matched");
+        let pending = self.outstanding.pop_back().expect("the retained video slot was matched");
         self.force_pending &= !pending.forced;
         self.approval_break = true;
         self.summary.approval_suppressed += 1;
-        pending.row.withdraw(slots::Missing::ApprovalSuppressed);
-        self.resolve(pending.row)?;
+        self.publication.staged.get_mut(&pending.slot).unwrap().withdraw(slots::Missing::ApprovalSuppressed);
+        self.publish_resolved()?;
         Ok(true)
     }
 
@@ -991,19 +968,20 @@ impl encode::EncodeOwner for Video<'_> {
         while self.outstanding.front().is_some_and(|pending| pending.pts < pts) {
             let Some(skipped) = self.outstanding.pop_front() else { break };
             self.force_pending &= !skipped.forced;
-            self.resolve_skipped(skipped.row, slots::Missing::EncoderSkipped)?;
+            self.resolve_skipped(skipped.slot, slots::Missing::EncoderSkipped)?;
             retired += 1;
         }
-        let mut pending = self.outstanding.pop_front().filter(|pending| pending.pts == pts)
+        let pending = self.outstanding.pop_front().filter(|pending| pending.pts == pts)
             .ok_or_else(|| unavailable("The encoder produced a frame outside the submitted slot prefix"))?;
         self.force_pending &= !pending.forced;
-        if pending.row.revoked() {
-            self.summary.approval_suppressed += 1;
-            pending.row.withdraw(slots::Missing::ApprovalSuppressed);
-            self.resolve(pending.row)?;
-            return Ok(retired);
+        let row = &self.publication.staged[&pending.slot];
+        if row.withdrawn_for_repair || row.prohibited(&self.policy.latest().bans)
+            .map_err(|error| io_error("Check the encoded slot", error))? {
+            // Later MFT outputs may reference this picture. Keep decoder
+            // dependencies until the normal per-picture repair and drain.
+            self.approval_break = true;
         }
-        let boundary_due = self.segment_age(pending.row.pts_us).is_none_or(|age| age >= ROTATION_US);
+        let boundary_due = self.segment_age(row.pts_us).is_none_or(|age| age >= ROTATION_US);
         if boundary_due && self.current.is_some() {
             self.preserve_rotation_part = true;
         }
@@ -1033,10 +1011,11 @@ impl encode::EncodeOwner for Video<'_> {
                 stage(unsafe { media.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &sequence) },
                     "Attach verified SPS and PPS to the new MP4 stream")?;
                 let gpu::Encoding { format, software } = self.encoding.ok_or_else(|| unavailable("The segment encoding mode is unavailable"))?;
+                let row = &self.publication.staged[&pending.slot];
                 let encoding = SegmentEncoding {
-                    admission_epoch: pending.row.admission_epoch,
-                    first_frame: pending.row.frame_id.ok_or_else(|| unavailable("The segment first frame has no capture identity"))?,
-                    first_geometry: pending.row.geometry_version.ok_or_else(|| unavailable("The segment first frame has no geometry identity"))?,
+                    admission_epoch: row.admission_epoch,
+                    first_frame: row.frame_id.ok_or_else(|| unavailable("The segment first frame has no capture identity"))?,
+                    first_geometry: row.geometry_version.ok_or_else(|| unavailable("The segment first frame has no geometry identity"))?,
                     fps: format.fps, software,
                     configured_peak_bitrate: format.bitrate(),
                     configured_mean_bitrate: format.mean_bitrate(),
@@ -1044,17 +1023,16 @@ impl encode::EncodeOwner for Video<'_> {
                     slot_decision_grace_us: self.grace.unsigned_abs(),
                     rejected_encoders: self.rejected_encoders.clone(),
                 };
-                self.current = Some(Segment::open(id, pending.row.pts_us, pts, encoding, mp4::Recording::open(&media, &path)?,
-                    pending.row.coverage.clone()));
+                self.current = Some(Segment::open(id, row.pts_us, pts, encoding, mp4::Recording::open(&media, &path)?));
                 if rotating { self.frames.rotation.send(()); }
                 devlog!("video", "segment opened m{} s{} start_us={} epoch={} software={software}",
-                    self.id.0, id.0, pending.row.pts_us.0, pending.row.admission_epoch.0);
+                    self.id.0, id.0, row.pts_us.0, row.admission_epoch.0);
             } else if self.current.is_none() {
                 return Err(unavailable("The first encoded frame is not an IDR"));
             }
         }
         self.current.as_mut().ok_or_else(|| unavailable("The MP4 segment is unavailable"))?
-            .push(pending, sample, picture.idr)?;
+            .push(pending, sample, picture.idr, &self.publication.staged)?;
         Ok(retired)
     }
 }
@@ -1097,10 +1075,6 @@ impl Video<'_> {
             if fails_attempt(&error) {
                 return Err(error);
             }
-            self.loss.lose(self.summary, &error, self.input_prefix);
-        }
-        if let Err(error) = self.finish_reply(true) {
-            if fails_attempt(&error) { return Err(error); }
             self.loss.lose(self.summary, &error, self.input_prefix);
         }
         Ok(())
@@ -1154,7 +1128,7 @@ impl Video<'_> {
         decision_due: SessionTimeUs, expiry: SessionTimeUs, repeated: bool,
     ) {
         let SlotDecision { slot, at, cutoff, .. } = decision;
-        if !approved || row.revoked() {
+        if !approved {
             self.summary.approval_suppressed += 1;
             row.withdraw(slots::Missing::ApprovalSuppressed);
         } else if !geometry_known || (self.selection.missing && cutoff.is_none()) {
@@ -1167,13 +1141,10 @@ impl Video<'_> {
         crate::platform::windows::video_diagnostics::owner_record(crate::platform::windows::video_diagnostics::Stage::VideoLate, Duration::from_micros(at.0.saturating_sub(decision_due.0).max(0) as u64), [self.id.0 as u64, self.opening.epoch.0, slot.index]);
             row.miss(slots::Missing::QueuePressure);
         } else if repeated && let Some(pressure) = self.evidence.pressure(slot.index) {
-        #[cfg(feature = "dev-log")]
-        crate::platform::windows::video_diagnostics::owner_record(match pressure {
-            slots::Missing::QueuePressure => crate::platform::windows::video_diagnostics::Stage::VideoQueueEvidence,
-            slots::Missing::ConversionPressure => crate::platform::windows::video_diagnostics::Stage::VideoConversionEvidence,
-            _ => crate::platform::windows::video_diagnostics::Stage::VideoPressureEvidence,
-        }, Duration::ZERO, [self.id.0 as u64, self.opening.epoch.0, slot.index]);
-
+            #[cfg(feature = "dev-log")]
+            crate::platform::windows::video_diagnostics::owner_record(
+                crate::platform::windows::video_diagnostics::Stage::VideoConversionEvidence,
+                Duration::ZERO, [self.id.0 as u64, self.opening.epoch.0, slot.index]);
             row.miss(pressure);
         } else if self.selection.previous.is_none() {
             row.miss(slots::Missing::BeforeFirstFrame);
@@ -1193,27 +1164,31 @@ impl Video<'_> {
         if self.current.is_some() && force_idr {
             self.preserve_rotation_part = true;
         }
-        self.stage_slot(row.clone())?;
-        self.outstanding.push_back(RecordedSlot { row, pts, duration, forced: force_idr, withdrawn: false });
+        // Staging applies withdrawals to the sole row before submission.
+        let key = row.slot;
+        self.stage_slot(row)?;
+        self.outstanding.push_back(RecordedSlot { slot: key, pts, duration, forced: force_idr });
         Ok(encode::Next::Frame(encode::Picture { input, pts, duration, force_idr }))
     }
 
     /// Inputs the encoder did not produce become explicit missing slots.
     fn skip_outstanding(&mut self, reason: slots::Missing) -> Result<(), ProbeError> {
         while let Some(skipped) = self.outstanding.pop_front() {
-            self.resolve_skipped(skipped.row, reason)?;
+            self.resolve_skipped(skipped.slot, reason)?;
         }
         Ok(())
     }
 
-    fn resolve_skipped(&mut self, mut row: slots::Row, reason: slots::Missing) -> Result<(), ProbeError> {
-        if row.revoked() {
+    fn resolve_skipped(&mut self, slot: u64, reason: slots::Missing) -> Result<(), ProbeError> {
+        let row = self.publication.staged.get_mut(&slot)
+            .ok_or_else(|| unavailable("The skipped input has no staged slot"))?;
+        if row.prohibited(&self.policy.latest().bans).map_err(|error| io_error("Check skipped picture", error))? {
             self.summary.approval_suppressed += 1;
             row.withdraw(slots::Missing::ApprovalSuppressed);
         } else {
             row.miss(reason);
         }
-        self.resolve(row)
+        self.publish_resolved()
     }
 
     fn finish_approval_prefix(&mut self) -> Result<(), ProbeError> {
@@ -1250,41 +1225,9 @@ impl Video<'_> {
 
     fn finish_current(&mut self, end: SegmentEnd) -> Result<(), ProbeError> {
         crate::platform::windows::trace_result!(VideoClose, [self.id.0 as u64, self.opening.epoch.0, self.progress.next], {
-        if self.elevated && self.current.is_some()
-            && let Some(closed) = self.input_prefix.epoch_cutoff(self.opening, ADMISSION_UNCLOSED)?
-        {
-            // Stop can deliver the last native batch to the existing input
-            // prefix closer. Do not publish an open part ahead of that result.
-            let mut deadline = Instant::now() + INPUT_PREFIX_WAIT;
-            // A local sequence: `self.suspends` stays for the encoder watchdog.
-            let mut seen = SuspendWatch::new(self.worker.suspend_marks());
-            let failure = loop {
-                match self.input_prefix.input_processed(closed) {
-                    Ok(true) => break None,
-                    Ok(false) => {}
-                    Err(error) => break Some(error),
-                }
-                // Time asleep does not count against the prefix wait (D-5 A).
-                if seen.slept(self.worker.suspend_marks()) {
-                    deadline = Instant::now() + INPUT_PREFIX_WAIT;
-                }
-                if Instant::now() >= self.segment_deadline().map_or(deadline, |at| at.min(deadline)) {
-                    break Some(unavailable("The elevated video prefix did not close before publication"));
-                }
-                self.intake()?;
-                let wake_at = self.segment_deadline().map_or(deadline, |at| at.min(deadline));
-                self.selection.receive.wait(Some(wake_at));
-            };
-            if let Some(error) = failure {
-                self.progress.required_finalization_failure.get_or_insert("The elevated video prefix did not close before publication");
-                if let Some(segment) = self.current.take() { segment.discard()?; }
-                return Err(error);
-            }
-        }
-        if self.current.is_some() { self.finish_reply(true)?; }
         if let Some(segment) = self.current.take() {
             let segment_id = segment.id.0;
-            let closed = match segment.close(self.id, self.geometry.clone()) {
+            let closed = match segment.close(self.id, self.geometry.clone(), &self.policy.latest().bans, &mut self.publication.staged) {
                 Ok(closed) => closed,
                 Err(error) => {
                     devlog!("video", "segment close failed m{} s{segment_id} stage={:?} kind={:?} error={:?}", self.id.0, error.stage, error.kind,
@@ -1299,16 +1242,19 @@ impl Video<'_> {
                 }
             };
             match closed {
-                Closed::Resolved(mut rows) => {
-                    devlog!("video", "segment closed m{} s{segment_id} reason={} resolved rows={}", { self.id.0 }, self.close_reason(end), rows.len());
-                    self.frames.mark_segment_end(rows.iter_mut());
-                    self.resolve_all(rows)?;
+                Closed::Resolved(last) => {
+                    devlog!("video", "segment closed m{} s{segment_id} reason={}", { self.id.0 }, self.close_reason(end));
+                    self.frames.mark_segment_end(last.and_then(|key| self.publication.staged.get_mut(&key)).into_iter());
+                    self.publish_resolved()?;
                 }
-                Closed::Part { pending, job, suppressed } => {
-                    let wake = self.worker.pipeline_notify().video_wake(self.id)
-                        .ok_or_else(|| unavailable("Missing MP4 completion endpoint"))?;
-                    let result = self.png.finish_segment(job, wake);
-                    self.finishing = Some(FinishingSegment { entry: pending, suppressed, result });
+                Closed::Part { pending, job, last } => {
+                    self.frames.mark_segment_end(self.publication.staged.get_mut(&last).into_iter());
+                    let id = pending.summary.segment;
+                    self.publish_packet(Some(pending))?;
+                    self.finish.finish_to(job, FinishReply {
+                        destination: self.lane.rows.clone(), id,
+                        reports: self.loss.reports.cloned(), probes: self.loss.probes.clone(),
+                    });
                 }
             }
         }
@@ -1317,59 +1263,12 @@ impl Video<'_> {
         })
     }
 
-    /// One finalization per monitor can overlap encoding. Preserve segment order
-    /// at the next rotation and drain the last result before closing the epoch.
-    fn finish_reply(&mut self, wait: bool) -> Result<(), ProbeError> {
-        loop {
-            let Some(pending) = &mut self.finishing else { return Ok(()) };
-            let result = match pending.result.try_recv() {
-                Ok(result) => result,
-                Err(error) if error.is_closed() => Err(unavailable("The PNG worker closed before MP4 completion")),
-                Err(_) if !wait => return Ok(()),
-                Err(_) => {
-                    let deadline = self.worker.capture_drain_limits(self.input_prefix.latest_limits()).segment;
-                    if deadline.is_some_and(|at| Instant::now() >= at) {
-                        Err(unavailable(mp4::DEADLINE).with_kind(ProbeKind::PublicationDeadline))
-                    } else {
-                        pending.result.wait(deadline);
-                        self.receive_withdrawals()?;
-                        continue;
-                    }
-                }
-            };
-            let mut pending = self.finishing.take().expect("pending segment");
-            self.frames.mark_segment_end(pending.entry.index.iter_mut().chain(pending.suppressed.iter_mut()));
-            match result {
-                Ok(Some(part)) => {
-                    self.resolve_all(pending.suppressed)?;
-                    self.hand_off(pending.entry, part)?;
-                }
-                Ok(None) => {
-                    let mut entry = pending.entry;
-                    let before = entry.coverage.as_ref().and_then(|coverage| coverage.before())
-                        .ok_or_else(|| unavailable("Revoked video media has no coverage cutoff"))?;
-                    withdraw_revoked(&mut entry.index, before);
-                    self.resolve_all(entry.index.into_iter().chain(pending.suppressed))?;
-                }
-                Err(error) => {
-                    if error.kind() == ProbeKind::PublicationDeadline || self.stop_expired() {
-                        self.progress.required_finalization_failure.get_or_insert(error.stage);
-                    }
-                    self.resolve_all(pending.suppressed)?;
-                    self.unverified(pending.entry.index)?;
-                    return Err(error);
-                }
-            }
-        }
-    }
-
     /// No frame of a closed epoch arrives after its pause, so its late flags
     /// are final. Fix them before carrying the rows: across the paused range
     /// their evidence cells can be reused by later slots.
     fn freeze_late(&mut self) {
         let publication = &mut *self.publication;
-        let rows = publication.staged.values_mut()
-            .chain(publication.verifying.iter_mut().flat_map(|entry| entry.index.iter_mut()));
+        let rows = publication.staged.values_mut();
         for row in rows.filter(|row| row.repeated == Some(true)) {
             row.late = Some(self.evidence.late(row.slot));
         }
@@ -1383,81 +1282,19 @@ impl Video<'_> {
         self.segment_deadline().is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    /// Rows of a segment that will not be verified: the part stays unpublished
-    /// (§6.2 rows 2 and 19).
-    fn unverified(&mut self, rows: Vec<slots::Row>) -> Result<(), ProbeError> {
-        self.resolve_all(rows.into_iter().map(|mut row| {
-            row.withdraw(slots::Missing::SegmentUnverified);
-            row
-        }))
-    }
-
-    fn publish_paused(&mut self) -> Result<bool, ProbeError> {
+    fn publish_paused(&mut self, closed: AdmissionBoundary) -> Result<bool, ProbeError> {
         self.publish_resolved()?;
         if self.publication.staged.is_empty() {
-            self.lane.mark.close(self.opening.epoch);
+            self.lane.mark.close(closed);
             return Ok(false);
         }
         Ok(true)
     }
 
-    fn hand_off(&mut self, mut entry: Verifying, part: mp4::SegmentToVerify) -> Result<(), ProbeError> {
-        let segment = entry.summary.segment;
-        let mut lost = None;
-        match part.for_recording(|| self.segment_deadline()) {
-            Ok(Some(verified)) => {
-                devlog!("video", "segment finalized m{} s{} frames={} bytes={}", self.id.0, segment.0,
-                    entry.summary.frame_count, verified.timing.bytes);
-                for (row, &(pts, duration)) in entry.index.iter_mut().zip(&verified.timing.timing) {
-                    row.pts_100ns = Some(pts);
-                    row.duration_100ns = Some(duration);
-                }
-                entry.summary.local_end_100ns = verified.timing.local_end_100ns;
-                entry.summary.published_bytes = Some(verified.timing.bytes);
-                for row in &mut entry.index {
-                    let prior = self.publication.staged.get_mut(&row.slot)
-                        .filter(|prior| !prior.encoded && prior.reason.is_none())
-                        .ok_or_else(|| unavailable("The H.264 output does not match an unresolved slot"))?;
-                    row.withdrawn_for_repair |= prior.withdrawn_for_repair;
-                    *prior = row.clone();
-                }
-                entry.verified = Some(verified);
-                self.publication.verifying.push_back(entry);
-                self.publish_resolved()?;
-            }
-            Ok(None) => {
-                devlog!("video", "segment revoked m{} s{}", self.id.0, segment.0);
-                let before = entry.coverage.as_ref().and_then(|coverage| coverage.before())
-                    .ok_or_else(|| unavailable("Revoked video media has no coverage cutoff"))?;
-                withdraw_revoked(&mut entry.index, before);
-                self.resolve_all(entry.index)?;
-            }
-            Err(error) => {
-                devlog!("video", "segment publication preparation failed m{} s{} stage={:?} kind={:?} error={:?}", self.id.0, segment.0,
-                    error.stage, error.kind, error.to_string());
-                if error.kind() == ProbeKind::PublicationDeadline {
-                    self.progress.required_finalization_failure.get_or_insert(mp4::DEADLINE);
-                }
-                self.unverified(entry.index)?;
-                lost = Some(error);
-            }
-        }
-        lost.map_or(Ok(()), Err)
-    }
-
-    /// The frames receipt of a decided row (§6.5). A row that newly selects a
-    /// frame carries that frame's capture receipt. Every other row carries
-    /// the ordering receipt max(previous row, e_k), where e_k is the slot end
-    /// limited by the cutoff: every later slot's frame has a source time, and
-    /// so a capture receipt, at or after e_k, delivered to this worker or not.
-    /// A captured receipt below the previous row's is filtered out by the caller.
-    fn receipt(&mut self, end: SessionTimeUs, captured: Option<SessionTimeUs>) -> SessionTimeUs {
-        let receipt = match captured {
-            Some(captured) => captured,
-            None => self.publication.last_receipt.map_or(end, |last| last.max(end)),
-        };
-        self.publication.last_receipt = Some(receipt);
-        receipt
+    /// Only the merge key is monotone. Row::pending retains the actual receipt.
+    fn receipt(&self, end: SessionTimeUs, captured: Option<SessionTimeUs>) -> SessionTimeUs {
+        let at = captured.unwrap_or(end);
+        self.publication.last_receipt.map_or(at, |last| last.max(at))
     }
 
     fn stage_slot(&mut self, row: slots::Row) -> Result<(), ProbeError> {
@@ -1465,48 +1302,30 @@ impl Video<'_> {
             return Err(unavailable("The staged video slot prefix contained a duplicate"));
         }
         if self.publication.staged.len() as u64 >= self.publication.staging_bound {
-            // The bound holds while the merge takes rows (§6.2 row 20): wait
-            // at most one slot interval for lane space.
-            let slot = self.timeline.slot(row.slot)?;
-            let until = Instant::now() + Duration::from_micros(slot.end.0.saturating_sub(slot.start.0).unsigned_abs());
-            loop {
-                self.intake()?;
-                self.publish_resolved()?;
-                if (self.publication.staged.len() as u64) < self.publication.staging_bound { break; }
-                if Instant::now() >= until { return Err(unavailable(STAGING_OVERFLOW).with_kind(ProbeKind::StagingOverflow)); }
-                self.selection.receive.wait(Some(until.min(Instant::now() + Duration::from_millis(1))));
-            }
+            return Err(unavailable(STAGING_OVERFLOW).with_kind(ProbeKind::StagingOverflow));
         }
+        // A later staged slot cannot advance a blocked head. A resolved
+        // head advances its mark only after sending the corresponding rows.
+        let new_head = self.publication.staged.is_empty() && !row.encoded && row.reason.is_none()
+            && row.receipt != self.publication.floor(self.opening);
+        self.publication.last_receipt = Some(row.receipt);
         self.publication.staged.insert(row.slot, row);
-        self.publish_resolved()
+        self.publish_resolved()?;
+        if new_head { self.publication.publish_mark(self.opening, &self.lane.mark); }
+        Ok(())
     }
 
-    fn resolve(&mut self, mut row: slots::Row) -> Result<(), ProbeError> {
-        let prior = self.publication.staged.get_mut(&row.slot)
-            .filter(|prior| !prior.encoded && prior.reason.is_none())
-            .ok_or_else(|| unavailable("The H.264 output does not match an unresolved slot"))?;
-        row.withdrawn_for_repair |= prior.withdrawn_for_repair;
-        *prior = row;
-        self.publish_resolved()
-    }
-
-    fn resolve_all(&mut self, rows: impl IntoIterator<Item = slots::Row>) -> Result<(), ProbeError> {
-        for mut row in rows {
-            let prior = self.publication.staged.get_mut(&row.slot)
-                .filter(|prior| !prior.encoded && prior.reason.is_none())
-                .ok_or_else(|| unavailable("The H.264 output does not match an unresolved slot"))?;
-            row.withdrawn_for_repair |= prior.withdrawn_for_repair;
-            *prior = row;
-        }
-        self.publish_resolved()
-    }
-
-    /// Move one contiguous resolved prefix and its prepared media together.
-    /// A mark describes producer progress; it never acknowledges survival or flush.
     fn publish_resolved(&mut self) -> Result<(), ProbeError> {
+        self.publish_packet(None)
+    }
+
+    // Output retires earlier skipped PTS before rotation. Encoder drain
+    // resolves outstanding inputs before close, so one prefix owns the part.
+    fn publish_packet(&mut self, media: Option<Verifying>) -> Result<(), ProbeError> {
         self.marks.apply(self.opening.epoch, self.timeline, self.evidence)?;
         self.receive_withdrawals()?;
         let publication = &mut *self.publication;
+        let first = publication.published_through;
         let mut rows = Vec::new();
         loop {
             if let Some(&(first, end)) = publication.paused_slots.front() && publication.published_through >= first {
@@ -1517,22 +1336,17 @@ impl Video<'_> {
             if !publication.staged.get(&publication.published_through).is_some_and(|row| row.encoded || row.reason.is_some()) {
                 break;
             }
-            if let Some(media) = publication.verifying.iter().find(|entry| entry.verified.is_some()
-                && entry.index.first().is_some_and(|row| row.slot == publication.published_through)) {
-                let last = media.index.last().map(|row| row.slot).unwrap_or(publication.published_through);
-                if publication.staged.range(publication.published_through..=last)
-                    .any(|(_, row)| !row.encoded && row.reason.is_none()) { break; }
-            }
             let mut row = publication.staged.remove(&publication.published_through)
                 .ok_or_else(|| unavailable("The resolved video slot is unavailable"))?;
-            if !row.encoded && row.revoked() {
+            if !row.encoded && row.source_t_us.is_some() && row.prohibited(&self.policy.latest().bans)
+                .map_err(|error| io_error("Check the resolved slot", error))? {
                 row.withdraw(slots::Missing::ApprovalSuppressed);
             }
             // A closed epoch's flags were fixed at its pause (`freeze_late`).
             if row.repeated == Some(true) && row.admission_epoch == self.opening.epoch {
                 row.late = Some(self.evidence.late(row.slot));
             }
-            row.published_t_us = Some(self.clock.time(clock::qpc()?)?);
+            if !row.encoded { row.published_t_us = Some(self.clock.time(clock::qpc()?)?); }
             row.decision_grace_us = Some(self.grace.unsigned_abs());
             let (epoch, encoded, reason, pts) = (row.admission_epoch, row.encoded, row.reason, row.pts_us);
             let (repeated, late) = (row.repeated == Some(true), row.late == Some(true));
@@ -1551,40 +1365,42 @@ impl Video<'_> {
             }
         }
         if !rows.is_empty() {
-            let mut media = Vec::new();
-            let mut position = 0;
-            while position < publication.verifying.len() {
-                let entry = &publication.verifying[position];
-                if entry.verified.is_some() && entry.index.last().is_some_and(|row| row.slot < publication.published_through) {
-                    media.push(publication.verifying.remove(position)
-                        .ok_or_else(|| unavailable("The verified segment is unavailable"))?);
-                } else { position += 1; }
+            let media = media.into_iter().collect();
+            // Advance history only with a real packet. Frames owns the
+            // unresolved prefix until completion, append and registration.
+            let last = rows.last().unwrap();
+            let guard_us = (super::repair::REPAIR_GUARD_100NS + 9) / 10;
+            let horizon = SessionTimeUs(last.pts_us.0.saturating_sub(guard_us));
+            let mut held: Vec<_> = self.selection.previous.iter().chain(self.selection.candidate.iter())
+                .chain(self.selection.future.iter()).chain(self.selection.pending.iter())
+                .map(|frame| frame.metadata.retained_source())
+                .filter(|(_, bounds)| bounds.earliest < horizon).collect();
+            if let Some(first) = publication.staged.values().next()
+                && let Some(source) = first.source_t_us {
+                let width = first.source_uncertainty_us.map_or(0, |width| width.0);
+                held.push((first.admission_epoch, crate::package::revocation::timeline::Bounds {
+                    earliest: SessionTimeUs(source.0.saturating_sub_unsigned(width)),
+                    latest: SessionTimeUs(source.0.saturating_add_unsigned(width)),
+                }));
             }
-            let packet = frames::Packet { rows, media, live: self.policy.live.as_ref().cloned() };
+            let progress = Some(self.policy.video_progress(last.admission_epoch, horizon, held));
+            let packet = frames::Packet { progress, finished: None, rows, media, live: self.policy.live.as_ref().cloned() };
             self.lane.send_packet(packet)?;
         }
         if publication.staged.is_empty() {
             publication.staging_bound = self.capacity.staged_slots;
         }
-        // Rows are nondecreasing in slot order, so the first staged row bounds
-        // every row not yet in the lane; with none staged, the next row
-        // follows the previous one and this epoch's opening.
-        let floor = publication.last_receipt.map_or(self.opening.time, |last| last.max(self.opening.time));
-        let receipt = publication.staged.values().next().map_or(floor, |row| row.receipt);
-        self.lane.mark.publish(self.opening.epoch, receipt, publication.published_through);
+        if publication.published_through != first {
+            publication.publish_mark(self.opening, &self.lane.mark);
+        }
         Ok(())
     }
 
-    /// Stop: every resolved row enters the lane before the Stop deadline.
+    /// close_open_segment dispatched the last FinishJob. No remote owner can
+    /// resolve another slot. The caller checks the complete prefix immediately.
     fn drain_lane(&mut self) -> Result<(), ProbeError> {
-        loop {
-            self.intake()?;
-            self.publish_resolved()?;
-            if self.publication.staged.is_empty() || self.stop_expired() {
-                return Ok(());
-            }
-            self.selection.receive.wait(Some(Instant::now() + WORK_POLL));
-        }
+        self.intake()?;
+        self.publish_resolved()
     }
 
     fn change_at_slot(&mut self, slot: slots::Slot) -> bool {
@@ -1597,30 +1413,15 @@ impl Video<'_> {
     fn receive_withdrawals(&mut self) -> Result<(), ProbeError> {
         for _ in 0..channel::CAPACITY {
             let Ok(withdrawal) = self.withdrawals.receive.try_recv() else { break; };
-            self.withdrawals.active.accept(withdrawal.id, withdrawal.captured);
+            self.withdrawals.active.insert(withdrawal.id, withdrawal.captured);
             // Staging spans native submission, muxing and verification. The
             // received decision belongs to every held use of this exact source.
             for row in self.publication.staged.values_mut() {
                 if row.frame_id == Some(withdrawal.id) {
                     row.withdrawn_for_repair = true;
+                    self.approval_break |= row.reason.is_none();
                 }
             }
-            for segment in self.publication.verifying.iter_mut().chain(self.finishing.iter_mut().map(|pending| &mut pending.entry)) {
-                for row in &mut segment.index {
-                    if row.frame_id == Some(withdrawal.id) {
-                        row.withdrawn_for_repair = true;
-                    }
-                }
-            }
-            let mut prefix_affected = self.current.as_mut()
-                .is_some_and(|segment| segment.mark_withdrawal(withdrawal.id));
-            // A retained input already owns this decision even after the active mark expires.
-            for slot in self.outstanding.iter_mut().filter(|slot| slot.row.frame_id == Some(withdrawal.id)) {
-                slot.withdrawn = true;
-                slot.row.withdrawn_for_repair = true;
-                prefix_affected = true;
-            }
-            if !self.elevated { self.approval_break |= prefix_affected; }
             for frame in self.selection.previous.iter_mut().chain(self.selection.candidate.iter_mut())
                 .chain(self.selection.future.iter_mut()).chain(self.selection.pending.iter_mut()) {
                 if frame.metadata.id == withdrawal.id { frame.withdrawn = true; }
@@ -1637,18 +1438,15 @@ impl Video<'_> {
 
     fn intake(&mut self) -> Result<(), ProbeError> {
         self.marks.apply(self.opening.epoch, self.timeline, self.evidence)?;
-        self.selection.intake(self.opening.epoch, self.timeline, self.evidence, self.owner_pressure, false,
-            &mut self.summary.counters.frames_other_epoch, &self.withdrawals.active)?;
+        self.selection.intake(self.opening.epoch, false,
+            &mut self.summary.counters.frames_other_epoch, &self.withdrawals.active);
         self.receive_withdrawals()?;
-        self.finish_reply(false)
+        Ok(())
     }
 
     fn complete_unavailable(&mut self, reason: slots::Missing) -> Result<(), ProbeError> {
-        // Preserve rows bundled with finalized segments.
-        let verifying: Vec<_> = self.publication.verifying.iter()
-            .filter_map(|entry| Some(entry.index.first()?.slot..=entry.index.last()?.slot)).collect();
         for row in self.publication.staged.values_mut() {
-            if !row.encoded && row.reason.is_none() && !verifying.iter().any(|range| range.contains(&row.slot)) {
+            if !row.encoded && row.reason.is_none() {
                 row.miss(if self.preserve_rotation_part { slots::Missing::SegmentUnpublished } else { reason });
             }
         }
@@ -1672,7 +1470,7 @@ impl Video<'_> {
                 EpochAdmission::Open(now) => {
                     if self.change_at_slot(slot) { return Ok(()); }
                     if now < slot.end {
-                        self.selection.receive.wait(Some(Instant::now() + WORK_POLL));
+                        self.selection.receive.wait(Some(Instant::now() + Duration::from_micros(slot.end.0.saturating_sub(now.0).unsigned_abs())));
                         continue;
                     }
                 }
@@ -1712,10 +1510,12 @@ mod ordinary_closing_tests {
         let id = MonitorId(1);
         let (frames, receiver) = Frames::fixture(id);
         let lane = frames.lane(id).unwrap_or_else(|e| panic!("{e}"));
-        let packet = || frames::Packet { rows: Vec::new(), media: Vec::new(), live: None };
+        let packet = || frames::Packet { progress: None, finished: None, rows: Vec::new(), media: Vec::new(), live: None };
         for _ in 0..=channel::CAPACITY {
             lane.send_packet(packet()).unwrap_or_else(|e| panic!("{e}"));
         }
+        assert_eq!(receiver.depth(), channel::CAPACITY);
+        #[cfg(feature = "dev-log")]
         assert_eq!(lane.rows.counts().evicted, 1);
         drop(receiver);
         let Err(error) = lane.send_packet(packet()) else { panic!("closed lane accepted a packet") };
@@ -1737,7 +1537,7 @@ mod ordinary_closing_tests {
                 id: FrameId { monitor: id, epoch: CaptureEpoch(1), sequence: FrameSequence(source as u64) },
                 geometry: MonitorGeometry { id: GeometryId { monitor: id, epoch: GeometryEpoch(1) },
                     bounds: PhysicalRect::new(0, 0, 2, 2).unwrap(), dpi_x: None, dpi_y: None },
-                admission: epoch, approval_generation: None, coverage: None,
+                admission: epoch, approval_generation: None,
                 source_t_us: SessionTimeUs(source), recv_t_us: SessionTimeUs(source), source_uncertainty_us: None,
                 color: CaptureColor::Sdr, extent: FrameExtent::new(2, 2).unwrap(),
             },
@@ -1747,23 +1547,25 @@ mod ordinary_closing_tests {
         let mut pending = VecDeque::new();
         let mut selection = Selection { receive: &mut receive, pending: &mut pending, future: Some(frame(110)),
             candidate: None, previous: None, missing: false };
-        let timeline = slots::Timeline::new(SessionTimeUs(0), 30).unwrap_or_else(|e| panic!("{e}"));
-        let evidence = slots::Evidence::new(16);
-        let mut pressure = 0;
         for at in [120, 130, 140] { send.send(frame(at)); }
         let mut counters = VideoCounters::default();
-        selection.intake(epoch, timeline, &evidence, &mut pressure, false, &mut counters.frames_other_epoch, &Default::default()).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(send.counts().depth, 0);
+        selection.intake(epoch, false, &mut counters.frames_other_epoch, &Default::default());
+        assert_eq!(selection.receive.depth(), 0);
         selection.collect(epoch, SessionTimeUs(0), SessionTimeUs(100), SessionTimeUs(200), |_| true, &mut counters);
         assert!(selection.candidate.is_none());
         assert_eq!(selection.pending.iter().map(|frame| frame.metadata.source_t_us.0).collect::<Vec<_>>(), [130, 140]);
         selection.collect(epoch, SessionTimeUs(100), SessionTimeUs(200), SessionTimeUs(200), |_| true, &mut counters);
         assert_eq!(selection.candidate.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(140));
+        let mut stale = frame(145);
+        stale.metadata.admission = AdmissionEpoch(epoch.0 - 1);
+        selection.pending.push_back(stale);
+        let other = counters.frames_other_epoch;
         selection.pending.push_back(frame(150));
         selection.pending.push_back(frame(200));
         selection.collect(epoch, SessionTimeUs(100), SessionTimeUs(200), SessionTimeUs(200),
             |_| false, &mut counters);
         assert_eq!(selection.candidate.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(140));
+        assert_eq!(counters.frames_other_epoch, other + 1);
         assert_eq!(selection.future.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(200));
         // Closing exactly at the candidate timestamp excludes it from [100, 140).
         let rejected = counters.frames_rejected;
@@ -1779,17 +1581,17 @@ mod ordinary_closing_tests {
             |_| true, &mut counters);
         assert!(selection.candidate.is_none());
         assert_eq!(counters.frames_rejected, rejected + 2);
+        assert_eq!(counters.frames_other_epoch, other + 1);
         assert_eq!(selection.future.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(200));
-        assert_eq!(pressure, 1);
-        assert_eq!(evidence.pressure(0), Some(slots::Missing::QueuePressure));
 
-        // Distinct slots distinguish pressure on the displaced frame from the arrival.
+        // The retained watermark is independent of the two waiting observations.
         for at in [40_000, 80_000, 120_000] { send.send(frame(at)); }
-        selection.intake(epoch, timeline, &evidence, &mut pressure, false, &mut counters.frames_other_epoch,
-            &Default::default()).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(pressure, 2);
-        assert_eq!(evidence.pressure(1), Some(slots::Missing::QueuePressure));
-        assert_eq!(evidence.pressure(3), None);
+        let mut withdrawals = super::super::live_repair::Withdrawals::default();
+        withdrawals.insert(frame(80_000).metadata.id, SessionTimeUs(80_000));
+        selection.intake(epoch, false, &mut counters.frames_other_epoch, &withdrawals);
+        withdrawals.expire(SessionTimeUs(80_001));
+        assert!(selection.pending.front().unwrap().withdrawn);
+        assert!(!selection.pending.back().unwrap().withdrawn);
         assert_eq!(selection.pending.iter().map(|frame| frame.metadata.source_t_us.0).collect::<Vec<_>>(), [80_000, 120_000]);
 
         let later = |at| {
@@ -1797,8 +1599,8 @@ mod ordinary_closing_tests {
             item.metadata.admission = AdmissionEpoch(2);
             item
         };
-        selection.retain_later(epoch, &mut pressure, &mut counters.frames_other_epoch);
-        assert_eq!(counters.frames_other_epoch, 3);
+        selection.retain_later(epoch, &mut counters.frames_other_epoch);
+        assert_eq!(counters.frames_other_epoch, other + 4);
         assert!(selection.pending.is_empty() && selection.future.is_none());
         selection.pending.push_back(later(150_000));
         selection.pending.push_back(later(160_000));
@@ -1806,14 +1608,12 @@ mod ordinary_closing_tests {
             |_| true, &mut counters);
         assert!(selection.candidate.is_none());
         assert_eq!(selection.future.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(150_000));
-        selection.before_format_change(epoch, &mut pressure, &mut counters.frames_other_epoch);
+        selection.before_format_change(epoch, &mut counters.frames_other_epoch);
         assert!(selection.future.is_none());
         assert_eq!(selection.pending.front().unwrap().metadata.source_t_us, SessionTimeUs(150_000));
-        assert_eq!(pressure, 2);
         selection.future = Some(later(140_000));
-        selection.retain_later(epoch, &mut pressure, &mut counters.frames_other_epoch);
-        assert_eq!(pressure, 3);
-        assert_eq!(counters.frames_other_epoch, 3);
+        selection.retain_later(epoch, &mut counters.frames_other_epoch);
+        assert_eq!(counters.frames_other_epoch, other + 4);
         assert_eq!(selection.pending.iter().map(|frame| frame.metadata.source_t_us.0).collect::<Vec<_>>(), [150_000, 160_000]);
         selection.collect(AdmissionEpoch(2), SessionTimeUs(150_000), SessionTimeUs(160_000), SessionTimeUs(170_000),
             |_| true, &mut counters);
@@ -1823,6 +1623,20 @@ mod ordinary_closing_tests {
 
     #[test]
     fn retained_ordinary_picture_drains_at_gap_and_restarts_with_idr() {
+        for during_staging in [false, true] { retained_picture(during_staging, false, false); }
+    }
+
+    #[test]
+    fn same_process_revision_keeps_the_encoder_prefix() {
+        retained_picture(false, true, false);
+    }
+
+    #[test]
+    fn new_visit_generation_keeps_admitted_picture_without_a_ban() {
+        retained_picture(false, true, true);
+    }
+
+    fn retained_picture(during_staging: bool, harmless: bool, elevated: bool) {
         use super::super::encode::EncodeOwner;
         use crate::capture::frame::{CaptureColor, FrameExtent, MonitorGeometry};
         use crate::protocol::{CaptureEpoch, FrameId, GeometryEpoch, GeometryId, PhysicalRect};
@@ -1840,15 +1654,26 @@ mod ordinary_closing_tests {
         let policy = FramePolicy::default();
         let foreground = WindowProcess { window: WindowId(1), thread: NonZeroU32::MIN,
             process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 } };
-        policy.publish(Some(foreground), SessionTimeUs(0), opening, false);
-        let approved = policy.current(opening.epoch, SessionTimeUs(0)).unwrap();
+        let publish_visit = |grant| {
+            let visit = crate::protocol::ipc::elevated::VisitBinding {
+                epoch: opening.epoch, source_generation: NonZeroU64::MIN,
+                grant: NonZeroU64::new(grant).unwrap(), witness_revision: 0, foreground: foreground.into(),
+                focus_generation: crate::protocol::FocusGeneration(1), focus_revision: 0, resync_revision: NonZeroU64::MIN,
+            };
+            policy.publish_elevated(visit, QpcTick(0), QpcTick(1), SessionTimeUs(1), opening, clock);
+            policy.current(opening.epoch, SessionTimeUs(1)).unwrap().generation
+        };
+        let generation = if elevated { Some(publish_visit(1)) } else {
+            policy.publish(Some(foreground), SessionTimeUs(0), opening, false);
+            None
+        };
         let geometry = MonitorGeometry { id: GeometryId { monitor: id, epoch: GeometryEpoch(1) },
             bounds: PhysicalRect::new(0,0,2,2).unwrap(), dpi_x: None, dpi_y: None };
         let (geometry_updates, updates) = channel::channel_with_capacity(Default::default(), 1);
         geometry_updates.send(Some(geometry));
         let mut capture_geometry = CaptureGeometry { updates, current: None };
-        let metadata = FrameMetadata { capture_source: crate::package::metadata::SelectedSourceKind::Ordinary, id: FrameId { monitor: id, epoch: CaptureEpoch(1), sequence: crate::protocol::FrameSequence(1) },
-            geometry, admission: opening.epoch, approval_generation: None, coverage: None,
+        let metadata = FrameMetadata { capture_source: if elevated { crate::package::metadata::SelectedSourceKind::Elevated } else { crate::package::metadata::SelectedSourceKind::Ordinary }, id: FrameId { monitor: id, epoch: CaptureEpoch(1), sequence: crate::protocol::FrameSequence(1) },
+            geometry, admission: opening.epoch, approval_generation: generation,
             source_t_us: SessionTimeUs(0), recv_t_us: SessionTimeUs(0), source_uncertainty_us: None,
             color: CaptureColor::Sdr, extent: FrameExtent::new(2,2).unwrap() };
         let previous = Observation { withdrawn: false, input: encode::Input::Memory(Arc::from(vec![0_u8;6])), metadata, available: SessionTimeUs(0), change: None };
@@ -1856,8 +1681,8 @@ mod ordinary_closing_tests {
         let lane = frames.lane(id).map_err(|error| error.to_error(FailureComponent::Video)).unwrap();
         let (_send, mut receive) = channel::channel(Arc::new(super::super::pipeline::Wake::default()));
         let (_change, mut changes) = channel::channel(Default::default());
-        let unavailable = AtomicBool::new(false);
-        let loss = VideoLoss { worker: &worker, id, unavailable: &unavailable, reports: None };
+        let (probe, _probes) = channel::channel(Default::default());
+        let loss = VideoLoss { worker: &worker, id, probes: &probe, reports: None };
         let capacity = capacity_for(30);
         let evidence = slots::Evidence::new(capacity.staged_slots);
         let timeline = slots::Timeline::new(SessionTimeUs(0), 30).map_err(|error| error.to_error(FailureComponent::Video)).unwrap();
@@ -1865,28 +1690,39 @@ mod ordinary_closing_tests {
         let prior = slots::Row::pending(id, opening.epoch, prior_slot, SessionTimeUs(0), SessionTimeUs(0),
             Some(slots::Source { metadata: &previous.metadata, change: None, repeated: false }), None);
         let mut publication = Publication::default();
-        publication.begin_epoch(0, capacity.staged_slots);
+        publication.staging_bound = capacity.staged_slots;
+        publication.begin_epoch(0, opening, &lane.mark);
         publication.staged.insert(0, prior.clone());
         let mut progress = Progress { next: 1, ..Progress::default() };
         let mut summary: MonitorVideo = serde_json::from_value(serde_json::json!({"monitor":1,"fps":30,"degraded":false,
             "slots":0,"encoded":0,"approval_suppressed":0,"unavailable":false,"segments":[]})).unwrap();
         let geometry_video = Geometry { display_id:"fixture".into(), desktop_rect:[0,0,2,2],source_size:[2,2],video_size:[2,2],content_rect:None,video_scale:None };
         let mut pending = VecDeque::new();
-        let mut owner_pressure = 0;
-        let (withdraw, withdrawal_input) = channel::channel(Default::default());
+            let (withdraw, withdrawal_input) = channel::channel(Default::default());
         let mut withdrawals = VideoWithdrawals::new(withdrawal_input);
-        let (png, _, _png_worker) = super::super::still_png::Worker::new(1);
+        let (finish, _receiver) = super::super::mp4::handoff::open(Default::default()).unwrap_or_else(|e| panic!("{e}"));
+        let finish = finish.bind().unwrap_or_else(|e| panic!("{e}"));
         let mut updates = policy.connect_media(Default::default());
-        let mut state = Video { policy: &mut updates, input_prefix: &mut prefix, png: &png, finishing: None, id, worker: &worker, layout: &layout, frames: &frames, lane,
+        let mut power = worker.power().monitor(id, true).unwrap();
+        let initial = power.receive();
+        let mut state = Video { power: &mut power, policy: &mut updates, input_prefix: &mut prefix, finish: &finish, id, worker: &worker, layout: &layout, frames: &frames, lane,
             capture_geometry: &mut capture_geometry, changes: &mut changes, change: None, change_ready: false, marks: &mut slots::CaptureMarks { receive: channel::channel(Default::default()).1, future: None }, evidence: &evidence, loss,
-            timeline, opening, cutoff: None, owner_pressure: &mut owner_pressure, selection: Selection { receive: &mut receive, pending: &mut pending, future: None, candidate: None, previous: Some(previous), missing: false },
-            outstanding: VecDeque::from([RecordedSlot { row: prior, withdrawn: false, pts: 0, duration: prior_slot.duration(None).map_err(|error| error.to_error(FailureComponent::Video)).unwrap(), forced: true }]),
+            timeline, opening, cutoff: None, selection: Selection { receive: &mut receive, pending: &mut pending, future: None, candidate: None, previous: Some(previous), missing: false },
+            outstanding: VecDeque::from([RecordedSlot { slot: prior.slot, pts: 0, duration: prior_slot.duration(None).map_err(|error| error.to_error(FailureComponent::Video)).unwrap(), forced: true }]),
             headers: h264::Headers::default(), current: None, force_pending: true, summary: &mut summary,
             publication: &mut publication, progress: &mut progress, clock,
-            preserve_rotation_part: true, approval_generation: Some(approved.generation), approval_break: false,
-            repair_event_revision: policy.event_revision(), withdrawals: &mut withdrawals, elevated: false, geometry: geometry_video, encoding: None, rejected_encoders: Vec::new(),
-            capacity, grace: 66_666, suspends: SuspendWatch::new(worker.suspend_marks()) };
-        policy.foreground_unavailable_at(Some(SessionTimeUs(33_333)));
+            preserve_rotation_part: true, approval_break: false,
+            withdrawals: &mut withdrawals, elevated, geometry: geometry_video, encoding: None, rejected_encoders: Vec::new(),
+            capacity, grace: 66_666, suspends: SuspendWatch::new(initial) };
+        if harmless {
+            if elevated { assert_ne!(generation, Some(publish_visit(2))); }
+            else { policy.observe_foreground_proof(Some(foreground), 1); }
+            assert!(matches!(state.next_frame(), Ok(encode::Next::Frame(_))));
+            assert_eq!(state.outstanding.len(), 2);
+            assert_eq!(state.publication.staged[&state.outstanding.back().unwrap().slot].source_t_us, Some(SessionTimeUs(0)));
+            return;
+        }
+        policy.foreground_unavailable_at(Some(SessionTimeUs(35_000)));
         assert!(matches!(state.next_frame().map_err(|error| error.to_error(FailureComponent::Video)).unwrap(), encode::Next::DrainPrefix));
         state.prefix_drained().map_err(|error| error.to_error(FailureComponent::Video)).unwrap();
         assert!(state.outstanding.is_empty());
@@ -1902,13 +1738,27 @@ mod ordinary_closing_tests {
         assert!(!gap.encoded && gap.frame_id.is_none());
         assert!(state.selection.previous.is_some(), "source eligibility survives a display gap");
         close_at(100_000);
-        policy.publish(Some(foreground), SessionTimeUs(66_666), opening, false);
+        policy.publish(Some(foreground), SessionTimeUs(65_000), opening, false);
+        if during_staging {
+            let frame = &state.selection.previous.as_ref().unwrap().metadata;
+            let slot = timeline.slot(2).unwrap_or_else(|e| panic!("{e}"));
+            let row = slots::Row::pending(id, opening.epoch, slot, slot.end, slot.end,
+                Some(slots::Source { metadata: frame, change: None, repeated: true }), None);
+            withdraw.send(Withdrawal { id: frame.id, captured: frame.source_t_us });
+            let encode::Next::Frame(picture) = state.submit_slot(row, slot, None).unwrap_or_else(|e| panic!("{e}"))
+                else { panic!("expected retained encoder input") };
+            state.withdrawals.active.expire(SessionTimeUs(1));
+            assert!(state.withdraw_pending(picture.pts).unwrap_or_else(|e| panic!("{e}")));
+            assert!(state.outstanding.is_empty());
+            assert_eq!(resolved.try_recv().unwrap().rows[0].reason, Some(slots::Missing::ApprovalSuppressed));
+            return;
+        }
         let encode::Next::Frame(picture) = state.next_frame().map_err(|error| error.to_error(FailureComponent::Video)).unwrap() else { panic!("allowed repeat must resume") };
         assert!(picture.force_idr, "the new permitted run must start independently");
         assert_eq!(state.outstanding.len(), 1);
-        assert_eq!(state.outstanding.front().unwrap().row.source_t_us, Some(SessionTimeUs(0)));
+        assert_eq!(state.publication.staged[&state.outstanding.front().unwrap().slot].source_t_us, Some(SessionTimeUs(0)));
         assert!(!state.withdraw_pending(picture.pts).unwrap_or_else(|e| panic!("{e}")));
-        let source = state.outstanding.back().unwrap().row.frame_id.unwrap();
+        let source = state.publication.staged[&state.outstanding.back().unwrap().slot].frame_id.unwrap();
         withdraw.send(Withdrawal { id: crate::protocol::FrameId { sequence: crate::protocol::FrameSequence(source.sequence.0 + 1), ..source },
             captured: SessionTimeUs(0) });
         assert!(!state.withdraw_pending(picture.pts).unwrap_or_else(|e| panic!("{e}")));
@@ -1923,6 +1773,8 @@ mod ordinary_closing_tests {
         assert_eq!(lost.rows.len(), 1);
         assert_eq!(lost.rows[0].reason, Some(slots::Missing::ApprovalSuppressed));
         assert!(lost.rows[0].frame_id.is_none());
+        state.publication.last_receipt = Some(SessionTimeUs(90));
+        assert_eq!(state.receipt(SessionTimeUs(100), Some(SessionTimeUs(80))), SessionTimeUs(90));
 
     }
     #[test]

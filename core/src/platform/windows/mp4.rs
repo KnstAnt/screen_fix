@@ -1,3 +1,5 @@
+pub(super) mod handoff;
+
 use std::{
     cell::Cell,
     fs,
@@ -30,22 +32,52 @@ pub(super) struct Recording {
     path: PathBuf,
 }
 
-/// Marshalled after the last WriteSample; only the finishing owner resolves it.
+/// Still local to Video until submitted through its bound port.
 pub(super) struct FinishJob {
-    writer: windows::core::AgileReference<IMFSinkWriter>,
+    writer: IMFSinkWriter,
+    part: FinishPart,
+}
+
+struct FinishPart {
+    #[cfg(test)] witness: Option<ReleaseWitness>,
+    #[cfg(feature = "dev-log")] key: [u64; 3],
+    #[cfg(feature = "dev-log")] offered: std::time::Instant,
     pending: PathBuf,
     path: PathBuf,
     segment: SegmentId,
     expected: Vec<(i64, i64)>,
     size: [u32; 2],
-    authorized: Box<dyn Fn(Option<i64>) -> bool + Send>,
 }
 
+// This field follows the writer in both local and queued jobs. In the
+// service path the remaining fields outlive finish_part, including unwind.
+// Observe ownership teardown, without retaining a second COM reference.
+#[cfg(test)]
+struct ReleaseWitness(SegmentId, std::sync::mpsc::Sender<(SegmentId, std::thread::ThreadId, bool)>);
+
+#[cfg(test)]
+impl Drop for ReleaseWitness {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Com::{CoGetApartmentType, APTTYPE_MTA};
+        let (mut apartment, mut qualifier) = (0, 0);
+        // SAFETY: both out parameters point to live, distinct stack slots.
+        let hr = unsafe { CoGetApartmentType(&mut apartment, &mut qualifier) };
+        let _ = self.1.send((self.0, std::thread::current().id(), hr >= 0 && apartment == APTTYPE_MTA));
+    }
+}
+
+#[cfg(test)]
 impl FinishJob {
-    pub fn finish(self, deadline: impl FnMut() -> Option<std::time::Instant>) -> Result<Option<SegmentToVerify>, ProbeError> {
-        let writer = stage(self.writer.resolve(), "Resolve the MP4 writer on the PNG worker")?;
-        drop(self.writer);
-        finish_part(writer, self.pending, self.path, self.segment, self.expected, self.size, deadline, self.authorized)
+    pub(super) fn observe(mut self, route: std::sync::mpsc::Sender<(SegmentId, std::thread::ThreadId, bool)>) -> Self {
+        self.part.witness = Some(ReleaseWitness(self.part.segment, route));
+        self
+    }
+}
+
+impl FinishPart {
+    fn finish(self, writer: IMFSinkWriter, deadline: impl FnMut() -> Option<std::time::Instant>) -> Result<Option<SegmentToVerify>, ProbeError> {
+        finish_part(writer, self.pending, self.path, self.segment, self.expected, self.size, deadline, None,
+            #[cfg(feature = "dev-log")] self.key)
     }
 }
 
@@ -60,7 +92,7 @@ pub(super) struct SegmentToVerify {
     expected: Vec<(i64, i64)>,
     size: [u32; 2],
     /// Whether the media, with the decoded end once known, is still authorized.
-    authorized: Box<dyn Fn(Option<i64>) -> bool + Send>,
+    authorized: Option<Box<dyn Fn(Option<i64>) -> bool + Send>>,
 }
 
 /// Published sample timing and byte extent.
@@ -111,34 +143,60 @@ impl Recording {
         self, segment: SegmentId, expected: Vec<(i64, i64)>, size: [u32; 2],
         deadline: impl Fn() -> Option<std::time::Instant>, authorized: Box<dyn Fn(Option<i64>) -> bool + Send>,
     ) -> Result<Option<SegmentToVerify>, ProbeError> {
-        finish_part(self.writer, self.pending, self.path, segment, expected, size, deadline, authorized)
+        finish_part(self.writer, self.pending, self.path, segment, expected, size, deadline, Some(authorized),
+            #[cfg(feature = "dev-log")] [0, 0, u64::from(segment.0)])
     }
 
     pub fn into_finish_job(self, segment: SegmentId, expected: Vec<(i64, i64)>, size: [u32; 2],
-        authorized: Box<dyn Fn(Option<i64>) -> bool + Send>,
-    ) -> Result<FinishJob, ProbeError> {
-        let writer = stage(windows::core::AgileReference::new(&self.writer), "Marshal the open MP4 writer")?;
-        Ok(FinishJob { writer, pending: self.pending, path: self.path, segment, expected, size, authorized })
+        #[cfg(feature = "dev-log")] key: [u64; 3],
+    ) -> FinishJob {
+        FinishJob { writer: self.writer, part: FinishPart {
+            #[cfg(test)] witness: None,
+            #[cfg(feature = "dev-log")] key,
+            #[cfg(feature = "dev-log")] offered: std::time::Instant::now(),
+            pending: self.pending, path: self.path, segment, expected, size,
+        } }
     }
 }
 
 fn finish_part(writer: IMFSinkWriter, pending: PathBuf, path: PathBuf, segment: SegmentId,
     expected: Vec<(i64, i64)>, size: [u32; 2], mut deadline: impl FnMut() -> Option<std::time::Instant>,
-    authorized: Box<dyn Fn(Option<i64>) -> bool + Send>,
+    authorized: Option<Box<dyn Fn(Option<i64>) -> bool + Send>>,
+    #[cfg(feature = "dev-log")] key: [u64; 3],
 ) -> Result<Option<SegmentToVerify>, ProbeError> {
     let mut check = || {
-        if !authorized(None) {
-            return Err(revoked());
-        }
+        if authorized.as_ref().is_some_and(|permit| !permit(None)) { return Err(revoked()); }
         check_deadline_value(deadline())
     };
     let closed = (|| {
         check()?;
-        stage(unsafe { writer.Finalize() }, "Finalize the MP4")?;
-        drop(writer);
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("mp4", "phase=before_finalize key={key:?} samples={}", expected.len());
+        #[cfg(all(feature = "dev-log", test))]
+        eprintln!("PERF_LAST phase=before_finalize key={key:?} samples={}", expected.len());
+        crate::platform::windows::trace_result!(Mp4Finalize, key, {
+            stage(unsafe { writer.Finalize() }, "Finalize the MP4")
+        })?;
+        {
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("mp4", "phase=finalized key={key:?}");
+            #[cfg(all(feature = "dev-log", test))]
+            eprintln!("PERF_LAST phase=finalized key={key:?}");
+            #[cfg(feature = "dev-log")]
+            let _release = super::video_diagnostics::owner_span(super::video_diagnostics::Stage::Mp4Release, key);
+            drop(writer);
+        }
         check()?;
-        fs::OpenOptions::new().write(true).open(&pending).and_then(|file| file.sync_all())
-            .map_err(|error| io_error("Flush the finalized MP4", error))?;
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("mp4", "phase=writer_released key={key:?}");
+        #[cfg(all(feature = "dev-log", test))]
+        eprintln!("PERF_LAST phase=writer_released key={key:?}");
+        crate::platform::windows::trace_result!(Mp4Sync, key, {
+            fs::OpenOptions::new().write(true).open(&pending).and_then(|file| file.sync_all())
+                .map_err(|error| io_error("Flush the finalized MP4", error))
+        })?;
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("mp4", "phase=synced key={key:?}");
         check()
     })();
     Ok(unless_revoked(closed, &pending)?.map(|()| SegmentToVerify {
@@ -180,17 +238,32 @@ pub(super) struct Verified {
 #[cfg(test)]
 pub(super) fn verified_copy(original: &Path, path: PathBuf, segment: SegmentId,
     expected: Vec<(i64, i64)>, size: [u32; 2]) -> Verified {
-    let pending = path.with_extension("part");
+    let pending = path.with_extension("mp4.part");
     fs::copy(original, &pending).unwrap();
-    SegmentToVerify { segment, pending, path, expected, size, authorized: Box::new(|_| true) }
+    SegmentToVerify { segment, pending, path, expected, size, authorized: Some(Box::new(|end| {
+        assert!(end.is_some(), "ordinary rotation must not run a decoder verification");
+        true
+    })) }
         .for_recording(|| None).unwrap_or_else(|error| panic!("{error}")).unwrap()
 }
 
 impl SegmentToVerify {
+    #[cfg(test)]
+    pub(super) fn check_short_index(&mut self, fps: u32) {
+        let last = self.expected.pop().expect("nonempty encoded replacement");
+        let result = self.verify_media(None, &|| None);
+        self.expected.push(last);
+        let unindexed = matches!(result, Err(error) if error.stage == "The MP4 contains an unindexed frame");
+        println!("PERF_LAST phase=mp4_index fps={fps} segment={} expected_unindexed=true actual_unindexed={unindexed} published={}",
+            self.segment.0, self.path.exists());
+        assert!(unindexed);
+        assert!(self.pending.is_file() && !self.path.exists());
+    }
+
     pub(super) fn for_recording(mut self, deadline: impl FnOnce() -> Option<std::time::Instant>) -> Result<Option<Verified>, ProbeError> {
         let &(pts, duration) = self.expected.last().ok_or_else(|| unavailable("The finalized MP4 has no samples"))?;
         let end = pts.checked_add(duration).ok_or_else(|| unavailable("The MP4 sample end overflowed"))?;
-        if !(self.authorized)(Some(end)) {
+        if self.authorized.as_ref().is_some_and(|check| !check(Some(end))) {
             remove_part(&self.pending)?;
             return Ok(None);
         }
@@ -220,7 +293,7 @@ impl SegmentToVerify {
     ) -> Result<Published, ProbeError> {
         let decoded_end = Cell::new(None);
         let check = || {
-            if !(self.authorized)(decoded_end.get()) { return Err(revoked()); }
+            if self.authorized.as_ref().is_some_and(|check| !check(decoded_end.get())) { return Err(revoked()); }
             check_deadline(deadline)
         };
         let mut timing = self.expected.clone();
@@ -242,12 +315,21 @@ impl SegmentToVerify {
 }
 
 impl Verified {
+    pub(super) fn discard(self) -> Result<Option<Published>, ProbeError> {
+        remove_part(&self.part.pending)?;
+        Ok(None)
+    }
+
     pub(super) fn publish(self, mut deadline: impl FnMut() -> Option<std::time::Instant>) -> Result<Option<Published>, ProbeError> {
         let Self { part, timing } = self;
+        #[cfg(feature = "dev-log")]
+        let _publication = super::video_diagnostics::owner_span(super::video_diagnostics::Stage::Mp4Publish,
+            [0, 0, u64::from(part.segment.0)]);
         let result = (|| {
-            if !(part.authorized)(Some(timing.local_end_100ns)) { return Err(revoked()); }
             let mut retries = 0;
             loop {
+                // A transient sharing violation can outlive repair authorization.
+                if part.authorized.as_ref().is_some_and(|check| !check(Some(timing.local_end_100ns))) { return Err(revoked()); }
                 check_deadline_value(deadline())?;
                 match fs::rename(&part.pending, &part.path) {
                     Ok(()) => return Ok(timing),
@@ -265,6 +347,33 @@ impl Verified {
         })();
         unless_revoked(result, &part.pending)
     }
+}
+
+#[test]
+fn revoked_repair_is_not_renamed_after_a_sharing_violation() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("screen-fix-retry-{}-{nonce}.mp4", std::process::id()));
+    let pending = path.with_extension("mp4.part");
+    let file = fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&pending).unwrap();
+    let lock = Cell::new(Some(file));
+    let first = Cell::new(true);
+    let part = SegmentToVerify {
+        segment: SegmentId(1), pending: pending.clone(), path: path.clone(),
+        expected: Vec::new(), size: [16, 16],
+        authorized: Some(Box::new(move |_| {
+            if first.replace(false) { return true; }
+            drop(lock.take());
+            false
+        })),
+    };
+    let timing = Published { local_end_100ns: 1, bytes: 0, timing: Vec::new() };
+    let result = Verified { part, timing }.publish(|| None);
+    let removed = !pending.exists() && !path.exists();
+    let _ = fs::remove_file(&pending);
+    let _ = fs::remove_file(&path);
+    assert!(matches!(result, Ok(None)));
+    assert!(removed);
 }
 
 /// Another process, such as an indexer or a scanner, briefly holds the part.

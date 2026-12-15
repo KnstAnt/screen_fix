@@ -49,7 +49,8 @@ pub(super) fn pending(packet: CollectedInput) -> PendingInput {
     let action = normalize::parts(&packet, |_| None)[0].expect("a normalized part");
     PendingInput {
         id: RequestId(1), admission: AdmissionEpoch(1), time: time(packet.receipt.qpc.0), tick_anchor: None,
-        packet: Arc::new(packet), part: 0, action, geometry: Evidence::Unavailable(UnavailableReason::NotObserved),
+        packet: Arc::new(packet), part: 0, action, monitor: Evidence::Unavailable(UnavailableReason::NotObserved),
+        geometry: Evidence::Unavailable(UnavailableReason::NotObserved),
         observation: None, pen_transition: None,
     }
 }

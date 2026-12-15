@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::{CaptureError, config::{DisplayKey, ResolvedCaptureConfig}, session::SessionHandle};
+use crate::{CaptureError, config::DisplayKey};
 
 pub(crate) mod windows;
 
@@ -94,21 +94,3 @@ pub fn attach_recorder_window(id: crate::protocol::WindowId) -> Result<RecorderW
 }
 
 pub use windows::hotkeys::RecorderHotkeys;
-
-pub fn start_recording_with_hotkeys(
-    config: ResolvedCaptureConfig,
-    hotkeys: &mut RecorderHotkeys,
-    trigger: Option<crate::session::hotkey::HotkeyActivation>,
-) -> Result<SessionHandle, CaptureError> {
-    use crate::platform::windows::controller;
-
-    if !config.calibrations().is_empty() {
-        return Err(CaptureError::unsupported_configuration(
-            "The selected capture configuration requires the M1 recording backend."
-        ));
-    }
-    if !hotkeys.available() {
-        return Err(CaptureError::owned(crate::package::diagnostics::FailureComponent::Controller, "Register recorder hotkeys", None, "The recorder hotkey owner is unavailable.".into()));
-    }
-    controller::spawn(config, hotkeys.claim()?, trigger)
-}

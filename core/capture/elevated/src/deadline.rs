@@ -25,6 +25,12 @@ impl Cancellation {
         unsafe { SetEvent(self.event.raw()) };
     }
 
+    /// Publish this Recorder operation's failure before waking other lanes.
+    pub fn record_failure(&self, first: &std::sync::mpsc::SyncSender<Failure>, cause: Failure) {
+        let _ = first.try_send(cause);
+        self.cancel();
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.signalled.load(Ordering::Acquire) {
             return Err(Failure::Cancelled);

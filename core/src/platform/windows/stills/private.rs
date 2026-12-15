@@ -1,25 +1,23 @@
 //! Journal reservations and frame selection for recognized input actions.
 
-use std::sync::mpsc;
-
 use crate::{
     capture::observation::{ProvisionalInputKind, ProvisionalInputObservation},
     config::{DeviceCalibration, ResolvedCaptureConfig},
     package::outcome::LossReason,
     protocol::{
-        AdmissionEpoch, DeviceId, EventRef, Evidence, GeometryId, SessionTimeUs,
+        DeviceId, Evidence, MonitorId, SessionTimeUs,
         ipc::elevated::VisitBinding,
     },
 };
 
 use super::super::{
     native::FrameHistory,
-    still_png, still_rows,
+    still_rows,
     still_time::{self, Adjustment, Interval},
 };
 use super::{
     Step, Stills,
-    slot::{DropReason, Public, Role, Selected, State, Trigger, fallback_row},
+    slot::{DropReason, Public, Role, Selected, State, Trigger},
 };
 
 /// The still rows reserved for one action: a pre-motion or pre-action trigger
@@ -45,7 +43,7 @@ enum EarlyRow {
 
 impl EarlyRow {
     fn reserve(lane: &still_rows::Rows, at: SessionTimeUs) -> Self {
-        match lane.reserve(at, None) {
+        match lane.reserve(at) {
             Ok(reservation) => Self::Reserved(reservation),
             Err(reason) => Self::Unavailable(reason),
         }
@@ -66,39 +64,31 @@ impl EarlyRows {
         Self { lane: lane.clone(), paired, rows }
     }
 
-    pub fn attach_fallbacks(&mut self, kind: ProvisionalInputKind, geometry: Evidence<GeometryId>,
-        admission: AdmissionEpoch, at: SessionTimeUs, missing: DropReason,
-    ) -> Vec<mpsc::SyncSender<EventRef>> {
-        let mut links = Vec::new();
-        let trigger = Trigger::from(kind);
-        let roles = if trigger.paired() {
-            [(trigger, Role::Before); 2]
-        } else {
-            [(Trigger::Next, Role::Image), (Trigger::Settled, Role::Image)]
-        };
-        // Both halves of a paired row share its reservation and fallback.
-        for (index, (trigger, role)) in roles.into_iter().enumerate().take(if self.paired { 1 } else { 2 }) {
-            let fallback = fallback_row(trigger, role, at, geometry, admission, None, missing);
-            let lost = match &mut self.rows[index] {
+    pub fn append_input_links(&self, at: SessionTimeUs, links: &mut crate::package::journal::EventLinks) {
+        // Before and Seen share one operation per display, not per input.
+        let start = links.len();
+        for (index, row) in self.rows.iter().enumerate() {
+            match row {
                 EarlyRow::Reserved(row) => {
-                    let (send, receive) = mpsc::sync_channel(1);
-                    match row.attach_fallback(&self.lane, fallback, Some(receive)) {
-                        Ok(()) => { links.push(send); None }
-                        Err(reason) => Some(reason),
-                    }
+                    if !self.paired || links.len() == start { links.push(row.operation()); }
                 }
-                EarlyRow::Unavailable(reason) => Some(*reason),
-                EarlyRow::HandedOff => None,
-            };
-            if let Some(reason) = lost {
-                self.rows[index] = EarlyRow::Unavailable(reason);
-                if self.paired {
-                    self.rows[1] = EarlyRow::Unavailable(reason);
-                }
-                self.lane.note_loss(at, reason);
+                EarlyRow::Unavailable(reason) => { if !self.paired || index == 0 { self.lane.note_loss(at, *reason); } }
+                EarlyRow::HandedOff => {}
             }
         }
-        links
+    }
+
+    /// No frame slot exists. A paired registration carries one complete
+    /// Before/Seen result. Next and Settled retain separate operations.
+    pub fn unrouted(mut self, request: ProvisionalInputObservation, monitor: Option<MonitorId>) {
+        let role = if self.paired { Role::Before } else { Role::Image };
+        let count = trigger_rows(request.kind);
+        for (index, trigger) in [Trigger::from(request.kind), Trigger::Settled].into_iter().take(count).enumerate() {
+            if let Some(row) = self.take(index) {
+                row.finish(super::StillRow::unrouted(trigger, role, request.time.recv_t_us, request.geometry,
+                    request.admission, monitor));
+            }
+        }
     }
 
     fn take(&mut self, index: usize) -> Option<still_rows::Reservation> {
@@ -110,21 +100,14 @@ impl EarlyRows {
             }
         }
     }
-
-    fn suppress(self) {
-        for row in self.rows {
-            if let EarlyRow::Reserved(reservation) = row {
-                reservation.suppress();
-            }
-        }
-    }
 }
 
 pub(super) struct Opening {
     pub(super) request: ProvisionalInputObservation,
     pub(super) visit: Option<VisitBinding>,
     pub(super) rows: EarlyRows,
-    pub(super) scroll_links: [Option<mpsc::Receiver<EventRef>>; 2],
+    pub(super) scroll_links: [Option<crate::package::journal::EventKey>; 2],
+    #[cfg(any(test, feature = "dev-log"))]
     pub(super) dispatched: std::time::Instant,
     #[cfg(feature = "dev-log")]
     pub(super) dispatched_session_us: Option<i128>,
@@ -138,10 +121,14 @@ pub(super) enum ActionSelection {
 }
 
 impl Stills {
-    pub(super) fn select_action(&mut self, mut opening: Opening, step: Step<'_>, interval: Option<Interval>) {
+    pub(super) fn select_action(&mut self, mut opening: Opening, step: Step<'_>) {
         let request = opening.request;
         let at = request.time.recv_t_us;
+        // The occurrence governs the action. Keep the receipt on journal slots and deadlines.
+        let end = request.time.source_t_us.unwrap_or(at);
         let mode = step.mode;
+        let interval = request.foreground_at_receipt.and_then(|proof|
+            step.policy.action_interval(mode.geometry.id, mode.capture_epoch, step.admission, end, proof, opening.visit));
         #[cfg(feature = "dev-log")]
         if interval.is_none() || request.geometry != Evidence::Observed(mode.geometry.id) || request.admission != step.admission {
             crate::devlog::devlog!("still_selection", "selector=opening result=no_matching_interval source_matches={} geometry_matches={} admission_matches={}",
@@ -154,15 +141,14 @@ impl Stills {
         let Evidence::Observed(geometry) = request.geometry else { return };
         let trigger = Trigger::from(request.kind);
         if let ProvisionalInputKind::Scroll { axis } = request.kind && let Some(interval) = interval
-            && !self.stage_scroll(&mut opening, axis, interval, step.history) {
-            opening.rows.suppress();
+            && !self.stage_scroll(&mut opening, axis, interval, end, step.history) {
             return;
         }
-        if matches!(trigger, Trigger::PreAction | Trigger::Next) { self.quiet.invalidate(at); }
+        if matches!(trigger, Trigger::PreAction | Trigger::Next) { self.quiet.invalidate(end); }
         let selection = if let Some(interval) = interval {
             match request.kind {
                 ProvisionalInputKind::PreMotion | ProvisionalInputKind::PreAction | ProvisionalInputKind::Scroll { .. } => {
-                    match Adjustment::from_receipt(at, calibration(step.config, request.device, interval)) {
+                    match Adjustment::for_event(request.time, || calibration(step.config, request.device, interval)) {
                         Ok(adjustment) => {
                             let (before, seen) = self.choose_pair(step.history, interval, adjustment, refresh);
                             ActionSelection::Preceding { adjustment, before, seen }
@@ -170,7 +156,7 @@ impl Stills {
                         Err(_) => ActionSelection::Unavailable(DropReason::AdjustmentFailed),
                     }
                 }
-                ProvisionalInputKind::Next => ActionSelection::Next(self.select_next(step.history, interval, at)),
+                ProvisionalInputKind::Next => ActionSelection::Next(self.select_next(step.history, interval, end)),
             }
         } else {
             ActionSelection::Unavailable(DropReason::NoApprovedInterval)
@@ -181,7 +167,7 @@ impl Stills {
                 (0, trigger, Role::Before, Some(adjustment), State::Selected(before)),
             ],
             ActionSelection::Next(selected) => [
-                (0, trigger, Role::Image, None, State::Selected(selected)),
+                (0, trigger, Role::Image, request.time.source_t_us.map(Adjustment::provider), State::Selected(selected)),
                 (1, Trigger::Settled, Role::Image, None, State::Settling),
             ],
             ActionSelection::Unavailable(reason) if matches!(trigger, Trigger::Next) => [
@@ -194,9 +180,8 @@ impl Stills {
             ],
         };
         for (index, trigger, role, adjustment, state) in slots {
-            let Some(reservation) = opening.rows.take(index) else { continue };
-            self.push_public(Public {
-                operation: Some(request.id), interval, adjustment, reservation: Some(reservation),
+            self.enqueue_public(Public {
+                interval, adjustment, reservation: opening.rows.take(index),
                 ..Public::new(trigger, role, at, geometry, request.admission, state)
             });
         }
@@ -204,16 +189,9 @@ impl Stills {
 
     fn choose_pair(&mut self, history: &FrameHistory, interval: Interval, adjustment: Adjustment,
         refresh: (u32, u32)) -> (Selected, Selected) {
-        if let Some((input, notify)) = &self.selection {
-            let (before, seen) = super::super::readback_selection::pair(input, notify.clone(),
-                history, interval, adjustment, refresh);
-            return (Selected::Buffer(before, still_png::Priority::BeforeSeen),
-                Selected::Buffer(seen, still_png::Priority::BeforeSeen));
-        }
-        // Standalone still-owner fixtures do not start a recording download thread.
         let pair = still_time::preceding(history, interval, adjustment, refresh);
-        let before = self.retain(pair.before, still_png::Priority::BeforeSeen);
-        let seen = self.retain(pair.seen, still_png::Priority::BeforeSeen);
+        let before = self.retain(pair.before);
+        let seen = self.retain(pair.seen);
         (before, seen)
     }
 
@@ -222,5 +200,22 @@ impl Stills {
 /// The receipt-delay calibration of an ordinary input device. Input of an
 /// elevated visit has none.
 fn calibration(config: &ResolvedCaptureConfig, device: Option<DeviceId>, interval: Interval) -> Option<DeviceCalibration> {
-    device.filter(|_| interval.elevated_visit.is_none()).and_then(|device| config.calibration(device).observed())
+    device.filter(|_| !interval.elevated).and_then(|device| config.calibration(device).observed())
+}
+
+#[test]
+fn resolved_calibration_cannot_cross_helper_namespaces() {
+    let owner = super::super::WorkerSession::still_fixture(std::env::temp_dir());
+    let base = owner.config();
+    let measured = DeviceCalibration { device: DeviceId(1),
+        receipt_delay_p999_us: crate::protocol::UncertaintyUs(2_500),
+        calibration_revision: std::num::NonZeroU16::MIN };
+    let config = ResolvedCaptureConfig::new(base.output_root().to_owned(), base.monitors().to_vec(),
+        base.profile().clone(), vec![measured]).unwrap();
+    let sample = super::super::readback::fixture_pixels(1);
+    let ordinary = Interval { geometry: sample.metadata.geometry.id, capture: sample.metadata.id.epoch,
+        admission: sample.metadata.admission, elevated: false };
+    assert_eq!(calibration(&config, Some(DeviceId(1)), ordinary), Some(measured));
+    assert_eq!(calibration(&config, Some(DeviceId(2)), ordinary), None);
+    assert_eq!(calibration(&config, Some(DeviceId(1)), Interval { elevated: true, ..ordinary }), None);
 }

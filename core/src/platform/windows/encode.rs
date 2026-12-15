@@ -1,6 +1,6 @@
 use std::{
     mem::ManuallyDrop,
-    sync::{Arc, Weak, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -155,13 +155,26 @@ impl Stream {
 /// Observations at allocation/submission, not an estimate of native codec RAM.
 #[derive(Default)]
 struct ResourcePeaks {
-    leases: usize, outstanding: usize, input_bytes: u32, output_capacity: u32, output_bytes: u32,
+    #[cfg(feature = "dev-log")]
+    leases: usize,
+    #[cfg(feature = "dev-log")] outstanding: usize,
+    #[cfg(feature = "dev-log")] input_bytes: u32,
+    #[cfg(feature = "dev-log")] output_capacity: u32,
+    #[cfg(feature = "dev-log")] output_bytes: u32,
 }
+#[cfg(feature = "dev-log")]
 impl Drop for ResourcePeaks {
     fn drop(&mut self) {
         crate::devlog::devlog!("encoder_resources", "lease_peak={} outstanding_peak={} input_bytes_peak={} output_capacity_peak={} output_bytes_peak={}",
             self.leases, self.outstanding, self.input_bytes, self.output_capacity, self.output_bytes);
     }
+}
+
+fn wait_for_codec(owner: &impl EncodeOwner) {
+    #[cfg(feature = "dev-log")]
+    let _timing = crate::platform::windows::video_diagnostics::owner_span(
+        crate::platform::windows::video_diagnostics::Stage::CodecPark, [0; 3]);
+    owner.wait_for_work(POLL);
 }
 
 pub(super) fn record(
@@ -182,10 +195,7 @@ pub(super) fn record(
     let info = stage(unsafe { encoder.GetOutputStreamInfo(0) }, "Read the H.264 output buffer contract")?;
     let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
     let mut output_buffer = if info.dwFlags & provides != 0 { None } else {
-        if info.cbSize == 0 || info.cbSize > MAX_OUTPUT_BUFFER_BYTES {
-            return Err(unavailable("The H.264 output buffer contract is outside the supported bounds"));
-        }
-        { peaks.output_capacity = peaks.output_capacity.max(info.cbSize); Some(allocate_sample(info.cbSize, info.cbAlignment.saturating_sub(1))?) }
+        Some(allocate_sample(info.cbSize, info.cbAlignment.saturating_sub(1), &mut peaks)?)
     };
     message(encoder, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
     message(encoder, MFT_MESSAGE_NOTIFY_START_OF_STREAM)?;
@@ -196,17 +206,12 @@ pub(super) fn record(
             pending: None,
         };
         let mut imports = Vec::new();
-        let active = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(());
         loop {
             #[cfg(feature = "dev-log")]
             crate::platform::windows::video_diagnostics::owner_poll();
             if owner.observe_admission()? {
                 stream.resume();
-            }
-            if let Some((picture, _)) = &stream.pending
-                && owner.withdraw_pending(picture.pts)?
-            {
-                stream.pending = None;
             }
             if ((stream.draining || stream.outstanding != 0) && stream.activity.elapsed() >= PROGRESS_TIMEOUT)
                 || stream.pending.as_ref().is_some_and(|(_, since)| since.elapsed() >= PROGRESS_TIMEOUT)
@@ -257,10 +262,7 @@ pub(super) fn record(
                     Output::Empty if stream.outstanding != 0 => {
                         // The encoder holds pictures but has none ready: wait
                         // for it instead of polling it in a tight loop.
-                        {
-        #[cfg(feature = "dev-log")]
-        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CodecPark, [0; 3]);
-owner.wait_for_work(POLL); }
+                        wait_for_codec(owner);
                         continue;
                     }
                     Output::Empty | Output::NeedInput => {}
@@ -286,8 +288,8 @@ owner.wait_for_work(POLL); }
                 }
             }
             if !stream.draining && (events.is_none() || stream.requested > 0) && stream.outstanding < MAX_INPUTS
-                && active.load(Ordering::Acquire) < MAX_INPUTS
-                && let Some((Picture { input, pts, duration, force_idr }, _)) = stream.pending.take()
+                && let Some((Picture { input, pts, duration, force_idr }, _)) =
+                    stream.pending.take_if(|_| Arc::strong_count(&active) <= MAX_INPUTS)
             {
                 let sample = input_sample(input, pts, duration, device, &mut imports, &active, &mut peaks)?;
                 if force_idr {
@@ -301,15 +303,13 @@ owner.wait_for_work(POLL); }
                 })?;
                 stream.submitted += 1;
                 stream.outstanding += 1;
-                peaks.outstanding = peaks.outstanding.max(stream.outstanding);
+                #[cfg(feature = "dev-log")]
+                { peaks.outstanding = peaks.outstanding.max(stream.outstanding); }
                 stream.requested = stream.requested.saturating_sub(1);
                 stream.activity = Instant::now();
                 continue;
             }
-            {
-        #[cfg(feature = "dev-log")]
-        let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::CodecPark, [0; 3]);
-owner.wait_for_work(POLL); }
+            wait_for_codec(owner);
         }
         Ok(stream.submitted)
     })();
@@ -322,7 +322,7 @@ owner.wait_for_work(POLL); }
 
 fn input_sample(
     input: Input, pts: i64, duration: i64, device: Option<&ID3D11Device>,
-    imports: &mut Vec<(Weak<ID3D11Texture2D>, ID3D11Texture2D)>, active: &Arc<AtomicUsize>, peaks: &mut ResourcePeaks,
+    imports: &mut Vec<(Weak<ID3D11Texture2D>, ID3D11Texture2D)>, active: &Arc<()>, _peaks: &mut ResourcePeaks,
 ) -> Result<IMFSample, ProbeError> {
     let buffer = match &input {
         Input::Texture(texture) => {
@@ -332,12 +332,14 @@ fn input_sample(
             let layout: IMF2DBuffer = stage(buffer.cast(), "Get the NV12 surface layout")?;
             let length = stage(unsafe { layout.GetContiguousLength() }, "Read the NV12 surface size")?;
             stage(unsafe { buffer.SetCurrentLength(length) }, "Set the NV12 surface size")?;
-            peaks.input_bytes = peaks.input_bytes.max(length);
+            #[cfg(feature = "dev-log")]
+            { _peaks.input_bytes = _peaks.input_bytes.max(length); }
             buffer
         }
         Input::Memory(bytes) => {
             let length = u32::try_from(bytes.len()).map_err(|_| unavailable("The NV12 input is too large"))?;
-            peaks.input_bytes = peaks.input_bytes.max(length);
+            #[cfg(feature = "dev-log")]
+            { _peaks.input_bytes = _peaks.input_bytes.max(length); }
             let buffer = mf::buffer(length, 0)?;
             write_buffer(&buffer, length, |memory| memory.copy_from_slice(bytes))?;
             buffer
@@ -348,13 +350,37 @@ fn input_sample(
     stage(unsafe { sample.AddBuffer(&buffer) }, "Attach the NV12 buffer to the sample")?;
     stage(unsafe { sample.SetSampleTime(pts) }, "Set the sample timestamp")?;
     stage(unsafe { sample.SetSampleDuration(duration) }, "Set the sample duration")?;
-    let held = active.fetch_add(1, Ordering::AcqRel) + 1;
-    peaks.leases = peaks.leases.max(held);
+    // The encoder owns one reference. Each retained sample owns one more.
+    #[cfg(feature = "dev-log")]
+    { _peaks.leases = _peaks.leases.max(Arc::strong_count(active)); }
     let release: IMFAsyncCallback = ReleaseInput {
-        _lease: SampleLease { _input: input, active: Arc::clone(active) },
+        _lease: SampleLease { _input: input, _active: Arc::clone(active) },
     }.into();
     stage(unsafe { tracked.SetAllocator(&release, None) }, "Register the NV12 sample release callback")?;
     Ok(sample)
+}
+
+/// Keep the final reference to a real tracked sample past the producer's release.
+#[cfg(test)]
+pub(super) fn check_delayed_sample_release() {
+    let bytes: Arc<[u8]> = vec![0_u8; 16 * 16 * 3 / 2].into();
+    let retained = Arc::downgrade(&bytes);
+    let active = Arc::new(());
+    let sample = input_sample(Input::Memory(bytes), 0, 333_333, None, &mut Vec::new(),
+        &active, &mut ResourcePeaks::default()).unwrap_or_else(|e| panic!("{e}"));
+    let delayed = sample.clone();
+    drop(sample);
+    assert_eq!(Arc::strong_count(&active), 2);
+    assert!(retained.upgrade().is_some());
+    let start = Instant::now();
+    drop(delayed);
+    // The allocator callback may run asynchronously. A failure to retire
+    // within the test budget must not force release of a native reference.
+    while Arc::strong_count(&active) != 1 || retained.strong_count() != 0 {
+        assert!(start.elapsed() < PROGRESS_TIMEOUT, "tracked sample was not released");
+        thread::sleep(POLL);
+    }
+    println!("PERF_LAST phase=mf_sample_release retained=true active=0 release_us={}", start.elapsed().as_micros());
 }
 
 fn open_surface(
@@ -379,13 +405,7 @@ fn open_surface(
 
 struct SampleLease {
     _input: Input,
-    active: Arc<AtomicUsize>,
-}
-
-impl Drop for SampleLease {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
-    }
+    _active: Arc<()>,
 }
 
 pub(super) fn write_buffer(
@@ -426,11 +446,24 @@ fn message(encoder: &IMFTransform, message: MFT_MESSAGE_TYPE) -> Result<(), Prob
     stage(unsafe { encoder.ProcessMessage(message, 0) }, "Control the H.264 encoder stream")
 }
 
-fn allocate_sample(size: u32, alignment: u32) -> Result<(IMFSample, IMFMediaBuffer), ProbeError> {
+fn allocate_sample(size: u32, alignment: u32, _peaks: &mut ResourcePeaks) -> Result<(IMFSample, IMFMediaBuffer), ProbeError> {
+    if size == 0 || size > MAX_OUTPUT_BUFFER_BYTES {
+        return Err(unavailable("The H.264 output buffer contract is outside the supported bounds"));
+    }
+    #[cfg(feature = "dev-log")]
+    { _peaks.output_capacity = _peaks.output_capacity.max(size); }
     let sample = mf::sample()?;
     let buffer = mf::buffer(size, alignment)?;
     stage(unsafe { sample.AddBuffer(&buffer) }, "Attach the H.264 output buffer")?;
     Ok((sample, buffer))
+}
+
+#[test]
+fn rejects_invalid_caller_buffer_sizes_before_allocation() {
+    let mut peaks = ResourcePeaks::default();
+    for size in [0, MAX_OUTPUT_BUFFER_BYTES + 1, u32::MAX] {
+        assert!(allocate_sample(size, 0, &mut peaks).is_err());
+    }
 }
 
 enum Output {
@@ -440,7 +473,7 @@ enum Output {
 }
 
 fn read_output(
-    encoder: &IMFTransform, output_buffer: &mut Option<(IMFSample, IMFMediaBuffer)>, peaks: &mut ResourcePeaks,
+    encoder: &IMFTransform, output_buffer: &mut Option<(IMFSample, IMFMediaBuffer)>, _peaks: &mut ResourcePeaks,
 ) -> Result<Output, ProbeError> {
         crate::platform::windows::trace_result!(MftOutput, [0; 3], {
     // The sync software MFT writes into caller buffers. Use a fresh sample
@@ -460,17 +493,14 @@ fn read_output(
     }
     let Some(sample) = sample else { return Ok(Output::Empty) };
     let length = stage(unsafe { sample.GetTotalLength() }, "Read the H.264 sample size")?;
-    peaks.output_bytes = peaks.output_bytes.max(length);
+    #[cfg(feature = "dev-log")]
+    { _peaks.output_bytes = _peaks.output_bytes.max(length); }
     if length == 0 {
         return Ok(Output::Empty);
     }
     if output_buffer.is_some() {
         let info = stage(unsafe { encoder.GetOutputStreamInfo(0) }, "Read the H.264 output buffer contract")?;
-        if info.cbSize == 0 || info.cbSize > MAX_OUTPUT_BUFFER_BYTES {
-            return Err(unavailable("The H.264 output buffer contract is outside the supported bounds"));
-        }
-        peaks.output_capacity = peaks.output_capacity.max(info.cbSize);
-        *output_buffer = Some(allocate_sample(info.cbSize, info.cbAlignment.saturating_sub(1))?);
+        *output_buffer = Some(allocate_sample(info.cbSize, info.cbAlignment.saturating_sub(1), _peaks)?);
     }
     Ok(Output::Sample(sample))
 

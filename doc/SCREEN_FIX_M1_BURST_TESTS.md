@@ -1,6 +1,6 @@
 # Still burst and selective overflow integration tests
 
-Date: 2026-12-02. Implemented; independently reviewed statically. Not executed.
+Each selected monitor has four native history textures and 22 interchangeable packed CPU buffers for its active extent. Retain up to 20 distinct images, leaving two places for arrivals. On resize release idle old storage immediately. Old allocations still in use may temporarily take the total above 22. Release each on last use without waiting for PNG.
 Source: `core/src/platform/windows/stills/burst_acceptance.rs`.
 
 ## Run on Windows
@@ -17,9 +17,11 @@ Run the existing native-resolution transfer fixture separately:
 cargo test -p screen-fix-core --release --lib twenty_native_frames_reach_private_ram_in_one_second -- --ignored --nocapture --test-threads=1
 ```
 
-The first command runs both new integration tests. They are explicitly ignored
-by ordinary `cargo test` because they require Windows GPU hardware and real disk
-writes. No assistant build or test run was performed.
+The first command selects ignored tests under `burst_acceptance`, including
+the event and large-frame submodules. For the two small fixtures alone use
+the filters `burst_twenty_frames_are_saved_with_original_times_and_pixels`
+and `high_rate_frames_without_events_lose_before_event_frames` separately.
+These tests require Windows GPU hardware and real disk writes.
 
 ## 1. Twenty-frame burst
 
@@ -27,12 +29,13 @@ writes. No assistant build or test run was performed.
 unique 64×48 BGRA frames at 50 ms intervals. Generation must finish within one
 second; a slower generator fails the fixture rather than weakening the assertion.
 Each frame receives a synthetic approved event. The actual `next` temporal
-selector must choose that precise frame. The PNG worker is deliberately not
-serviced during generation, preventing fast saving from hiding missing capacity.
+selector must choose that precise frame. During generation the PNG worker drains
+the transport into its own queue. Encoding and disk writes remain stalled so
+fast saving cannot hide missing capacity.
 Publication begins only after an additional 200 ms delay.
 
 The test exercises the real four-texture D3D pool, ordered staging readback,
-shared twenty-buffer RAM pool, temporal selector, shared work, PNG queue/rate
+shared 22-buffer RAM pool, temporal selector, shared work, PNG queue/rate
 pacing, hashing, encoding, file synchronization and immutable publication.
 It requires all twenty observations to complete as newly saved images, with no
 selected eviction/rejection or PNG processing loss. It then writes the real
@@ -66,7 +69,7 @@ No event-free frame may be published. Some event-free candidates may still be
 retained in bounded history: the test does not require gratuitously discarding
 all such candidates while capacity remains.
 
-The selected set stays below RAM20 deliberately. A test with more than twenty
+The selected set stays below 20 retained images deliberately. A test with more than twenty
 selected frames and a stalled writer would contradict the accepted overload
 contract if it demanded that no selected frame ever be lost.
 

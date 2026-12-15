@@ -8,9 +8,7 @@ use std::{
     mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::null_mut,
-    sync::{
-        Arc, atomic::{AtomicBool, Ordering::{Acquire, Release}},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -49,27 +47,17 @@ pub(super) struct Tracker {
     returned: channel::Receiver<Completion>,
     // A withdrawn job still occupies its FIFO slot until the PNG owner replies.
     pending: VecDeque<Option<Observed>>,
-    cancelled: Arc<AtomicBool>,
-    /// Set once by the asset owner when it stopped after an unexpected exit.
-    owner_lost: Arc<AtomicBool>,
-    /// A custom cursor whose asset could not be queued; it is retried on the
-    /// next observation of the same handle (C3).
-    unqueued: Option<usize>,
+    reported_exit: bool,
 }
 
 pub(in crate::platform::windows) struct Port {
     sender: channel::Sender<Job>,
     returned: channel::Receiver<Completion>,
-    cancelled: Arc<AtomicBool>,
-    owner_lost: Arc<AtomicBool>,
 }
 
 pub(in crate::platform::windows) struct Writer {
     jobs: channel::Receiver<Job>,
     returning: channel::Sender<Completion>,
-    cancelled: Arc<AtomicBool>,
-    owner_lost: Arc<AtomicBool>,
-    failed: bool,
     pub inventory: Vec<ImageFile>,
 }
 
@@ -77,25 +65,21 @@ impl Writer {
     pub fn connect(png: Arc<Wake>, buffer: Arc<Wake>) -> (Self, Port) {
         let (sender, jobs) = channel::channel_with_capacity(png, QUEUE);
         let (returning, returned) = channel::channel_with_capacity(buffer, QUEUE);
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let owner_lost = Arc::new(AtomicBool::new(false));
-        let port = Port { sender, returned, cancelled: cancelled.clone(), owner_lost: owner_lost.clone() };
-        (Self { jobs, returning, cancelled, owner_lost, failed: false, inventory: Vec::new() }, port)
+        (Self { jobs, returning, inventory: Vec::new() }, Port { sender, returned })
     }
 
     pub fn pending(&self) -> bool { !self.jobs.is_empty() }
 
     pub fn service(&mut self, layout: &AttemptLayout) {
         let Ok(job) = self.jobs.try_recv() else { return };
-        if self.cancelled.load(Acquire) { return; }
-        let resolved = if self.failed { None } else {
-            match catch_unwind(AssertUnwindSafe(|| write_assets(layout, job.image, &self.cancelled, &mut self.inventory))) {
-                Ok(result) => result.ok(),
-                Err(_) => {
-                    self.failed = true;
-                    self.owner_lost.store(true, Release);
-                    None
-                }
+        let jobs = &self.jobs;
+        if jobs.is_closed() || self.returning.is_closed() { return; }
+        let resolved = match catch_unwind(AssertUnwindSafe(||
+            write_assets(layout, job.image, &|| jobs.is_closed(), &mut self.inventory))) {
+            Ok(result) => result.ok(),
+            Err(_) => {
+                self.returning.close();
+                return;
             }
         };
         self.returning.send(Completion { observed: job.observed, resolved, kind: ResultKind::Asset });
@@ -104,7 +88,7 @@ impl Writer {
 
 impl Tracker {
     pub fn start(port: Port) -> Self {
-        let Port { sender, returned, cancelled, owner_lost } = port;
+        let Port { sender, returned } = port;
         let standards = [
             (IDC_ARROW, "arrow"), (IDC_IBEAM, "ibeam"), (IDC_WAIT, "wait"), (IDC_CROSS, "crosshair"),
             (IDC_UPARROW, "up_arrow"), (IDC_SIZENWSE, "size_nwse"), (IDC_SIZENESW, "size_nesw"),
@@ -116,7 +100,7 @@ impl Tracker {
         }).collect();
         Self {
             previous: None, standards, next_poll: Instant::now(), sender, returned,
-            pending: VecDeque::with_capacity(QUEUE), cancelled, owner_lost, unqueued: None,
+            pending: VecDeque::with_capacity(QUEUE), reported_exit: false,
         }
     }
 
@@ -124,7 +108,6 @@ impl Tracker {
         for entry in &mut self.pending {
             if entry.is_some_and(|observed| observed.at >= cutoff) { *entry = None; }
         }
-        self.unqueued = None;
         self.previous = None;
         self.next_poll = Instant::now();
     }
@@ -159,8 +142,7 @@ impl Tracker {
 
     fn observe(&mut self, state: State, stamp: impl FnOnce() -> Option<QpcTick>,
         pixels: impl FnOnce() -> Option<Pixels>) -> Option<Completion> {
-        let retry = self.previous == Some(state);
-        if retry && self.unqueued != Some(state.handle) {
+        if self.previous == Some(state) {
             return None;
         }
         let at = stamp()?;
@@ -168,23 +150,17 @@ impl Tracker {
         let standard = self.standards.iter().find(|(handle, _)| *handle == state.handle).map(|(_, name)| *name);
         let observed = Observed { at, state, standard };
         if !state.approved || standard.is_some() || state.handle == 0 || !state.visible {
-            self.unqueued = None;
             return Some(Completion::state(observed, CustomAsset::NotNeeded));
         }
-        if self.pending.len() < QUEUE {
-            let Some(image) = pixels() else {
-                self.unqueued = None;
-                return (!retry).then_some(Completion::state(observed, CustomAsset::Unavailable("pixels_unavailable")));
-            };
-            if matches!(self.sender.send_counted(Job { observed, image }, |_| ()), channel::Delivery::Queued) {
-                self.unqueued = None;
-                self.pending.push_back(Some(observed));
-                return Some(Completion::state(observed, CustomAsset::Pending));
-            }
+        let Some(image) = pixels() else {
+            return Some(Completion::state(observed, CustomAsset::Unavailable("pixels_unavailable")));
+        };
+        if self.returned.is_closed() || self.sender.send_or_return(Job { observed, image }, |_| ()).is_err() {
+            return Some(Completion::state(observed, CustomAsset::Unavailable("pixels_unavailable")));
         }
-        // A retry that fails again adds no row.
-        self.unqueued = Some(state.handle);
-        (!retry).then_some(Completion::state(observed, CustomAsset::Unavailable("cursor_asset_queue")))
+        if self.pending.len() == QUEUE { self.pending.pop_front(); }
+        self.pending.push_back(Some(observed));
+        Some(Completion::state(observed, CustomAsset::Pending))
     }
 
     pub fn results(&mut self) -> Vec<Completion> {
@@ -218,7 +194,7 @@ impl Tracker {
             super::super::input::service_again(wait, before.saturating_duration_since(Instant::now())).await;
             if Instant::now() < before { results.extend(self.results()); }
         }
-        self.cancelled.store(true, Release);
+        self.sender.close();
         results.extend(self.pending.drain(..).flatten().map(|observed| Completion { observed, resolved: None, kind: ResultKind::Asset }));
         results
     }
@@ -226,14 +202,18 @@ impl Tracker {
 
 impl Tracker {
     /// Whether the asset owner stopped after an unexpected exit; reported once.
-    pub fn take_owner_lost(&self) -> bool {
-        self.owner_lost.swap(false, Acquire)
+    pub fn take_owner_lost(&mut self) -> bool {
+        self.returned.is_closed() && !std::mem::replace(&mut self.reported_exit, true)
     }
 
 }
 
 impl Drop for Tracker {
-    fn drop(&mut self) { self.cancelled.store(true, Release); }
+    fn drop(&mut self) {
+        self.sender.close();
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("fifo", "cursor_jobs={:?} cursor_results={:?}", self.sender.counts(), self.returned.counts());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -437,13 +417,13 @@ impl Drop for DesktopDc {
     }
 }
 
-fn write_assets(layout: &AttemptLayout, image: Pixels, cancelled: &AtomicBool, inventory: &mut Vec<ImageFile>) -> io::Result<Assets> {
+fn write_assets(layout: &AttemptLayout, image: Pixels, cancelled: &impl Fn() -> bool, inventory: &mut Vec<ImageFile>) -> io::Result<Assets> {
     let png = write_asset(layout, image.width, image.height, &image.rgba, cancelled, inventory)?;
     let xor_mask = image.invert.map(|mask| write_asset(layout, image.width, image.height, &mask, cancelled, inventory)).transpose()?;
     Ok(Assets { png, xor_mask, hotspot: image.hotspot })
 }
 
-fn write_asset(layout: &AttemptLayout, width: u32, height: u32, rgba: &[u8], cancelled: &AtomicBool,
+fn write_asset(layout: &AttemptLayout, width: u32, height: u32, rgba: &[u8], cancelled: &impl Fn() -> bool,
     inventory: &mut Vec<ImageFile>,
 ) -> io::Result<ArtifactRef> {
     let mut hasher = blake3::Hasher::new();
@@ -476,7 +456,7 @@ fn write_asset(layout: &AttemptLayout, width: u32, height: u32, rgba: &[u8], can
     // Clean up only a temporary file created by this job.
     let output = OpenOptions::new().write(true).create_new(true).open(&pending)?;
     let encoded = encode(output, width, height, rgba).and_then(|bytes| {
-        if cancelled.load(Acquire) {
+        if cancelled() {
             Err(io::Error::from(io::ErrorKind::Interrupted))
         } else {
             super::super::move_file(&pending, &destination, false).map(|()| bytes)
@@ -517,6 +497,8 @@ fn one_cursor_result_retires_only_one_observation_with_the_same_stamp() {
     assert_eq!(first[0].observed.state.handle, 1);
     assert_eq!(tracker.pending.len(), 1);
     drop(writer);
+    assert!(tracker.take_owner_lost());
+    assert!(!tracker.take_owner_lost());
     let remaining = tracker.results();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].observed.state.handle, 2);
@@ -550,7 +532,8 @@ fn cursor_assets_reuse_only_inventoried_files_and_keep_mask_failures_local() {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     fs::create_dir_all(root.join(crate::package::RAW_CURSORS)).unwrap();
     let layout = AttemptLayout::still_fixture(root.clone());
-    let cancelled = AtomicBool::new(false);
+    let flag = std::cell::Cell::new(false);
+    let cancelled = || flag.get();
     let mut inventory = Vec::new();
     let image = || Pixels {
         width: 2, height: 1, hotspot: (1, 0), rgba: vec![0, 0, 0, 255, 0, 0, 0, 0],
@@ -573,11 +556,11 @@ fn cursor_assets_reuse_only_inventoried_files_and_keep_mask_failures_local() {
     assert!(write_assets(&layout, image(), &cancelled, &mut inventory).is_err());
     assert_eq!(fs::read(&pending).unwrap(), b"existing");
     fs::remove_file(&pending).unwrap();
-    cancelled.store(true, Release);
+    flag.set(true);
     assert!(write_assets(&layout, image(), &cancelled, &mut inventory).is_err());
     assert!(!pending.exists() && !root.join(&mask).exists());
     assert_eq!(inventory.len(), 1);
-    cancelled.store(false, Release);
+    flag.set(false);
     assert!(write_assets(&layout, image(), &cancelled, &mut inventory).is_ok());
     assert_eq!(inventory, saved);
     fs::remove_file(root.join(&mask)).unwrap();
@@ -587,7 +570,7 @@ fn cursor_assets_reuse_only_inventoried_files_and_keep_mask_failures_local() {
 }
 
 #[test]
-fn standard_and_full_cursor_paths_skip_pixels_and_retry_only_when_space_returns() {
+fn standard_cursor_skips_pixels_and_full_fifo_keeps_the_newest_asset() {
     let (mut writer, port) = Writer::connect(Default::default(), Default::default());
     let mut tracker = Tracker::start(port);
     tracker.standards = vec![(1, "arrow")];
@@ -602,16 +585,14 @@ fn standard_and_full_cursor_paths_skip_pixels_and_retry_only_when_space_returns(
         assert!(matches!(row.kind, ResultKind::State { asset: CustomAsset::Pending }));
     }
     let next = state(QUEUE + 2);
-    let full = tracker.observe(next, || Some(QpcTick(10)), || panic!()).unwrap();
-    assert!(matches!(full.kind, ResultKind::State { asset: CustomAsset::Unavailable("cursor_asset_queue") }));
-    assert!(tracker.observe(next, || Some(QpcTick(11)), || panic!()).is_none());
+    let full = tracker.observe(next, || Some(QpcTick(10)), pixels).unwrap();
+    assert!(matches!(full.kind, ResultKind::State { asset: CustomAsset::Pending }));
+    assert_eq!(tracker.pending.len(), QUEUE);
     let first = writer.jobs.try_recv().unwrap();
+    assert_eq!(first.observed.state.handle, 3);
     writer.returning.send(Completion { observed: first.observed, resolved: None, kind: ResultKind::Asset });
     assert_eq!(tracker.results().len(), 1);
-    let retried = tracker.observe(next, || Some(QpcTick(12)), pixels).unwrap();
-    assert_eq!(retried.received(), QpcTick(12));
-    assert!(matches!(retried.kind, ResultKind::State { asset: CustomAsset::Pending }));
-    assert_eq!(tracker.pending.len(), QUEUE);
+    assert_eq!(tracker.pending.len(), QUEUE - 1);
     assert!(tracker.observe(next, || panic!(), || panic!()).is_none());
 }
 
@@ -644,8 +625,8 @@ fn stop_keeps_ready_cursor_and_expires_only_unfinished_work() {
     assert!(rows[0].resolved.is_some());
     assert_eq!(rows[1].received(), QpcTick(2));
     assert!(rows[1].resolved.is_none());
-    assert!(writer.cancelled.load(Acquire));
-    assert!(!writer.owner_lost.load(Acquire));
+    assert!(writer.jobs.is_closed());
+    assert!(!tracker.take_owner_lost());
     writer.returning.send(Completion { observed: observed(2), resolved: None, kind: ResultKind::Asset });
     assert!(tracker.results().is_empty());
 }

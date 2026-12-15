@@ -89,6 +89,8 @@ fn accepted_history_equivalence_uses_domains_and_runs_not_revision() {
     let directory = dir.0.join("two-period-index");
     let mut mixed = History::closed(Domains::Closed(vec![ordinary, elevated]), &source, &directory, &|| Ok(())).unwrap();
     assert!(!directory.join("1.idx").exists());
+    let later = Bounds::new(SessionTimeUs(105), SessionTimeUs(105)).unwrap();
+    assert!(!mixed.permits_capture(2, elevated.source, later, &|| Ok(())).unwrap());
     for (time, expected) in [(0, true), (29, true), (30, false)] {
         let at = SessionTimeUs(time);
         assert_eq!(mixed.permits_capture(1, ordinary.source, Bounds::new(at, at).unwrap(), &|| Ok(())).unwrap(), expected);
@@ -119,14 +121,21 @@ fn accepted_history_equivalence_uses_domains_and_runs_not_revision() {
     let (mut staged, original) = history_and_source(&dir, "staged", 100, &[(0,true)]);
     let (_, equivalent) = history_and_source(&dir, "late-outside", 100, &[(0,true), (120,false)]);
     let stage = dir.0.join("staged");
-    let apply = |staged: &mut History, source: &super::journal::SourceOrder|
-        staged.apply_sealed(&original, source, &stage.join("resolved"),
-            &stage.join("context.jsonl"), &clock(1,100), &|| Ok(())).unwrap();
+    let apply = |staged: &mut History, source: &super::journal::SourceOrder, expected: bool| {
+        let began = std::time::Instant::now();
+        let decision = staged.apply_sealed(&original, source, &stage.join("resolved"),
+            &stage.join("context.jsonl"), &clock(1,100), &|| Ok(()));
+        let actual = match decision { Ok(true) => "true", Ok(false) => "false", Err(_) => "error" };
+        println!("PERF_STOP comparison provisional={} sealed={} expected={expected} actual={actual} elapsed_us={}",
+            original.revision(), source.revision(), began.elapsed().as_micros());
+        decision.unwrap()
+    };
     assert!(!stage.join("index/1.idx").exists());
-    assert!(!apply(&mut staged, &equivalent));
+    assert!(!apply(&mut staged, &original, false));
+    assert!(!apply(&mut staged, &equivalent, false));
     assert!(!stage.join("final-index").exists());
     let (mut reference, changed) = history_and_source(&dir, "late-inside", 100, &[(0,true), (30,false), (50,true)]);
-    assert!(apply(&mut staged, &changed));
+    assert!(apply(&mut staged, &changed, true));
     assert!(!stage.join("final-index/1.idx").exists());
     assert!(!stage.join("index/1.idx").exists());
     assert!(staged.same_decisions(&mut reference, &|| Ok(())).unwrap());
@@ -154,6 +163,10 @@ fn accepted_history_equivalence_uses_domains_and_runs_not_revision() {
     // Loss of the sealed source order must fail the final comparison.
     let (mut check_history, prior) = history_and_source(&dir, "damaged-prior", 100, &[(0,true)]);
     fs::remove_dir_all(dir.0.join("fragmented-inside/sources")).unwrap();
-    assert!(check_history.apply_sealed(&prior, &inside, &stage.join("verify-damaged"),
-        &context, &clock(1,100), &|| Ok(())).is_err());
+    let began = std::time::Instant::now();
+    let damaged = check_history.apply_sealed(&prior, &inside, &stage.join("verify-damaged"),
+        &context, &clock(1,100), &|| Ok(()));
+    println!("PERF_STOP damaged provisional={} sealed={} expected=error actual={} elapsed_us={}",
+        prior.revision(), inside.revision(), if damaged.is_err() { "error" } else { "success" }, began.elapsed().as_micros());
+    assert!(damaged.is_err());
 }

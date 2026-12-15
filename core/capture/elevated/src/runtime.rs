@@ -13,7 +13,7 @@ pub(crate) use owner::run;
 pub use timing::HEARTBEAT;
 pub use witness::normal_capture_desktop;
 
-use std::{marker::PhantomData, sync::{Arc, atomic::{AtomicU8, Ordering::{AcqRel, Acquire, Release}}}, time::Instant};
+use std::{marker::PhantomData, sync::{Arc, mpsc::SyncSender, atomic::{AtomicU8, Ordering::{AcqRel, Acquire, Release}}}, time::Instant};
 
 use screen_fix_protocol::ipc::{PacketError, elevated::{
     GrantedInput,
@@ -108,6 +108,7 @@ pub struct RecorderLanes {
 }
 
 struct Lane<T> {
+    cancel_on_drop: bool,
     pipe: Arc<Pipe>,
     connection: Arc<Connection>,
     next: u64,
@@ -122,6 +123,7 @@ impl<T: Record> Lane<T> {
         Self {
             pipe: Arc::clone(pipe),
             connection: Arc::clone(connection),
+            cancel_on_drop: true,
             next: T::FIRST_SEQUENCE,
             expired,
             frame: vec![0; runtime::capacity::<T>()],
@@ -129,14 +131,17 @@ impl<T: Record> Lane<T> {
         }
     }
 
-    fn complete<R>(&mut self, result: Result<R>) -> Result<R> {
+    fn complete<R>(&mut self, result: Result<R>, report: Option<&SyncSender<Failure>>) -> Result<R> {
         erase(&mut self.frame);
-        if result.is_ok() {
-            self.next += 1;
+        if let Err(failure) = &result {
+            // R12 §32: the Recorder offers the cause before cancellation can
+            // wake another lane. Never resume after a partial operation.
+            match report {
+                Some(first) => self.connection.stop.record_failure(first, *failure),
+                None => self.connection.stop.cancel(),
+            }
         } else {
-            // A caller must never resume after a partial operation or
-            // reinterpret a later packet as the failed packet.
-            self.connection.stop.cancel();
+            self.next += 1;
         }
         result
     }
@@ -144,7 +149,7 @@ impl<T: Record> Lane<T> {
 
 impl<T> Drop for Lane<T> {
     fn drop(&mut self) {
-        self.connection.stop.cancel();
+        if self.cancel_on_drop { self.connection.stop.cancel(); }
         erase(&mut self.frame);
     }
 }
@@ -156,12 +161,19 @@ impl<T: Record> Sender<T> {
         Self(Lane::new(pipe, connection, expired))
     }
 
-    pub fn send(&mut self, value: &T, until: Instant) -> Result<()> {
-        self.send_inner(value, until, None).map(|_| ())
+    /// Collector status writes use the collector's own failure handling.
+    pub(crate) fn send(&mut self, value: &T, until: Instant) -> Result<()> {
+        self.send_inner(value, until, None, None).map(|_| ())
+    }
+
+    /// The Recorder owns a single first-failure channel for all directions.
+    pub fn send_recorded(&mut self, value: &T, until: Instant, first: &SyncSender<Failure>) -> Result<()> {
+        self.send_inner(value, until, None, Some(first)).map(|_| ())
     }
 
     fn send_inner(
         &mut self, value: &T, until: Instant, scope: Option<(&Cancellation, &Cancellation)>,
+        report: Option<&SyncSender<Failure>>,
     ) -> Result<bool> {
         let lane = &mut self.0;
         let connection = &lane.connection;
@@ -174,7 +186,7 @@ impl<T: Record> Sender<T> {
             .map_err(|_| Failure::Protocol);
         let len = match encoded {
             Ok(len) => len,
-            Err(error) => return lane.complete(Err(error)),
+            Err(error) => return lane.complete(Err(error), report),
         };
         if scope.is_some_and(|(grant, visit)| grant.check().is_err() || visit.check().is_err()) {
             erase(&mut lane.frame);
@@ -185,7 +197,7 @@ impl<T: Record> Sender<T> {
                 erase(&mut lane.frame);
                 Ok(false)
             }
-            result => lane.complete(result).map(|()| true),
+            result => lane.complete(result, report).map(|()| true),
         }
     }
 }
@@ -197,18 +209,21 @@ impl<T: Record> Receiver<T> {
         Self(Lane::new(pipe, connection, expired))
     }
 
-    pub fn receive(&mut self, until: Instant) -> Result<T> {
-        let record = self.receive_lossy(until)?;
+    pub(crate) fn receive(&mut self, until: Instant) -> Result<T> {
+        let record = self.receive_inner(until, None)?;
         record.ok_or_else(|| {
             self.0.connection.stop.cancel();
             Failure::Protocol
         })
     }
 
-    /// Like `receive`, but a frame with valid framing whose payload does not
-    /// decode is consumed and reported as `None` (E3, §6.2). Corrupt framing
-    /// remains a transport failure.
-    pub fn receive_lossy(&mut self, until: Instant) -> Result<Option<T>> {
+    /// The Recorder consumes an undecodable payload as `None` (E3, §6.2).
+    /// Corrupt framing remains a transport failure, reported before cancel.
+    pub fn receive_lossy(&mut self, until: Instant, first: &SyncSender<Failure>) -> Result<Option<T>> {
+        self.receive_inner(until, Some(first))
+    }
+
+    fn receive_inner(&mut self, until: Instant, report: Option<&SyncSender<Failure>>) -> Result<Option<T>> {
         let lane = &mut self.0;
         let connection = &lane.connection;
         let deadline = Deadline::new(until, lane.expired, &connection.stop).peer(&connection.peer);
@@ -228,6 +243,6 @@ impl<T: Record> Receiver<T> {
                 Err(_) => Err(Failure::Protocol),
             }
         })();
-        lane.complete(result)
+        lane.complete(result, report)
     }
 }

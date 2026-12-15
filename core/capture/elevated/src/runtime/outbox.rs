@@ -28,13 +28,8 @@ pub(super) struct Item {
 #[derive(Clone)]
 pub(super) struct Outbox {
     send: fifo::Sender<Item>,
-    native_reads: mpsc::Sender<OwnerEvent>,
+    native_reads: mpsc::Sender<NativeResult>,
     owner_wake: Arc<fifo::Wake>,
-}
-
-pub(super) enum OwnerEvent {
-    Read(NativeResult),
-    HeldDelivered(screen_fix_protocol::ipc::elevated::ReadBinding, QpcTick),
 }
 
 pub(super) struct NativeResult {
@@ -52,14 +47,12 @@ pub(super) struct Positions {
 }
 
 impl Outbox {
-    pub(super) fn new(owner_wake: Arc<fifo::Wake>) -> (Self, fifo::Receiver<Item>, mpsc::Receiver<OwnerEvent>) {
+    pub(super) fn close(&self) { self.send.close(); }
+
+    pub(super) fn new(owner_wake: Arc<fifo::Wake>) -> (Self, fifo::Receiver<Item>, mpsc::Receiver<NativeResult>) {
         let (send, receive) = fifo::channel_with_capacity(Default::default(), CAPACITY);
         let (native_reads, results) = mpsc::channel();
         (Self { send, native_reads, owner_wake }, receive, results)
-    }
-
-    pub(super) fn held_delivery(&self) -> Delivery {
-        Delivery::Held(self.native_reads.clone(), self.owner_wake.clone())
     }
 
     pub(super) fn publish_native(
@@ -79,7 +72,7 @@ impl Outbox {
         let visit = focus.visit;
         let producer = producer(&evidence);
         if producer == ContextProducer::NativeRead {
-            self.native_reads.send(OwnerEvent::Read(NativeResult { grant: Arc::clone(grant), visit, evidence, delivery }))
+            self.native_reads.send(NativeResult { grant: Arc::clone(grant), visit, evidence, delivery })
                 .map_err(|_| Failure::Transport)?;
             self.owner_wake.publish();
             return Ok(true);

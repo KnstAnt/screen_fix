@@ -131,15 +131,7 @@ impl Ingress {
             if gap.first_sequence.0 <= *position { return Err(Failure::Protocol); }
             *position = gap.last_sequence.0;
         }
-        if self.pending.len() == CAPACITY {
-            let displaced = self.pending.pop_front().expect("full input staging queue");
-            let lost_at = displaced.first_qpc();
-            self.restrict(lost_at, &restrict);
-            let loss = self.pressure_at(lost_at);
-            if let Some(gap) = input_range(&displaced) {
-                merge_gap(&mut loss.gaps[gap.producer.index()], gap);
-            }
-        }
+        if self.pending.len() == CAPACITY { self.pending.pop_front(); }
         self.pending.push_back(item.evidence);
         Ok(())
     }
@@ -283,7 +275,7 @@ fn input_range(item: &InputEvidence) -> Option<ProducerGap> {
 }
 
 #[test]
-fn staging_pressure_restricts_at_the_evicted_receipt_and_keeps_fifo_order() {
+fn staging_evicts_without_restriction_and_keeps_fifo_order() {
     use std::num::{NonZeroU32, NonZeroU64};
     use screen_fix_protocol::{AdmissionEpoch, DeviceId, FocusGeneration, SourceSequence, WindowId,
         ipc::{ProcessInstance, Receipt, elevated::WindowInstance}};
@@ -297,25 +289,13 @@ fn staging_pressure_restricts_at_the_evicted_receipt_and_keeps_fifo_order() {
         keyboard_layout: 1, password_style: Some(false) };
     let mut ingress = Ingress::new(visit, focus, QpcTick(1), QpcTick(1));
     let now = QpcTick(1000);
-    let restrict = |_, _| {};
+    let restrict = |_, _| panic!("eviction must not restrict the visit");
     for index in 1..=CAPACITY + 2 {
         let receipt = Receipt { sequence: SourceSequence(index as u64), qpc: QpcTick(index as i64 + 10), message_tick_ms: None };
         let evidence = InputEvidence::DeviceRemoved { receipt, id: DeviceId(1) };
         ingress.input(GrantedInput { visit, evidence }, now, restrict).unwrap();
     }
-    let loss = ingress.take_pressure().unwrap();
-    assert_eq!(loss.before, QpcTick(11));
-    let gap = loss.gaps[Producer::DeviceNotifications.index()].unwrap();
-    assert_eq!((gap.first_sequence, gap.last_sequence), (SourceSequence(1), SourceSequence(2)));
-    assert_eq!((gap.first_qpc, gap.last_qpc), (QpcTick(11), QpcTick(12)));
-    ingress.sources.fill(Some(now));
-    ingress.context = Some((now, now));
-    let certificate = ingress.certificate(None).unwrap();
-    assert_eq!(certificate.before, QpcTick(11));
-    assert!(ingress.can_synchronize(visit, QpcTick(10)));
-    ingress.take(certificate, |_| panic!("input beyond loss was certified"));
-    assert!(!ingress.can_synchronize(visit, QpcTick(10)));
-    assert!(ingress.can_synchronize(visit, QpcTick(11)));
-    assert!(!ingress.can_synchronize(VisitBinding { epoch: AdmissionEpoch(2), ..visit }, QpcTick(11)));
+    assert!(ingress.take_pressure().is_none());
+    assert!(ingress.pressure_before().is_none());
     assert!(ingress.drain().map(|event| event.first_qpc().0).eq(13..=CAPACITY as i64 + 12));
 }

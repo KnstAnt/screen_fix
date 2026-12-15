@@ -163,3 +163,124 @@ fn e1_transfer_types_are_send() {
 
 #[path = "event_api_tests/e4.rs"]
 mod e4;
+
+/// Exercise the ordinary native dependency (not native's cfg(test) counters).
+#[test]
+#[ignore = "Release FIFO transport comparison in isolated cargo processes"]
+fn fifo_transport_matrix() {
+    use super::pipeline::channel::{self, Delivery};
+    use std::thread;
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+
+    fn cpu_ticks() -> Option<u64> {
+        // Same handle query and FILETIME conversion as native process_instance.
+        let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(),
+            FILETIME::default(), FILETIME::default());
+        let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+        if ok == 0 { println!("PERF_LAST phase=fifo_cpu expected=success actual=query_failed"); }
+        if ok == 0 { return None; }
+        let ticks = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);
+        Some(ticks(kernel) + ticks(user))
+    }
+
+    // A producer drops the displaced payload before send_counted returns.
+    // Count those releases independently of optional transport diagnostics.
+    // Successful reads take the timestamp and never count as evictions.
+    thread_local! { static RELEASED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    struct Sample(Option<Instant>);
+    impl Sample {
+        fn elapsed(mut self) -> u128 { self.0.take().unwrap().elapsed().as_nanos() }
+    }
+    impl Drop for Sample {
+        fn drop(&mut self) {
+            if self.0.is_some() { RELEASED.with(|count| count.set(count.get() + 1)); }
+        }
+    }
+
+    const N: usize = 200_000;
+    for producers in [1, 4] {
+        for case in ["empty", "working", "overflow"] {
+            for repeat in 0..=5 {
+                let dev = cfg!(feature = "dev-log");
+                println!("PERF_LAST phase=fifo_begin dev={dev} case={case} producers={producers} repeat={repeat}");
+                let (send, mut recv) = channel::channel::<Sample>(Default::default());
+                let mut samples = Vec::with_capacity(N);
+                let mut evicted = 0;
+                let mut closed = 0;
+                let (wall_ns, cpu_100ns) = thread::scope(|scope| {
+                    let mut writers = Vec::with_capacity(producers);
+                    // Both versions include producer startup and join. Empty
+                    // polls keep the requested number of idle senders alive.
+                    let idle = (case == "empty").then(|| vec![send.clone(); producers]);
+                    let cpu = cpu_ticks().expect("CPU baseline unavailable");
+                    let start = Instant::now();
+                    if case != "empty" {
+                        for i in 0..producers {
+                            let tx = send.clone();
+                            let writer = thread::Builder::new().spawn_scoped(scope, move || {
+                                let mut losses = (0usize, 0usize);
+                                for _ in 0..N / producers {
+                                    match tx.send_counted(Sample(Some(Instant::now())), |_| ()) {
+                                        Delivery::Queued => {}
+                                        Delivery::Evicted(()) => losses.0 += 1,
+                                        Delivery::Closed => losses.1 += 1,
+                                    }
+                                }
+                                let released = RELEASED.with(|count| count.get());
+                                let displaced = released.checked_sub(losses.1).expect("closed payload was not released");
+                                if dev { assert_eq!(losses.0, displaced, "eviction diagnostics disagree with releases"); }
+                                (displaced, losses.1)
+                            }).unwrap_or_else(|_| {
+                                println!("PERF_LAST phase=fifo_spawn expected={producers} actual={i} reason=spawn_failed");
+                                panic!("FIFO producer unavailable")
+                            });
+                            writers.push(writer);
+                        }
+                    }
+                    drop(send);
+                    if case == "empty" {
+                        for _ in 0..N {
+                            let at = Instant::now();
+                            if recv.try_recv().is_ok() {
+                                println!("PERF_LAST phase=fifo_empty expected=empty actual=received");
+                                panic!("Unexpected FIFO payload")
+                            }
+                            samples.push(at.elapsed().as_nanos());
+                        }
+                    } else if case == "working" {
+                        while !recv.is_drained() {
+                            if let Ok(at) = recv.try_recv() { samples.push(at.elapsed()); }
+                        }
+                    }
+                    for writer in writers {
+                        let lost = writer.join().unwrap_or_else(|_| {
+                            println!("PERF_LAST phase=fifo_join expected=success actual=producer_failed");
+                            panic!("FIFO producer failed")
+                        });
+                        evicted += lost.0;
+                        closed += lost.1;
+                    }
+                    if case == "overflow" {
+                        while let Ok(at) = recv.try_recv() { samples.push(at.elapsed()); }
+                    }
+                    let wall = start.elapsed().as_nanos();
+                    let used = cpu_ticks().expect("CPU sample unavailable") - cpu;
+                    drop(idle);
+                    (wall, used)
+                });
+                let sent = if case == "empty" { 0 } else { N };
+                let received = if case == "empty" { 0 } else { samples.len() };
+                let expected = if case == "overflow" { channel::CAPACITY } else { sent.saturating_sub(evicted) };
+                let drained = recv.is_drained();
+                println!("PERF_LAST phase=fifo_verify dev={dev} case={case} producers={producers} repeat={repeat} expected_received={expected} actual_received={received} sent={sent} evicted={evicted} expected_closed=0 closed={closed} drained={drained} wall_ns={wall_ns}");
+                assert!(drained && closed == 0 && received == expected && received + evicted == sent);
+                assert!(!samples.is_empty() && wall_ns > 0);
+                if repeat != 0 {
+                    let dist = super::fixture_distribution(&mut samples);
+                    let ops_s = N as u128 * 1_000_000_000 / wall_ns;
+                    println!("PERF_FIFO transport dev={dev} case={case} producers={producers} repeat={repeat} capacity={} ops={N} sent={sent} received={received} evicted={evicted} closed={closed} wall_ns={wall_ns} cpu_100ns={cpu_100ns} ops_s={ops_s} distribution_ns={dist}", channel::CAPACITY);
+                }
+            }
+        }
+    }
+}

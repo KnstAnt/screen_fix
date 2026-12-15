@@ -10,8 +10,9 @@ mod cache;
 pub(super) use images::Progress as ImageProgress;
 pub(super) use bundles::Prepared;
 
-use std::{fs, io, path::{Path, PathBuf}, sync::{Arc,
-    atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use std::{fs, io, path::{Path, PathBuf}, sync::Arc, time::{Duration, Instant}};
+#[cfg(any(test, feature = "dev-log"))]
+use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::{sync::{Mutex, PoisonError}, thread};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,7 @@ use crate::{package::{metadata::{MonitorVideo, SelectedSourceKind},
     protocol::{AdmissionEpoch, ClockOrigin, SessionTimeUs, StreamId}};
 #[cfg(test)]
 use crate::{package::revocation::timeline::Span, session::AdmissionBoundary};
-use super::{context::FramePolicy, controller::WorkerSession, repair};
+use super::{controller::WorkerSession, repair, video::Withdrawal};
 
 pub(super) const CLEANUP_PERIOD: Duration = Duration::from_secs(60);
 
@@ -107,7 +108,7 @@ impl Epochs {
             RepairUpdate::Epoch(entry) => {
                 self.entries.insert(entry.value.epoch, entry);
                 self.revision = entry.updated;
-                cache::Changes::registration(entry.updated)
+                cache::Changes::registration(entry.updated, entry.value.epoch)
             }
             RepairUpdate::History(change, prefix) => {
                 if self.readable.is_none_or(|old| old.rows < prefix.rows) { self.readable = Some(prefix); }
@@ -128,12 +129,13 @@ struct Shared {
     evidence: Recorder<Raw>,
     #[cfg(test)] registration: Mutex<Registration>,
     mp4_updates: std::sync::OnceLock<super::pipeline::channel::Sender<BundleUpdate>>,
-    png_updates: std::sync::OnceLock<super::pipeline::channel::Sender<MediaUpdate>>,
+    png_updates: std::sync::OnceLock<super::pipeline::channel::Sender<RepairUpdate>>,
+    mp4_withdrawals: std::sync::OnceLock<super::pipeline::channel::Sender<Withdrawal>>,
+    png_withdrawals: std::sync::OnceLock<super::pipeline::channel::Sender<Withdrawal>>,
     install: super::pipeline::channel::Sender<Prepared>,
     frames_commands: super::pipeline::channel::Sender<super::video::JournalCommand>,
     #[cfg(test)] fixture_withdrawal_time: std::sync::OnceLock<SessionTimeUs>,
     #[cfg(test)] fixture_frames: Mutex<Option<crate::package::journal::JournalFile>>,
-    cancel: AtomicBool,
     wake: Arc<super::pipeline::Wake>,
     #[cfg(any(test, feature = "dev-log"))]
     snapshot_number: std::sync::atomic::AtomicU64,
@@ -150,14 +152,7 @@ enum BundleUpdate {
         replacements: Vec<crate::package::metadata::SegmentSummary>,
         version: u64, prefix: crate::package::journal::ReadablePrefix },
     Prefix { version: u64, prefix: crate::package::journal::ReadablePrefix },
-    Media(MediaUpdate),
     PublishedWithdrawal { id: crate::protocol::FrameId, captured: SessionTimeUs, through: u64 },
-}
-
-#[derive(Clone, Copy)]
-enum MediaUpdate {
-    Repair(RepairUpdate),
-    Withdrawal { id: crate::protocol::FrameId, captured: SessionTimeUs },
 }
 
 // An admission is registered once and may subsequently be closed once.
@@ -175,23 +170,40 @@ pub(super) struct Epoch {
 pub(super) struct Owner {
     pub(super) epochs: super::pipeline::channel::Sender<Epoch>,
     handle: Handle,
-    join: Option<std::sync::mpsc::Receiver<()>>,
     live_result: std::sync::mpsc::Receiver<io::Result<Withdrawals>>,
     closed_jobs: Option<std::sync::mpsc::SyncSender<repair::ClosedSegment>>,
     history: Option<std::sync::mpsc::Receiver<io::Result<()>>>,
 }
 impl Owner {
-    pub fn start(root: &Path, worker: &WorkerSession, evidence: Recorder<Raw>, policy: &FramePolicy,
+    pub fn start(root: &Path, worker: &WorkerSession, evidence: Recorder<Raw>,
         install: super::pipeline::channel::Sender<Prepared>, frames_commands: super::pipeline::channel::Sender<super::video::JournalCommand>) -> io::Result<Self> {
         let handle = Handle::create(root, worker, evidence, install, frames_commands)?;
         let (epochs, transitions) = super::pipeline::channel::channel(handle.0.evidence.wake.clone());
         let (video, updates) = super::pipeline::channel::channel(handle.0.wake.clone());
-        handle.0.mp4_updates.set(video.clone()).map_err(|_| invalid())?;
-        let revisions = policy.connect_repair_revisions(handle.0.wake.clone()).ok_or_else(invalid)?;
+        // A published withdrawal follows its Frames prefix. A direct capture
+        // withdrawal has its own age limit and needs no inventory or epoch.
+        let (history, changes) = super::pipeline::channel::channel(handle.0.wake.clone());
+        let (direct, withdrawals) = super::pipeline::channel::channel(handle.0.wake.clone());
+        #[cfg(feature = "dev-log")]
+        {
+            video.classify(&["Published", "Installed", "Prefix", "PublishedWithdrawal"], |update| match update {
+                BundleUpdate::Published(_) => 0,
+                BundleUpdate::Installed { .. } => 1,
+                BundleUpdate::Prefix { .. } => 2,
+                BundleUpdate::PublishedWithdrawal { .. } => 3,
+            });
+            history.classify(&["Epoch", "History"], |update| match update {
+                RepairUpdate::Epoch(_) => 0,
+                RepairUpdate::History(..) => 1,
+            });
+            direct.classify(&["Withdrawal"], |_| 0);
+        }
+        handle.0.mp4_withdrawals.set(direct).map_err(|_| invalid())?;
+        handle.0.mp4_updates.set(video).map_err(|_| invalid())?;
         let target = handle.clone();
         let (live_done, live_result) = std::sync::mpsc::sync_channel(1);
         let (closed_jobs, jobs) = std::sync::mpsc::sync_channel::<repair::ClosedSegment>(1);
-        let join = worker.start_package_owner("live-media-repair", move || {
+        worker.start_package_owner("live-media-repair", crate::package::diagnostics::FailureComponent::Video, move || {
             target.0.worker.bind_correction_input(super::controller::CorrectionOwner::Video);
             target.0.wake.bind();
             target.0.worker.pipeline_notify().connect_repair(&target.0.wake);
@@ -207,15 +219,23 @@ impl Owner {
                     return;
                 }
             };
-            let result = target.run(revisions, updates);
+            let result = target.run(updates, changes, withdrawals);
             let success = result.is_ok();
             if live_done.send(target.report_result(result)).is_ok() && success {
                 while let Ok(job) = jobs.recv() { job.execute(&target.0.worker); }
             }
         })?;
-        let mut owner = Self { handle, epochs, join: Some(join), history: None, live_result, closed_jobs: Some(closed_jobs) };
-        owner.history = Some(owner.handle.attach_history(transitions, video)?);
+        let mut owner = Self { handle, epochs, history: None, live_result, closed_jobs: Some(closed_jobs) };
+        owner.history = Some(owner.handle.attach_history(transitions, history)
+            .inspect_err(|_| owner.close_inputs())?);
         Ok(owner)
+    }
+
+    fn close_inputs(&self) {
+        self.epochs.close();
+        // Both senders are installed before launching the correction owner.
+        if let Some(withdrawals) = self.handle.0.mp4_withdrawals.get() { withdrawals.close(); }
+        if let Some(updates) = self.handle.0.mp4_updates.get() { updates.close(); }
     }
 
     pub fn handle(&self) -> Handle { self.handle.clone() }
@@ -227,8 +247,7 @@ impl Owner {
             let mut registry = self.handle.0.registration.lock().unwrap_or_else(PoisonError::into_inner);
             registry.closed = true;
         }
-        self.epochs.close();
-        self.handle.0.mp4_updates.get().ok_or_else(invalid)?.close();
+        self.close_inputs();
         let history = self.history.take().ok_or_else(invalid)?.recv().map_err(|_| invalid()).and_then(|result| result);
         let video_result = self.live_result.recv().map_err(|_| invalid()).and_then(|result| result);
         let withdrawals = history.and(video_result)?;
@@ -244,34 +263,32 @@ impl Owner {
         self.closed_jobs.as_ref().ok_or_else(invalid)?.send(job).map_err(|_| invalid())
     }
 
-    pub fn join_closed(&mut self) -> io::Result<()> {
+    pub fn close_jobs(&mut self) {
+        // Each closed segment has already returned its mapping or an error.
         drop(self.closed_jobs.take());
-        self.join.take().ok_or_else(invalid)?.recv().map_err(|_| invalid())
     }
 
     #[cfg(test)]
     pub fn finish(&mut self, video: &mut [MonitorVideo]) -> io::Result<Withdrawals> {
         let result = self.finish_live(video);
-        self.join_closed()?;
+        self.close_jobs();
         result
     }
 }
 impl Drop for Owner {
     fn drop(&mut self) {
         drop(self.closed_jobs.take());
-        if let Some(join) = self.join.take() {
-            self.handle.0.cancel.store(true, Ordering::Release);
+        if self.history.is_some() {
             // Make the same cancellation visible inside the reused codec
             // scheduler, not just between bundle operations.
             let error = super::unavailable("Live correction ownership ended before final handoff")
                 .to_error(crate::package::diagnostics::FailureComponent::Video);
-            if self.history.is_some() && self.handle.0.worker.started() && !self.handle.0.worker.attempt_failed() {
+            if self.handle.0.worker.started() && !self.handle.0.worker.attempt_failed() {
                 self.handle.0.worker.report_fault(crate::session::fault::FaultReport::attempt(&error));
             }
-            self.handle.wake();
-            self.handle.0.evidence.wake.publish();
+            self.close_inputs();
             if let Some(history) = self.history.take() { let _ = history.recv(); }
-            let _ = join.recv();
+            let _ = self.live_result.recv();
         }
     }
 }
@@ -286,16 +303,17 @@ impl Handle {
         Ok(Handle(Arc::new(Shared { root: directory, worker: worker.clone(), evidence, install, frames_commands,
             #[cfg(test)] registration: Mutex::new(Registration { #[cfg(test)] fixture_epochs: Default::default(), #[cfg(test)] closed: false, #[cfg(test)] fixture_failed: false, #[cfg(test)] frames: None, #[cfg(test)] frames_version: 0 }),
             png_updates: Default::default(), mp4_updates: Default::default(),
+            png_withdrawals: Default::default(), mp4_withdrawals: Default::default(),
             #[cfg(test)] fixture_withdrawal_time: Default::default(),
             #[cfg(test)] fixture_frames: Mutex::new(None),
-            cancel: AtomicBool::new(false), wake: Arc::new(super::pipeline::Wake::default()),
+            wake: Arc::new(super::pipeline::Wake::default()),
             #[cfg(any(test, feature = "dev-log"))]
             snapshot_number: std::sync::atomic::AtomicU64::new(0) })))
     }
 
     fn submit(&self, job: Prepared) -> io::Result<()> {
         match self.0.install.send_counted(job, |_| ()) {
-            super::pipeline::channel::Delivery::Queued => Ok(()),
+            super::pipeline::channel::Delivery::Queued | super::pipeline::channel::Delivery::Evicted(()) => Ok(()),
             super::pipeline::channel::Delivery::Closed if self.0.worker.stop_requested() => Ok(()),
             _ => Err(technical_error(io::ErrorKind::BrokenPipe, "The prepared Frames correction was not delivered")),
         }
@@ -303,24 +321,26 @@ impl Handle {
 
     pub fn wake(&self) { self.0.wake.publish(); }
     fn check(&self) -> io::Result<()> {
-        if self.0.cancel.load(Ordering::Acquire) { return Err(technical_error(io::ErrorKind::Other, "Live correction cancelled")); }
         self.0.worker.check_media_repair()
     }
-    fn check_snapshot(&self, stop_sensitive: bool) -> io::Result<()> {
+    fn check_snapshot(&self, stop_sensitive: bool, worker: &WorkerSession) -> io::Result<()> {
+        self.check_operation(stop_sensitive, worker)?;
+        if self.0.evidence.failed() { return Err(invalid()); }
+        Ok(())
+    }
+
+    fn check_operation(&self, stop_sensitive: bool, worker: &WorkerSession) -> io::Result<()> {
         if stop_sensitive && self.0.worker.stop_requested() {
             return Err(technical_error(io::ErrorKind::Interrupted, "Transfer PNG correction to the final owner"));
         }
-        if self.0.evidence.failed() { return Err(invalid()); }
-        self.check()
+        worker.check_media_repair()
     }
     #[cfg(test)]
     pub fn fixture_registration_revision(&self) -> u64 {
         self.0.registration.lock().unwrap_or_else(PoisonError::into_inner).fixture_epochs.revision
     }
+    #[cfg(test)]
     pub fn attempt_origin(&self) -> Option<ClockOrigin> { self.0.worker.attempt_origin() }
-    pub fn observation_time(&self) -> io::Result<Option<SessionTimeUs>> {
-        Self::observation_at(self.attempt_origin())
-    }
     pub(in crate::platform::windows) fn observation_at(origin: Option<ClockOrigin>) -> io::Result<Option<SessionTimeUs>> {
         origin.map(|clock|
             clock.time(super::clock::qpc().map_err(repair::video_error)?).map_err(|_| invalid())).transpose()
@@ -351,7 +371,7 @@ impl Handle {
             if registry.closed || registry.fixture_failed { Err(invalid()) } else {
                 let result = registry.fixture_epochs.apply(next);
                 if let Ok(Some(entry)) = &result {
-                    cache::Changes::include(&mut registry.fixture_epochs.changes, cache::Changes::registration(entry.updated));
+                    cache::Changes::include(&mut registry.fixture_epochs.changes, cache::Changes::registration(entry.updated, entry.value.epoch));
                 }
                 if result.is_err() { registry.fixture_failed = true; }
                 result
@@ -360,7 +380,7 @@ impl Handle {
         match result {
             Ok(None) => Ok(()),
             Ok(Some(entry)) => {
-                if let Some(output) = self.0.png_updates.get() { output.send(MediaUpdate::Repair(RepairUpdate::Epoch(entry))); }
+                if let Some(output) = self.0.png_updates.get() { output.send(RepairUpdate::Epoch(entry)); }
                 self.wake();
                 self.0.worker.pipeline_notify().correction_changed();
                 Ok(())
@@ -384,13 +404,13 @@ impl Handle {
     }
     #[cfg(test)]
     fn snapshot(&self, stop_sensitive: bool) -> io::Result<Snapshot> {
-        self.snapshot_from(stop_sensitive, None)
+        self.snapshot_from(stop_sensitive, self.attempt_origin(), None)
     }
 
-    fn snapshot_from(&self, stop_sensitive: bool, published: Option<crate::package::journal::ReadablePrefix>) -> io::Result<Snapshot> {
+    fn snapshot_from(&self, stop_sensitive: bool, origin: Option<ClockOrigin>, published: Option<crate::package::journal::ReadablePrefix>) -> io::Result<Snapshot> {
         let owner = if stop_sensitive { super::controller::CorrectionOwner::Png } else { super::controller::CorrectionOwner::Video };
         let worker = self.0.worker.start_correction(owner)?;
-        self.read_snapshot(stop_sensitive, &worker, || match published {
+        self.read_snapshot(stop_sensitive, &worker, origin, || match published {
             Some(prefix) => self.0.evidence.written_prefix(prefix),
             None => self.read_prefix(stop_sensitive, &worker, None),
         })
@@ -398,17 +418,16 @@ impl Handle {
 
     fn read_prefix(&self, stop_sensitive: bool, worker: &WorkerSession, published: Option<crate::package::journal::ReadablePrefix>) -> io::Result<Provisional<Raw>> {
         self.0.evidence.snapshot_from(crate::package::journal::Flush::Buffered, published, &|| {
-            worker.check_media_repair()?;
-            self.check_snapshot(stop_sensitive)
+            self.check_operation(stop_sensitive, worker)
         })
     }
 
-    fn read_snapshot(&self, stop_sensitive: bool, worker: &WorkerSession, prefix: impl FnOnce() -> io::Result<Provisional<Raw>>) -> io::Result<Snapshot> {
+    fn read_snapshot(&self, stop_sensitive: bool, worker: &WorkerSession, origin: Option<ClockOrigin>, prefix: impl FnOnce() -> io::Result<Provisional<Raw>>) -> io::Result<Snapshot> {
         crate::platform::windows::trace_result!(HistorySnapshot, [0; 3], {
-        self.check_snapshot(stop_sensitive)?;
+        self.check_snapshot(stop_sensitive, worker)?;
         #[cfg(any(test, feature = "dev-log"))]
         let _number = self.0.snapshot_number.fetch_add(1, Ordering::Relaxed);
-        let clock = worker.attempt_origin().ok_or_else(invalid)?;
+        let clock = origin.ok_or_else(invalid)?;
         let prefix = prefix()?;
         worker.check_media_repair()?;
         let fence = clock.time(super::clock::qpc().map_err(repair::video_error)?).map_err(|_| invalid())?;
@@ -419,16 +438,17 @@ impl Handle {
     }
     fn report_result<T>(&self, result: io::Result<T>) -> io::Result<T> {
         result.map_err(|error| {
-            if self.0.cancel.load(Ordering::Acquire) { return error; }
+            if self.0.worker.attempt_failed() { return error; }
             repair::video_error(self.failure(error))
         })
     }
 
     fn attach_history(&self, mut transitions: super::pipeline::channel::Receiver<Epoch>,
-        video: super::pipeline::channel::Sender<BundleUpdate>) -> io::Result<std::sync::mpsc::Receiver<io::Result<()>>> {
+        video: super::pipeline::channel::Sender<RepairUpdate>) -> io::Result<std::sync::mpsc::Receiver<io::Result<()>>> {
         let target = self.clone();
         let mut epochs = Epochs::default();
         let mut history = cache::History::default();
+        let mut history_origin = None;
         let mut observed = None;
         let (done, completion) = std::sync::mpsc::sync_channel(1);
         self.0.evidence.service_history(Box::new(move |file| {
@@ -436,14 +456,14 @@ impl Handle {
             #[cfg(test)]
             target.0.worker.bind_correction_input(super::controller::CorrectionOwner::History);
             let step = (|| -> io::Result<bool> {
-                if target.0.cancel.load(Ordering::Acquire) || transitions.is_closed() {
+                if transitions.is_closed() || target.0.worker.attempt_failed() {
                     #[cfg(feature = "dev-log")]
                     history.report_operations(epochs.revision);
                     return Ok(false);
                 }
                 let send = |update| {
-                    video.send(BundleUpdate::Media(MediaUpdate::Repair(update)));
-                    if let Some(png) = target.0.png_updates.get() { png.send(MediaUpdate::Repair(update)); }
+                    video.send(update);
+                    if let Some(png) = target.0.png_updates.get() { png.send(update); }
                 };
                 for _ in 0..super::pipeline::channel::CAPACITY {
                     let Ok(next) = transitions.try_recv() else { break; };
@@ -452,7 +472,8 @@ impl Handle {
                 let rows = file.written_rows();
                 if epochs.revision != 0 && observed != Some(rows) {
                     let worker = target.0.worker.start_correction(super::controller::CorrectionOwner::History)?;
-                    let snapshot = target.read_snapshot(false, &worker, || {
+                    let origin = worker.correction_origin(&mut history_origin);
+                    let snapshot = target.read_snapshot(false, &worker, origin, || {
                         target.0.evidence.written_prefix(file.readable_prefix().map_err(io::Error::other)?)
                     })?;
                     if let Some(change) = history.advance(&snapshot, &epochs)? { send(RepairUpdate::History(change, snapshot.prefix.readable_prefix())); }
@@ -461,37 +482,45 @@ impl Handle {
                 Ok(true)
             })();
             if matches!(step, Ok(true)) { return true; }
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("fifo", "history_epochs={:?}", transitions.counts());
             let _ = done.try_send(target.report_result(step.map(|_| ())));
             false
         }))?;
         Ok(completion)
     }
 
-    fn run(&self, mut revisions: super::pipeline::channel::Receiver<u64>,
-        mut updates: super::pipeline::channel::Receiver<BundleUpdate>) -> io::Result<Withdrawals> {
+    fn run(&self,
+        mut updates: super::pipeline::channel::Receiver<BundleUpdate>,
+        mut changes: super::pipeline::channel::Receiver<RepairUpdate>,
+        mut withdrawals: super::pipeline::channel::Receiver<Withdrawal>) -> io::Result<Withdrawals> {
     #[cfg(feature = "dev-log")]
     let _diagnostics = crate::platform::windows::video_diagnostics::OwnerSession::start();
         let mut cleanup_at = Instant::now() + CLEANUP_PERIOD;
-        let mut processed = None;
-        let mut semantic_revision = 0;
         let mut epochs = Epochs::default();
         let mut bundle_progress = bundles::Progress::default();
         let mut waiting = WaitFor::default();
+        let mut video_origin = None;
         loop {
             #[cfg(feature = "dev-log")]
             crate::platform::windows::video_diagnostics::owner_poll();
             // Clear before reading state. Native work may consume park tokens,
             // but a publication during it must remain latched until the next read.
             self.0.wake.take();
-            if self.0.cancel.load(Ordering::Acquire) { return Err(technical_error(io::ErrorKind::Other, "Live correction cancelled")); }
+            if self.0.worker.attempt_failed() { return Err(technical_error(io::ErrorKind::Other, "Live correction cancelled")); }
+            for _ in 0..super::pipeline::channel::CAPACITY {
+                let Ok(update) = withdrawals.try_recv() else { break; };
+                bundle_progress.receive_withdrawal(update.id, update.captured);
+            }
+            for _ in 0..super::pipeline::channel::CAPACITY {
+                let Ok(update) = changes.try_recv() else { break; };
+                epochs.receive(update);
+            }
             for _ in 0..super::pipeline::channel::CAPACITY {
                 let Ok(update) = updates.try_recv() else { break; };
-                match update {
-                    BundleUpdate::Media(MediaUpdate::Repair(update)) => epochs.receive(update),
-                    update => bundle_progress.receive(update),
-                }
+                bundle_progress.receive(update);
             }
-            let origin = self.attempt_origin();
+            let origin = self.0.worker.correction_origin(&mut video_origin);
             if Instant::now() >= cleanup_at {
                 if let Some(now) = Self::observation_at(origin)? {
                     let cutoff = SessionTimeUs(now.0.saturating_sub(CLEANUP_PERIOD.as_micros() as i64));
@@ -499,6 +528,7 @@ impl Handle {
                 }
                 cleanup_at = Instant::now() + CLEANUP_PERIOD;
             }
+            #[cfg(feature = "dev-log")]
             let generation = epochs.revision;
             let closing = updates.is_closed();
             // The final owner re-evaluates the closed, current journals including
@@ -507,8 +537,19 @@ impl Handle {
             if closing {
                 // Capture, encoders and PNG have joined. Drain the accepted tail
                 // after close so a concurrent last publication is included.
+                while let Ok(update) = withdrawals.try_recv() {
+                    bundle_progress.receive_withdrawal(update.id, update.captured);
+                }
                 while let Ok(update) = updates.try_recv() {
                     bundle_progress.receive(update);
+                }
+                #[cfg(feature = "dev-log")]
+                {
+                    crate::devlog::devlog!("fifo", "mp4_updates={:?}", updates.counts());
+                    crate::devlog::devlog!("fifo", "mp4_history={:?} mp4_withdrawals={:?}", changes.counts(), withdrawals.counts());
+                    for op in withdrawals.operation_counts() { crate::devlog::devlog!("fifo", "mp4_withdrawals={op:?}"); }
+                    for op in changes.operation_counts() { crate::devlog::devlog!("fifo", "mp4_history={op:?}"); }
+                    for op in updates.operation_counts() { crate::devlog::devlog!("fifo", "mp4_updates={op:?}"); }
                 }
                 let pending = bundle_progress.installation_pending(self)?;
                 return Ok(bundle_progress.finish(pending));
@@ -519,19 +560,18 @@ impl Handle {
                     .chain(bundle_progress.installation_deadline()).chain(Some(cleanup_at)).min());
                 continue;
             }
-            if let Ok(latest) = revisions.try_recv() { semantic_revision = latest; }
-            let revision = (generation, semantic_revision);
             if waiting.pending() { self.check()?; }
-            let ready = bundle_progress.needs_service(&epochs) || generation != 0 && processed != Some(revision);
+            // History supplies the affected ranges together with their readable
+            // prefix. A raw observation alone does not invalidate media.
+            let ready = bundle_progress.needs_service(&epochs);
             let origin = if ready || waiting.fence.is_some() { origin } else { None };
             if origin.is_some() && (ready || waiting.reached(Self::observation_at(origin)?)) {
-                let snapshot = self.snapshot_from(false, epochs.readable)?;
+                let snapshot = self.snapshot_from(false, origin, epochs.readable)?;
                 waiting = crate::platform::windows::trace_result!(BundleCorrection, [0, generation, snapshot.number], {
                     bundles::process(self, &snapshot, &mut bundle_progress, &mut epochs)
                 })?;
                 #[cfg(feature = "dev-log")]
                 super::video_diagnostics::observe_wait(waiting, [0, generation, snapshot.number]);
-                processed = Some(revision);
                 if bundle_progress.needs_service(&epochs) { continue; }
             }
             let deadline = Self::deadline_from(waiting, origin)?.into_iter()
@@ -550,10 +590,10 @@ struct Snapshot { fence: SessionTimeUs, prefix: Provisional<Raw>,
     worker: WorkerSession, owner: Handle, stop_sensitive: bool }
 impl Snapshot {
     fn refresh(&self) -> io::Result<Snapshot> {
-        self.owner.read_snapshot(self.stop_sensitive, &self.worker, || self.owner.read_prefix(self.stop_sensitive, &self.worker, Some(self.prefix.readable_prefix())))
+        self.owner.read_snapshot(self.stop_sensitive, &self.worker, Some(self.clock), || self.owner.read_prefix(self.stop_sensitive, &self.worker, Some(self.prefix.readable_prefix())))
     }
 
-    fn check(&self) -> io::Result<()> { self.worker.check_media_repair()?; self.owner.check_snapshot(self.stop_sensitive) }
+    fn check(&self) -> io::Result<()> { self.owner.check_snapshot(self.stop_sensitive, &self.worker) }
 }
 pub(super) use images::Withdrawals;
 fn invalid() -> io::Error { technical_error(io::ErrorKind::Other, "Inconsistent live correction ownership or provenance") }

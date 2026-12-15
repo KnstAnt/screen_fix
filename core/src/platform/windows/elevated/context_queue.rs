@@ -1,9 +1,8 @@
 use std::collections::VecDeque;
 
-use screen_fix_native_observation::LossSpan;
 use screen_fix_protocol::{QpcTick, ipc::elevated::{
     ContextEvidence, NativeObservation, ReadBinding, ReadUnavailable, VisitBinding, WindowNotice,
-    runtime::{ContextProducer, Observation},
+    runtime::Observation,
 }};
 
 use crate::util::keep_earlier;
@@ -17,48 +16,17 @@ pub(in crate::platform::windows) enum ContextDelivery {
     Rejected(ReadBinding, ReadUnavailable),
 }
 
-/// Collector context deliveries of the open visit, staged until the
-/// collector's context progress covers them. What the staging cannot hold is
-/// counted: a native notice as notice pressure, which revokes the visit, and
-/// any other delivery as an optional loss.
+/// Stage deliveries until context progress covers them. On overflow only
+/// the oldest delivery is removed. Source gaps remain ordinary deliveries.
 #[derive(Default)]
 pub(super) struct ContextQueue {
     items: VecDeque<(QpcTick, ContextDelivery)>,
-    pressure: Option<LossSpan>,
-    optional_dropped: Option<LossSpan>,
 }
 
 impl ContextQueue {
-    /// Stage `delivery`, received at `arrived`. A notice the staging cannot
-    /// hold restricts its visit before its first possible receipt.
-    pub(super) fn push(&mut self, arrived: QpcTick, delivery: ContextDelivery, restrict: impl Fn(VisitBinding, QpcTick)) {
-        let displaced = (self.items.len() == CONTEXT_CAPACITY)
-            .then(|| self.items.pop_front().expect("full context queue").1);
+    pub(super) fn push(&mut self, arrived: QpcTick, delivery: ContextDelivery) {
+        if self.items.len() == CONTEXT_CAPACITY { self.items.pop_front(); }
         self.items.push_back((arrived, delivery));
-        let Some(oldest) = displaced else { return };
-        match oldest {
-            ContextDelivery::Observation(Observation::Item {
-                producer: ContextProducer::Notices, evidence: ContextEvidence::Notice(notice), ..
-            }) => {
-                restrict(notice.visit, notice.first_qpc);
-                merge_loss(&mut self.pressure, LossSpan {
-                    first: notice.first_qpc, last: notice.observed_qpc, count: 1,
-                });
-            }
-            ContextDelivery::Observation(Observation::Gap(gap)) => {
-                let pending = if gap.producer == ContextProducer::Notices {
-                    &mut self.pressure
-                } else {
-                    &mut self.optional_dropped
-                };
-                merge_loss(pending, LossSpan { first: gap.first_qpc, last: gap.last_qpc, count: gap.count() });
-            }
-            ContextDelivery::Observation(Observation::Item { evidence, .. }) =>
-                merge_loss(&mut self.optional_dropped, LossSpan::at(evidence.source().1)),
-            ContextDelivery::Rejected(read, _) =>
-                merge_loss(&mut self.optional_dropped, LossSpan::at(read.requested_qpc)),
-            ContextDelivery::Observation(_) => {}
-        }
     }
 
     /// Up to `WORK_PER_POLL` deliveries received through `at`, in receipt
@@ -136,34 +104,12 @@ impl ContextQueue {
     pub(super) fn clear(&mut self) {
         self.items.clear();
     }
-
-    pub(super) fn pressure_first(&self) -> Option<QpcTick> {
-        self.pressure.map(|span| span.first)
-    }
-
-    /// Classify each source before merging. Only lost notices invalidate input.
-    pub(super) fn take_losses(&mut self, cutoff: Option<QpcTick>) -> (bool, Option<LossSpan>) {
-        let admitted = |at| cutoff.is_none_or(|end| at <= end);
-        let notice = self.pressure.take().filter(|span| admitted(span.first));
-        let optional = self.optional_dropped.take().filter(|span| admitted(span.first));
-        let mut loss = notice;
-        if let Some(span) = optional { merge_loss(&mut loss, span); }
-        (notice.is_some(), loss)
-    }
-}
-
-// Position ranges can be disjoint or restart on a new visit.
-fn merge_loss(pending: &mut Option<LossSpan>, loss: LossSpan) {
-    match pending {
-        Some(span) => span.merge(loss),
-        None => *pending = Some(loss),
-    }
 }
 
 #[test]
-fn pressure_tracks_the_displaced_producer_and_preserves_survivor_order() {
+fn displaced_context_does_not_create_pressure_or_reorder_survivors() {
     use std::num::{NonZeroU32, NonZeroU64};
-    use screen_fix_protocol::ipc::elevated::runtime::{ContextGap, ContextGapCause};
+    use screen_fix_protocol::ipc::elevated::runtime::{ContextGap, ContextGapCause, ContextProducer};
     use screen_fix_protocol::{AdmissionEpoch, FocusGeneration, WindowId, ipc::{ProcessInstance, elevated::WindowInstance}};
     let visit = VisitBinding {
         epoch: AdmissionEpoch(1), source_generation: NonZeroU64::MIN, grant: NonZeroU64::MIN, witness_revision: 0,
@@ -181,25 +127,13 @@ fn pressure_tracks_the_displaced_producer_and_preserves_survivor_order() {
             last_position: NonZeroU64::new(position.get() + 2).unwrap(),
             first_qpc: stamp, last_qpc: QpcTick(stamp.0 + 5),
         };
-        queue.push(stamp, ContextDelivery::Observation(Observation::Gap(gap)), |_, _| unreachable!());
+        queue.push(stamp, ContextDelivery::Observation(Observation::Gap(gap)));
     };
     for index in 1..=CONTEXT_CAPACITY { push(&mut queue, index); }
-    assert_eq!(queue.take_losses(None), (false, None));
     push(&mut queue, CONTEXT_CAPACITY + 1);
-    assert_eq!(queue.take_losses(None), (false, Some(LossSpan { first: QpcTick(10), last: QpcTick(15), count: 3 })));
     push(&mut queue, CONTEXT_CAPACITY + 2);
-    assert_eq!(queue.take_losses(Some(QpcTick(20))), (true, Some(LossSpan { first: QpcTick(20), last: QpcTick(25), count: 3 })));
-    assert_eq!(queue.take_losses(None), (false, None));
     assert!(queue.items.iter().map(|(at, _)| at.0).eq((3..=CONTEXT_CAPACITY as i64 + 2).map(|i| i * 10)));
-
-    let mut sparse = ContextQueue::default();
-    for index in 2..=CONTEXT_CAPACITY + 3 { push(&mut sparse, index); }
-    assert_eq!(sparse.pressure_first(), Some(QpcTick(20)));
-    assert_eq!(sparse.take_losses(None), (true, Some(LossSpan { first: QpcTick(20), last: QpcTick(35), count: 6 })));
-    assert_eq!(sparse.pressure_first(), None);
-
-    let mut closing = ContextQueue::default();
-    for index in 1..=CONTEXT_CAPACITY + 2 { push(&mut closing, index); }
-    assert_eq!(closing.take_losses(Some(QpcTick(15))), (false, Some(LossSpan { first: QpcTick(10), last: QpcTick(15), count: 3 })));
-    assert_eq!(closing.take_losses(None), (false, None));
+    let mut cutoff = None;
+    queue.retire(&mut cutoff, |_, _| panic!("eviction manufactured a restriction"));
+    assert_eq!(cutoff, None);
 }

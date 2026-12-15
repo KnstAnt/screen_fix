@@ -58,10 +58,6 @@ impl CaptureError {
         Self::new(Failure::new(FailureComponent::Interface, operation, None), message)
     }
 
-    pub(crate) fn unsupported_configuration(message: &'static str) -> Self {
-        Self::new(Failure::new(FailureComponent::Interface, "Record a display", None), message)
-    }
-
     /// A backend failure attributed to the owner that reported it.
     pub(crate) fn owned(
         component: FailureComponent, operation: &'static str, native_code: Option<i32>, message: String,

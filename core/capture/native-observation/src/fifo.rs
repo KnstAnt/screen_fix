@@ -1,5 +1,7 @@
 //! The recorder's bounded event transport. Owners retain their existing job limits.
-use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, atomic::Ordering};
+#[cfg(any(test, feature = "dev-log"))]
+use std::sync::atomic::AtomicU64;
 use concurrent_queue::{ConcurrentQueue, PopError};
 use std::{sync::{OnceLock, atomic::AtomicBool}, thread::{self, Thread}, time::Instant};
 
@@ -34,9 +36,15 @@ pub const CAPACITY: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
+    // The dependency of a core test is a normal library build. Do not
+    // manufacture zeroes for counters absent from that configuration.
+    #[cfg(any(test, feature = "dev-log"))]
     pub submitted: u64,
+    #[cfg(any(test, feature = "dev-log"))]
     pub received: u64,
+    #[cfg(any(test, feature = "dev-log"))]
     pub evicted: u64,
+    #[cfg(any(test, feature = "dev-log"))]
     pub disconnected: u64,
     pub depth: usize,
     pub capacity: usize,
@@ -47,10 +55,91 @@ pub struct Counts {
     pub first_overflow_us: Option<u64>,
     #[cfg(feature = "dev-log")]
     pub last_overflow_us: Option<u64>,
+    #[cfg(feature = "dev-log")]
+    pub traffic: Traffic,
+}
+
+// Keep the wire payload and non-diagnostic layout identical to the old FIFO.
+// The timestamp follows the actual item, even if another producer displaces it.
+#[cfg(feature = "dev-log")]
+type Entry<T> = (Instant, T);
+#[cfg(not(feature = "dev-log"))]
+type Entry<T> = T;
+
+/// Statically visible layout only. Excludes allocator headers, Arc counters,
+/// the shared wake target and the queue library's private slot bookkeeping.
+pub const fn layout_bytes<T>() -> (usize, usize, usize) {
+    (std::mem::size_of::<Entry<T>>(), std::mem::size_of::<Shared<T>>(), std::mem::size_of::<Senders<T>>())
+}
+
+#[cfg(feature = "dev-log")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationCounts {
+    pub kind: &'static str,
+    pub attempts: u64,
+    pub received: u64,
+    pub traffic: Traffic,
+}
+
+#[cfg(feature = "dev-log")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Traffic {
+    pub initial_depth: usize,
+    pub accepted: u64,
+    pub replaced: u64,
+    pub merged: u64,
+    pub rejected_closed: u64,
+    pub abandoned: u64,
+    pub received_max_us: Option<u64>,
+    pub replaced_max_us: Option<u64>,
+    pub merged_max_us: Option<u64>,
+}
+
+#[cfg(feature = "dev-log")]
+#[derive(Default)]
+pub(crate) struct Operation {
+    pub(crate) attempts: AtomicU64,
+    pub(crate) accepted: AtomicU64,
+    pub(crate) received: AtomicU64,
+    pub(crate) replaced: AtomicU64,
+    pub(crate) merged: AtomicU64,
+    pub(crate) rejected_closed: AtomicU64,
+    pub(crate) abandoned: AtomicU64,
+    pub(crate) received_max: AtomicU64,
+    pub(crate) replaced_max: AtomicU64,
+    pub(crate) merged_max: AtomicU64,
+}
+
+#[cfg(feature = "dev-log")]
+impl Operation {
+    pub(crate) fn traffic(&self) -> Traffic {
+        let age = |counter: &AtomicU64| counter.load(Ordering::Relaxed).checked_sub(1);
+        Traffic {
+            initial_depth: 0,
+            accepted: self.accepted.load(Ordering::Relaxed),
+            replaced: self.replaced.load(Ordering::Relaxed),
+            merged: self.merged.load(Ordering::Relaxed),
+            rejected_closed: self.rejected_closed.load(Ordering::Relaxed),
+            abandoned: self.abandoned.load(Ordering::Relaxed),
+            received_max_us: age(&self.received_max),
+            replaced_max_us: age(&self.replaced_max),
+            merged_max_us: age(&self.merged_max),
+        }
+    }
+}
+
+#[cfg(feature = "dev-log")]
+struct Kinds<T> {
+    index: fn(&T) -> usize,
+    operations: Vec<(&'static str, Operation)>,
 }
 
 struct Shared<T> {
-    queue: ConcurrentQueue<T>,
+    queue: ConcurrentQueue<Entry<T>>,
+    #[cfg(feature = "dev-log")]
+    traffic: Operation,
+    #[cfg(feature = "dev-log")]
+    kinds: OnceLock<Kinds<T>>,
     #[cfg(feature = "dev-log")]
     created: Instant,
     #[cfg(feature = "dev-log")]
@@ -60,9 +149,13 @@ struct Shared<T> {
     #[cfg(feature = "dev-log")]
     last_overflow: AtomicU64,
     wake: Arc<Wake>,
+    #[cfg(any(test, feature = "dev-log"))]
     submitted: AtomicU64,
+    #[cfg(any(test, feature = "dev-log"))]
     received: AtomicU64,
+    #[cfg(any(test, feature = "dev-log"))]
     evicted: AtomicU64,
+    #[cfg(any(test, feature = "dev-log"))]
     disconnected: AtomicU64,
 }
 
@@ -90,13 +183,24 @@ pub fn channel_with_capacity<T>(wake: Arc<Wake>, capacity: usize) -> (Sender<T>,
         #[cfg(feature = "dev-log")]
         created: Instant::now(),
         #[cfg(feature = "dev-log")]
+        traffic: Operation::default(),
+        #[cfg(feature = "dev-log")]
+        kinds: OnceLock::new(),
+        #[cfg(feature = "dev-log")]
         peak: std::sync::atomic::AtomicUsize::new(0),
         #[cfg(feature = "dev-log")]
         first_overflow: AtomicU64::new(u64::MAX),
         #[cfg(feature = "dev-log")]
         last_overflow: AtomicU64::new(0),
-        submitted: AtomicU64::new(0), received: AtomicU64::new(0),
-        evicted: AtomicU64::new(0), disconnected: AtomicU64::new(0) });
+        #[cfg(any(test, feature = "dev-log"))]
+        submitted: AtomicU64::new(0),
+        #[cfg(any(test, feature = "dev-log"))]
+        received: AtomicU64::new(0),
+        #[cfg(any(test, feature = "dev-log"))]
+        evicted: AtomicU64::new(0),
+        #[cfg(any(test, feature = "dev-log"))]
+        disconnected: AtomicU64::new(0),
+    });
     (Sender(Arc::new(Senders(shared.clone()))), Receiver(shared))
 }
 
@@ -104,55 +208,63 @@ impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self { Self(self.0.clone()) }
 }
 impl<T> Sender<T> {
+    /// Attach static operation names during channel construction, before sharing.
+    #[cfg(feature = "dev-log")]
+    pub fn classify(&self, names: &[&'static str], index: fn(&T) -> usize) {
+        let operations = names.iter().map(|&name| (name, Operation::default())).collect();
+        let _ = self.0.0.kinds.set(Kinds { index, operations });
+    }
+
     /// Transfers the entire operation. Neither overflow nor disconnection
     /// returns its data; existing payload Drop releases its resources here.
     pub fn send(&self, value: T) {
         let _ = self.send_counted(value, |_| {});
     }
-
-    /// The caller can account the displaced operation by its metadata without
-    /// retaining its payload.
     pub fn send_counted<R>(&self, value: T, loss: impl FnOnce(&T) -> R) -> Delivery<R> {
         self.send_or_return(value, loss).unwrap_or(Delivery::Closed)
     }
 
     /// A producer handing off between owners can route the original value
     /// elsewhere if the previous receiver has already closed.
-    pub fn send_or_return<R>(&self, value: T, loss: impl FnOnce(&T) -> R) -> Result<Delivery<R>, T> {
+    pub fn send_or_return<R>(&self, value: T, _loss: impl FnOnce(&T) -> R) -> Result<Delivery<R>, T> {
         let shared = &self.0.0;
+        #[cfg(any(test, feature = "dev-log"))]
         shared.submitted.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "dev-log")]
+        let kind = shared.kind(&value);
+        #[cfg(feature = "dev-log")]
+        if let Some(op) = kind { op.attempts.fetch_add(1, Ordering::Relaxed); }
+        #[cfg(feature = "dev-log")]
+        let value = (Instant::now(), value);
         match shared.queue.force_push(value) {
             Ok(displaced) => {
+                #[cfg(any(test, feature = "dev-log"))]
                 shared.record_push(displaced.is_some());
-                let accounting = displaced.as_ref().map(loss);
+                #[cfg(feature = "dev-log")]
+                shared.note(kind, |op| &op.accepted);
+                #[cfg(feature = "dev-log")]
+                let displaced = displaced.map(|(at, old)| {
+                    shared.age(&old, at, true, |op| (&op.replaced, &op.replaced_max));
+                    old
+                });
+                #[cfg(any(test, feature = "dev-log"))]
+                let result = displaced.as_ref().map(_loss).map_or(Delivery::Queued, Delivery::Evicted);
+                #[cfg(not(any(test, feature = "dev-log")))]
+                let result = Delivery::Queued;
                 drop(displaced);
                 shared.wake.publish();
-                Ok(accounting.map_or(Delivery::Queued, Delivery::Evicted))
+                Ok(result)
             }
             Err(value) => {
+                #[cfg(any(test, feature = "dev-log"))]
                 shared.disconnected.fetch_add(1, Ordering::Relaxed);
-                Err(value.into_inner())
-            }
-        }
-    }
-    /// Publish cumulative facts. Only the producer that removes an older batch
-    /// owns its contribution; a concurrent consumer can never count it as well.
-    pub fn send_merged(&self, mut value: T, merge: impl Fn(&mut T, T)) {
-        use concurrent_queue::PushError;
-        let shared = &self.0.0;
-        shared.submitted.fetch_add(1, Ordering::Relaxed);
-        loop {
-            match shared.queue.push(value) {
-                Ok(()) => { shared.record_push(false); shared.wake.publish(); return; }
-                Err(PushError::Closed(_)) => {
-                    shared.disconnected.fetch_add(1, Ordering::Relaxed);
-                    return;
+                #[cfg(feature = "dev-log")]
+                {
+                    shared.note(kind, |op| &op.rejected_closed);
+                    Err(value.into_inner().1)
                 }
-                Err(PushError::Full(returned)) => value = returned,
-            }
-            if let Ok(older) = shared.queue.pop() {
-                shared.record_push(true);
-                merge(&mut value, older);
+                #[cfg(not(feature = "dev-log"))]
+                Err(value.into_inner())
             }
         }
     }
@@ -166,7 +278,18 @@ impl<T> Sender<T> {
     pub fn counts(&self) -> Counts { self.0.0.counts() }
 }
 impl<T> Receiver<T> {
+    #[cfg(feature = "dev-log")]
+    pub fn operation_counts(&self) -> Vec<OperationCounts> {
+        self.0.kinds.get().into_iter().flat_map(|k| k.operations.iter()).map(|(name, op)| OperationCounts {
+            kind: name,
+            attempts: op.attempts.load(Ordering::Relaxed),
+            received: op.received.load(Ordering::Relaxed),
+            traffic: op.traffic(),
+        }).collect()
+    }
     pub fn bind(&self) { self.0.wake.bind(); }
+    /// Stop new sends while retaining the tail for this receiver.
+    pub(crate) fn close(&self) { self.0.queue.close(); }
     pub fn is_closed(&self) -> bool { self.0.queue.is_closed() }
     pub fn is_empty(&self) -> bool { self.0.queue.is_empty() }
     /// Check closure first. A final send may follow an earlier empty poll.
@@ -174,13 +297,24 @@ impl<T> Receiver<T> {
     /// A unique owner pops survivors in FIFO order. Wake consumption and the
     /// existing handler's bounded drain remain in that handler's event loop.
     pub fn try_recv(&mut self) -> Result<T, PopError> {
-        self.0.queue.pop().inspect(|_| { self.0.received.fetch_add(1, Ordering::Relaxed); })
+        let entry = self.0.queue.pop()?;
+        #[cfg(any(test, feature = "dev-log"))]
+        self.0.received.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "dev-log")]
+        {
+            self.0.age(&entry.1, entry.0, false, |op| (&op.received, &op.received_max));
+            Ok(entry.1)
+        }
+        #[cfg(not(feature = "dev-log"))]
+        Ok(entry)
     }
     /// A native call can consume the park token. Keep the published latch
     /// authoritative across work between the last receive and this wait.
     pub fn wait(&self, deadline: Option<std::time::Instant>) {
         if !self.0.wake.take() && self.0.queue.is_empty() { self.0.wake.wait(deadline); }
     }
+    /// Functional depth of the surviving queue, independent of telemetry.
+    pub fn depth(&self) -> usize { self.0.queue.len() }
     pub fn counts(&self) -> Counts { self.0.counts() }
 }
 impl<T> Drop for Receiver<T> {
@@ -188,12 +322,43 @@ impl<T> Drop for Receiver<T> {
         self.0.queue.close();
         // After close no producer can refill this finite queue.
         while let Ok(value) = self.0.queue.pop() {
+            #[cfg(any(test, feature = "dev-log"))]
             self.0.disconnected.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "dev-log")]
+            self.0.note(self.0.kind(&value.1), |op| &op.abandoned);
             drop(value);
         }
     }
 }
 impl<T> Shared<T> {
+    #[cfg(feature = "dev-log")]
+    fn kind(&self, value: &T) -> Option<&Operation> {
+        let kinds = self.kinds.get()?;
+        kinds.operations.get((kinds.index)(value)).map(|(_, op)| op)
+    }
+
+    #[cfg(feature = "dev-log")]
+    fn note(&self, kind: Option<&Operation>, field: fn(&Operation) -> &AtomicU64) {
+        field(&self.traffic).fetch_add(1, Ordering::Relaxed);
+        if let Some(op) = kind { field(op).fetch_add(1, Ordering::Relaxed); }
+    }
+
+    #[cfg(feature = "dev-log")]
+    fn age(&self, value: &T, at: Instant, count_total: bool, fields: fn(&Operation) -> (&AtomicU64, &AtomicU64)) {
+        // Plus one distinguishes a sub-microsecond observation from no sample.
+        let age = at.elapsed().as_micros().min(u128::from(u64::MAX - 1)) as u64 + 1;
+        let (count, maximum) = fields(&self.traffic);
+        // The channel's original received counter is already incremented by try_recv.
+        if count_total { count.fetch_add(1, Ordering::Relaxed); }
+        maximum.fetch_max(age, Ordering::Relaxed);
+        if let Some(op) = self.kind(value) {
+            let (count, maximum) = fields(op);
+            count.fetch_add(1, Ordering::Relaxed);
+            maximum.fetch_max(age, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(any(test, feature = "dev-log"))]
     fn record_push(&self, displaced: bool) {
         if displaced { self.evicted.fetch_add(1, Ordering::Relaxed); }
         #[cfg(feature = "dev-log")]
@@ -221,15 +386,22 @@ impl<T> Shared<T> {
         Counts {
             capacity: self.queue.capacity().expect("bounded FIFO"),
             #[cfg(feature = "dev-log")]
+            traffic: self.traffic.traffic(),
+            #[cfg(feature = "dev-log")]
             observed_peak: self.peak.load(Ordering::Relaxed),
             #[cfg(feature = "dev-log")]
             first_overflow_us: (first != u64::MAX).then_some(first),
             #[cfg(feature = "dev-log")]
             last_overflow_us: (first != u64::MAX).then(|| self.last_overflow.load(Ordering::Relaxed)),
+            #[cfg(any(test, feature = "dev-log"))]
             submitted: self.submitted.load(Ordering::Relaxed),
+            #[cfg(any(test, feature = "dev-log"))]
             received: self.received.load(Ordering::Relaxed),
+            #[cfg(any(test, feature = "dev-log"))]
             evicted: self.evicted.load(Ordering::Relaxed),
-            disconnected: self.disconnected.load(Ordering::Relaxed), depth: self.queue.len() }
+            #[cfg(any(test, feature = "dev-log"))]
+            disconnected: self.disconnected.load(Ordering::Relaxed),
+            depth: self.queue.len() }
     }
 }
 
@@ -374,6 +546,14 @@ mod tests {
         drop(recv);
         send.send(3);
         let counts = send.counts();
+        println!("PERF_FIFO close capacity={} attempts={} received={} evicted={} disconnected={} depth={}",
+            counts.capacity, counts.submitted, counts.received, counts.evicted, counts.disconnected, counts.depth);
+        #[cfg(feature = "dev-log")]
+        {
+            println!("PERF_FIFO close_detail accepted={} closed={} abandoned={}", counts.traffic.accepted,
+                counts.traffic.rejected_closed, counts.traffic.abandoned);
+            assert_eq!((counts.traffic.accepted, counts.traffic.rejected_closed, counts.traffic.abandoned), (2, 1, 2));
+        }
         assert_eq!((counts.submitted, counts.received, counts.evicted, counts.disconnected, counts.depth), (3, 0, 0, 3, 0));
         assert_eq!(counts.capacity, CAPACITY);
         #[cfg(feature = "dev-log")]
@@ -381,17 +561,31 @@ mod tests {
     }
     #[cfg(feature = "dev-log")]
     #[test]
-    fn overflow_times_cover_replacement_and_cumulative_merge() {
+    fn overflow_times_cover_two_successive_replacements() {
         let (send, mut recv) = channel_with_capacity(Default::default(), 1);
+        send.classify(&["first", "second", "batch"], |value| match *value { 1 => 0, 2 => 1, _ => 2 });
         send.send(1_u64);
         send.send(2);
         let first = recv.counts();
         assert_eq!(first.observed_peak, 1);
         assert_eq!(first.first_overflow_us, first.last_overflow_us);
         assert!(first.first_overflow_us.is_some());
-        send.send_merged(3, |new, old| *new += old);
-        assert_eq!(recv.try_recv(), Ok(5));
+        send.send(3);
+        assert_eq!(recv.try_recv(), Ok(3));
         let end = recv.counts();
+        let stats = end.traffic;
+        println!("PERF_FIFO mixed capacity={} initial={} depth={} peak={} attempts={} accepted={} received={} replaced={} merged={} closed={} abandoned={} received_max_us={:?} replaced_max_us={:?} merged_max_us={:?}",
+            end.capacity, stats.initial_depth, end.depth, end.observed_peak, end.submitted, stats.accepted,
+            end.received, stats.replaced, stats.merged, stats.rejected_closed, stats.abandoned,
+            stats.received_max_us, stats.replaced_max_us, stats.merged_max_us);
+        let operations = recv.operation_counts();
+        for op in &operations {
+            println!("PERF_FIFO operation kind={} attempts={} accepted={} received={} replaced={} merged={}",
+                op.kind, op.attempts, op.traffic.accepted, op.received, op.traffic.replaced, op.traffic.merged);
+        }
+        assert_eq!((operations[0].traffic.replaced, operations[1].traffic.replaced, operations[2].received), (1, 1, 1));
+        assert_eq!((stats.replaced, stats.merged), (2, 0));
+        assert_eq!(stats.merged_max_us, None);
         assert_eq!((end.capacity, end.depth, end.observed_peak, end.evicted), (1, 0, 1, 2));
         assert_eq!(end.first_overflow_us, first.first_overflow_us);
         assert!(end.last_overflow_us >= first.last_overflow_us);
@@ -414,6 +608,8 @@ mod tests {
         assert_eq!(received, CAPACITY);
         assert_eq!(recv.try_recv(), Err(PopError::Closed));
         let counts = recv.counts();
+        println!("PERF_FIFO concurrent capacity={} attempts={} received={} evicted={} disconnected={} depth={}",
+            counts.capacity, counts.submitted, counts.received, counts.evicted, counts.disconnected, counts.depth);
         assert_eq!(counts.submitted, 2_000);
         assert_eq!(counts.evicted, 2_000 - CAPACITY as u64);
         assert_eq!(counts.submitted, counts.received + counts.evicted + counts.disconnected);

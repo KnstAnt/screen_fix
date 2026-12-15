@@ -139,9 +139,9 @@ mod tests {
     #[test]
     fn merged_video_and_disk_updates_keep_the_low_after_a_resume_check() {
         use crate::{protocol::MonitorId, session::ReadyVideo};
-        use super::super::super::pipeline::channel::channel_with_capacity;
+        use super::super::super::pipeline::channel::channel;
         let mut worker = WorkerSession::still_fixture(std::env::temp_dir());
-        let (send, mut receive) = channel_with_capacity(Default::default(), 1);
+        let (send, mut receive) = channel(Default::default());
         worker.updates = Some(send);
         let video = |monitor, width| ReadyVideo {
             monitor: MonitorId(monitor), physical_size: [width, 1080],
@@ -161,7 +161,7 @@ mod tests {
         reading.record(high, high.started);
         worker.disk_sample(reading);
 
-        let batch = receive.try_recv().unwrap();
+        let batch = super::super::ControllerUpdates::drain(&mut receive).unwrap();
         assert_eq!(batch.video.len(), 2);
         assert_eq!(batch.video[&MonitorId(1)].1, video(1, 1600));
         assert_eq!(batch.video[&MonitorId(2)].1, video(2, 2560));

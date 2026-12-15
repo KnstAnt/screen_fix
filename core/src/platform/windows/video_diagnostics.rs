@@ -6,27 +6,54 @@ use crate::devlog::devlog;
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(super) enum Stage {
-    CaptureStills, CaptureReadbacks, CaptureThumbnails, CaptureDeliver,
+    CaptureReadbacks, CaptureThumbnails, CaptureDeliver,
      CapturePrepare, CaptureDequeue,  CaptureTake,
     CaptureIteration, AcquireOutput, CreateViews, BlitCall, SignalFlush,
     SubmitCall, FencePollGap, FenceNotReadyUntil, FenceReadyObserved,
     ReadyToDeliver, EncoderInput, SendInput,
     BusyGpuPending, BusyReadyUncollected, BusyProbeError, SoftwareInputLimit, Nv12TextureLimit,
     CapturePark, CaptureCopy, CapturePublicationApproval, CapturePublish, NoOutputResource, 
-    VideoNext, VideoPermission, VideoClose, VideoRegister, MftOutput, MftInput, CodecPark, PngCorrection, PngAttempt, PngHash, PngWrite, PngSync, PngProvenance, PngPark, HistoryIngest, VideoLate, VideoPressureEvidence, VideoQueueEvidence, VideoConversionEvidence, PngPendingRate, PngSaved, PngReused, PngDropped, PngFailed, PngQueueAge, PngSourceAge, PngQueued, PngBlockedRate, PngReady, WaitEpoch, WaitTime, BundleCorrection, RepairPark, PngRows, HistoryChange, HistorySnapshot,
-    CorrectionEvaluate, PngCorrectionQueueAge, PngCorrectionActive,
+    VideoNext, VideoPermission, VideoClose,
+    #[cfg(test)] VideoRegister,
+    MftOutput, MftInput, CodecPark, PngCorrection, PngAttempt, PngHash, PngWrite, PngSync, PngProvenance, PngPark, HistoryIngest, VideoLate, VideoConversionEvidence, PngPendingRate, PngSaved, PngReused, PngDropped, PngFailed, PngQueueAge, PngSourceAge, PngQueued, PngBlockedRate, PngReady, WaitEpoch, WaitTime, BundleCorrection, RepairPark, HistoryChange, HistorySnapshot,
+    CorrectionEvaluate, PngCorrectionQueueAge, PngCorrectionActive, PngEncode, PngFileIo, PngPublish,
+    #[cfg(test)] GpuSignal,
+    #[cfg(test)] GpuRegister,
+    #[cfg(test)] GpuFlush,
+    #[cfg(test)] GpuReady,
+    #[cfg(test)] GpuEventWait,
+    #[cfg(test)] GpuCallbackDrain,
+    #[cfg(test)] GpuSlotRelease,
+    #[cfg(test)] GpuMap,
+    #[cfg(test)] GpuRows,
+    #[cfg(test)] GpuUnmap,
+    CorrectionSource, CorrectionResolve, CorrectionPermission, CorrectionRewrite, Mp4Finalize, Mp4Release, Mp4Sync, Mp4Publish,
+    OrderSort, OrderResolve,
 }
-const N: usize = Stage::PngCorrectionActive as usize + 1;
+const N: usize = Stage::OrderResolve as usize + 1;
 const NAMES: [&str; N] = [
-    "capture_stills", "capture_readbacks", "capture_thumbnails", "capture_deliver",
+    "capture_readbacks", "capture_thumbnails", "capture_deliver",
      "capture_prepare", "capture_dequeue",  "capture_take",
     "capture_iteration", "acquire_output", "create_views", "blit_call", "signal_flush",
     "submit_call", "fence_poll_gap", "fence_not_ready_until", "fence_ready_observed",
     "ready_to_deliver", "encoder_input", "send_input",
     "busy_gpu_pending", "busy_ready_uncollected", "busy_probe_error", "software_input_limit", "nv12_texture_limit",
     "capture_park", "capture_copy", "capture_publication_approval", "capture_publish", "no_output_resource", 
-    "video_next", "video_permission", "video_close", "video_register", "mft_output", "mft_input", "codec_park", "png_correction", "png_attempt", "png_hash", "png_write", "png_sync", "png_provenance", "png_park", "history_ingest", "video_late", "video_pressure_evidence", "video_queue_evidence", "video_conversion_evidence", "png_pending_rate", "png_saved", "png_reused", "png_dropped", "png_failed", "png_queue_age", "png_source_age", "png_queued", "png_blocked_rate", "png_ready", "wait_epoch", "wait_time", "bundle_correction", "repair_park", "png_rows", "history_change", "history_snapshot",
-    "correction_evaluate", "png_correction_queue_age", "png_correction_active",
+    "video_next", "video_permission", "video_close",
+    #[cfg(test)] "video_register",
+    "mft_output", "mft_input", "codec_park", "png_correction", "png_attempt", "png_hash", "png_write", "png_sync", "png_provenance", "png_park", "history_ingest", "video_late", "video_conversion_evidence", "png_pending_rate", "png_saved", "png_reused", "png_dropped", "png_failed", "png_queue_age", "png_source_age", "png_queued", "png_blocked_rate", "png_ready", "wait_epoch", "wait_time", "bundle_correction", "repair_park", "history_change", "history_snapshot",
+    "correction_evaluate", "png_correction_queue_age", "png_correction_active", "png_encode", "png_file_io", "png_publish",
+    #[cfg(test)] "gpu_signal",
+    #[cfg(test)] "gpu_register",
+    #[cfg(test)] "gpu_flush",
+    #[cfg(test)] "gpu_ready",
+    #[cfg(test)] "gpu_event_wait",
+    #[cfg(test)] "gpu_callback_drain",
+    #[cfg(test)] "gpu_slot_release",
+    #[cfg(test)] "gpu_map",
+    #[cfg(test)] "gpu_rows",
+    #[cfg(test)] "gpu_unmap",
+    "correction_source", "correction_resolve", "correction_permission", "correction_rewrite", "mp4_finalize", "mp4_release", "mp4_sync", "mp4_publish", "order_sort", "order_resolve",
 ];
 #[derive(Clone, Copy, Default)]
 struct Metric { count: u64, total_us: u128, max_us: u128, max_id: [u64; 3], max_begin_us: i128, max_end_us: u128, outcomes: [u64; 4] }
@@ -86,6 +113,17 @@ impl Span { pub fn outcome(&mut self, value: usize) { self.outcome = value; } }
 impl Drop for Span {
     fn drop(&mut self) {
         let elapsed = self.start.elapsed().as_micros();
+        if matches!(self.stage, Stage::OrderSort | Stage::OrderResolve) && self.outcome != 1 {
+            let phase = NAMES[self.stage as usize];
+            let failure = if std::thread::panicking() { "unwind" } else { "error" };
+            devlog!("approval_repair", "action={phase} result={failure} expected_rows={} elapsed_us={elapsed}", self.id[2]);
+            #[cfg(test)]
+            {
+                fixture_order(|m| m.errors += 1);
+                let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!(
+                    "PERF_LAST phase={phase} expected=success actual={failure} expected_rows={} elapsed_us={elapsed}\n", self.id[2]));
+            }
+        }
         #[cfg(test)] fixture_sample(self.stage, elapsed);
         {
             let mut metrics = self.timings.metrics.borrow_mut();
@@ -200,6 +238,13 @@ thread_local! { static OWNER: Rc<Timings> = Timings::new("owner_timing"); }
 pub(super) fn owner_span(stage: Stage, id: [u64; 3]) -> Span {
     OWNER.with(|timings| { let mut span = timings.span(stage); span.id = id; span })
 }
+// Unfinished spans retain the error outcome on every early return. The
+// original caller still owns and propagates the actual io::Error.
+pub(crate) fn order_span(sort: bool, rows: u64) -> impl FnOnce() {
+    let mut span = owner_span(if sort { Stage::OrderSort } else { Stage::OrderResolve }, [0, 0, rows]);
+    span.outcome(2);
+    move || span.outcome(1)
+}
 pub(super) fn owner_record(stage: Stage, elapsed: Duration, id: [u64; 3]) {
     #[cfg(test)] fixture_sample(stage, elapsed.as_micros());
     OWNER.with(|timings| {
@@ -229,11 +274,11 @@ pub(super) fn observe_wait(wait: super::live_repair::WaitFor, id: [u64; 3]) {
 // Opt-in, thread-local, bounded samples for manual measurement fixtures only.
 // Production keeps the original fixed-size aggregate and allocates no samples.
 #[cfg(test)]
-struct FixtureSamples { values: Vec<(Option<&'static str>, usize, u128, Instant)>, phase: Option<&'static str> }
+struct FixtureSamples { full_passes: Vec<serde_json::Value>, orders: crate::package::revocation::journal::OrderMetrics, correction: Option<serde_json::Value>, values: Vec<(Option<&'static str>, usize, u128, Instant)>, phase: Option<&'static str> }
 #[cfg(test)]
 thread_local! { static FIXTURE_SAMPLES: RefCell<Option<FixtureSamples>> = const { RefCell::new(None) }; }
 #[cfg(test)]
-fn fixture_sample(stage: Stage, us: u128) {
+pub(super) fn fixture_sample(stage: Stage, us: u128) {
     FIXTURE_SAMPLES.with(|slot| {
         if let Some(samples) = slot.borrow_mut().as_mut() {
             assert!(samples.values.len() < 262_144, "performance fixture sample bound exceeded; do not silently truncate");
@@ -245,7 +290,30 @@ fn fixture_sample(stage: Stage, us: u128) {
 pub(super) fn fixture_begin() {
     FIXTURE_SAMPLES.with(|slot| {
         assert!(slot.borrow().is_none());
-        *slot.borrow_mut() = Some(FixtureSamples { values: Vec::new(), phase: None });
+        *slot.borrow_mut() = Some(FixtureSamples { full_passes: Vec::new(), orders: Default::default(), correction: None, values: Vec::new(), phase: None });
+    });
+}
+#[cfg(test)]
+pub(crate) fn fixture_order(update: impl FnOnce(&mut crate::package::revocation::journal::OrderMetrics)) {
+    FIXTURE_SAMPLES.with(|slot| {
+        if let Some(samples) = slot.borrow_mut().as_mut() { update(&mut samples.orders); }
+    });
+}
+#[cfg(test)]
+pub(super) fn fixture_full_pass(record: impl FnOnce() -> serde_json::Value) {
+    FIXTURE_SAMPLES.with(|slot| {
+        if let Some(samples) = slot.borrow_mut().as_mut() {
+            assert!(samples.full_passes.len() < 262_144, "full correction sample bound exceeded");
+            samples.full_passes.push(record());
+        }
+    });
+}
+#[cfg(test)]
+pub(super) fn fixture_correction(metrics: &impl serde::Serialize) {
+    FIXTURE_SAMPLES.with(|slot| {
+        if let Some(samples) = slot.borrow_mut().as_mut() {
+            samples.correction = Some(serde_json::to_value(metrics).expect("numeric correction metrics"));
+        }
     });
 }
 #[cfg(test)]
@@ -261,6 +329,13 @@ pub(super) fn fixture_intervals(stage: Stage) -> Vec<(Instant, Instant)> {
 #[cfg(test)]
 pub(super) fn fixture_end(case: &str, size: usize, repeat: usize) -> Vec<(&'static str, usize)> {
     let samples = FIXTURE_SAMPLES.with(|slot| slot.borrow_mut().take().expect("fixture_begin"));
+    if matches!(case, "history" | "joint_png") || case.starts_with("png_") {
+        println!("PERF_ORDER {}", serde_json::json!({"case":case,"size":size,"repeat":repeat,"metrics":&samples.orders}));
+    }
+    if let Some(metrics) = samples.correction.as_ref() {
+        println!("PERF_CORRECTION {}", serde_json::json!({"case":case,"size":size,"repeat":repeat,"metrics":metrics,
+            "full_passes":&samples.full_passes}));
+    }
     if samples.phase.is_some() {
         assert!(samples.values.iter().all(|(phase, _, _, _)| matches!(phase, Some("initial" | "update" | "steady"))), "every sample belongs to one disjoint phase");
         for phase in ["initial", "update"] {
@@ -268,6 +343,7 @@ pub(super) fn fixture_end(case: &str, size: usize, repeat: usize) -> Vec<(&'stat
         }
     }
     let mut counts = Vec::new();
+    let mut phase_rows = 0usize;
     for (stage, name) in NAMES.iter().enumerate() {
         if samples.phase.is_some() {
             let total: (usize, u128) = samples.values.iter().filter(|(_, index, _, _)| *index == stage)
@@ -285,15 +361,17 @@ pub(super) fn fixture_end(case: &str, size: usize, repeat: usize) -> Vec<(&'stat
                 .filter(|(label, index, _, _)| *index == stage && (phase.is_none() || *label == phase))
                 .map(|(_, _, us, _)| *us).collect();
             if values.is_empty() { continue; }
-            values.sort_unstable(); let n = values.len();
-            let quantile = |percent: usize| values[(n * percent).div_ceil(100) - 1];
+            let n = values.len();
+            let distribution = super::fixture_distribution(&mut values);
             if let Some(phase) = phase {
-                println!("PERF_PHASE_CSV,{case},{size},{repeat},{phase},{name},{n},{},{},{},{}", values.iter().sum::<u128>(), quantile(50), quantile(95), values[n-1]);
+                phase_rows += 1;
+                println!("PERF_PHASE_CSV,{case},{size},{repeat},{phase},{name},{distribution}");
             } else {
-                println!("PERF_CSV,{case},{size},{repeat},{name},{n},{},{},{},{}", values.iter().sum::<u128>(), quantile(50), quantile(95), values[n-1]);
+                println!("PERF_CSV,{case},{size},{repeat},{name},{distribution}");
                 counts.push((*name, n));
             }
         }
     }
+    println!("PERF_METRICS_END,{case},{size},{repeat},total_rows={},phase_rows={phase_rows},samples={}", counts.len(), samples.values.len());
     counts
 }

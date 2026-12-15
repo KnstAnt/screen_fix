@@ -110,13 +110,14 @@ fn qpc() -> Option<QpcTick> {
 }
 
 #[implement(IUIAutomationFocusChangedEventHandler)]
-struct FocusNotification(Arc<AtomicU64>);
+struct FocusNotification(Arc<AtomicU64>, Arc<crate::fifo::Wake>);
 
 impl IUIAutomationFocusChangedEventHandler_Impl for FocusNotification_Impl {
     fn HandleFocusChangedEvent(&self, _: Ref<'_, IUIAutomationElement>) -> windows::core::Result<()> {
         // A native callback only invalidates old evidence. It reads no
         // provider properties and transfers no element to another thread.
         self.0.fetch_add(1, Release);
+        self.1.publish();
         Ok(())
     }
 }
@@ -142,15 +143,15 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn open(revision: Arc<AtomicU64>) -> windows::core::Result<Self> {
-        Self::open_inner(revision, false)
+    pub fn open(revision: Arc<AtomicU64>, wake: Arc<crate::fifo::Wake>) -> windows::core::Result<Self> {
+        Self::open_inner(revision, false, wake)
     }
 
-    pub fn open_scoped(revision: Arc<AtomicU64>) -> windows::core::Result<Self> {
-        Self::open_inner(revision, true)
+    pub fn open_scoped(revision: Arc<AtomicU64>, wake: Arc<crate::fifo::Wake>) -> windows::core::Result<Self> {
+        Self::open_inner(revision, true, wake)
     }
 
-    fn open_inner(revision: Arc<AtomicU64>, scoped: bool) -> windows::core::Result<Self> {
+    fn open_inner(revision: Arc<AtomicU64>, scoped: bool, wake: Arc<crate::fifo::Wake>) -> windows::core::Result<Self> {
         // The apartment guard is the last field to drop.
         let _apartment = ComApartment::initialize(COINIT_MULTITHREADED)?;
         let automation: IUIAutomation2 = unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }?;
@@ -170,7 +171,7 @@ impl Client {
         let identification = cache_request(&automation, identity, false)?;
         let classification = cache_request(&automation, identity.into_iter().chain(traits), true)?;
         let strings = cache_request(&automation, identity.into_iter().chain([UIA_IsPasswordPropertyId]).chain(text), false)?;
-        let focus_handler: IUIAutomationFocusChangedEventHandler = FocusNotification(revision).into();
+        let focus_handler: IUIAutomationFocusChangedEventHandler = FocusNotification(revision, wake).into();
         unsafe { automation.AddFocusChangedEventHandler(None, &focus_handler) }?;
         let text_edit = automation.cast().ok();
         Ok(Self { automation, cache, identification, classification, strings, scoped, focus_handler: Some(focus_handler), text_edit, subscription: None, pending_subscription: None, _apartment })
@@ -202,9 +203,10 @@ impl Client {
             return Err(ReadUnavailable::TimedOut);
         }
         let window = request.query.window().ok_or(ReadUnavailable::Stale)?;
-        let root = root_window(window.hwnd());
-        if unsafe { IsHungAppWindow(window.hwnd()) }.as_bool()
-            || (!root.0.is_null() && unsafe { IsHungAppWindow(root) }.as_bool())
+        let hwnd = window.hwnd();
+        let root = root_window(hwnd);
+        if unsafe { IsHungAppWindow(hwnd) }.as_bool()
+            || (root != hwnd && !root.0.is_null() && unsafe { IsHungAppWindow(root) }.as_bool())
         {
             return Err(ReadUnavailable::Hung);
         }
@@ -373,7 +375,8 @@ impl Client {
     }
 
     /// Limit the next provider call to the request's remaining budget (ALG §7.1).
-    /// The total of all calls therefore never exceeds the request deadline.
+    /// A timeout setting cannot force a blocked provider to return. Check
+    /// the request again after the call before using its result.
     fn budget(&self, request: Request) -> Result<(), ReadUnavailable> {
         let remaining = request.expires.saturating_duration_since(Instant::now()).min(MAX_CALL);
         if remaining < MIN_CALL {

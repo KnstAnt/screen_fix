@@ -825,7 +825,20 @@ impl Gates {
             _ => {}
         }
         if stream != StreamId::Input { return Ok(()) }
-        if kind.is_some_and(RowKind::is_action) && value["synthetic"] != true {
+        // A still may retain its original reference after the action was removed.
+        // Deleted text and synthetic rows are not valid targets.
+        if kind == Some(RowKind::Deleted) {
+            let Some(fields) = value.as_object() else { return violation(2, "invalid deleted input row") };
+            if fields.keys().any(|key| !matches!(key.as_str(), "seq" | "recv_t_us" | "kind" | "was_action"))
+                || !value["was_action"].is_boolean()
+            {
+                return violation(2, "invalid deleted input row");
+            }
+            if value["was_action"] == true { self.excluded.push((at, at)); }
+        }
+        if (kind.is_some_and(RowKind::is_action) && value["synthetic"] != true)
+            || (kind == Some(RowKind::Deleted) && value["was_action"] == true)
+        {
             let index = usize::try_from(seq / 64).unwrap_or(usize::MAX);
             if self.actions.len() <= index { self.actions.resize(index.saturating_add(1), 0); }
             self.actions[index] |= 1 << (seq % 64);
@@ -835,12 +848,7 @@ impl Gates {
             return Ok(())
         };
         let synthetic = value["synthetic"] == true;
-        let key = matches!(kind, RowKind::KeyDown | RowKind::KeyUp);
-        // Synthetic and ordinary rows carry the same key, button and device
-        // fields; a touchpad-attributed row keeps its reporting device apart.
-        let device = if value["source_device"].is_null() { &value["device"] } else { &value["source_device"] };
-        let device = (device["status"] == "observed").then(|| device["detail"].as_u64()).flatten();
-        let identity = if key { ("key", value["vk"].to_string(), device) } else { ("button", value["button"].to_string(), device) };
+        let identity = kind.press_identity(value);
         if matches!(kind, RowKind::KeyDown | RowKind::PointerDown) {
             // An autorepeat or an unknown repeat state (I4) does not open a press.
             let opens = synthetic || value.get("repeat").is_none_or(|repeat| *repeat == false);
@@ -920,6 +928,19 @@ impl Gates {
 mod provenance_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn deleted_rows_keep_only_existing_action_references() {
+        let mut gates = Gates::default();
+        for (seq, was_action) in [(1_u64, true), (2, false)] {
+            let value = json!({"seq":seq,"recv_t_us":12,"kind":"deleted","was_action":was_action});
+            gates.row(StreamId::Input, seq, SessionTimeUs(12), Some(RowKind::Deleted), &value).unwrap();
+            assert_eq!(gates.action(seq), was_action);
+        }
+        let leaked = json!({"seq":3,"recv_t_us":13,"kind":"deleted","was_action":true,"vk":65});
+        assert!(gates.row(StreamId::Input, 3, SessionTimeUs(13), Some(RowKind::Deleted), &leaked).is_err());
+        assert!(!gates.action(3));
+    }
 
     #[test]
     fn pause_lookup_matches_linear_for_overlaps_open_ends_and_arbitrary_order() {
