@@ -107,7 +107,7 @@ fn start_error(error: StartError) -> ProbeError {
 
 struct ApprovalEvents(std::rc::Rc<super::FramePolicy>);
 impl events::ForegroundObserver for ApprovalEvents {
-    fn notice(&self, notice: Notice) { self.0.foreground_notice(notice); }
+    fn notice(&self, notice: &mut Notice) { self.0.foreground_notice(notice); }
     fn source_lost(&self, span: screen_fix_native_observation::LossSpan) { self.0.foreground_source_lost(span); }
     fn closed(&self, exit: events::ForegroundExit) { self.0.foreground_closed(exit); }
 }

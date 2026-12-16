@@ -278,7 +278,15 @@ impl History {
                 m.frame(metadata);
                 // Between captures selection can redistribute, never create,
                 // earlier sources. Keep them through any late approval change.
-                owner.still_progress(id.monitor, epoch, at, |held| m.stills.retained_sources(held));
+                owner.still_progress(id.monitor, epoch, at, |held| {
+                    m.stills.retained_sources(held);
+                    // A closed gap between two records also limits foreground fallback.
+                    if let Some(first) = m.history.records.iter().find(|r| r.metadata.admission == epoch)
+                        && let Some(span) = crate::package::revocation::timeline::Bounds::new(
+                            first.metadata.retained_source().1.earliest, at) {
+                        held.push((epoch, span));
+                    }
+                });
                 if let Some(value) = score { m.change(id, value, policy); }
             },
             Message::Change(FrameTime { id, .. }, score) => if let Some(m) = self.monitors.get_mut(&id.monitor) {
@@ -408,6 +416,34 @@ mod tests {
         };
         (Monitor { mode, start: None, drain: None, readback_since: None, png_since: None,
             history: FrameHistory::default(), stills, png }, interval)
+    }
+
+    #[test]
+    fn r17_preaction_gap_survives_still_progress() {
+        use super::super::context::identity::WindowProcess;
+        use crate::protocol::{WindowId, QpcTick, ipc::ProcessInstance};
+        use std::num::NonZeroU32;
+        let (monitor, interval, _writer) = fixture();
+        let id = interval.geometry.monitor;
+        let mut history = History::default();
+        history.monitors.insert(id, monitor);
+        let pipeline = Arc::new(super::super::pipeline::Pipeline::new([id].into_iter()));
+        let owner = FramePolicy::with_notifications(pipeline.notifier());
+        let (_capture, video) = owner.connect_monitor(id).unwrap();
+        let epoch = interval.admission;
+        let boundary = crate::session::AdmissionBoundary { epoch, qpc: QpcTick(0), time: SessionTimeUs(0) };
+        let window = WindowProcess { window: WindowId(1), thread: NonZeroU32::MIN,
+            process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 5 } };
+        video.media_progress(epoch, SessionTimeUs(150_000), vec![]);
+        let deliver = |history: &mut History, n| history.receive(Message::Frame {
+            metadata: fixture_pixels(n).metadata.into(), score: None }, &owner.still_snapshot(), &owner);
+        deliver(&mut history, 1); // 50 ms
+        owner.fixture_foreground_change(SessionTimeUs(60_000));
+        owner.publish(Some(window), SessionTimeUs(70_000), boundary, false);
+        deliver(&mut history, 2); // 100 ms, neither frame intersects the gap
+        owner.fixture_foreground_change(SessionTimeUs(110_000));
+        let span = owner.still_snapshot().bans.preaction_window(epoch, SessionTimeUs(120_000)).unwrap();
+        assert_eq!((span.earliest.0, span.latest.0), (70_000, 109_999));
     }
 
     #[test]

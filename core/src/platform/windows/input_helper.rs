@@ -118,9 +118,11 @@ fn stage_batch<T>(batch: &mut VecDeque<T>, mut receive: impl FnMut() -> Result<O
 impl Drop for InputHelper {
     fn drop(&mut self) {
         self.traffic.abandoned.fetch_add(self.invalidated as u64, std::sync::atomic::Ordering::Relaxed);
-        self.traffic.report("input_local_batch", "record", "drop", EVIDENCE_SLOTS);
-        crate::devlog::devlog!("fifo", "input_local_pending={} deferred={} invalidated={} ipc_sender_counts=NA",
-            self.batch.len(), self.deferred, self.invalidated);
+        crate::devlog::batch(|batch| {
+            self.traffic.report_into(batch, "input_local_batch", "record", "drop", EVIDENCE_SLOTS);
+            crate::devlog::devlog!(batch; "fifo", "input_local_pending={} deferred={} invalidated={} ipc_sender_counts=NA",
+                self.batch.len(), self.deferred, self.invalidated);
+        });
     }
 }
 
@@ -128,6 +130,10 @@ impl InputHelper {
     pub(super) fn start(config: ConfigureInput) -> Result<(HelperExit, Self), HelperError> {
         let exe = std::env::current_exe().map_err(|error|
             HelperError::Windows("Find the recorder executable", error))?.with_file_name(HELPER_NAME);
+        Self::start_at(config, exe)
+    }
+
+    fn start_at(config: ConfigureInput, exe: std::path::PathBuf) -> Result<(HelperExit, Self), HelperError> {
         let executable = super::wide(&exe);
         let mut channel = RecorderEndpoint::create()
             .map_err(|error| HelperError::Windows("Create the anonymous input channel", error))?;
@@ -569,3 +575,7 @@ fn resume_during_intake_keeps_the_batch_in_fifo_order() {
     assert_eq!(next.next(), Some(EVIDENCE_SLOTS + 1));
     assert_eq!(stage_batch(&mut batch, || Ok(None), || true).unwrap(), Intake::Empty);
 }
+
+#[cfg(all(test,feature="dev-log"))]
+#[path="joint_native.rs"]
+mod joint_native;

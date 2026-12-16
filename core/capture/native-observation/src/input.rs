@@ -208,7 +208,8 @@ pub fn run_with_scopes(
     let data_wake = unsafe { OwnedHandle::from_raw_handle(data_wake) };
     let raw_wake = data_wake.try_clone().map_err(|error| NativeError::io(HelperFailureStage::Startup, &error))?;
     let (hook, raw_scope) = scopes.unzip();
-    let mut hooks = Hooks::start(hook)?;
+    let progress_wake = data_wake.try_clone().map_err(|error| NativeError::io(HelperFailureStage::Startup, &error))?;
+    let mut hooks = Hooks::start(hook, progress_wake)?;
     let mut raw = match RawOwner::start(raw_wake, frequency, settings.pen_hid, raw_scope) {
         Ok(raw) => raw,
         Err(error) => { let _ = hooks.stop(); return Err(error); }
@@ -246,10 +247,27 @@ pub fn run_with_scopes(
     result.and(raw_result).and(hooks_result).and(final_flush)
 }
 
+// Only the comparison helper may reproduce the old periodic feed.
+fn periodic_probe() -> bool {
+    cfg!(feature="joint-input-probe") && std::env::var_os("SCREEN_FIX_R17_PROBE_ROOT").is_some()
+}
+
+fn transition(record: &HelperToCore) -> bool {
+    use screen_fix_protocol::ipc::InputSample;
+    let HelperToCore::Input(packet) = record else {return false};
+    match &packet.sample {
+        InputSample::RawKey(_) | InputSample::HookKey(_) => true,
+        InputSample::RawPointer(p) => p.button_flags != 0,
+        InputSample::HookPointer(p) => p.message != 0x200,
+        _ => false,
+    }
+}
+
 fn collect(
     output: &mut impl Collector, handles: &[HANDLE; 3], raw: &mut RawOwner, hooks: &mut Hooks,
     pending_raw: &mut VecDeque<HelperToCore>,
 ) -> Result<(), NativeError> {
+    let periodic_only = periodic_probe();
     let mut next_progress = Instant::now();
     loop {
         let timeout = if pending_raw.is_empty() { HOOK_POLL_MS } else { 0 };
@@ -268,19 +286,26 @@ fn collect(
             if pending_raw.len() == raw_loop::RAW_QUEUE_CAPACITY { pending_raw.pop_front(); }
             pending_raw.push_back(record);
         }
+        let mut urgent = false;
         // Keep both hooks eligible on every pass, including during a raw burst.
         for _ in 0..MAX_BATCH {
             let Some(record) = pending_raw.pop_front() else { break; };
+            urgent |= transition(&record);
             output.offer(record)?;
         }
         for producer in HOOK_PRODUCERS {
             for _ in 0..MAX_BATCH {
                 let Some((record, proof)) = hooks.read(producer) else { break };
+                urgent |= transition(&record);
                 output.offer_hook(record, proof)?;
             }
         }
         output.flush()?;
         if let Some(failure) = hooks.failure() { return Err(failure); }
+        if urgent && !periodic_only {
+            raw.request_progress()?;
+            hooks.request_progress()?;
+        }
         if Instant::now() >= next_progress {
             hooks.request_progress()?;
             next_progress = Instant::now() + Duration::from_millis(12);

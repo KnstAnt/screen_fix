@@ -222,7 +222,7 @@ impl Permission {
     }
 }
 
-// A sufficient condition for a whole ordinary batch. Anything ambiguous
+// A sufficient condition for each ordinary capture. Anything ambiguous
 // goes through the same full reconciliation as the reference.
 #[derive(Clone, Copy, Default)]
 struct PngTail {
@@ -268,12 +268,46 @@ pub(crate) struct PngPrefix {
     reader: PngReader,
 }
 
+/// Diagnostic partition of groups already sent to full ordering.
+/// No additional evidence reads and no authority to decide a capture.
+#[cfg(feature = "dev-log")]
+#[derive(Debug, Default, serde::Serialize)]
+pub(crate) struct FallbackCounts {
+    pub(crate) other_scope: u64,
+    pub(crate) no_grant: u64,
+    pub(crate) empty_span: u64,
+    pub(crate) outside: u64,
+    pub(crate) mixed: u64,
+    pub(crate) covered_rows: u64,
+    pub(crate) earlier_rows: u64,
+    pub(crate) other_rows: u64,
+}
+
 impl PngPrefix {
+    #[cfg(feature = "dev-log")]
+    pub(crate) fn describe_fallback(&self, domain: Domain, remaining: &[Permission], covered: u64, counts: &mut FallbackCounts) {
+        let Some((_, _, tail)) = self.current.as_ref().filter(|(epoch, _, _)|
+            domain.source == SelectedSourceKind::Ordinary && domain.epoch != 0 && *epoch == domain.epoch)
+        else { counts.other_scope += 1; return; };
+        let Some(start) = tail.allowed_from else { counts.no_grant += 1; return; };
+        let Some(run) = Span::new(start.max(domain.span.start), domain.span.end)
+            else { counts.empty_span += 1; return; };
+        counts.outside += 1;
+        for &request in remaining {
+            if request.start() < run.start { counts.earlier_rows += 1; }
+            else { counts.other_rows += 1; }
+        }
+        counts.covered_rows += covered;
+        counts.mixed += u64::from(covered > 0 && !remaining.is_empty());
+    }
+
     #[cfg(any(test, feature = "dev-log"))]
     pub(crate) fn opens(&self) -> u64 { self.reader.opens() }
 
+    /// Remove only proven captures from the seeds for ordered replay.
+    /// The caller retains the original row order and checks each source.
     pub(crate) fn batch(&mut self, clock: crate::protocol::ClockOrigin, prefix: &Provisional<Raw>,
-        domain: Domain, requests: &[Permission], check: &dyn Fn() -> io::Result<()>,
+        domain: Domain, remaining: &mut Vec<Permission>, check: &dyn Fn() -> io::Result<()>,
     ) -> io::Result<Option<PermissionBatch>> {
         if domain.source != SelectedSourceKind::Ordinary || domain.epoch == 0 { return Ok(None); }
         if let Some((epoch, store, _)) = &self.current {
@@ -293,9 +327,9 @@ impl PngPrefix {
         let Some(start) = self.current.as_ref().and_then(|(_, _, tail)| tail.allowed_from)
             else { return Ok(None); };
         let Some(run) = Span::new(start.max(domain.span.start), domain.span.end) else { return Ok(None); };
-        if !requests.iter().all(|r| matches!(r, Permission::Capture(_)) && r.valid() && r.inside(run)) {
-            return Ok(None);
-        }
+        let total = remaining.len();
+        remaining.retain(|r| !(matches!(r, Permission::Capture(_)) && r.valid() && r.inside(run)));
+        if remaining.len() == total { return Ok(None); }
         Ok(Some(PermissionBatch { domain, runs: vec![run] }))
     }
 

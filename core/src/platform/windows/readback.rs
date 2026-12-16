@@ -346,10 +346,12 @@ pub(super) fn buffer_service(worker: super::controller::WorkerSession, monitors:
             if !reported_close && jobs.is_drained() && incoming.drained() {
                     reported_close = true;
                     super::gpu_diagnostics::report_downloads(true);
-                    crate::devlog::devlog!("fifo", "downloads={:?} selection={:?} frames={:?} input_start={:?} png_writes={:?}",
-                        jobs.counts(), incoming.commands.counts(), incoming.frames.counts(), start.counts(), writes.counts());
-                    for op in jobs.operation_counts() { crate::devlog::devlog!("fifo", "download={op:?}"); }
-                    for op in incoming.commands.operation_counts().into_iter().chain(incoming.frames.operation_counts()) { crate::devlog::devlog!("fifo", "selection={op:?}"); }
+                    crate::devlog::batch(|batch| {
+                        crate::devlog::devlog!(batch; "fifo", "downloads={:?} selection={:?} frames={:?} input_start={:?} png_writes={:?}",
+                            jobs.counts(), incoming.commands.counts(), incoming.frames.counts(), start.counts(), writes.counts());
+                        for op in jobs.operation_counts() { crate::devlog::devlog!(batch; "fifo", "download={op:?}"); }
+                        for op in incoming.commands.operation_counts().into_iter().chain(incoming.frames.operation_counts()) { crate::devlog::devlog!(batch; "fifo", "selection={op:?}"); }
+                    });
             }
             if let Ok(request) = start.try_recv() {
                 session = Some(Box::pin(request.run(policy.clone(), step.clone())));

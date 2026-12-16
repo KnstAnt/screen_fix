@@ -29,7 +29,7 @@ pub(crate) use control::{ClassifiedControlInput, ControlChords, ControlDispositi
 pub(crate) use evidence::NormalizedInput;
 pub(crate) use held::{
     HeldBoundary, HeldIdentity, HeldInput, Holding, HeldSynchronization, PhysicalHeld, PublishedHeld, SyntheticHeldEdge,
-    button_bit, buttons_in, modifier_bit, modifiers_in,
+    button_bit, buttons_in, modifier_bit, modifiers_in, unique_held,
 };
 pub(crate) use matching::injected_hook;
 pub(crate) use matching::{CorrelatedInput, Correlation, Discarded, PenPromotion, InputGap, InputMatcher, InputStep, ProvisionalInputChange};

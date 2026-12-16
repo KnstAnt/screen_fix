@@ -359,15 +359,15 @@ impl Merge {
         for monitor in &mut self.published { monitor.close_interval(); }
         let undelivered = self.undelivered_frames();
         #[cfg(feature = "dev-log")]
-        {
-            devlog!("frames", "transport openings={:?} flushes={:?}", self.openings.counts(), self.flushes.counts());
-            for op in self.openings.operation_counts() { devlog!("fifo", "frames_admission={op:?}"); }
-            for op in self.flushes.operation_counts() { devlog!("fifo", "frames_command={op:?}"); }
-            devlog!("frames", "transport corrections={:?}", self.corrections.counts());
+        crate::devlog::batch(|batch| {
+            devlog!(batch; "frames", "transport openings={:?} flushes={:?}", self.openings.counts(), self.flushes.counts());
+            for op in self.openings.operation_counts() { devlog!(batch; "fifo", "frames_admission={op:?}"); }
+            for op in self.flushes.operation_counts() { devlog!(batch; "fifo", "frames_command={op:?}"); }
+            devlog!(batch; "frames", "transport corrections={:?}", self.corrections.counts());
             for lane in &self.lanes {
-                devlog!("frames", "transport monitor={} packets={:?} last_written={:?}", lane.monitor.0, lane.rows.counts(), lane.released);
+                devlog!(batch; "frames", "transport monitor={} packets={:?} last_written={:?}", lane.monitor.0, lane.rows.counts(), lane.released);
             }
-        }
+        });
         Output { undelivered, stream: result, video: self.published }
     }
 

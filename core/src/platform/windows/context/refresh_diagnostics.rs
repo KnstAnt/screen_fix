@@ -36,9 +36,9 @@ impl Trace<'_> {
         drained: Option<i64>, policy_return: Option<i64>, batch_interrupted: bool, lost: u64) {
         let delivery = delay_bounds(source, callback);
         let total = delay_bounds(source, policy_return);
-        crate::devlog::devlog!("approval_event_latency", "poll={} notice_index={} event={} source_to_callback_us={:?} callback_to_drain_us={:?} drain_to_policy_return_us={:?} callback_to_policy_return_us={:?} source_to_policy_return_us={:?} batch_interrupted={} batch_notices_lost={}",
+        crate::devlog::devlog!("approval_event_latency", "poll={} notice_index={} event={} source_to_callback_us={:?} callback_to_drain_us={:?} drain_to_policy_return_us={:?} callback_to_policy_return_us={:?} source_to_policy_return_us={:?} batch_interrupted={} batch_notices_lost={} callback_us={:?} poll_source_us={:?}",
             self.sequence, index, event, delivery, elapsed(callback, drained), elapsed(drained, policy_return),
-            elapsed(callback, policy_return), total, batch_interrupted, lost);
+            elapsed(callback, policy_return), total, batch_interrupted, lost, callback, source);
     }
     pub fn finish(&mut self) { self.mark("tail"); self.complete = true; }
 }
@@ -93,6 +93,8 @@ mod tests {
         assert!(log.contains("drain_to_policy_return_us=Some(20)"));
         assert!(log.contains("source_to_policy_return_us=Some((60, 80))"));
         assert!(log.contains("source_to_callback_us=None"));
+        assert!(log.contains("callback_us=Some(120) poll_source_us=Some((90, 110))"));
+        assert!(log.contains("callback_us=Some(120) poll_source_us=None"));
         assert!(!log.contains("window="));
         assert!(!log.contains("source_tick="));
     }

@@ -1574,3 +1574,9 @@ mod control_journal_tests {
         assert_eq!(rows[2]["control_receipt_t_us"], 35);
     }
 }
+
+#[cfg(test)]
+mod motion_comparison;
+
+#[cfg(all(test, feature="dev-log"))]
+pub(in crate::platform::windows) use gate::compare_native_gate;

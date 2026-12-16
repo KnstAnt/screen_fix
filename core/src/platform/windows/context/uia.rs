@@ -161,7 +161,9 @@ impl Worker {
                 client.finish_read(returned, &invalid, &worker_gate.desired, &worker_gate.revision, &worker_commits);
             }
             #[cfg(feature = "dev-log")]
-            for op in queued.operation_counts() { crate::devlog::devlog!("fifo", "uia_request={op:?}"); }
+            crate::devlog::batch(|batch| {
+                for op in queued.operation_counts() { crate::devlog::devlog!(batch; "fifo", "uia_request={op:?}"); }
+            });
         })).map_err(|error| io_error("Start the UI Automation MTA worker", error))?;
         Ok(Self { requests, results, gate, commits })
     }

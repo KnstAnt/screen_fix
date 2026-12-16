@@ -766,8 +766,8 @@ struct Gates {
     paused: bool,
     /// Gate 3 excluded intervals: pause, blind, gap, discontinuity and suppression.
     excluded: Vec<(SessionTimeUs, SessionTimeUs)>,
-    /// Gate 3 open presses by (family, code, device), with their row and receipt.
-    presses: BTreeMap<(&'static str, String, Option<u64>), (u64, SessionTimeUs)>,
+    /// Gate 3 open presses by physical identity, with their row and receipt.
+    presses: BTreeMap<crate::capture::input::HeldIdentity, (u64, SessionTimeUs)>,
     /// Gate 3 candidate failures, judged against `excluded` at the end of the input journal.
     findings: Vec<Finding>,
     /// The first pause cutoff the input journal has not passed yet.
@@ -848,14 +848,16 @@ impl Gates {
             return Ok(())
         };
         let synthetic = value["synthetic"] == true;
-        let identity = kind.press_identity(value);
+        let Some(identity) = kind.press_identity(value) else { return violation(3, "invalid press identity") };
         if matches!(kind, RowKind::KeyDown | RowKind::PointerDown) {
             // An autorepeat or an unknown repeat state (I4) does not open a press.
             let opens = synthetic || value.get("repeat").is_none_or(|repeat| *repeat == false);
             if opens && let Some((row, opened)) = self.presses.insert(identity, (seq, at)) {
                 self.findings.push(Finding { row, from: opened, to: at, reason: "a press has no release" });
             }
-        } else if self.presses.remove(&identity).is_none() && !synthetic && value["press_unavailable"] != true {
+        } else if value["press_unavailable"] != true
+            && crate::capture::input::unique_held(self.presses.keys(), identity)
+                .and_then(|id| self.presses.remove(&id)).is_none() && !synthetic {
             self.findings.push(Finding {
                 row: seq, from: at, to: at, reason: "a release has no press and no press_unavailable mark",
             });
@@ -924,6 +926,21 @@ impl Gates {
     }
 }
 
+/// Run the actual input pairing gate on a synthetic, receipt-ordered stream.
+#[cfg(test)]
+pub(crate) fn check_input_pairs(rows: &[(SessionTimeUs, Value)]) -> bool {
+    let mut gates = Gates::default();
+    for (index, (at, row)) in rows.iter().enumerate() {
+        let kind = RowKind::parse(row["kind"].as_str().unwrap());
+        gates.row(StreamId::Input, index as u64 + 1, *at, Some(kind), row).unwrap();
+    }
+    match gates.finish(StreamId::Input) {
+        Ok(()) => true,
+        Err(PackageError::GateViolation { gate: 3, .. }) => false,
+        Err(error) => panic!("unexpected validation failure: {error:?}"),
+    }
+}
+
 #[cfg(test)]
 mod provenance_tests {
     use super::*;
@@ -961,6 +978,36 @@ mod provenance_tests {
                 let expected = gates.pauses.iter().any(|pause| pause.contains(SessionTimeUs(at)));
                 assert_eq!(gates.paused_at(SessionTimeUs(at)), expected, "at={at} ranges={ranges:?}");
             }
+        }
+    }
+
+    #[test]
+    fn r17_pairing_pause_resume() {
+        for (down, up, field, code) in [("key_down", "key_up", "vk", 0xa2),
+            ("pointer_down", "pointer_up", "button", 1)] {
+            let run = |close: bool, known: bool| {
+                let mut gates = Gates::default();
+                gates.row(StreamId::Context, 1, SessionTimeUs(10), Some(RowKind::Pause),
+                    &json!({"cutoff_t_us":10})).unwrap();
+                gates.row(StreamId::Context, 2, SessionTimeUs(20), Some(RowKind::Resume), &json!({})).unwrap();
+                gates.finish(StreamId::Context).unwrap();
+                let mut send = |t: i64, kind: &str, synthetic: bool, device: bool| {
+                    let mut row = json!({"kind":kind,"synthetic":synthetic});
+                    row[field] = json!(code);
+                    if synthetic { row["boundary"] = json!(if t == 10 { "pause" } else { "synchronization" }); }
+                    row["device"] = if device { json!({"status":"observed","detail":4}) }
+                        else { json!({"status":"unavailable","detail":"not_observed"}) };
+                    gates.row(StreamId::Input, t as u64, SessionTimeUs(t), Some(RowKind::parse(kind)), &row).unwrap();
+                };
+                send(1, down, false, true);
+                if close { send(10, up, true, true); }
+                send(20, down, true, known);
+                send(25, up, false, true);
+                gates.finish(StreamId::Input)
+            };
+            assert!(run(true, true).is_ok());
+            assert!(matches!(run(false, true), Err(PackageError::GateViolation { gate: 3, row: 1, .. })));
+            assert!(run(true, false).is_ok());
         }
     }
 

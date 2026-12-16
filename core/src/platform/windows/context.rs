@@ -529,6 +529,7 @@ impl<'a> Context<'a> {
         let mut invalidation = self.observation_loss(after, None)
             .map(|span| Invalidation::Foreground(span.first.max(after)));
         for notice in self.notifications.drain() {
+            let notice = pin_notice(notice, receipt);
             if notice.receipt < after {
                 continue;
             }
@@ -605,7 +606,7 @@ impl<'a> Context<'a> {
         if !self.notifications.running() {
             return Err(unavailable("A context notification owner exited unexpectedly"));
         }
-        let (notices, lost) = self.take_notices(receipt.boundary.qpc, at);
+        let (notices, lost) = self.take_notices(receipt, at);
         #[cfg(feature = "dev-log")]
         let notice_drained_at = notices.iter().any(|n| matches!(n.event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH))
             .then(|| clock::qpc().ok().and_then(|qpc| origin.time(qpc).ok())).flatten();
@@ -674,6 +675,13 @@ impl<'a> Context<'a> {
         let approval_changed = self.timeline.current().map(|visit| visit.foreground) != foreground.approved;
         let foreground_changed = !self.started || approval_changed || foreground.window != self.observed_foreground_window
             || foreground.observed != self.observed_foreground || scan.foreground;
+        #[cfg(feature = "dev-log")]
+        if foreground_changed {
+            devlog!("foreground_boundary",
+                "stage=read sweep_us={:?} read_start_us={:?} read_end_us={} observed={} approved={}",
+                origin.time(at).ok().map(|t| t.0), origin.time(read_before).ok().map(|t| t.0),
+                observed_at.0, foreground.observed.is_some(), foreground.approved.is_some());
+        }
         self.observed_foreground_window = foreground.window;
         self.observed_foreground = foreground.observed;
         let hung_sampled = self.hung.poll(now, foreground_changed, foreground.window, &mut self.approvals, &mut output);
@@ -741,7 +749,8 @@ impl<'a> Context<'a> {
 
     /// The deferred and new notices from the admission start through `at`,
     /// and the number lost. A later notice is deferred (C3).
-    fn take_notices(&mut self, start: QpcTick, at: QpcTick) -> (Vec<Notice>, u64) {
+    fn take_notices(&mut self, receipt: Receipt, at: QpcTick) -> (Vec<Notice>, u64) {
+        let start = receipt.boundary.qpc;
         let mut notices = Vec::new();
         let opening = self.opening_loss.take();
         let lost = self.observation_loss(start, opening).map_or(0, |span| span.count);
@@ -753,8 +762,12 @@ impl<'a> Context<'a> {
         };
         // Keep future receipts in their existing FIFO, including when a poll
         // finds no new events. Due deferred notices precede newly read ones.
-        self.future_notices.retain(|notice| is_future(*notice));
+        self.future_notices.retain_mut(|notice| {
+            *notice = pin_notice(*notice, receipt);
+            is_future(*notice)
+        });
         for notice in self.notifications.drain() {
+            let notice = pin_notice(notice, receipt);
             if is_future(notice) { defer_notice(&mut self.future_notices, notice); }
         }
         (notices, lost)
@@ -915,6 +928,15 @@ impl<'a> Context<'a> {
                     if let Some(last) = self.suppressions.last_mut() { last.end = None; }
                 } else {
                     self.suppressions.push(Suppression { start, end: None, reason, input: 0 });
+                    #[cfg(feature = "dev-log")]
+                    {
+                        let basis = if ended.is_some() { "verified" }
+                            else if self.timeline.swept().is_some() { "previous_sweep" } else { "current_sweep" };
+                        devlog!("foreground_boundary",
+                            "stage=suppression start_us={} basis={} sweep_us={:?} visit_end_us={:?}",
+                            start.0, basis, origin.time(at).ok().map(|t| t.0),
+                            ended.and_then(|_| self.timeline.focus_boundary()).and_then(|q| origin.time(q).ok()).map(|t| t.0));
+                    }
                 }
             }
             Some(visit) if open => if let Some(last) = self.suppressions.last_mut() {
@@ -1464,18 +1486,31 @@ impl<'a> Context<'a> {
     }
 }
 
-/// The QPC interval in which a notice's source message tick was posted;
-/// `None` without a tick anchor or a source tick.
+fn project_notice(notice: Notice, anchor: Option<crate::protocol::MessageTickAnchor>,
+    frequency: crate::protocol::QpcFrequency) -> Option<(QpcTick, QpcTick)> {
+    clock::message_tick_interval(anchor?, frequency, CoarseTime::windows_message(notice.source_tick?))
+}
+
+/// A failed first projection is final too. Never reinterpret a deferred notice.
+fn pin_notice(mut notice: Notice, receipt: Receipt) -> Notice {
+    if notice.timing.is_none() {
+        let anchor = receipt.tick_anchor;
+        let interval = project_notice(notice, anchor, receipt.clock.qpc_frequency);
+        notice.timing = Some(crate::protocol::ipc::elevated::WindowTiming { anchor, interval });
+    }
+    notice
+}
+
 fn notice_interval(notice: Notice, receipt: Receipt) -> Option<(QpcTick, QpcTick)> {
-    receipt.tick_anchor.zip(notice.source_tick).and_then(|(anchor, tick)|
-        clock::message_tick_interval(anchor, receipt.clock.qpc_frequency, CoarseTime::windows_message(tick)))
+    pin_notice(notice, receipt).timing?.interval
 }
 
 fn add_win_event_timing(row: &mut Value, notice: Notice, receipt: Receipt) -> Result<(), ProbeError> {
     let Some(tick) = notice.source_tick else { return Ok(()); };
     let received = receipt.clock.time(notice.receipt)?;
     let coarse = CoarseTime::windows_message(tick);
-    let late = clock::message_tick_estimate(receipt.clock, receipt.tick_anchor, coarse)
+    let anchor = pin_notice(notice, receipt).timing.and_then(|t| t.anchor);
+    let late = clock::message_tick_estimate(receipt.clock, anchor, coarse)
         .map(|estimate| estimate.is_late(received));
     // The observation uses the poll receipt. The callback receipt remains
     // independently available, including when notifications arrive out of order.
@@ -1699,7 +1734,7 @@ pub(super) mod tests {
         let mut losses = Losses::default();
         for index in 0..=FUTURE_NOTICE_LIMIT {
             let notice = Notice { event: EVENT_SYSTEM_FOREGROUND, window: WindowId(1), object: 0, thread: 0,
-                source_tick: None, receipt: QpcTick(index as i64 + 1) };
+                timing: None, source_tick: None, receipt: QpcTick(index as i64 + 1) };
             defer_notice(&mut future, notice);
         }
         assert_eq!(future.len(), FUTURE_NOTICE_LIMIT);
@@ -1834,7 +1869,7 @@ pub(super) mod tests {
         let mut count = 0;
         let receipts: Vec<_> = [20, 9, 10, 21, 19].into_iter().filter(|tick| {
             let notice = Notice { event: EVENT_SYSTEM_FOREGROUND, window: WindowId(1), object: 0,
-                thread: 0, source_tick: None, receipt: QpcTick(*tick) };
+                thread: 0, timing: None, source_tick: None, receipt: QpcTick(*tick) };
             retain_after_pause(notice.receipt, QpcTick(10), QpcTick(20), &mut count)
         }).collect();
         assert_eq!(count, 2);

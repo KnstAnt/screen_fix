@@ -1,5 +1,9 @@
 # M1 specification addendum and implementation scope
 
+## R17 clarification of 16 December 2026
+
+IMG-2 permits an already admitted ordinary hardware button down with matched Raw Input and receipt proof to use the immediately preceding continuous interval when a timed foreground transition covers the action. This only changes PreAction frame selection. All source prohibitions, late withdrawals, event admission and publication rules still apply. The original action and calibrated thresholds remain unchanged. See [selection rules](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md).
+
 ## R17 clarifications of 15 December 2026
 
 Apply IMG-2 to the original action boundary. A subsequent foreground change alone does not disqualify an earlier Before or Seen. Effective prohibitions still apply. Next has a ten-second selection deadline from the original slot time. The one-second scroll-prefix certification limit is independent. See [selection rules](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md) and [acceptance](M1_ACCEPTANCE.md).
@@ -298,6 +302,10 @@ Full M3 delayed-publication/privacy processing is deferred. M1 must leave a clea
 
 Use small bounded pending queues and match by event kind, available identifying fields and time. Consume each source event at most once. Ambiguous or expired matches remain unknown with a reason. Clear pending matches across discontinuities.
 
+R17 SequenceMulti (16 December 2026). At the ordered head of the open input stream, use the complete eligible key or button sequence in producer order under [ALG §13.3](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md#133-input-prefix-and-closing-certification). An eligible sequence uses receipt order and the exclusive progress and admission bounds without an additional time filter. Keep Multi for one-sided input and cases outside that rule. A reported loss remains a continuity boundary. Message tick agreement is diagnostic only for pairing. The original timing, origin, foreground and privacy checks remain in force.
+
+R17 Multi (16 December 2026). The Receiver may decide a complete compatible wheel run, including a single pair, as soon as the exclusive progress and admission bounds cover it. Apply [ALG §13.5](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md#135-motion-and-wheel-association-d-7-b-16-december-2026). A later incomplete continuation cannot reopen an issued pair. Keep the 20 ms fallback, closing rules, receipt-based approval, ordered output and 300 ms scroll burst unchanged.
+
 Keep late GetCursorPos observations separate from event coordinates. Do not guess an event position from a later cursor reading. Preserve evidence of origin and matching rather than claiming physical-device provenance without evidence.
 
 One Receiver selects one native source at a time. Match within the same source visit, keep original QPC and producer progress, and require collector input to fall inside both its certified input and context coverage. Keep keyboard/mouse hook health independent and preserve pen/HID provenance and bounded loss/resync.
@@ -450,7 +458,7 @@ The following is an implementation checklist, not a list of completed work.
 - Show recording state, failures and the diagnostic-report path.
 - Use the existing native directory-selection flow.
 - Keep callbacks short and nonblocking, and long-running capture, input, UIA, encoding and file work off the UI thread.
-- Show consent, readiness, certified enhanced capture, pre-admission unavailability and admitted failure as distinct outcomes. Close requests during capture submit Stop; a visible incomplete result can be acknowledged and exited.
+- Show consent, readiness, certified enhanced capture, pre-admission unavailability and admitted failure as distinct outcomes. Close requests during capture submit Stop and exit automatically after finalization and any resulting error report, regardless of outcome. Closing a displayed incomplete result requires no acknowledgement. Acknowledgement remains required to start another attempt in the same session.
 
 ### M1-02. Common clock and event schemas (CLK)
 
@@ -587,3 +595,7 @@ Apply [ALG §8](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md) to IMG-2 and CTX-10. Only 
 A revoked input event already written to raw/input.jsonl is replaced with a deleted row. Preserve seq and recv_t_us. Remove the payload, including identifiers, text, key codes, position and device information. The boolean was_action preserves eligibility as the original target of a Still event_ref. It is false for synthetic events and non-actions. A deleted row must never be replayed as an action. Other rows retain their sequence numbers. No new stream or manifest property is introduced.
 
 The implementation corrects the closed input prefix before final publication. It uses the original binding to intersect the cut with delivered coverage, then matches admission_epoch and the half-open receipt interval in session microseconds. A later receipt cannot widen a restriction. Preserve service rows for losses, health, blindness and suppression. A surviving release whose opening press was removed is marked press_unavailable. Existing readers that require an action for every referenced sequence must be updated to recognize deleted targets.
+
+## R17 input clarification · 16 December 2026
+
+D-7 B supersedes D-7 A for motion. Apply [§13.5](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md#135-motion-and-wheel-association-d-7-b-16-december-2026) and §§6.1–6.3 for reporting receipts, stable WinEvent projections, independent motion evidence and unique physical pairing. Preserve the original CLK-2, INP-5/6 and Gate 3 privacy and lifecycle requirements. The existing thread owners, queues and attempt clock remain unchanged.

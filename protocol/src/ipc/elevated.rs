@@ -99,6 +99,16 @@ pub struct WindowNotice {
     pub thread: u32,
     pub source_tick: Option<MessageTickMs>,
     pub receipt: QpcTick,
+    /// Recorder-local evidence. IPC senders cannot provide a recorder anchor.
+    #[serde(skip)]
+    pub timing: Option<WindowTiming>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowTiming {
+    pub anchor: Option<crate::MessageTickAnchor>,
+    /// Unclipped interval. The policy clips its copy to the callback receipt.
+    pub interval: Option<(QpcTick, QpcTick)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

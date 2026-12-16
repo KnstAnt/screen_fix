@@ -236,9 +236,9 @@ impl HealthTraffic {
         self.counter(&report.0).received(at.elapsed());
         report
     }
-    fn report(&self) {
+    fn report(&self, batch: &mut crate::devlog::Batch) {
         for (index, name) in ["ordinary", "video_failure"].into_iter().enumerate() {
-            self.traffic[index].report("health", name, "journal_exit", self.capacity);
+            self.traffic[index].report_into(batch, "health", name, "journal_exit", self.capacity);
         }
     }
 }
@@ -533,7 +533,9 @@ impl JournalIngress {
                 Ok(())
             };
             let mut cursor = 0;
-            let mut removed_presses = std::collections::BTreeSet::new();
+            // Include retained presses in the candidate set: an unknown up
+            // must not be assigned to a removed device when another is held.
+            let mut presses = std::collections::BTreeMap::new();
             file.rewrite(&pending, |row| {
                 let at = SessionTimeUs(row["recv_t_us"].as_i64().ok_or_else(super::revocation::rows::invalid)?);
                 while ranges.get(cursor).is_some_and(|range| range.end <= at) { cursor += 1; }
@@ -544,11 +546,13 @@ impl JournalIngress {
                     match kind {
                         RowKind::KeyDown | RowKind::PointerDown if row["synthetic"] == true
                             || row.get("repeat").is_none_or(|repeat| *repeat == false) => {
-                            let key = kind.press_identity(row);
-                            if removed { removed_presses.insert(key); } else { removed_presses.remove(&key); }
+                            let key = kind.press_identity(row).ok_or_else(super::revocation::rows::invalid)?;
+                            presses.insert(key, removed);
                         }
-                        RowKind::KeyUp | RowKind::PointerUp => {
-                            if removed_presses.remove(&kind.press_identity(row)) && !removed && row["synthetic"] != true {
+                        RowKind::KeyUp | RowKind::PointerUp if row["press_unavailable"] != true => {
+                            let key = kind.press_identity(row).ok_or_else(super::revocation::rows::invalid)?;
+                            if crate::capture::input::unique_held(presses.keys(), key)
+                                .and_then(|id| presses.remove(&id)) == Some(true) && !removed && row["synthetic"] != true {
                                 row["press_unavailable"] = Value::Bool(true);
                             }
                         }
@@ -1011,15 +1015,17 @@ impl JournalGroup {
                         input.0.close();
                     }
                     #[cfg(feature = "dev-log")]
-                    if stream == StreamId::Input {
-                        crate::devlog::devlog!("journal", "stream={stream:?} finals={:?}", finals.counts());
-                    } else {
-                        crate::devlog::devlog!("journal", "stream={stream:?} transport={:?} finals={:?}", pending.counts(), finals.counts());
-                    }
-                    #[cfg(feature = "dev-log")]
-                    if let Some(incoming) = &health.incoming { incoming.1.report(); }
-                    #[cfg(feature = "dev-log")]
-                    for op in pending.operation_counts() { crate::devlog::devlog!("fifo", "journal={stream:?} operation={op:?}"); }
+                    crate::devlog::batch(|batch| {
+                        if stream == StreamId::Input {
+                            crate::devlog::devlog!(batch; "journal", "stream={stream:?} finals={:?}", finals.counts());
+                        } else {
+                            crate::devlog::devlog!(batch; "journal", "stream={stream:?} transport={:?} finals={:?}", pending.counts(), finals.counts());
+                        }
+                        if let Some(incoming) = &health.incoming { incoming.1.report(batch); }
+                        for op in pending.operation_counts() {
+                            crate::devlog::devlog!(batch; "fifo", "journal={stream:?} operation={op:?}");
+                        }
+                    });
                     if stream == StreamId::Stills { *still_rows = None; }
                     let result = outcome.map(|_| file.as_ref().expect("finished journal").summary());
                     if let Err(error) = &result {
@@ -1891,6 +1897,74 @@ mod tests {
         assert!(truncated.next(&|| Ok(())).is_err());
         let mut wrong_count = super::super::revocation::rows::Rows::prefix(&path, 0, prefix.bytes)?;
         assert!(wrong_count.next(&|| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn r17_pairing_late_withdrawal() -> TestResult {
+        use serde_json::json;
+        let scratch = Scratch::new("r17-pairing-revoke")?;
+        for (family, field, code) in [("key", "vk", 0xa0), ("pointer", "button", 1)] {
+            for device in [None, Some(4), Some(5)] {
+                let path = scratch.0.join(format!("{family}-{device:?}.jsonl"));
+                let (mut input, owner) = JournalOwner::spawn(StreamId::Input, path.clone(),
+                    |error| panic!("{error}"))?;
+                let mut down = json!({"kind":format!("{family}_down"), "admission_epoch":1});
+                down[field] = json!(code);
+                if let Some(id) = device {
+                    down["device"] = json!({"status":"observed","detail":id});
+                } else {
+                    down["device"] = json!({"status":"unavailable","detail":"not_observed"});
+                    down["synthetic"] = json!(true);
+                    down["boundary"] = json!("synchronization");
+                }
+                let mut up = json!({"kind":format!("{family}_up"),"admission_epoch":1,
+                    "device":{"status":"observed","detail":4}});
+                up[field] = json!(code);
+                input.try_submit(at(10), down)?;
+                input.try_submit(at(20), up)?;
+                input.revoke_input(vec![InputRange { epoch: crate::protocol::AdmissionEpoch(1),
+                    start: at(10), end: at(20) }], None);
+                input.seal(at(20))?;
+                let summary = owner.finish()?;
+                assert_eq!(summary.rows, 2);
+                let body = fs::read_to_string(path)?;
+                let rows: Vec<Value> = body.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+                assert_eq!(rows[0]["kind"], "deleted");
+                assert_eq!(rows[1]["seq"], 2);
+                let marked = rows[1]["press_unavailable"] == true;
+                let pairs = [(at(10), rows[0].clone()), (at(20), rows[1].clone())];
+                let strict = crate::package::check_input_pairs(&pairs);
+                assert_eq!((marked, strict), (device != Some(5), device != Some(5)));
+                eprintln!("PERF_LAST phase=pairing_revoke family={family} down_device={device:?} marked={marked} strict={strict}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn r17_pairing_withdrawal_preserves_ambiguous_up() -> TestResult {
+        use serde_json::json;
+        let scratch = Scratch::new("r17-ambiguous-up")?;
+        let path = scratch.0.join("input.jsonl");
+        let (mut input, owner) = JournalOwner::spawn(StreamId::Input, path.clone(), |error| panic!("{error}"))?;
+        for (t, kind, device) in [(1,"key_down",4), (2,"key_down",5),
+            (3,"key_up",0), (4,"key_up",4), (5,"key_up",5)] {
+            let mut row = json!({"kind":kind,"vk":65,"scan":30,"admission_epoch":1});
+            if device != 0 { row["device"] = json!({"status":"observed","detail":device}); }
+            input.try_submit(at(t), row)?;
+        }
+        input.revoke_input(vec![InputRange { epoch: crate::protocol::AdmissionEpoch(1),
+            start: at(1), end: at(2) }], None);
+        input.seal(at(5))?;
+        owner.finish()?;
+        let body = fs::read_to_string(path)?;
+        let rows: Vec<Value> = body.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["kind"], "deleted");
+        assert_ne!(rows[2]["press_unavailable"], true);
+        assert_eq!(rows[3]["press_unavailable"], true);
+        assert_ne!(rows[4]["press_unavailable"], true);
         Ok(())
     }
 

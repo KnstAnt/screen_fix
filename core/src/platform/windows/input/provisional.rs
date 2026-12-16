@@ -177,7 +177,7 @@ impl ProvisionalRequests {
         -> Option<ObservationId>
     {
         let correlated = &input.normalized.correlated;
-        // A matched key belongs to its earlier record. A partner can have
+        // A matched key belongs to its Raw Input receipt. A partner can have
         // the same first geometry but a different set after a window move.
         if matches!(correlated.first.action, Action::Key(_)) {
             return correlated.first.observation;
@@ -195,6 +195,7 @@ impl ProvisionalRequests {
     pub(super) fn complete_action(
         &mut self, id: Option<ObservationId>, geometry: Evidence<GeometryId>, monitor: Option<MonitorId>, proof: ForegroundAtReceipt,
         device: Option<DeviceId>, time: RecordTime, kind: ProvisionalInputKind, admission: AdmissionEpoch,
+        raw_click: bool,
     ) -> Option<crate::package::journal::EventLinks> {
         let at = time.recv_t_us;
         // The hook can resolve a provisional raw packet to an excluded display.
@@ -271,7 +272,7 @@ impl ProvisionalRequests {
             });
             #[cfg(feature = "dev-log")]
             if kind == ProvisionalInputKind::PreMotion { self.motion_log.dispatched += 1; }
-            endpoint.recognized(request, entry.source, rows, scroll_links);
+            endpoint.recognized(request, entry.source, rows, scroll_links, raw_click);
         }
         (!links.is_empty()).then_some(links)
     }
@@ -379,12 +380,12 @@ fn excluded_display_never_requests_an_image_or_keeps_a_provisional_link() {
     };
     requests.stage(ProvisionalInputChange::Opened(request), None, &[]);
     assert!(requests.pending.is_empty());
-    assert!(requests.complete_action(None, excluded, None, proof, None, request.time, request.kind, request.admission).is_none());
+    assert!(requests.complete_action(None, excluded, None, proof, None, request.time, request.kind, request.admission, false).is_none());
     request.geometry = Evidence::Unavailable(UnavailableReason::NotObserved);
     requests.stage(ProvisionalInputChange::Opened(request), None, &[]);
     assert!(requests.pending[&request.id].rows.is_some());
     assert!(requests.complete_action(Some(request.id), excluded, None, proof, None,
-        request.time, request.kind, request.admission).is_none());
+        request.time, request.kind, request.admission, false).is_none());
     assert!(requests.pending.is_empty());
 }
 
@@ -405,36 +406,33 @@ fn one_key_dispatches_independent_rows_per_monitor() {
         window: WindowId(1), process: ProcessInstance { pid: std::num::NonZeroU32::MIN, creation_filetime: 1 }, focus: None,
     };
     for (n, kind, expected) in [(1, ProvisionalInputKind::PreAction, 2), (2, ProvisionalInputKind::Next, 4)] {
-        let time = RecordTime { recv_t_us: SessionTimeUs(n as i64), source_t_us: Some(SessionTimeUs(0)),
+        use crate::capture::input::{PhysicalHeld, test_support::{collected, observe_packet, pending, raw_key, hook_key}};
+        let time = RecordTime { recv_t_us: SessionTimeUs(n as i64), source_t_us: None,
             source_uncertainty_us: None, coarse: None };
         let request = ProvisionalInputObservation {
             id: ObservationId(n), admission: AdmissionEpoch(1), time, kind, geometry: Evidence::Observed(left),
-            device: None,
-            foreground_at_receipt: None,
+            device: Some(DeviceId(1)), foreground_at_receipt: Some(proof),
         };
         requests.stage(ProvisionalInputChange::Opened(request), None, &[(right.monitor, Evidence::Observed(right))]);
-        // The raw partner has a device and would normally win. Its later
-        // window placement must not replace the original second monitor.
+        // The earlier hook saw only one monitor. Raw receipt owns the routes.
         let mut partner = request;
         partner.id = ObservationId(10 + n);
-        partner.foreground_at_receipt = Some(proof);
-        partner.device = Some(DeviceId(2));
-        partner.time.recv_t_us = SessionTimeUs(n as i64 + 1);
+        partner.foreground_at_receipt = None;
+        partner.device = None;
+        partner.time.recv_t_us = SessionTimeUs(n as i64 - 1);
         requests.stage(ProvisionalInputChange::Opened(partner), None, &[]);
-        use crate::capture::input::{PhysicalHeld, test_support::{collected, observe_packet}};
-        use crate::protocol::ipc::{HookKey, InputSample};
-        let sample = InputSample::HookKey(HookKey { virtual_key: 65, scan_code: 30,
-            flags: if n == 1 { 0 } else { 0x80 }, message: 0, extra_information: 0 });
-        let mut input = observe_packet(&mut PhysicalHeld::default(), collected(sample, n as i64, None));
+        let mut packet = collected(raw_key(65, 30, if n == 1 { 0 } else { 1 }), n as i64, None);
+        packet.foreground_at_receipt = Some(proof);
+        let mut input = observe_packet(&mut PhysicalHeld::default(), packet);
         let correlated = &mut input.normalized.correlated;
         correlated.first.observation = Some(request.id);
-        let mut other = correlated.first.clone();
+        let mut other = pending(collected(hook_key(65, 30, if n == 1 { 0 } else { 0x80 }), n as i64-1, None));
         other.observation = Some(partner.id);
         correlated.partners.push(other);
         let chosen = requests.choose(&input, request.geometry, proof, kind);
         assert_eq!(chosen, Some(request.id));
         requests.retire_except(&input, chosen);
-        let links = requests.complete_action(chosen, request.geometry, Some(left.monitor), proof, None, time, kind, request.admission).unwrap();
+        let links = requests.complete_action(chosen, request.geometry, Some(left.monitor), proof, request.device, time, kind, request.admission, false).unwrap();
         assert!(requests.pending.is_empty());
         assert_eq!(links.len(), expected);
         for (i, key) in links.iter().enumerate() {
@@ -451,7 +449,7 @@ fn one_key_dispatches_independent_rows_per_monitor() {
         let absent = Evidence::Unavailable(UnavailableReason::NotObserved);
         requests.stage(ProvisionalInputChange::Opened(request), None, &[(right.monitor, absent)]);
         let mixed = requests.complete_action(Some(request.id), request.geometry, Some(left.monitor), proof,
-            None, time, kind, request.admission).unwrap();
+            None, time, kind, request.admission, false).unwrap();
         assert_eq!(mixed.len(), expected);
         assert_eq!(a.take_test_opening().unwrap().geometry, request.geometry);
         assert!(b.take_test_opening().is_none());
@@ -486,7 +484,7 @@ fn routing_failure_is_a_complete_result_only_for_a_confirmed_trigger() {
     assert!(journal.take_test_rows().is_empty());
     requests.stage(ProvisionalInputChange::Opened(request), None, &[]);
     let links = requests.complete_action(Some(request.id), absent, None, proof, None, request.time,
-        request.kind, request.admission).unwrap();
+        request.kind, request.admission, false).unwrap();
     assert_eq!(links.len(), 1);
     let rows = journal.take_test_rows();
     assert_eq!(rows.len(), 1);
@@ -500,7 +498,7 @@ fn routing_failure_is_a_complete_result_only_for_a_confirmed_trigger() {
     request.kind = ProvisionalInputKind::Next;
     requests.stage(ProvisionalInputChange::Opened(request), None, &[]);
     let links = requests.complete_action(Some(request.id), absent, Some(MonitorId(2)), proof, None,
-        request.time, request.kind, request.admission).unwrap();
+        request.time, request.kind, request.admission, false).unwrap();
     assert_eq!(links.len(), 2);
     let rows = journal.take_test_rows();
     assert_eq!(rows.len(), 2);
@@ -517,7 +515,7 @@ fn routing_failure_is_a_complete_result_only_for_a_confirmed_trigger() {
         requests.stage(ProvisionalInputChange::Opened(request), None, &[]);
         assert_eq!(requests.pending[&request.id].rows.is_some(), opens);
         let links = requests.complete_action(Some(request.id), absent, None, proof, None,
-            request.time, request.kind, request.admission);
+            request.time, request.kind, request.admission, false);
         assert_eq!(links.is_some(), opens);
         let rows = journal.take_test_rows();
         assert_eq!(rows.len(), usize::from(opens));
@@ -529,7 +527,7 @@ fn routing_failure_is_a_complete_result_only_for_a_confirmed_trigger() {
         request.time.recv_t_us = SessionTimeUs(tick);
         requests.stage(ProvisionalInputChange::Opened(request), None, &[]);
         let links = requests.complete_action(Some(request.id), absent, None, proof, None, request.time,
-            request.kind, request.admission);
+            request.kind, request.admission, false);
         assert_eq!(links.is_some(), first);
         assert_eq!(journal.take_test_rows().len(), usize::from(first));
     }
@@ -568,7 +566,7 @@ fn suppressed_hook_resets_idle_without_publishing_a_still() {
             assert_eq!(chosen, Some(request.id));
             requests.retire_except(&input, chosen);
             let links = requests.complete_action(chosen, request.geometry, Some(target.monitor), proof,
-                None, request.time, request.kind, request.admission);
+                None, request.time, request.kind, request.admission, false);
             assert_eq!(links.is_some(), opens);
         } else {
             requests.retire_suppressed(input);

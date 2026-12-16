@@ -188,6 +188,7 @@ impl Context<'_> {
     ) {
         let context_before = source.context_before();
         for notice in std::mem::take(&mut self.future_notices) {
+            let notice = super::pin_notice(notice, receipt);
             if notice.receipt <= at && !recent(receipt.clock, notice.receipt, at, NATIVE_BUDGET) {
                 if authorized_notice(notice, visit, receipt, at) && let Some(kind) = window_notice_kind(notice) {
                     rows.push(native_status_row(kind, None, NativeStatus::TimedOut));
@@ -293,10 +294,10 @@ impl Context<'_> {
             _ => return Ok(()),
         };
         match evidence {
-            ContextEvidence::Notice(item) if item.visit == binding && item.observed_qpc == item.value.receipt
-                && authorized_notice(item.value, visit, receipt, at) =>
+            ContextEvidence::Notice(item) if item.visit == binding && item.observed_qpc == item.value.receipt =>
             {
-                let notice = item.value;
+                let notice = super::pin_notice(item.value, receipt);
+                if !authorized_notice(notice, visit, receipt, at) { return Ok(()); }
                 self.elevated.forget_window(notice);
                 if notice.window == visit.foreground.window && notice.object == OBJID_WINDOW
                     && notice.event == EVENT_OBJECT_LOCATIONCHANGE
@@ -808,3 +809,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "winevent_tests.rs"]
+mod winevent_tests;

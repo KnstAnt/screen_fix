@@ -12,6 +12,8 @@ mod manifest;
 pub(crate) mod outcome;
 mod owner;
 mod reader;
+#[cfg(test)]
+pub(crate) use reader::check_input_pairs;
 pub(crate) mod row;
 pub(crate) mod revocation;
 pub(crate) mod source;

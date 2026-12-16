@@ -544,13 +544,13 @@ impl Handle {
                     bundle_progress.receive(update);
                 }
                 #[cfg(feature = "dev-log")]
-                {
-                    crate::devlog::devlog!("fifo", "mp4_updates={:?}", updates.counts());
-                    crate::devlog::devlog!("fifo", "mp4_history={:?} mp4_withdrawals={:?}", changes.counts(), withdrawals.counts());
-                    for op in withdrawals.operation_counts() { crate::devlog::devlog!("fifo", "mp4_withdrawals={op:?}"); }
-                    for op in changes.operation_counts() { crate::devlog::devlog!("fifo", "mp4_history={op:?}"); }
-                    for op in updates.operation_counts() { crate::devlog::devlog!("fifo", "mp4_updates={op:?}"); }
-                }
+                crate::devlog::batch(|batch| {
+                    crate::devlog::devlog!(batch; "fifo", "mp4_updates={:?}", updates.counts());
+                    crate::devlog::devlog!(batch; "fifo", "mp4_history={:?} mp4_withdrawals={:?}", changes.counts(), withdrawals.counts());
+                    for op in withdrawals.operation_counts() { crate::devlog::devlog!(batch; "fifo", "mp4_withdrawals={op:?}"); }
+                    for op in changes.operation_counts() { crate::devlog::devlog!(batch; "fifo", "mp4_history={op:?}"); }
+                    for op in updates.operation_counts() { crate::devlog::devlog!(batch; "fifo", "mp4_updates={op:?}"); }
+                });
                 let pending = bundle_progress.installation_pending(self)?;
                 return Ok(bundle_progress.finish(pending));
             }

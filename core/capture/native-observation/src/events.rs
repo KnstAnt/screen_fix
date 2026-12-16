@@ -35,7 +35,7 @@ pub use screen_fix_protocol::ipc::elevated::WindowNotice as Notice;
 /// Windows callbacks. Must not perform enrichment, filesystem IO or long/native
 /// waits. The observer remains local to the buffer thread.
 pub trait ForegroundObserver {
-    fn notice(&self, notice: Notice);
+    fn notice(&self, notice: &mut Notice);
     /// Native observation failure before delivery. Excludes later receipt FIFO eviction.
     fn source_lost(&self, span: LossSpan);
     fn closed(&self, exit: ForegroundExit);
@@ -61,7 +61,7 @@ const IDLE_WAIT_MS: u32 = 5;
 
 const EMPTY: Notice = Notice {
     event: 0, window: WindowId(0), object: 0, thread: 0,
-    source_tick: None, receipt: QpcTick(0),
+    timing: None, source_tick: None, receipt: QpcTick(0),
 };
 
 struct Pending {
@@ -308,7 +308,7 @@ impl DisplayNotices {
             self.lost.note(LossSpan::at(QpcTick(0)));
             return;
         };
-        let notice = Notice { event: DISPLAY_CHANGE, window, object: 0, thread: 0, source_tick: None, receipt };
+        let notice = Notice { event: DISPLAY_CHANGE, window, object: 0, thread: 0, timing: None, source_tick: None, receipt };
         let _ = self.notices.force_push(notice);
     }
 }
@@ -328,7 +328,7 @@ struct ObservedForeground<T: ?Sized> {
     receipts: Arc<ForegroundReceipts>,
 }
 impl<T: ForegroundObserver + ?Sized> ForegroundObserver for ObservedForeground<T> {
-    fn notice(&self, notice: Notice) {
+    fn notice(&self, notice: &mut Notice) {
         if notice.event != EVENT_OBJECT_FOCUS { self.observer.notice(notice); }
     }
     fn source_lost(&self, span: LossSpan) { self.observer.source_lost(span); }
@@ -431,9 +431,10 @@ fn flush_pending(storage: &UnsafeCell<Pending>, send: &ConcurrentQueue<Notice>, 
         }
     }
     let (wrapped, tail) = pending.notices[..pending.used].split_at(pending.head);
-    for notice in tail.iter().chain(wrapped) {
-        if let Some(observer) = observer { observer.notice(*notice); }
-        let _ = send.force_push(*notice);
+    for mut notice in tail.iter().chain(wrapped).copied() {
+        // Attach the policy's projection to this exact item before enqueueing.
+        if let Some(observer) = observer { observer.notice(&mut notice); }
+        let _ = send.force_push(notice);
     }
 }
 
@@ -611,7 +612,7 @@ fn enqueue(event: u32, window: HWND, object: i32, thread: u32, source_tick: Opti
             return;
         }
         pending.push(Notice {
-            event, window: WindowId(window as usize as u64), object, thread, source_tick, receipt: QpcTick(qpc),
+            event, window: WindowId(window as usize as u64), object, thread, timing: None, source_tick, receipt: QpcTick(qpc),
         });
     });
 }
@@ -705,7 +706,7 @@ mod foreground_tests {
     #[derive(Default)]
     struct Observer { closed: Cell<Option<ForegroundExit>> }
     impl ForegroundObserver for Observer {
-        fn notice(&self, _: Notice) {}
+        fn notice(&self, _: &mut Notice) {}
         fn source_lost(&self, _: LossSpan) {}
         fn closed(&self, exit: ForegroundExit) { assert_eq!(self.closed.replace(Some(exit)), None); }
     }
@@ -720,6 +721,56 @@ mod foreground_tests {
         let observer = Arc::new(ObservedForeground { observer, receipts });
         (BufferForeground { hooks: None, _local: Default::default(), _binding: binding, pending,
             send, lost, observer, orderly: false }, inbox)
+    }
+
+    #[test]
+    fn r17_winevent_same_tick_delivery_and_eviction() {
+        #[derive(Default)]
+        struct Seen(RefCell<Vec<Notice>>);
+        impl ForegroundObserver for Seen {
+            fn notice(&self, n: &mut Notice) {
+                if n.source_tick.is_some() {
+                    let lo = QpcTick(n.window.0 as i64);
+                    n.timing = Some(screen_fix_protocol::ipc::elevated::WindowTiming {
+                        anchor: None, interval: Some((lo, n.receipt)),
+                    });
+                }
+                self.0.borrow_mut().push(*n);
+            }
+            fn source_lost(&self, _: LossSpan) { panic!("no native ring overflow"); }
+            fn closed(&self, _: ForegroundExit) {}
+        }
+        let seen = Arc::new(Seen::default());
+        let (mut owner, inbox) = local_foreground(seen.clone());
+        // Equal source ticks AND equal receipt QPC. The callback order and
+        // full payload must survive, even when the inbox evicts an old item.
+        let batch: Vec<_> = (0..QUEUE_LENGTH + 3).map(|i| Notice {
+            event: if i == 4 { EVENT_OBJECT_FOCUS } else { EVENT_SYSTEM_FOREGROUND },
+            window: WindowId(1 + i as u64), source_tick: Some(MessageTickMs(100)),
+            receipt: QpcTick(120_000), ..EMPTY
+        }).collect();
+        for n in &batch { owner.pending.get_mut().push(*n); }
+        owner.flush();
+        let mut expected = batch.clone();
+        for n in expected.iter_mut().filter(|n| n.event != EVENT_OBJECT_FOCUS) {
+            n.timing = Some(screen_fix_protocol::ipc::elevated::WindowTiming {
+                anchor: None, interval: Some((QpcTick(n.window.0 as i64), n.receipt)),
+            });
+        }
+        let observed: Vec<_> = expected.iter().copied().filter(|n| n.event != EVENT_OBJECT_FOCUS).collect();
+        assert_eq!(*seen.0.borrow(), observed);
+        let delivered = inbox.drain();
+        assert_eq!(delivered.as_slice(), &expected[3..]);
+        assert!(inbox.drain().is_empty());
+        // Normal shutdown flushes the final accepted callback once.
+        let tail = Notice { event: EVENT_SYSTEM_DESKTOPSWITCH, receipt: QpcTick(121_000), ..EMPTY };
+        owner.pending.get_mut().push(tail);
+        owner.finish();
+        assert_eq!(inbox.drain(), vec![tail]);
+        assert_eq!(seen.0.borrow().last(), Some(&tail));
+        assert_eq!(seen.0.borrow().len(), observed.len() + 1);
+        assert!(!inbox.running());
+        eprintln!("PERF_LAST phase=winevent_fifo offered={} seen={} delivered={} evicted={}", batch.len(), observed.len(), delivered.len(), batch.len()-delivered.len());
     }
 
     #[test]
@@ -744,7 +795,7 @@ mod foreground_tests {
     fn callback_loss_with_missing_stamp_and_reentrant_notice_reaches_the_next_batch() {
         struct Reenter(Cell<u64>);
         impl ForegroundObserver for Reenter {
-            fn notice(&self, _: Notice) {}
+            fn notice(&self, _: &mut Notice) {}
             fn source_lost(&self, span: LossSpan) {
                 let count = self.0.get();
                 assert_eq!(span, LossSpan::at(QpcTick(if count == 0 { 0 } else { 17 })));
@@ -775,7 +826,7 @@ mod foreground_tests {
     fn local_observer_updates_are_visible_to_the_next_buffer_step() {
         struct Local(std::rc::Rc<Cell<u32>>);
         impl ForegroundObserver for Local {
-            fn notice(&self, _: Notice) { self.0.set(self.0.get() + 1); }
+            fn notice(&self, _: &mut Notice) { self.0.set(self.0.get() + 1); }
             fn source_lost(&self, _: LossSpan) {}
             fn closed(&self, _: ForegroundExit) {}
         }
@@ -849,7 +900,7 @@ mod foreground_tests {
         #[derive(Default)]
         struct LossObserver { source: std::sync::Mutex<Vec<LossSpan>>, accepted: AtomicUsize }
         impl ForegroundObserver for LossObserver {
-            fn notice(&self, _: Notice) { self.accepted.fetch_add(1, Acquire); }
+            fn notice(&self, _: &mut Notice) { self.accepted.fetch_add(1, Acquire); }
             fn source_lost(&self, span: LossSpan) { self.source.lock().unwrap().push(span); }
             fn closed(&self, _: ForegroundExit) {}
         }
@@ -894,7 +945,7 @@ mod foreground_tests {
     fn panicking_final_observer_leaves_no_live_inbox() {
         struct Broken { at: &'static str, closed: Cell<Option<ForegroundExit>> }
         impl ForegroundObserver for Broken {
-            fn notice(&self, _: Notice) { assert_ne!(self.at, "notice"); }
+            fn notice(&self, _: &mut Notice) { assert_ne!(self.at, "notice"); }
             fn source_lost(&self, _: LossSpan) { assert_ne!(self.at, "loss"); }
             fn closed(&self, exit: ForegroundExit) {
                 assert_eq!(self.closed.replace(Some(exit)), None);

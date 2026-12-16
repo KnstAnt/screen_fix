@@ -1,10 +1,43 @@
 # Still pipeline logging and diagnostics
 
+## R17 PreAction foreground fallback
+
+With dev-log, filter still_selection for selector=preaction_fallback. recv_us identifies the receipt, adjusted_us is the original corrected action and last_us is the last microsecond before the transition. before_age_us_present and seen_age_us_present each report Ok((age from receipt in microseconds, work entry present)) or Err(reason). An entry may still await pixels or have failed. Presence does not certify publication. A missing entry for selected metadata leads to HistoryLost at attachment. See selector=opening for rejected interval lookups and the ordinary Before and Seen traces for successful normal lookups.
+
+## R17 development log delivery
+
+The attempt's dev-log FIFO holds 256 messages. An owner submits its final transport counters as one message per report. The writer emits each constituent line in order with its original producer UTC, QPC, thread, tag and text. Start, errors and individual events remain separate messages. A full FIFO discards the oldest whole message without waiting. The native FIFO default and all recording queues keep their existing limits.
+
+The final `transport=Counts` describes FIFO messages, including its peak and evictions. `evicted_lines` counts all lines in displaced messages. The `devlog_end` fields `submitted`, `received` and `lost_lines` count producer lines. `remaining` is the final FIFO depth after drain. A transport loss still marks the Stop summary incomplete, independently of file write errors. The `r17_devlog` tests exercise a full 256-message burst and forced eviction of a multi-line report.
+
 ## R17 Stop and PNG correction
 
 The dev-log writer compares thread IDs and roles from actual `media_owner_started` and `media_owner_released` events in `stop_summary`. A mismatch or an empty owner set on Complete produces `media_owners` in `gaps`. Eviction, disconnect, residual depth or unequal submitted and received counts produce `transport`. Failed log lines produce `io`. These gaps can coexist. They describe the completeness of diagnostics. The controller owns the recording outcome.
 
 In `approval_repair action=png_passes`, `provenance_opens` and `evidence_opens` count successful opens by the two persistent PNG readers over their lifetime. Full ordering and sealed verification are outside those counters. Use `prefix_hits`, `prefix_captures`, `prefix_fallbacks` and `prefix_us` with [the measurement definitions](SCREEN_FIX_PERFORMANCE_TESTS_20261205.md#r17-live-png-prefix-verification). A fallback group uses full ordering. A read error propagates.
+
+## Pointer receipts around foreground changes
+
+For a published pointer down, compare the input receipt with the following dev-log fields in session microseconds. The log line timestamp is the emission time.
+
+- `foreground_boundary stage=policy` reports the callback receipt, inclusive bounds used by the policy after clipping to receipt, and the decision for that notice. A missing interval is unknown. A merged prohibition can start earlier. For fallback the actual exclusive cutoff is `last_us + 1`.
+- `approval_event_latency.poll_source_us` reports the same initial projection before clipping. Equal callback receipts and identical ticks can occur on different items. Use queue order and event details when comparing traces. Deferred notices keep the first projection, including an unknown result.
+- `stage=read` brackets the foreground read and validation on changes. Match `sweep_us` with `stage=suppression` to distinguish the recorded start, its basis, and the old visit replacement stamp. A read may precede the notice. Neither endpoint establishes the physical instant of a switch.
+- INP-4 admission uses the receipt proof. M1 A6.2 replaces the original PRIV-2 auto-pause on unapproved foreground. An interval overlap alone cannot establish input eligibility or PNG approval.
+
+Context opens `suppressed_interval` at the last verification of the previous visit, or the previous sweep when available. Gate counts suppressed items inside that range. The range can overlap a pointer row approved independently from foreground evidence at receipt. Gate's development log of suppressed runs follows actual input decisions and can have different endpoints.
+
+`gate: held_suppression_end count=N` counts prior public holdings closed together on return. It logs no device, key, button or private receipt. Run the `r17_click_837` tests to check pairs with and without suppression interval exemptions. A private re-press intentionally stays absent from public pointer masks.
+
+With `dev-log`, `gate: pointer_down_submitted` covers submitted button downs with an unknown or historical visit or without a still link. Match `recv_us` to input receipt time. `raw_proof` indicates raw receipt evidence. `held_before` checks the compatible published holding before the update. `permit_observation` gates opening the action. `linked` records a journal link and does not guarantee a saved image. No device, window identity, button number or position is added.
+
+For a failed opening, `still_selection` reports the same receipt and the decision point `at_us`, receipt proof presence, elevated binding and the matching open foreground, open admission and closed prohibitions from the selection snapshot. The existing geometry and admission comparisons remain independent.
+
+## R17 input comparisons
+
+Run `cargo test -p screen-fix-core --release --lib --features dev-log -- r17_motion r17_winevent r17_pairing r17_click_837 one_key_dispatches --nocapture --test-threads=1`. Run the equal-tick queue test separately with `cargo test -p screen-fix-native-observation --release --lib --features context -- r17_winevent --nocapture --test-threads=1`.
+
+`motion_match` compares the production matcher (current), the former D-7 A reference (old), interval and FIFO models. Report correct, wrong, missed and extra associations separately. A missed association can still leave independent Raw evidence. `motion_progress` is a synthetic exclusive progress bound, not a measured runtime delay. `motion_boundary` probes media eligibility at each receipt. It does not certify publication. `motion_crossing` must report zero. The WinEvent comparison deliberately includes a fresh projection as a counterexample. Compare the pinned result with the original. `pairing_sync` and `pairing_conflicts` report the expected zero counts after their assertions.
 
 ## Monitor pressure
 
@@ -252,3 +285,17 @@ These fields are limited to dev-log builds. They do not change the journal or se
 - Input emits one `pre_motion` summary per owner at teardown. `hooks` counts staged hook movements, `openings` counts first or sufficiently separated movements before display selection, and `excluded` counts those openings on unselected displays. `retired` counts reserved candidates resolved without completion, including suppressed actions. Its subset `suppressed` counts those retired by the Input suppression path. `short_admitted` counts admitted movements without a reservation because the hook interval was too short. Its subset `gap_without_opening` has at least 300 ms between admitted routed requests. Intervening hook activity explains this difference. `confirmed` passes the receipt checks and `dispatched` counts calls to the still owner, without asserting delivery. No motion payload or individual time appears in the summary.
 - Capture emits `wgc_approval` at intake teardown. `before_copy` counts early refusals in take_frame, including `closed_before` for closed prohibitions. On a completed copy, `open_rejected` and `open_cleared` separate a previously open prohibition by whether the source still intersects a ban at the first publication check. `new_ban` means clear before copy and prohibited at that check. `source_or_stop`, `elevated_changed` and `final_ban` count subsequent refusal paths. A cleared ban alone does not establish publication. The elevated precheck before take_frame remains separate.
 - On the existing rate-limited conversion pressure line, `head_ticket` and `second_ticket` indicate serviced completion tickets. `second_age_us` is elapsed CPU time for the second submission. None means unavailable. A false ticket alone does not establish pending GPU work. Compare the head fence result with GPU intervals, observation delays and callback times. No extra fence poll is performed.
+
+## R17 follow-up · 16 December 2026
+
+These dev-log fields observe existing decisions. They do not request another policy snapshot, keep pixels alive or authorize any image.
+
+- `still_final` reports the monitor and metadata record count at Stop when capture is available. `candidate` means the selector found a matching metadata entry before the cutoff. `newest` compares that entry with the history tail. `work_present` checks for the corresponding work entry, which can also hold a completed result. `released_by_ban=true` identifies the release of that newest ready payload under a closed prohibition. The bit resets on the next arrival. For an older candidate, false gives no evidence about the release cause.
+- `approval_repair action=png_passes` and the aggregate `PERF_CORRECTION` metrics include `fallback`. The group counts `other_scope`, `no_grant`, `empty_span` and `outside` sum to `prefix_fallbacks` for a completed run. They distinguish an incompatible source or admission, no proven allowed start, no remaining interval and a group outside the proven interval. Within `outside`, `mixed` counts groups with both covered and uncovered requests. `covered_rows`, `earlier_rows` and `other_rows` count individual requests within the interval, starting before it or otherwise failing coverage. Only uncovered requests seed full ordering. A mixed group contributes to both `prefix_hits` and `prefix_fallbacks`.
+- `wgc_open` partitions `open_rejected` by the pre-copy snapshot into `foreground_only`, `admission_only` and `both`. The monitor is absent if no such rejection occurred. `copy_total_us` and `copy_max_us` measure CPU elapsed time from texture access through finish_copy, including returning the borrowed WGC frame. These intervals do not measure GPU execution or guarantee reclaimable time. Check `wgc_approval.open_cleared` separately. An open restriction can end before a queued frame's source time.
+
+Run the focused checks from the workspace root on Windows.
+
+```powershell
+cargo test -p screen-fix-core --release --lib --features dev-log -- r17_diag_ r17_final_reports_ban_release r17_png open_ban_can_end --nocapture --test-threads=1
+```

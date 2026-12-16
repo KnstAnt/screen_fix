@@ -485,6 +485,8 @@ impl Worker {
         #[cfg(feature = "dev-log")]
         let _diagnostics = crate::platform::windows::video_diagnostics::OwnerSession::start();
         let mut counters = PngCounters::default();
+        #[cfg(feature = "dev-log")]
+        let mut batch = crate::devlog::Batch::default();
         let result = (|| {
             let (send, mut segments) = handoff::open(self.wake.clone())?;
             self.wake.bind();
@@ -492,10 +494,11 @@ impl Worker {
             start(send)?;
             let result = self.drain(layout, journal, session, &mut counters, disk, &mut segments);
             #[cfg(feature = "dev-log")]
-            crate::devlog::devlog!("png", "segment_finalization={:?} drain_ok={}", segments.counts(), result.is_ok());
+            crate::devlog::devlog!(batch; "png", "segment_finalization={:?} drain_ok={}", segments.counts(), result.is_ok());
             result
         })();
-        self.image_progress.report_operations();
+        #[cfg(feature = "dev-log")]
+        self.image_progress.report_into(&mut batch);
         #[cfg(any(test, feature = "dev-log"))]
         {
             counters.jobs_offered = self.input.offered.load(Ordering::Relaxed);
@@ -509,7 +512,10 @@ impl Worker {
         #[cfg(not(feature = "dev-log"))]
         let depth = self.ingress.depth();
         #[cfg(feature = "dev-log")]
-        for op in self.ingress.operation_counts() { crate::devlog::devlog!("fifo", "png_command={op:?}"); }
+        {
+            for op in self.ingress.operation_counts() { crate::devlog::devlog!(batch; "fifo", "png_command={op:?}"); }
+            batch.send();
+        }
         counters.queue_peak = self.peak;
         counters.pending_at_exit = self.jobs.len() + depth;
         let cursors = self.cursor.take().map(|writer| writer.inventory).unwrap_or_default();

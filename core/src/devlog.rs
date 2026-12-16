@@ -28,8 +28,12 @@ pub(crate) const ENABLED: bool = cfg!(feature = "dev-log");
 #[cfg_attr(not(feature = "dev-log"), allow(dead_code))]
 const FILE_NAME: &str = "dev.log";
 
-/// Write one line: `devlog!("tag", "format", args...)`.
+/// Send a single line or append it to an owner report with
+/// `devlog!(batch; "tag", "format", args...)` inside a dev-log block.
 macro_rules! devlog {
+    ($batch:ident; $tag:expr, $($arg:tt)+) => {
+        $batch.push($tag, format_args!($($arg)+))
+    };
     ($tag:expr, $($arg:tt)+) => {
         if $crate::devlog::ENABLED {
             $crate::devlog::write($tag, format_args!($($arg)+));
@@ -79,9 +83,9 @@ pub(crate) mod traffic {
             sample(&self.replace_age, age);
         }
 
-        pub fn report(&self, channel: &str, operation: &str, at: &str, capacity: usize) {
+        pub fn report_into(&self, batch: &mut super::Batch, channel: &str, operation: &str, at: &str, capacity: usize) {
             let age = |v: &AtomicU64| v.load(Relaxed).checked_sub(1);
-            super::devlog!("fifo", "channel={channel} operation={operation} snapshot={at} capacity={capacity} initial=0 depth={:?} observed_peak={} attempts={} accepted={} received={} replaced={} merged=0 full={} closed={} abandoned={} received_max_us={:?} replaced_max_us={:?}",
+            super::devlog!(batch; "fifo", "channel={channel} operation={operation} snapshot={at} capacity={capacity} initial=0 depth={:?} observed_peak={} attempts={} accepted={} received={} replaced={} merged=0 full={} closed={} abandoned={} received_max_us={:?} replaced_max_us={:?}",
                 self.depth(), self.peak.load(Relaxed), self.attempts.load(Relaxed), self.accepted.load(Relaxed),
                 self.received.load(Relaxed), self.replaced.load(Relaxed), self.full.load(Relaxed),
                 self.closed.load(Relaxed), self.abandoned.load(Relaxed), age(&self.receive_age), age(&self.replace_age));
@@ -96,6 +100,9 @@ mod sink {
         thread, time::{SystemTime, UNIX_EPOCH},
     };
     use screen_fix_native_observation::fifo;
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering::Relaxed}};
+
+    pub(super) const ATTEMPT_CAPACITY: usize = 256;
     use super::{ClockOrigin, QpcTick};
     use crate::{session::AdmissionBoundary, protocol::QpcFrequency};
 
@@ -109,9 +116,49 @@ mod sink {
         start: Option<(AdmissionBoundary, QpcFrequency)>,
     }
 
+    // Ordinary lines stay inline. Only final counter reports allocate a vector.
+    pub(super) enum Packet { One(Line), Report(Vec<Line>) }
+
+    impl Packet {
+        fn each(self, mut consume: impl FnMut(Line)) {
+            match self {
+                Self::One(line) => consume(line),
+                Self::Report(lines) => lines.into_iter().for_each(consume),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Batch(Vec<Line>);
+
+    pub(crate) fn batch(build: impl FnOnce(&mut Batch)) {
+        let mut batch = Batch::default();
+        build(&mut batch);
+        batch.send();
+    }
+
+    impl Batch {
+        pub(crate) fn push(&mut self, tag: &str, message: fmt::Arguments<'_>) {
+            self.0.push(Line::new(tag, message));
+        }
+
+        pub(crate) fn send(self) {
+            if self.0.is_empty() { return; }
+            let _ = PRODUCER.try_with(|slot| {
+                if let Some(attempt) = slot.borrow().as_ref() {
+                    // Transport counts packets. Count the additional lines once per
+                    // report so even a report displaced by a callback is accounted for.
+                    attempt.extra_lines.fetch_add(self.0.len() as u64 - 1, Relaxed);
+                    attempt.sender.send(Packet::Report(self.0));
+                }
+            });
+        }
+    }
+
     #[derive(Clone)]
     struct Producer {
-        sender: std::sync::Arc<fifo::Sender<Line>>,
+        extra_lines: Arc<AtomicU64>,
+        sender: Arc<fifo::Sender<Packet>>,
         clock: Option<ClockOrigin>,
     }
 
@@ -121,8 +168,11 @@ mod sink {
 
     pub(super) fn begin(capacity: usize) -> super::LogInput {
         let (sender, receiver) = fifo::channel_with_capacity(Default::default(), capacity);
-        PRODUCER.with(|slot| slot.replace(Some(Producer { sender: std::sync::Arc::new(sender), clock: None })));
-        super::LogInput { receiver }
+        let extra_lines = Arc::new(AtomicU64::new(0));
+        PRODUCER.with(|slot| slot.replace(Some(Producer {
+            sender: Arc::new(sender), clock: None, extra_lines: extra_lines.clone(),
+        })));
+        super::LogInput { receiver, extra_lines }
     }
 
     pub(super) fn release_attempt() {
@@ -148,7 +198,7 @@ mod sink {
     /// Native callbacks do not inherit our TLS. A failed OS unregister can
     /// retain the callback context, so it must not keep the writer alive.
     #[derive(Default)]
-    pub(crate) struct CallbackLog(std::sync::Weak<fifo::Sender<Line>>);
+    pub(crate) struct CallbackLog(std::sync::Weak<fifo::Sender<Packet>>);
 
     impl CallbackLog {
         pub(crate) fn current() -> Self {
@@ -158,7 +208,7 @@ mod sink {
 
         pub(crate) fn dropped(&self, message: fmt::Arguments<'_>) {
             if let Some(sender) = self.0.upgrade() {
-                sender.send(Line::new("fifo", message));
+                sender.send(Packet::One(Line::new("fifo", message)));
             }
         }
     }
@@ -166,7 +216,10 @@ mod sink {
     #[cfg(test)]
     impl super::LogInput {
         pub(crate) fn fixture_line(&mut self) -> Option<String> {
-            self.receiver.try_recv().ok().map(|line| line.render(&mut None))
+            let packet = self.receiver.try_recv().ok()?;
+            let mut rows = Vec::new();
+            packet.each(|line| rows.push(line.render(&mut None)));
+            Some(rows.join("\n"))
         }
     }
 
@@ -179,7 +232,7 @@ mod sink {
     }
 
     pub(super) fn start(path: PathBuf, input: super::LogInput) -> Option<thread::JoinHandle<()>> {
-        let super::LogInput { receiver: mut input } = input;
+        let super::LogInput { receiver: mut input, extra_lines } = input;
         thread::Builder::new().name("dev-log".into()).spawn(move || {
             let recording = path.file_name() == Some(std::ffi::OsStr::new(super::FILE_NAME));
             let file = match File::create(path) {
@@ -187,15 +240,19 @@ mod sink {
                 Err(error) => { let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic log could not be opened: {error}"); return; }
             };
             let mut log = LogFile { file: LineWriter::new(file), stats: Stats::default(), clock: None, failed_lines: 0, stop: recording.then(StopSummary::default) };
+            let mut received = 0u64;
             input.bind();
             loop {
-                while let Ok(line) = input.try_recv() {
-                    if (line.start.is_some() || log.clock.is_some()) && line.at.is_none()
-                        && let Some(stop) = &mut log.stop {
-                        stop.gaps.insert("log_qpc".into());
-                    }
-                    let text = line.render(&mut log.clock);
-                    append(&mut log, &text);
+                while let Ok(packet) = input.try_recv() {
+                    packet.each(|line| {
+                        received += 1;
+                        if (line.start.is_some() || log.clock.is_some()) && line.at.is_none()
+                            && let Some(stop) = &mut log.stop {
+                            stop.gaps.insert("log_qpc".into());
+                        }
+                        let text = line.render(&mut log.clock);
+                        append(&mut log, &text);
+                    });
                 }
                 if input.is_closed() && input.is_empty() { break; }
                 input.wait(None);
@@ -203,10 +260,12 @@ mod sink {
             // The final line goes straight to the writer after the last sender
             // has gone. It is an I/O call but never a submission to this FIFO.
             let counts = input.counts();
-            let line = format_line("devlog", format_args!("evicted_lines={} transport={counts:?}", counts.evicted),
+            let submitted = counts.submitted + extra_lines.load(Relaxed);
+            let evicted = submitted.saturating_sub(received + counts.disconnected);
+            let line = format_line("devlog", format_args!("evicted_lines={evicted} transport={counts:?}"),
                 log.clock);
             append(&mut log, &line);
-            finish(log, counts);
+            finish(log, counts, submitted, received);
         }).map_err(|error| { let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic writer could not start: {error}"); }).ok()
     }
 
@@ -478,7 +537,7 @@ mod sink {
         }
     }
 
-    fn finish(mut log: LogFile, counts: fifo::Counts) {
+    fn finish(mut log: LogFile, counts: fifo::Counts, submitted: u64, received: u64) {
         if let Some(mut stop) = log.stop.take() {
             stop.check_delivery(counts, log.failed_lines);
             if log.clock.is_none() && stop.phases.get("admission_closed").is_some_and(|row|
@@ -501,10 +560,10 @@ mod sink {
                     && !stage.is_empty() && stage.len() <= 10
                     && day.bytes().chain(time.bytes()).chain(stage.bytes()).all(|byte| byte.is_ascii_digit()))
         });
-        let lost = counts.evicted + counts.disconnected;
+        let lost = submitted.saturating_sub(received);
         let line = format_line("devlog_end", format_args!(
             "run_id={} lost_lines={lost} failed_lines={} submitted={} received={} remaining={}",
-            run.as_deref().unwrap_or("N/A"), log.failed_lines, counts.submitted, counts.received, counts.depth),
+            run.as_deref().unwrap_or("N/A"), log.failed_lines, submitted, received, counts.depth),
             log.clock);
         if let Err(error) = writeln!(log.file, "{line}").and_then(|_| log.file.flush()) {
             let _ = writeln!(std::io::stderr(), "screen-fix: diagnostic log final flush failed: {error}");
@@ -565,6 +624,60 @@ mod sink {
         assert!(output.find("before directory creation").unwrap() < output.find("after controller exit").unwrap());
     }
 
+    #[test]
+    fn r17_devlog_owner_reports_preserve_order_and_line_counts() {
+        let (scope, input) = super::begin_attempt();
+        batch(|_| {});
+        assert_eq!(input.receiver.counts().submitted, 0);
+        // No writer yet. Reproduce the eleven-line close report under pressure.
+        for owner in 0..256 {
+            batch(|rows| {
+                for op in 0..11 {
+                    super::devlog!(rows; "fifo", "owner={owner} op={op}");
+                }
+            });
+        }
+        let counts = input.receiver.counts();
+        assert_eq!((counts.capacity, counts.depth, counts.evicted), (256, 256, 0));
+        drop(scope);
+        let path = std::env::temp_dir().join(format!("screen-fix-batch-{}", std::process::id()));
+        start(path.clone(), input).unwrap().join().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut rows = text.lines().filter_map(|row| row.split_once("] fifo: ").map(|(_, body)| body));
+        for owner in 0..256 {
+            for op in 0..11 {
+                assert_eq!(rows.next().unwrap(), format!("owner={owner} op={op}"));
+            }
+        }
+        assert!(rows.next().is_none());
+        assert!(text.contains("evicted_lines=0 transport=Counts { submitted: 256, received: 256,"));
+        assert!(text.lines().last().unwrap().ends_with("lost_lines=0 failed_lines=0 submitted=2816 received=2816 remaining=0"));
+    }
+
+    #[test]
+    fn r17_devlog_eviction_counts_all_lines_of_oldest_report() {
+        let input = begin(2);
+        batch(|rows| {
+            for n in 0..11 { super::devlog!(rows; "fifo", "old={n}"); }
+        });
+        batch(|rows| {
+            super::devlog!(rows; "fifo", "kept=first");
+            super::devlog!(rows; "fifo", "kept=second");
+        });
+        CallbackLog::current().dropped(format_args!("kept=callback"));
+        release_attempt();
+        let path = std::env::temp_dir().join(format!("screen-fix-batch-loss-{}", std::process::id()));
+        start(path.clone(), input).unwrap().join().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!text.contains("fifo: old="));
+        assert!(text.find("kept=first").unwrap() < text.find("kept=second").unwrap());
+        assert!(text.find("kept=second").unwrap() < text.find("kept=callback").unwrap());
+        assert!(text.contains("evicted_lines=11 transport=Counts { submitted: 3, received: 2, evicted: 1,"));
+        assert!(text.lines().last().unwrap().ends_with("lost_lines=11 failed_lines=0 submitted=14 received=3 remaining=0"));
+    }
+
     #[cfg(test)]
     #[test]
     fn early_lines_use_the_attempt_fifo_and_account_for_eviction() {
@@ -599,7 +712,7 @@ mod sink {
             let submit = |name: &str, tick| {
                 let mut sample = Line::new("fixture", format_args!("{name}"));
                 sample.at = tick;
-                PRODUCER.with(|slot| slot.borrow().as_ref().unwrap().sender.send(sample));
+                PRODUCER.with(|slot| slot.borrow().as_ref().unwrap().sender.send(Packet::One(sample)));
             };
             if case != "lost" { submit("early", Some(QpcTick(99))); }
             if matches!(case, "started" | "lost") {
@@ -686,7 +799,7 @@ mod sink {
             if let Some(attempt) = slot.borrow().as_ref() {
                 let mut line = Line::new("session", format_args!("phase Starting -> Recording"));
                 line.start = Some((boundary, frequency));
-                attempt.sender.send(line);
+                attempt.sender.send(Packet::One(line));
             }
         });
     }
@@ -694,7 +807,7 @@ mod sink {
     pub(super) fn line(tag: &str, message: fmt::Arguments<'_>) {
         let _ = PRODUCER.try_with(|slot| {
             if let Some(attempt) = slot.borrow().as_ref() {
-                attempt.sender.send(Line::new(tag, message));
+                attempt.sender.send(Packet::One(Line::new(tag, message)));
             }
         });
     }
@@ -751,13 +864,14 @@ mod sink {
 
 #[cfg(feature = "dev-log")]
 pub(crate) struct LogInput {
-    receiver: screen_fix_native_observation::fifo::Receiver<sink::Line>,
+    receiver: screen_fix_native_observation::fifo::Receiver<sink::Packet>,
+    extra_lines: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 #[cfg(not(feature = "dev-log"))]
 pub(crate) type LogInput = ();
 
 #[cfg(feature = "dev-log")]
-pub(crate) use sink::{CallbackLog, bind_clock, mark_start};
+pub(crate) use sink::{Batch, CallbackLog, batch, bind_clock, mark_start};
 
 // End the local producer even on early return or unwind. Other threads retain
 // their own senders until their work for this attempt ends.
@@ -772,7 +886,7 @@ impl Drop for AttemptLog {
 
 pub(crate) fn begin_attempt() -> (AttemptLog, LogInput) {
     #[cfg(feature = "dev-log")]
-    let input = sink::begin(screen_fix_native_observation::fifo::CAPACITY);
+    let input = sink::begin(sink::ATTEMPT_CAPACITY);
     #[cfg(not(feature = "dev-log"))]
     let input = ();
     (AttemptLog(std::marker::PhantomData), input)

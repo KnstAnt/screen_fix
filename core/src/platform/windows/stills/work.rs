@@ -108,6 +108,8 @@ impl FrameWork {
 
 impl Stills {
     pub fn remember(&mut self, metadata: std::sync::Arc<crate::capture::frame::FrameMetadata>) {
+        #[cfg(feature = "dev-log")]
+        { self.diagnostics.newest_released_by_ban = false; }
         self.copies.insert(metadata.id, FrameWork::pending(metadata));
     }
 
@@ -389,12 +391,31 @@ impl Stills {
                 let lookback = delay.saturating_add((1_000_000 * u64::from(d.get())).div_ceil(u64::from(n)));
                 at.0.checked_sub(i64::try_from(lookback).ok()?).map(SessionTimeUs)
             });
+        // A newer record inside a known foreground ban cannot supersede
+        // the predecessor needed by a delayed click. Keep only its actual ID.
+        let predecessor = before.and_then(|threshold| {
+            let window = step.policy.bans.preaction_window(step.admission, input_before?)?;
+            if window.latest >= threshold { return None; }
+            let interval = super::Interval { geometry: step.mode.geometry.id, capture: step.mode.capture_epoch,
+                admission: step.admission, elevated: false };
+            history.last_matching(|f| interval.contains(f) && super::super::still_time::inside_window(f, window))
+                .map(|r| r.metadata.id)
+        });
         self.copies.retain(|id, work| {
             if work.selected || run.is_some_and(|candidate| candidate.holds(*id))
                 || matches!(work.stage, WorkStage::Encoding(..)) { return true; }
             if history.records.front().is_none_or(|first| first.metadata.id.epoch != id.epoch || first.metadata.id.sequence.0 > id.sequence.0) { return false; }
             if !matches!(work.stage, WorkStage::Ready(_)) { return true; }
-            if step.policy.bans.rejects(&work.metadata) { return false; }
+            // An open ban may later end at or before this frame's source.
+            let (epoch, bounds) = work.metadata.retained_source();
+            if step.policy.bans.closed_prohibition(epoch, bounds) {
+                #[cfg(feature = "dev-log")]
+                if history.records.back().is_some_and(|last| last.metadata.id == *id) {
+                    self.diagnostics.newest_released_by_ban = true;
+                }
+                return false;
+            }
+            if predecessor == Some(*id) { return true; }
             let Some(before) = before else { return true };
             let meta = &work.metadata;
             let interval = super::Interval { geometry: meta.geometry.id, capture: id.epoch, admission: meta.admission,
@@ -441,6 +462,125 @@ mod tests {
         work.priority = priority;
         stills.receive_copy(id, Ok(pixels));
         id
+    }
+
+    #[test]
+    fn r17_preaction_compare_retention_and_late_ban() {
+        use super::super::{Step, scheduling_tests::command_fixture};
+        use super::super::super::{context::FramePolicy, controller::WorkerSession, native::NativeFrame};
+        let worker = WorkerSession::still_fixture(std::env::temp_dir());
+        let at = SessionTimeUs(100_000);
+        for (advance, late) in [(false, false), (true, false), (true, true)] {
+            let (mut mode, mut history) = command_fixture();
+            mode.refresh_numerator = Some(100);
+            mode.refresh_denominator = Some(std::num::NonZeroU32::MIN);
+            let (_, mut rows, _png) = still_png::Worker::new(1);
+            let (_, mut stills) = Stills::new(rows.remove(0), Default::default());
+            let owner = FramePolicy::default();
+            let mut older = fixture_pixels(1);
+            older.metadata.source_t_us = SessionTimeUs(80_000);
+            older.metadata.recv_t_us = SessionTimeUs(80_001);
+            let admission = older.metadata.admission;
+            history.records.push_back(NativeFrame::record(older.metadata.clone().into()));
+            let id = add(&mut stills, older, false, still_png::Priority::Idle);
+            let mut newer = fixture_pixels(2);
+            newer.metadata.source_t_us = SessionTimeUs(87_000);
+            newer.metadata.recv_t_us = SessionTimeUs(87_001);
+            history.records.push_back(NativeFrame::record(newer.metadata.clone().into()));
+            add(&mut stills, newer, false, still_png::Priority::Idle);
+            if !late { owner.fixture_foreground_change(SessionTimeUs(84_000)); }
+            stills.release_history(Step { history: &history, mode: &mode, policy: &owner.still_snapshot(),
+                config: worker.config(), admission, now: at }, advance.then_some(at));
+            if late { owner.fixture_foreground_change(SessionTimeUs(84_000)); }
+            let policy = owner.still_snapshot();
+            assert!(!policy.bans.rejects(&history.records[0].metadata));
+            assert!(policy.bans.rejects(&history.records[1].metadata));
+            assert_eq!(history.records.len(), 2);
+            let ready = stills.copies.contains_key(&id);
+            use crate::protocol::{Evidence, WindowId, ipc::{ForegroundAtReceipt, ProcessInstance}};
+            use super::super::{Command, scheduling_tests::opening};
+            let Command::Opening(mut click) = opening(crate::capture::observation::ProvisionalInputKind::PreAction,
+                1, at.0) else { unreachable!() };
+            click.raw_click = true;
+            click.request.geometry = Evidence::Observed(mode.geometry.id);
+            click.request.foreground_at_receipt = Some(ForegroundAtReceipt { window: WindowId(1),
+                process: ProcessInstance { pid: std::num::NonZeroU32::MIN, creation_filetime: 5 }, focus: None });
+            stills.select_action(click, Step { history: &history, mode: &mode, policy: &policy,
+                config: worker.config(), admission, now: at });
+            assert_eq!(stills.public.len(), 2);
+            assert!(stills.public.iter().all(|slot| matches!(slot.state, State::Selected(Selected::Retained(key)) if key == id)));
+            stills.attach_shared_work(&policy.bans);
+            eprintln!("PERF_LAST phase=preaction_pixels advance={advance} late={late} present={ready}");
+            if late {
+                assert!(!ready);
+                assert!(stills.public.iter().all(|slot| matches!(slot.state,
+                    State::Done(SlotOutcome::Unavailable { reason: Missing::HistoryLost }))));
+            } else {
+                assert!(ready);
+                assert!(stills.public.iter().all(|slot| matches!(slot.state, State::Work(key) if key == id)));
+                owner.foreground_unavailable_at(Some(SessionTimeUs(80_000)));
+                stills.attach_shared_work(&owner.still_snapshot().bans);
+                assert!(stills.public.iter().all(|slot| matches!(slot.state,
+                    State::Done(SlotOutcome::Dropped { reason: DropReason::FrameNotApproved }))));
+            }
+        }
+    }
+
+    // Replay the same retained frame with only the delivery order changed.
+    #[test]
+    fn r17_diag_final_open_ban_order() {
+        use super::super::{AdmissionBoundary, Step, scheduling_tests::command_fixture};
+        use super::super::super::{context::{FramePolicy, identity::WindowProcess},
+            controller::WorkerSession, native::NativeFrame};
+        use crate::protocol::{QpcTick, WindowId, ipc::ProcessInstance};
+        use std::num::NonZeroU32;
+
+        let worker = WorkerSession::still_fixture(std::env::temp_dir());
+        let window = WindowProcess { window: WindowId(1), thread: NonZeroU32::MIN,
+            process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 5 } };
+        for close_first in [true, false] {
+            let (mode, mut history) = command_fixture();
+            let (_, mut rows, _png) = still_png::Worker::new(1);
+            let (_, mut stills) = Stills::new(rows.remove(0), Default::default());
+            let owner = FramePolicy::default();
+            let mut media = owner.connect_media(Default::default());
+            let pixels = fixture_pixels(1);
+            let meta = pixels.metadata.clone();
+            let (admission, bounds) = meta.retained_source();
+            let start = AdmissionBoundary { epoch: admission, qpc: QpcTick(0), time: SessionTimeUs(0) };
+            let cutoff = AdmissionBoundary { epoch: admission, qpc: QpcTick(100_000), time: SessionTimeUs(100_000) };
+            history.records.push_back(NativeFrame::record(meta.clone().into()));
+            let id = add(&mut stills, pixels, false, still_png::Priority::Idle);
+            assert!(matches!(stills.copies[&id].stage, WorkStage::Ready(_)));
+            assert!(!media.latest().bans.rejects(&meta));
+            owner.foreground_unavailable_at(Some(SessionTimeUs(meta.source_t_us.0 - 10)));
+            assert!(media.latest().bans.rejects(&meta));
+            assert!(!media.latest().bans.closed_prohibition(admission, bounds));
+            if close_first { owner.publish(Some(window), meta.source_t_us, start, false); }
+            stills.release_history(Step { history: &history, mode: &mode, policy: media.latest(),
+                config: worker.config(), admission, now: meta.recv_t_us }, None);
+            if !close_first { owner.publish(Some(window), meta.source_t_us, start, false); }
+            let bans = &media.latest().bans;
+            assert!(!bans.rejects(&meta));
+            assert!(history.last_evicted.is_none());
+            stills.select_final(cutoff, cutoff, &history, &mode, true);
+            assert!(matches!(stills.public.back().unwrap().state, State::Selected(Selected::Retained(key)) if key == id));
+            stills.attach_shared_work(bans);
+            let result = match &stills.public.back().unwrap().state {
+                State::Work(key) if *key == id => "attached",
+                State::Done(SlotOutcome::Unavailable { reason: Missing::HistoryLost }) => "history_lost",
+                _ => panic!("unexpected Final outcome, close_first={close_first}"),
+            };
+            let present = stills.copies.contains_key(&id);
+            eprintln!("PERF_LAST phase=final_order close_first={close_first} present={present} result={result}");
+            assert!(present);
+            assert_eq!(result, "attached", "close_first={close_first}");
+            // Retention does not authorize publication under a new open ban.
+            owner.foreground_unavailable_at(Some(meta.source_t_us));
+            stills.attach_shared_work(&media.latest().bans);
+            assert!(matches!(stills.public.back().unwrap().state,
+                State::Done(SlotOutcome::Dropped { reason: DropReason::FrameNotApproved })));
+        }
     }
 
     #[test]

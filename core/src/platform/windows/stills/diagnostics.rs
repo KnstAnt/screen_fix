@@ -11,12 +11,17 @@ pub(super) enum Event {
 const NAMES: [&str; 3] = ["promote", "evict_unconfirmed", "evict_selected"];
 
 pub(super) struct Diagnostics {
+    // One bit for the newest metadata entry. Do not retain any frame or ID.
+    #[cfg(feature = "dev-log")]
+    pub(super) newest_released_by_ban: bool,
     #[cfg(feature = "dev-log")]
     runs: [crate::devlog::RunLog; NAMES.len()],
 }
 impl Default for Diagnostics {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "dev-log")]
+            newest_released_by_ban: false,
             #[cfg(feature = "dev-log")]
             runs: NAMES.map(|name| crate::devlog::RunLog::new("still_buffer", name)),
         }

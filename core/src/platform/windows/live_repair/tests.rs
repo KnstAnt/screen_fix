@@ -1276,6 +1276,35 @@ fn png_occurrence(sequence: u64, file: &str, source: i64) -> serde_json::Value {
         "source_uncertainty_us":0,"approval_generation":1,"published":false})
 }
 #[test]
+fn r17_png_live_mixed_keeps_row_identity() {
+    let f = Fixture::new();
+    f.read(0, 0, true);
+    f.event(120, 250);
+    f.read(260, 260, false);
+    f.read(310, 310, true);
+    let mut progress = ImageProgress::default();
+    let file = format!("raw/images/{:064x}.png", 1);
+    // One file, two captures in the new grant and two requiring replay.
+    for (seq, at) in [(1, 320), (2, 150), (3, 100), (4, 330)] {
+        append_png_provenance(&f, png_occurrence(seq, &file, at));
+    }
+    assert_eq!(f.correct_images(&mut progress, 4).unwrap(), ImageCorrection::Complete);
+    assert!(!f.delivered(frame(1, 320).id));
+    assert!(f.delivered(frame(2, 150).id));
+    assert!(!f.delivered(frame(3, 100).id));
+    assert!(!f.delivered(frame(4, 330).id));
+    #[cfg(feature = "dev-log")]
+    {
+        let log = crate::devlog::capture_fixture(|| progress.report_operations());
+        let report = log.lines().find(|line| line.contains("action=png_passes")).unwrap();
+        for metric in ["checked: 4,", "prefix_hits: 1,", "prefix_captures: 2,", "prefix_fallbacks: 1,",
+            "source_orders: 1,", "mixed: 1,", "covered_rows: 2,", "earlier_rows: 2,"] {
+            assert!(report.contains(metric), "{report}");
+        }
+    }
+}
+
+#[test]
 fn r17_png_live_prefix_refresh_and_late_withdrawal() {
     let f = Fixture::new();
     f.read(0, 0, true);

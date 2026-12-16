@@ -252,9 +252,11 @@ impl Drop for ApprovedProcesses<'_> {
         self.requests.close();
         #[cfg(feature = "dev-log")]
         {
-            self.traffic.report("identity", "resolve", "close", channel::CAPACITY);
-            crate::devlog::devlog!("fifo", "identity_depth={} identity_results={:?} pending={} lost={}",
-                self.requests.len(), self.results.counts(), self.pending.len(), self.lost);
+            crate::devlog::batch(|batch| {
+                self.traffic.report_into(batch, "identity", "resolve", "close", channel::CAPACITY);
+                crate::devlog::devlog!(batch; "fifo", "identity_depth={} identity_results={:?} pending={} lost={}",
+                    self.requests.len(), self.results.counts(), self.pending.len(), self.lost);
+            });
         }
     }
 }

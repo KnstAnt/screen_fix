@@ -64,10 +64,10 @@ impl Reader {
                 returned.send(Outcome { kind: request.kind, state });
             }
             #[cfg(feature = "dev-log")]
-            {
-                crate::devlog::devlog!("fifo", "ime_requests={:?} ime_results={:?}", queued.counts(), returned.counts());
-                for op in queued.operation_counts() { crate::devlog::devlog!("fifo", "ime_request={op:?}"); }
-            }
+            crate::devlog::batch(|batch| {
+                crate::devlog::devlog!(batch; "fifo", "ime_requests={:?} ime_results={:?}", queued.counts(), returned.counts());
+                for op in queued.operation_counts() { crate::devlog::devlog!(batch; "fifo", "ime_request={op:?}"); }
+            });
         })).map_err(|error| io_error("Start the IME context reader", error))?;
         Ok(Self { requests, results, pending_focus: None, pending_key: None, focus_result: None, key_result: None })
     }

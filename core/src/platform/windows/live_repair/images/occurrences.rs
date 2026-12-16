@@ -36,6 +36,7 @@ struct PassCounts {
     resolved_orders: u64,
     source_rows: u64,
     rewrite_requests: u64,
+    fallback: crate::package::revocation::history::FallbackCounts,
 }
 
 #[derive(Default)]
@@ -142,22 +143,24 @@ impl Progress {
     }
 
     #[cfg(test)] pub fn sequence(&self) -> u64 { self.sequence }
+    #[cfg(all(test, feature = "dev-log"))]
     pub fn report_operations(&self) {
-        #[cfg(feature = "dev-log")]
+        crate::devlog::batch(|batch| self.report_into(batch));
+    }
+
+    #[cfg(feature = "dev-log")]
+    pub fn report_into(&self, batch: &mut crate::devlog::Batch) {
         if let Some(input) = &self.withdrawals {
-            crate::devlog::devlog!("fifo", "png_withdrawals={:?}", input.counts());
-            for op in input.operation_counts() { crate::devlog::devlog!("fifo", "png_withdrawals={op:?}"); }
+            crate::devlog::devlog!(batch; "fifo", "png_withdrawals={:?}", input.counts());
+            for op in input.operation_counts() { crate::devlog::devlog!(batch; "fifo", "png_withdrawals={op:?}"); }
         }
-        #[cfg(feature = "dev-log")]
         if let Some(input) = &self.ingress {
-            crate::devlog::devlog!("fifo", "png_updates={:?}", input.counts());
-            for op in input.operation_counts() { crate::devlog::devlog!("fifo", "png_updates={op:?}"); }
+            crate::devlog::devlog!(batch; "fifo", "png_updates={:?}", input.counts());
+            for op in input.operation_counts() { crate::devlog::devlog!(batch; "fifo", "png_updates={op:?}"); }
         }
-        #[cfg(feature = "dev-log")]
-        crate::devlog::devlog!("approval_repair", "action=png_operations ingested={} evaluated={} pending_rows={}",
+        crate::devlog::devlog!(batch; "approval_repair", "action=png_operations ingested={} evaluated={} pending_rows={}",
             self.sequence, self.evaluated, self.pending_rows);
-        #[cfg(feature = "dev-log")]
-        crate::devlog::devlog!("approval_repair", "action=png_passes {:?}", self.counts);
+        crate::devlog::devlog!(batch; "approval_repair", "action=png_passes {:?}", self.counts);
         #[cfg(all(test, feature = "dev-log"))]
         crate::platform::windows::video_diagnostics::fixture_correction(&self.counts);
     }
@@ -278,33 +281,37 @@ fn evaluate(snapshot: &Snapshot, rows: &mut [Occurrence], progress: &mut Progres
     if requests.is_empty() { return Ok(()); }
     for group in requests.chunk_by(|a, b| a.0.epoch == b.0.epoch) {
         let domain = group[0].0;
-        let seeds: Vec<_> = group.iter().map(|&(_, request, _)| request).collect();
+        let mut seeds: Vec<_> = group.iter().map(|&(_, request, _)| request).collect();
         // Use the refreshed evidence, even when the pass began on an older
         // notification. Both paths use the same domain and per-row checks.
         #[cfg(feature = "dev-log")]
         let started = Instant::now();
-        let fast = progress.png_prefix.batch(current.clock, &current.prefix, domain, &seeds, &|| current.check())?;
+        let fast = progress.png_prefix.batch(current.clock, &current.prefix, domain, &mut seeds, &|| current.check())?;
         #[cfg(feature = "dev-log")]
         {
             order.prefix_us += started.elapsed().as_micros();
             order.prefix_hits += u64::from(fast.is_some());
-            order.prefix_fallbacks += u64::from(fast.is_none());
-            if fast.is_some() { order.prefix_captures += group.len() as u64; }
+            let covered = (group.len() - seeds.len()) as u64;
+            order.prefix_captures += covered;
+            if !seeds.is_empty() {
+                order.prefix_fallbacks += 1;
+                progress.png_prefix.describe_fallback(domain, &seeds, covered, &mut progress.counts.fallback);
+            }
         }
-        let ordered = if fast.is_none() { Some(order.ordered(&current, domain.epoch)?) } else { None };
+        let ordered = if seeds.is_empty() { None } else { Some(order.ordered(&current, domain.epoch)?) };
         #[cfg(feature = "dev-log")]
         let _permission = crate::platform::windows::video_diagnostics::owner_span(
             crate::platform::windows::video_diagnostics::Stage::CorrectionPermission, [0, domain.epoch, group.len() as u64]);
-        let batch = match fast {
-            Some(batch) => batch,
-            None => PermissionBatch::for_live_requests(domain, ordered.ok_or_else(invalid)?, seeds, &|| current.check())?,
-        };
+        let fallback = ordered.map(|ordered|
+            PermissionBatch::for_live_requests(domain, ordered, seeds, &|| current.check())).transpose()?;
         for &(_, request, position) in group {
             current.check()?;
             let ImageEvidence::Capture { source, .. } = rows[position].row.evidence else { return Err(invalid()); };
-            rows[position].state = if batch.permits(domain.epoch, source, request)? {
-                Disposition::Allowed
-            } else { Disposition::Forbidden };
+            let allowed = match &fast {
+                Some(batch) if batch.permits(domain.epoch, source, request)? => true,
+                _ => fallback.as_ref().ok_or_else(invalid)?.permits(domain.epoch, source, request)?,
+            };
+            rows[position].state = if allowed { Disposition::Allowed } else { Disposition::Forbidden };
         }
         #[cfg(feature = "dev-log")]
         { order.checked += group.len() as u64; }

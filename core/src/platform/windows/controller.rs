@@ -501,9 +501,11 @@ impl Facts {
 impl Inbox {
     #[cfg(feature = "dev-log")]
     fn report_transport(&self) {
-        devlog!("fifo", "controller_updates={:?} faults={:?} commands={:?}",
-            self.updates.counts(), self.reports.counts(), self.commands.counts());
-        for op in self.commands.operation_counts() { devlog!("fifo", "controller_command={op:?}"); }
+        crate::devlog::batch(|batch| {
+            devlog!(batch; "fifo", "controller_updates={:?} faults={:?} commands={:?}",
+                self.updates.counts(), self.reports.counts(), self.commands.counts());
+            for op in self.commands.operation_counts() { devlog!(batch; "fifo", "controller_command={op:?}"); }
+        });
     }
 
     fn receive_updates(&mut self, lifecycle: &Lifecycle, facts: &mut Facts) {

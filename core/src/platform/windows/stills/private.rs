@@ -103,6 +103,7 @@ impl EarlyRows {
 }
 
 pub(super) struct Opening {
+    pub(super) raw_click: bool,
     pub(super) request: ProvisionalInputObservation,
     pub(super) visit: Option<VisitBinding>,
     pub(super) rows: EarlyRows,
@@ -127,12 +128,21 @@ impl Stills {
         // The occurrence governs the action. Keep the receipt on journal slots and deadlines.
         let end = request.time.source_t_us.unwrap_or(at);
         let mode = step.mode;
-        let interval = request.foreground_at_receipt.and_then(|proof|
-            step.policy.action_interval(mode.geometry.id, mode.capture_epoch, step.admission, end, proof, opening.visit));
+        let raw_click = opening.raw_click && request.kind == ProvisionalInputKind::PreAction
+            && request.geometry == Evidence::Observed(mode.geometry.id) && request.admission == step.admission;
+        let choice = step.policy.action_selection(mode.geometry.id, mode.capture_epoch, step.admission, end,
+            request.foreground_at_receipt, opening.visit, raw_click);
+        let interval = choice.map(|(interval, _)| interval);
+        let window = choice.and_then(|(_, window)| window);
         #[cfg(feature = "dev-log")]
         if interval.is_none() || request.geometry != Evidence::Observed(mode.geometry.id) || request.admission != step.admission {
-            crate::devlog::devlog!("still_selection", "selector=opening result=no_matching_interval source_matches={} geometry_matches={} admission_matches={}",
-                interval.is_some(), request.geometry == Evidence::Observed(mode.geometry.id), request.admission == step.admission);
+            let point = crate::package::revocation::timeline::Bounds { earliest: end, latest: end };
+            let bans = &step.policy.bans;
+            let (foreground, admission) = bans.open_sources(step.admission, point);
+            crate::devlog::devlog!("still_selection", "selector=opening result=no_matching_interval source_matches={} geometry_matches={} admission_matches={} recv_us={} at_us={} proof={} elevated={} open_foreground={} open_admission={} closed_ban={} raw_click={}",
+                interval.is_some(), request.geometry == Evidence::Observed(mode.geometry.id), request.admission == step.admission,
+                at.0, end.0, request.foreground_at_receipt.is_some(), opening.visit.is_some(), foreground, admission,
+                bans.closed_prohibition(step.admission, point), raw_click);
         }
         let interval = interval.filter(|_| request.geometry == Evidence::Observed(mode.geometry.id)
             && request.admission == step.admission);
@@ -150,7 +160,7 @@ impl Stills {
                 ProvisionalInputKind::PreMotion | ProvisionalInputKind::PreAction | ProvisionalInputKind::Scroll { .. } => {
                     match Adjustment::for_event(request.time, || calibration(step.config, request.device, interval)) {
                         Ok(adjustment) => {
-                            let (before, seen) = self.choose_pair(step.history, interval, adjustment, refresh);
+                            let (before, seen) = self.choose_pair(step.history, interval, adjustment, refresh, window, at);
                             ActionSelection::Preceding { adjustment, before, seen }
                         }
                         Err(_) => ActionSelection::Unavailable(DropReason::AdjustmentFailed),
@@ -188,8 +198,17 @@ impl Stills {
     }
 
     fn choose_pair(&mut self, history: &FrameHistory, interval: Interval, adjustment: Adjustment,
-        refresh: (u32, u32)) -> (Selected, Selected) {
-        let pair = still_time::preceding(history, interval, adjustment, refresh);
+        refresh: (u32, u32), window: Option<crate::package::revocation::timeline::Bounds>,
+        _receipt: SessionTimeUs) -> (Selected, Selected) {
+        let pair = still_time::preceding_in_window(history, interval, adjustment, refresh, window);
+        #[cfg(feature = "dev-log")]
+        if let Some(window) = window {
+            let describe = |frame: Result<&super::super::native::NativeFrame, still_time::Missing>|
+                frame.map(|f| (_receipt.0.saturating_sub(f.metadata.source_t_us.0), self.copies.contains_key(&f.metadata.id)));
+            crate::devlog::devlog!("still_selection",
+                "selector=preaction_fallback recv_us={} adjusted_us={} last_us={} before_age_us_present={:?} seen_age_us_present={:?}",
+                _receipt.0, adjustment.boundary.0, window.latest.0, describe(pair.before), describe(pair.seen));
+        }
         let before = self.retain(pair.before);
         let seen = self.retain(pair.seen);
         (before, seen)

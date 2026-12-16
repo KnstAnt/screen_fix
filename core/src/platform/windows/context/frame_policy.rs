@@ -127,6 +127,18 @@ impl MediaSnapshot {
             .then_some(super::super::still_time::Interval { geometry, capture, admission: epoch, elevated: false })
     }
 
+    pub fn action_selection(&self, geometry: crate::protocol::GeometryId, capture: crate::protocol::CaptureEpoch,
+        epoch: AdmissionEpoch, at: SessionTimeUs, proof: Option<ForegroundAtReceipt>, visit: Option<VisitBinding>,
+        raw_click: bool,
+    ) -> Option<(super::super::still_time::Interval, Option<Bounds>)> {
+        let proof = proof?;
+        let interval = |time| self.action_interval(geometry, capture, epoch, time, proof, visit);
+        if let Some(normal) = interval(at) { return Some((normal, None)); }
+        if !raw_click || visit.is_some() { return None; }
+        let window = self.bans.preaction_window(epoch, at)?;
+        Some((interval(window.latest)?, Some(window)))
+    }
+
     /// The still interval at this timestamp, with receipt identity checked for input-triggered work.
     pub fn still_interval(&self, geometry: crate::protocol::GeometryId, capture: crate::protocol::CaptureEpoch,
         epoch: AdmissionEpoch, at: SessionTimeUs, receipt: Option<(ForegroundAtReceipt, Option<VisitBinding>)>,
@@ -189,9 +201,32 @@ impl MediaPolicy {
 }
 
 impl BanSnapshot {
+    /// Inclusive source range immediately preceding the foreground run at the action.
+    pub fn preaction_window(&self, epoch: AdmissionEpoch, at: SessionTimeUs) -> Option<Bounds> {
+        let i = self.foreground.partition_point(|ban| ban.end.is_some_and(|end| end <= at));
+        let ban = self.foreground.get(i)?;
+        if !ban.foreground_change || ban.start > at { return None; }
+        let latest = SessionTimeUs(ban.start.0.checked_sub(1)?);
+        let mut earliest = i.checked_sub(1).and_then(|j| self.foreground[j].end).unwrap_or(SessionTimeUs(i64::MIN));
+        if let Some(runs) = self.admissions.get(&epoch.0) {
+            let j = runs.partition_point(|r| r.end.is_some_and(|end| end <= latest));
+            if runs.get(j).is_some_and(|r| r.start <= at) { return None; }
+            if j > 0 { earliest = earliest.max(runs[j - 1].end?); }
+        }
+        Bounds::new(earliest, latest)
+    }
+
     pub fn rejects(&self, frame: &FrameMetadata) -> bool {
         let (epoch, bounds) = frame.retained_source();
         self.prohibited(epoch, bounds)
+    }
+
+    // Called only for an open restriction in the same pre-copy snapshot.
+    #[cfg(feature = "dev-log")]
+    pub(in crate::platform::windows) fn open_sources(&self, epoch: AdmissionEpoch, bounds: Bounds) -> (bool, bool) {
+        let covers = |ban: &Prohibition| ban.end.is_none() && ban.start <= bounds.latest;
+        (self.foreground.last().is_some_and(covers),
+            self.admissions.get(&epoch.0).and_then(|runs| runs.last()).is_some_and(covers))
     }
 
     pub fn closed_prohibition(&self, epoch: AdmissionEpoch, bounds: Bounds) -> bool {
@@ -214,6 +249,8 @@ impl BanSnapshot {
 
 #[derive(Clone)]
 struct Prohibition {
+    // False for loss, desktop changes, unknown time and mixed runs.
+    foreground_change: bool,
     start: SessionTimeUs,
     end: Option<SessionTimeUs>,
 }
@@ -221,16 +258,26 @@ struct Prohibition {
 impl Prohibition {
     // Union half-open runs, preserving every positive gap.
     fn insert(runs: &mut Vec<Self>, start: SessionTimeUs, end: Option<SessionTimeUs>) -> bool {
+        Self::insert_with_cause(runs, start, end, false)
+    }
+
+    fn insert_with_cause(runs: &mut Vec<Self>, start: SessionTimeUs, end: Option<SessionTimeUs>,
+        foreground_change: bool) -> bool {
         if end.is_some_and(|end| end <= start) { return false; }
         let first = runs.partition_point(|ban| ban.end.is_some_and(|end| end < start));
         if runs.get(first).is_some_and(|ban| ban.start <= start
             && ban.end.is_none_or(|through| end.is_some_and(|end| end <= through))) {
+            if !foreground_change && runs[first].foreground_change {
+                runs[first].foreground_change = false;
+                return true;
+            }
             return false;
         }
-        let mut merged = Self { start, end };
+        let mut merged = Self { start, end, foreground_change };
         let mut past = first;
         while let Some(ban) = runs.get(past) {
             if merged.end.is_some_and(|end| end < ban.start) { break; }
+            merged.foreground_change &= ban.foreground_change;
             merged.start = merged.start.min(ban.start);
             merged.end = merged.end.zip(ban.end).map(|(a, b)| a.max(b));
             past += 1;
@@ -345,12 +392,17 @@ impl State {
     }
 
     fn prohibit_foreground(&mut self, bounds: Option<Bounds>) {
+        self.prohibit_foreground_with_cause(bounds, false);
+    }
+
+    fn prohibit_foreground_with_cause(&mut self, bounds: Option<Bounds>, foreground_change: bool) {
         let start = bounds.map_or(SessionTimeUs(i64::MIN), |bounds| bounds.earliest);
         let release = bounds.and_then(|bounds| {
             let next = self.grants.partition_point(|&at| at <= bounds.latest);
             self.grants.get(next).copied()
         });
-        self.bans_changed |= Prohibition::insert(&mut self.foreground_bans, start, release);
+        self.bans_changed |= Prohibition::insert_with_cause(&mut self.foreground_bans, start, release,
+            foreground_change && bounds.is_some());
     }
 
     fn changed(&mut self) {
@@ -562,40 +614,56 @@ impl FramePolicy {
             || state.admission_bans.get(&epoch.0).is_some_and(|runs| Prohibition::intersects(runs, bounds))
     }
 
-    pub fn foreground_notice(&self, notice: screen_fix_native_observation::events::Notice) {
+    pub fn foreground_notice(&self, notice: &mut screen_fix_native_observation::events::Notice) {
         use windows_sys::Win32::UI::WindowsAndMessaging::EVENT_SYSTEM_FOREGROUND;
         let foreground = notice.event == EVENT_SYSTEM_FOREGROUND;
         let anchor = super::super::clock::message_tick_anchor().ok();
-        let bounds = self.evidence.as_ref().and_then(|evidence| anchor.zip(notice.source_tick)
-            .and_then(|(anchor, tick)| super::super::clock::message_tick_interval(anchor, evidence.frequency,
-                crate::protocol::CoarseTime::windows_message(tick)))
-            .and_then(|(lo, hi)| (lo <= notice.receipt).then_some((lo, hi.min(notice.receipt)))));
+        let interval = self.evidence.as_ref().and_then(|evidence|
+            super::project_notice(*notice, anchor, evidence.frequency));
+        notice.timing = Some(crate::protocol::ipc::elevated::WindowTiming { anchor, interval });
+        let bounds = interval.and_then(|(lo, hi)| (lo <= notice.receipt).then_some((lo, hi.min(notice.receipt))));
         let effective = bounds.and_then(|(lo, hi)| self.notice_bounds(lo, hi));
         let proof = foreground.then(|| super::read_window(notice.window)).flatten();
         let mut state = self.write();
-        let prohibited = Self::observe_foreground_at(&mut state, proof, notice.thread, effective);
+        let prohibited = Self::observe_foreground_at(&mut state, proof, notice.thread, effective, foreground);
         if let Some(evidence) = &self.evidence {
             evidence.append(notice.receipt, Source::Transition { foreground, prohibited: Some(prohibited),
                 source_tick: notice.source_tick, anchor, bounds });
+        }
+        #[cfg(feature = "dev-log")]
+        {
+            // Publish first. Report the exact interval used above without sampling a new anchor.
+            let origin = state.origin;
+            drop(state);
+            let callback = origin.and_then(|clock| clock.time(notice.receipt).ok()).map(|at| at.0);
+            devlog!("foreground_boundary",
+                "stage=policy foreground={} callback_us={:?} effective_us={:?} prohibited={}",
+                foreground, callback, effective.map(|b| (b.earliest.0, b.latest.0)), prohibited);
         }
     }
 
     #[cfg(test)]
     pub(in crate::platform::windows) fn observe_foreground_proof(&self, proof: Option<WindowProcess>, thread: u32) {
-        Self::observe_foreground_at(&mut self.write(), proof, thread, None);
+        Self::observe_foreground_at(&mut self.write(), proof, thread, None, false);
     }
 
-    fn observe_foreground_at(state: &mut State, proof: Option<WindowProcess>, thread: u32, at: Option<Bounds>) -> bool {
+    #[cfg(test)]
+    pub(in crate::platform::windows) fn fixture_foreground_change(&self, at: SessionTimeUs) {
+        Self::observe_foreground_at(&mut self.write(), None, 0, Bounds::new(at, at), true);
+    }
+
+    fn observe_foreground_at(state: &mut State, proof: Option<WindowProcess>, thread: u32,
+        at: Option<Bounds>, foreground_change: bool) -> bool {
         state.changed();
         if let (Some(bounds), Some((_, grant))) = (at, &state.approval)
             && grant.visit.is_none() && bounds.latest < grant.since {
-            state.prohibit_foreground(at);
+            state.prohibit_foreground_with_cause(at, foreground_change);
             return true;
         }
         if state.approval.as_ref().is_none_or(|(previous, approval)| approval.visit.is_some()
             || state.event_revision == u64::MAX || !proof.is_some_and(|proof| proof.process == previous.process
                 && (thread == 0 || proof.thread.get() == thread))) {
-            state.prohibit_foreground(at);
+            state.prohibit_foreground_with_cause(at, foreground_change);
             if state.approval.as_ref().is_some_and(|(_, grant)| grant.visit.is_none()) {
                 state.approval = None;
             }
@@ -1032,6 +1100,114 @@ mod tests {
         });
     }
 
+    // Comparison only. A trusted ordinary pointer down is already admitted by Gate.
+    // The test never changes the event time to compute Seen.
+    mod preaction_comparison {
+        use super::*;
+        use crate::platform::windows::{readback, native::{FrameHistory, NativeFrame}, still_time::{self, Adjustment}};
+        use crate::protocol::{CaptureEpoch, GeometryEpoch, UncertaintyUs};
+
+        fn frame(t: i64) -> FrameMetadata {
+            let mut f = readback::fixture_pixels(t as u64).metadata;
+            f.source_t_us = SessionTimeUs(t);
+            f.recv_t_us = SessionTimeUs(t + 1);
+            f
+        }
+
+        fn compare(policy: &FramePolicy, frames: &[FrameMetadata], at: i64, adjustment: Adjustment,
+            refresh: (u32, u32), fallback: bool, trusted: bool, elevated: bool,
+        ) -> (Option<i64>, Option<i64>) {
+            let snapshot = policy.still_snapshot();
+            let source = window(1, 7);
+            let proof = ForegroundAtReceipt { window: source.window, process: source.process, focus: None };
+            let at = SessionTimeUs(at);
+            let target = frame(1);
+            let epoch = target.admission;
+            let Some((interval, window)) = snapshot.action_selection(target.geometry.id, target.id.epoch,
+                epoch, at, trusted.then_some(proof), elevated.then(|| visit(source)), fallback) else { return (None, None) };
+            let mut history = FrameHistory::default();
+            history.records.extend(frames.iter().cloned().map(|m| NativeFrame::record(m.into())));
+            let pair = still_time::preceding_in_window(&history, interval, adjustment, refresh, window);
+            let time = |f: &NativeFrame| f.metadata.source_t_us.0;
+            (pair.before.ok().map(time), pair.seen.ok().map(time))
+        }
+
+        #[test]
+        fn r17_preaction_compare_attempt9() {
+            // Actual receipt and video source times, synthetic foreground limits.
+            // No claim that these video frames still had resident PNG pixels.
+            for (seq, at, source, delta) in [(69, 1_899_964, 1_898_291, 1_658),
+                (390, 23_316_006, 23_264_829, -16_000), (446, 27_277_006, 27_214_812, -16_000),
+                (574, 34_740_021, 34_698_099, -16_000)] {
+                let policy = FramePolicy::default();
+                policy.fixture_foreground_change(SessionTimeUs(at + delta));
+                let mut frames = vec![frame(source)];
+                if delta < 0 { frames.push(frame(at - 1)); }
+                let select = |fallback| compare(&policy, &frames, at,
+                    Adjustment::from_receipt(SessionTimeUs(at), None).unwrap(), (60, 1), fallback, true, false);
+                let old = select(false);
+                let candidate = select(true);
+                eprintln!("PERF_LAST phase=preaction_compare seq={seq} synthetic_delta_us={delta} old={old:?} candidate={candidate:?}");
+                assert_eq!(candidate, (Some(source), (seq != 69).then_some(source)));
+                assert_eq!(old, if seq == 69 { candidate } else { (None, None) });
+            }
+        }
+
+        #[test]
+        fn r17_preaction_compare_limits_and_scope() {
+            let policy = FramePolicy::default();
+            let at = SessionTimeUs(100_000);
+            policy.fixture_foreground_change(SessionTimeUs(95_000));
+            let frames = [90_000, 90_001, 94_999, 95_000, 99_999].map(frame);
+            let select = |frames: &[FrameMetadata], boundary, refresh| compare(&policy, frames, at.0,
+                Adjustment::provider(SessionTimeUs(boundary)), refresh, true, true, false);
+            let hz = (100, 1);
+            assert_eq!(select(&frames, at.0, hz), (Some(94_999), Some(90_000)));
+            assert_eq!(select(&frames, 90_001, hz), (Some(90_000), None));
+            assert_eq!(select(&frames, at.0, (0, 0)), (Some(94_999), None));
+            assert_eq!(select(&[], at.0, hz), (None, None));
+            for (trusted, elevated) in [(false, false), (true, true)] {
+                assert_eq!(compare(&policy, &frames, at.0, Adjustment::provider(at), hz, true, trusted, elevated),
+                    (None, None));
+            }
+            let mut invalid = [94_991, 94_992, 94_993, 94_994, 94_999].map(frame);
+            invalid[0].geometry.id.epoch = GeometryEpoch(2);
+            invalid[1].id.epoch = CaptureEpoch(2);
+            invalid[2].admission = AdmissionEpoch(2);
+            invalid[3].capture_source = crate::package::metadata::SelectedSourceKind::Elevated;
+            invalid[4].source_uncertainty_us = Some(UncertaintyUs(1));
+            assert_eq!(select(&invalid, at.0, hz), (None, None));
+            // An earlier exclusion must not be crossed, even by Seen.
+            policy.publish(Some(window(1, 7)), SessionTimeUs(110_000), BOUNDARY, false);
+            policy.fixture_foreground_change(SessionTimeUs(115_000));
+            let gap = [94_999, 109_999, 110_000, 115_000].map(frame);
+            assert_eq!(compare(&policy, &gap[..2], 120_000, Adjustment::provider(SessionTimeUs(120_000)),
+                hz, true, true, false), (None, None));
+            let after = |t| compare(&policy, &gap, t, Adjustment::provider(SessionTimeUs(t)), hz, true, true, false);
+            assert_eq!(after(115_000), (Some(110_000), None));
+            assert_eq!(after(120_000), (Some(110_000), Some(110_000)));
+            policy.publish(None, SessionTimeUs(116_000), BOUNDARY, false);
+            assert_eq!(after(120_000), (None, None));
+            let closed = FramePolicy::default();
+            closed.fixture_foreground_change(SessionTimeUs(95_000));
+            closed.publish(Some(window(1, 7)), at, BOUNDARY, false);
+            let bans = closed.still_snapshot().bans;
+            assert_eq!(bans.preaction_window(BOUNDARY.epoch, SessionTimeUs(99_999)).unwrap().latest.0, 94_999);
+            assert!(bans.preaction_window(BOUNDARY.epoch, at).is_none());
+            let lost = FramePolicy::default();
+            lost.foreground_unavailable_at(Some(SessionTimeUs(95_000)));
+            assert_eq!(compare(&lost, &frames, at.0, Adjustment::provider(at), hz, true, true, false), (None, None));
+            let mixed = FramePolicy::default();
+            mixed.fixture_foreground_change(SessionTimeUs(95_000));
+            mixed.foreground_unavailable_at(Some(SessionTimeUs(96_000)));
+            assert_eq!(compare(&mixed, &frames, at.0, Adjustment::provider(at), hz, true, true, false), (None, None));
+            let admission = FramePolicy::default();
+            admission.publish(None, at, BOUNDARY, false);
+            assert_eq!(compare(&admission, &frames, at.0, Adjustment::provider(at), hz, true, true, false),
+                (None, None));
+        }
+    }
+
     #[test]
     fn r17_preaction_switch_after_occurrence_preserves_before_and_seen() {
         use crate::platform::windows::{readback, still_time::{Adjustment, preceding_records}};
@@ -1104,6 +1280,39 @@ mod tests {
         assert!(!receipt(input.latest(), window(2, 8)));
     }
 
+    // Two policy reads as in monitor intake. No native GPU copy is needed.
+    #[test]
+    fn r17_diag_wgc_policy_between_copy_checks() {
+        for (foreground, admission) in [(true, true), (false, true), (true, false)] {
+            for (end_delta, uncertainty, rejected) in [
+                (None, 0, true), (Some(-1), 0, false), (Some(0), 0, false),
+                (Some(1), 0, true), (Some(0), 1, true), (Some(-1), 1, false),
+            ] {
+                let owner = FramePolicy::default();
+                let mut media = owner.connect_media(Default::default());
+                let mut meta = super::super::super::readback::fixture_pixels(1).metadata;
+                meta.source_uncertainty_us = Some(crate::protocol::UncertaintyUs(uncertainty));
+                let (epoch, bounds) = meta.retained_source();
+                let t = meta.source_t_us.0;
+                let start = SessionTimeUs(t - 10);
+                if foreground { owner.foreground_unavailable_at(Some(start)); }
+                if admission { owner.publish(None, start, BOUNDARY, false); }
+                let before = &media.latest().bans;
+                #[cfg(feature = "dev-log")]
+                assert_eq!(before.open_sources(epoch, bounds), (foreground, admission));
+                assert!(before.rejects(&meta));
+                assert!(!before.closed_prohibition(epoch, bounds));
+                if let Some(delta) = end_delta {
+                    owner.publish(Some(window(1, 7)), SessionTimeUs(t + delta), BOUNDARY, false);
+                }
+                let after = &media.latest().bans;
+                assert_eq!(after.rejects(&meta), rejected, "delta={end_delta:?} uncertainty={uncertainty}");
+                assert_eq!(after.closed_prohibition(epoch, bounds), rejected && end_delta.is_some());
+                eprintln!("PERF_LAST phase=wgc_policy foreground={foreground} admission={admission} end_delta={end_delta:?} uncertainty={uncertainty} rejected={rejected}");
+            }
+        }
+    }
+
     #[test]
     fn open_ban_can_end_before_a_queued_wgc_source() {
         let epoch = BOUNDARY.epoch;
@@ -1115,6 +1324,8 @@ mod tests {
         assert!(!bans.closed_prohibition(epoch, point(20)));
         assert!(!bans.closed_prohibition(epoch, point(40)));
         assert!(bans.prohibited(epoch, point(40)));
+        #[cfg(feature = "dev-log")]
+        assert_eq!(bans.open_sources(epoch, point(40)), (true, false));
         assert!(Prohibition::release(&mut bans.foreground, SessionTimeUs(40)));
         assert!(bans.closed_prohibition(epoch, point(39)));
         assert!(!bans.prohibited(epoch, point(40)));
@@ -1123,6 +1334,13 @@ mod tests {
         assert!(bans.prohibited(epoch, point(40)));
         assert!(!bans.closed_prohibition(epoch, point(40)));
         assert!(!bans.prohibited(AdmissionEpoch(2), point(40)));
+        #[cfg(feature = "dev-log")]
+        {
+            assert_eq!(bans.open_sources(epoch, point(40)), (false, true));
+            assert_eq!(bans.open_sources(AdmissionEpoch(2), point(40)), (false, false));
+            Prohibition::insert(&mut bans.foreground, SessionTimeUs(40), None);
+            assert_eq!(bans.open_sources(epoch, point(40)), (true, true));
+        }
     }
 
     #[test]

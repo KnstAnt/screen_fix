@@ -56,14 +56,14 @@ pub(super) struct Hooks {
 }
 
 impl Hooks {
-    pub(super) fn start(scope: Option<HookScope>) -> Result<Self, NativeError> {
+    pub(super) fn start(scope: Option<HookScope>, progress_wake: std::os::windows::io::OwnedHandle) -> Result<Self, NativeError> {
         let claim = StaticLease::claim(&RINGS_CLAIMED)
             .ok_or_else(|| NativeError::without_code(HelperFailureStage::Startup))?;
         KEYBOARD.reset();
         POINTER.reset();
         PROGRESS_PENDING.store(false, Release);
         let scoped = scope.is_some();
-        match owner::spawn("input-hooks", scoped, || {}, move |ready| hook_loop(ready, scope)) {
+        match owner::spawn("input-hooks", scoped, || {}, move |ready| hook_loop(ready, scope, progress_wake)) {
             Ok((owner, ())) => Ok(Self { owner, claim }),
             Err(StartupError::Spawn(error)) => Err(NativeError::io(HelperFailureStage::Startup, &error)),
             Err(StartupError::Failed(error)) => Err(error),
@@ -133,7 +133,8 @@ thread_local! {
     static SCOPE: OnceCell<Option<HookScope>> = const { OnceCell::new() };
 }
 
-fn hook_loop(ready: Startup<(), NativeError>, scope: Option<HookScope>) -> Result<(), NativeError> {
+fn hook_loop(ready: Startup<(), NativeError>, scope: Option<HookScope>, progress_wake: std::os::windows::io::OwnedHandle) -> Result<(), NativeError> {
+    let notify_progress = !super::periodic_probe();
     // Each hook thread is new, so its cell is still empty here.
     SCOPE.with(|state| { let _ = state.set(scope); });
     let mut message = MSG::default();
@@ -162,6 +163,10 @@ fn hook_loop(ready: Startup<(), NativeError>, scope: Option<HookScope>) -> Resul
                 KEYBOARD.progress(qpc);
                 POINTER.progress(qpc);
                 PROGRESS_PENDING.store(false, Release);
+                if notify_progress {
+                    use std::os::windows::io::AsRawHandle;
+                    unsafe { windows_sys::Win32::System::Threading::SetEvent(progress_wake.as_raw_handle()); }
+                }
             }
             _ => {}
         }

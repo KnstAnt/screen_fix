@@ -1100,8 +1100,8 @@ impl Receiver {
     fn consume(&mut self, step: InputStep) {
         match step {
             InputStep::Record(input) => {
-                // Absorbed records are represented by their row (raw motion stays
-                // for its evidence); cluster excess hooks count once, via the first row.
+                // Absorbed records are represented by their row. Cluster
+                // excess hooks count once, via the first row.
                 self.provisional.resolve_records(&input.absorbed);
                 if let Some(cluster) = input.cluster {
                     self.gate.note_suppressed(SuppressionClass::ClusterExcessHook, u64::from(cluster.excess_hooks));
@@ -1320,3 +1320,7 @@ fn key_name(key: Key, layout: Option<u64>) -> Option<String> {
     };
     Some(fixed.to_owned())
 }
+
+#[cfg(all(test, feature="dev-log"))]
+#[path="origin_gap_tests.rs"]
+mod origin_gap_tests;

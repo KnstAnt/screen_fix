@@ -44,6 +44,7 @@ type RawReady = [bool; screen_fix_protocol::ipc::OptionalCollection::ALL.len()];
 const CHECK_TIMER: usize = 1;
 const PROGRESS_TIMER: usize = 2;
 const WAKE: u32 = WM_APP + 1;
+const PROBE_PROGRESS: u32 = WM_APP + 2;
 const STOP: u32 = 1 << 31;
 pub(super) const RAW_QUEUE_CAPACITY: usize = 4096;
 const RAW_THREAD: [Producer; 3] = [Producer::DeviceNotifications, Producer::RawInput, Producer::OptionalHid];
@@ -115,6 +116,8 @@ impl RawOwner {
             .map_err(|_| NativeError::without_code(HelperFailureStage::MessageLoop))?;
         Ok(RawExit { result, records: self.records, losses })
     }
+
+    pub(super) fn request_progress(&self) -> Result<(), NativeError> { self.post(PROBE_PROGRESS) }
 
     fn post(&self, message: u32) -> Result<(), NativeError> {
         if unsafe { PostThreadMessageW(self.owner.thread_id, message, 0, 0) } == 0 {
@@ -497,6 +500,7 @@ impl RawThread<'_> {
             WM_TIMER if own && message.wParam == CHECK_TIMER => self.on_timer(observed)?,
             WM_TIMER if own && message.wParam == PROGRESS_TIMER => {}
             WAKE if message.hwnd.is_null() => {}
+            PROBE_PROGRESS if message.hwnd.is_null() => {}
             _ => { unsafe { DispatchMessageW(message) }; }
         }
         let changes = take_checks(self.pending);
@@ -507,8 +511,9 @@ impl RawThread<'_> {
         if self.inventory_serial == Some(serial) && self.scope.allowed(serial) {
             self.devices.deliver(self.output)?;
         }
+        let progress_due = message.hwnd.is_null() && message.message == PROBE_PROGRESS;
         if self.inventory_serial == Some(serial) && active && let Some(before_qpc) = progress
-            && before_qpc >= self.next_progress
+            && (before_qpc >= self.next_progress || progress_due)
         {
             for producer in RAW_THREAD {
                 self.output.offer(HelperToCore::Progress(ProducerProgress { producer, before_qpc }));

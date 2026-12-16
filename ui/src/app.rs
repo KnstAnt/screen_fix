@@ -218,15 +218,14 @@ impl eframe::App for ScreenFix {
             _ => {}
         }
 
-        if self.close_after_recording && matches!(&self.state, RecordingState::Complete(Ok(result))
-            if matches!(result.outcome, SessionOutcome::Complete | SessionOutcome::Cancelled)) {
+        // A close deferred for Stop survives error reporting and every terminal outcome.
+        if self.close_after_recording && matches!(self.state, RecordingState::Complete(_)) {
             self.hotkeys.registered = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        self.close_after_recording &= self.incomplete_pending || matches!(self.state, RecordingState::Running { .. });
-        if !self.close_after_recording && ctx.input(|input| input.viewport().close_requested())
-            && !matches!(self.state, RecordingState::Running { .. }) && !self.incomplete_pending
+        if !matches!(self.state, RecordingState::Running { .. })
+            && ctx.input(|input| input.viewport().close_requested())
         {
             self.hotkeys.registered = None;
             return;
@@ -626,27 +625,14 @@ impl ScreenFix {
         if !self.incomplete_pending {
             return;
         }
-        if ui.ctx().input(|input| input.viewport().close_requested()) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.close_after_recording = true;
-        }
         ui.label("Review the incomplete recording before starting another attempt.");
-        let acknowledge = if self.close_after_recording {
-            "Acknowledge and exit"
-        } else {
-            "Acknowledge incomplete recording"
-        };
         if matches!(self.state, RecordingState::Complete(_) | RecordingState::Reporting { .. })
-            && ui.button(acknowledge).clicked()
+            && ui.button("Acknowledge incomplete recording").clicked()
         {
             if let Some(window) = &mut self.indicator.window { window.clear_indicator(); }
             self.incomplete_pending = false;
             if matches!(self.state, RecordingState::Complete(_)) {
                 self.state = RecordingState::Idle;
-            }
-            if std::mem::take(&mut self.close_after_recording) {
-                self.hotkeys.registered = None;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }

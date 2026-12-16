@@ -770,15 +770,17 @@ impl Drop for Notifications {
     fn drop(&mut self) {
         self.finished();
         #[cfg(feature = "dev-log")]
-        for (index, c) in self.signals.counters.iter().enumerate() {
-            let reason = ["Sleep", "LockScreen", "SecureDesktop"][index / 2];
-            let evicted = c.evicted.load(Acquire);
-            let missing = c.missing_qpc.load(Relaxed);
-            let last_known = (evicted > missing).then(|| c.last_evicted.load(Relaxed));
-            crate::devlog::devlog!("pause_queue", "phase=detach reason={reason} active={} capacity={REASON_CAPACITY} initial=0 depth={} peak={} attempts={} accepted={} received={} closed={} merged=0 evicted={evicted} missing_qpc={missing} last_known_evicted_qpc={last_known:?}",
-                index % 2 == 1, self.signals.transitions.len(), self.signals.peak.load(Relaxed),
-                c.attempts.load(Relaxed), c.accepted.load(Relaxed), c.received.load(Relaxed), c.closed.load(Relaxed));
-        }
+        crate::devlog::batch(|batch| {
+            for (index, c) in self.signals.counters.iter().enumerate() {
+                let reason = ["Sleep", "LockScreen", "SecureDesktop"][index / 2];
+                let evicted = c.evicted.load(Acquire);
+                let missing = c.missing_qpc.load(Relaxed);
+                let last_known = (evicted > missing).then(|| c.last_evicted.load(Relaxed));
+                crate::devlog::devlog!(batch; "pause_queue", "phase=detach reason={reason} active={} capacity={REASON_CAPACITY} initial=0 depth={} peak={} attempts={} accepted={} received={} closed={} merged=0 evicted={evicted} missing_qpc={missing} last_known_evicted_qpc={last_known:?}",
+                    index % 2 == 1, self.signals.transitions.len(), self.signals.peak.load(Relaxed),
+                    c.attempts.load(Relaxed), c.accepted.load(Relaxed), c.received.load(Relaxed), c.closed.load(Relaxed));
+            }
+        });
     }
 }
 

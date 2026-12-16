@@ -134,8 +134,8 @@ impl Requests {
     }
 
     pub fn recognized(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>, rows: EarlyRows,
-        scroll_links: [Option<crate::package::journal::EventKey>; 2]) {
-        self.commands.send(Command::Opening(Opening { request, visit, rows, scroll_links, #[cfg(any(test, feature = "dev-log"))] dispatched: Instant::now(),
+        scroll_links: [Option<crate::package::journal::EventKey>; 2], raw_click: bool) {
+        self.commands.send(Command::Opening(Opening { request, visit, raw_click, rows, scroll_links, #[cfg(any(test, feature = "dev-log"))] dispatched: Instant::now(),
             #[cfg(feature = "dev-log")]
             dispatched_session_us: super::clock::qpc().ok().and_then(crate::devlog::session_us),
         }));
@@ -570,8 +570,17 @@ impl Stills {
         let state = if !capture_available {
             State::dropped(DropReason::NoEligibleFinalFrameInCaptureEpoch)
         } else {
-            history.last_matching(|frame| super::readback_selection::final_frame(frame, scope, prefix.time))
-                .map_or_else(|| State::dropped(DropReason::NoEligibleFinalFrameInCaptureEpoch),
+            let candidate = history.last_matching(|frame| super::readback_selection::final_frame(frame, scope, prefix.time));
+            #[cfg(feature = "dev-log")]
+            {
+                let id = candidate.map(|frame| frame.metadata.id);
+                let newest = id.is_some_and(|id| history.records.back().is_some_and(|last| last.metadata.id == id));
+                let present = id.is_some_and(|id| self.copies.contains_key(&id));
+                crate::devlog::devlog!("still_final", "monitor={} records={} candidate={} newest={} work_present={} released_by_ban={}",
+                    mode.geometry.id.monitor.0, history.records.len(), id.is_some(), newest, present,
+                    newest && self.diagnostics.newest_released_by_ban);
+            }
+            candidate.map_or_else(|| State::dropped(DropReason::NoEligibleFinalFrameInCaptureEpoch),
                     |frame| State::Selected(self.retain(Ok(frame))))
         };
         self.push_public(Public::new(Trigger::Final, Role::Image, cutoff.time, mode.geometry.id, prefix.epoch, state));
@@ -637,10 +646,11 @@ impl Stills {
     pub fn flush_diagnostics(&mut self) {
         self.diagnostics.flush();
         #[cfg(feature = "dev-log")]
-        for op in self.input.operation_counts() { crate::devlog::devlog!("fifo", "still_command={op:?}"); }
-        #[cfg(feature = "dev-log")]
-        crate::devlog::devlog!("stills", "commands={:?} saves={:?} owner_rejected_commands={}",
-            self.input.counts(), self.saves.counts(), self.rejected_commands);
+        crate::devlog::batch(|batch| {
+            for op in self.input.operation_counts() { crate::devlog::devlog!(batch; "fifo", "still_command={op:?}"); }
+            crate::devlog::devlog!(batch; "stills", "commands={:?} saves={:?} owner_rejected_commands={}",
+                self.input.counts(), self.saves.counts(), self.rejected_commands);
+        });
     }
     pub fn drained(&self) -> bool {
         self.public.is_empty()
@@ -664,7 +674,7 @@ mod scheduling_tests {
             kind, geometry: Evidence::Unavailable(UnavailableReason::NotObserved),
             device: Some(DeviceId(device)),
             foreground_at_receipt: None,
-        }, visit: None, rows, scroll_links: [None, None], dispatched: std::time::Instant::now(),
+        }, visit: None, raw_click: false, rows, scroll_links: [None, None], dispatched: std::time::Instant::now(),
             #[cfg(feature = "dev-log")] dispatched_session_us: None,
         })
     }
@@ -742,7 +752,7 @@ mod scheduling_tests {
         assert_eq!((marks.input_before, marks.rows_before), (60, 80));
     }
 
-    fn command_fixture() -> (MonitorCapture, FrameHistory) {
+    pub(super) fn command_fixture() -> (MonitorCapture, FrameHistory) {
         let pixels = readback::fixture_pixels(1);
         let mode = MonitorCapture {
             device_path: "still-command-fixture".into(), geometry: pixels.metadata.geometry,
@@ -756,6 +766,42 @@ mod scheduling_tests {
             #[cfg(feature = "dev-log")] metadata_compactions: 0,
         };
         (mode, history)
+    }
+
+    #[cfg(feature = "dev-log")]
+    #[test]
+    fn r17_final_reports_ban_release_without_capacity_loss() {
+        use super::super::context::FramePolicy;
+        let worker = super::super::controller::WorkerSession::still_fixture(std::env::temp_dir());
+        let (mode, mut history) = command_fixture();
+        let (_, mut rows, _worker) = still_png::Worker::new(1);
+        let (_, mut stills) = Stills::new(rows.remove(0), Default::default());
+        let owner = FramePolicy::default();
+        let mut policy = owner.connect_media(Default::default());
+        let pixels = readback::fixture_pixels(1);
+        let id = pixels.metadata.id;
+        let admission = pixels.metadata.admission;
+        let at = pixels.metadata.source_t_us;
+        let cutoff = AdmissionBoundary { epoch: admission, qpc: crate::protocol::QpcTick(100_000), time: SessionTimeUs(100_000) };
+        history.records.push_back(NativeFrame::record(pixels.metadata.clone().into()));
+        stills.remember(pixels.metadata.clone().into());
+        stills.receive_copy(id, Ok(pixels));
+        assert!(stills.copies.contains_key(&id));
+        // A late ban with a known end still releases the ready payload.
+        let window = super::super::context::identity::WindowProcess {
+            window: crate::protocol::WindowId(1), thread: std::num::NonZeroU32::MIN,
+            process: crate::protocol::ipc::ProcessInstance { pid: std::num::NonZeroU32::MIN, creation_filetime: 5 },
+        };
+        let start = AdmissionBoundary { epoch: admission, qpc: crate::protocol::QpcTick(0), time: SessionTimeUs(0) };
+        owner.publish(Some(window), cutoff.time, start, false);
+        owner.foreground_unavailable_at(Some(at));
+        stills.release_history(Step { history: &history, mode: &mode, policy: policy.latest(),
+            config: worker.config(), admission, now: cutoff.time }, None);
+        assert!(!stills.copies.contains_key(&id));
+        let log = crate::devlog::capture_fixture(|| stills.select_final(cutoff, cutoff, &history, &mode, true));
+        assert!(log.contains("candidate=true newest=true work_present=false released_by_ban=true"), "{log}");
+        stills.remember(readback::fixture_pixels(2).metadata.into());
+        assert!(!stills.diagnostics.newest_released_by_ban);
     }
 
     #[test]
@@ -789,8 +835,18 @@ mod scheduling_tests {
                 window: window.window, process: window.process, focus: None,
             });
             item.request.time.source_t_us = source.map(SessionTimeUs);
-            stills.select_action(item, Step { history: &history, mode: &mode, policy: policy.latest(),
+            let select = || stills.select_action(item, Step { history: &history, mode: &mode, policy: policy.latest(),
                 config: worker.config(), admission: boundary.epoch, now: SessionTimeUs(70) });
+            #[cfg(feature = "dev-log")]
+            {
+                let log = crate::devlog::capture_fixture(select);
+                assert_eq!(log.contains("selector=opening result=no_matching_interval"), !allowed, "{log}");
+                if !allowed {
+                    assert!(log.contains("recv_us=60 at_us=35 proof=true elevated=false open_foreground=false open_admission=false closed_ban=true"), "{log}");
+                }
+            }
+            #[cfg(not(feature = "dev-log"))]
+            select();
             for _ in 0..2 {
                 let slot = stills.public.pop_front().unwrap();
                 assert_eq!(slot.at, SessionTimeUs(60));

@@ -42,9 +42,12 @@ fn full(dir: &Directory, prefix: &Provisional<Raw>, domain: Domain, captures: &[
 
 fn shortcut(state: &mut PngPrefix, prefix: &Provisional<Raw>, domain: Domain,
     captures: &[Bounds]) -> io::Result<Option<Vec<bool>>> {
-    let requests: Vec<_> = captures.iter().copied().map(Permission::Capture).collect();
-    let Some(batch) = state.batch(clock(), prefix, domain, &requests, &|| Ok(()))? else { return Ok(None); };
-    requests.into_iter().map(|request| batch.permits(domain.epoch, domain.source, request)).collect::<io::Result<Vec<_>>>().map(Some)
+    let mut seeds: Vec<_> = captures.iter().copied().map(Permission::Capture).collect();
+    let Some(batch) = state.batch(clock(), prefix, domain, &mut seeds, &|| Ok(()))? else { return Ok(None); };
+    // This helper reports a hit only when the entire reference case is covered.
+    if !seeds.is_empty() { return Ok(None); }
+    captures.iter().map(|&b| batch.permits(domain.epoch, domain.source, Permission::Capture(b)))
+        .collect::<io::Result<Vec<_>>>().map(Some)
 }
 
 #[test]
@@ -109,6 +112,58 @@ fn r17_png_prefix_matches_full_with_late_bans_and_uncertainty() -> io::Result<()
 }
 
 #[test]
+fn r17_diag_png_one_outlier_vs_full() -> io::Result<()> {
+    let dir = Directory::new();
+    let owner = Owner::<Raw>::start(dir.path("native.jsonl"), |_| {}).unwrap();
+    let mut state = PngPrefix::default();
+    let domain = Domain { epoch: 1, source: SelectedSourceKind::Ordinary, span: span(0, 200) };
+    append(&owner, 5, snapshot(4, 5, Some(0)));
+    append(&owner, 70, Source::Loss { first: QpcTick(66), count: 2 });
+    let missing = owner.snapshot(Flush::Buffered, &|| Ok(()))?;
+    let recent: Vec<_> = (75..138).map(|t| bounds(t, t)).collect();
+    assert!(shortcut(&mut state, &missing, domain, &recent)?.is_none());
+    append(&owner, 75, snapshot(73, 75, Some(71)));
+    let prefix = owner.snapshot(Flush::Buffered, &|| Ok(()))?;
+    let fast = shortcut(&mut state, &prefix, domain, &recent)?.expect("fresh grant");
+    assert_eq!(fast, vec![true; 63]);
+    // The outlier can be outside the shortcut yet permitted by full replay.
+    for (at, expected) in [(65, true), (66, false)] {
+        let old = bounds(at, at);
+        for index in [0, 31, 63] {
+            let mut mixed = recent.clone();
+            mixed.insert(index, old);
+            let mut seeds: Vec<_> = mixed.iter().copied().map(Permission::Capture).collect();
+            let batch = state.batch(clock(), &prefix, domain, &mut seeds, &|| Ok(()))?.expect("partial coverage");
+            assert!(matches!(seeds.as_slice(), [Permission::Capture(b)] if *b == old));
+            let covered = mixed.len() - seeds.len();
+            #[cfg(feature = "dev-log")]
+            {
+                let mut counts = crate::package::revocation::history::FallbackCounts::default();
+                state.describe_fallback(domain, &seeds, covered as u64, &mut counts);
+                assert_eq!((counts.mixed, counts.covered_rows, counts.earlier_rows), (1, 63, 1));
+            }
+            let reference = full(&dir, &prefix, domain, &mixed)?;
+            let single = full(&dir, &prefix, domain, &[old])?;
+            assert_eq!(single, [expected]);
+            for (i, &capture) in mixed.iter().enumerate() {
+                let hit = batch.permits(domain.epoch, domain.source, Permission::Capture(capture))?;
+                assert_eq!(hit, i != index);
+                let allowed = if hit { true } else { single[0] };
+                assert_eq!(allowed, reference[i], "at={at} index={index} row={i}");
+            }
+            eprintln!("PERF_LAST phase=png_mixed index={index} old_us={at} old_allowed={expected} fast_rows={covered} fallback_rows={}", seeds.len());
+        }
+    }
+    // A later withdrawal invalidates even the previously fast subset.
+    append(&owner, 150, Source::Boundary { admission: 1, at: QpcTick(74), allowed: false });
+    let revoked = owner.snapshot(Flush::Buffered, &|| Ok(()))?;
+    assert!(shortcut(&mut state, &revoked, domain, &recent)?.is_none());
+    assert_eq!(full(&dir, &revoked, domain, &recent)?, vec![false; 63]);
+    owner.seal()?;
+    Ok(())
+}
+
+#[test]
 fn r17_png_prefix_is_scoped_and_commits_only_complete_reads() -> io::Result<()> {
     let dir = Directory::new();
     let owner = Owner::<Raw>::start(dir.path("native.jsonl"), |_| {}).unwrap();
@@ -122,7 +177,17 @@ fn r17_png_prefix_is_scoped_and_commits_only_complete_reads() -> io::Result<()> 
     assert!(shortcut(&mut state, &old, elevated, &first)?.is_none());
     let closed = Domain { span: span(0, 11), ..domain };
     assert!(shortcut(&mut state, &old, closed, &first)?.is_none());
-    let batch = state.batch(clock(), &old, domain, &[Permission::Capture(first[0])], &|| Ok(()))?.unwrap();
+    #[cfg(feature = "dev-log")]
+    {
+        let mut counts = crate::package::revocation::history::FallbackCounts::default();
+        let mut mixed = vec![Permission::Capture(bounds(1, 2)), Permission::Capture(first[0]), Permission::Capture(bounds(99, 100))];
+        assert!(state.batch(clock(), &old, domain, &mut mixed, &|| Ok(()))?.is_some());
+        state.describe_fallback(domain, &mixed, 1, &mut counts);
+        assert_eq!((counts.outside, counts.mixed, counts.covered_rows, counts.earlier_rows, counts.other_rows), (1, 1, 1, 1, 1));
+        state.describe_fallback(elevated, &mixed, 0, &mut counts);
+        assert_eq!(counts.other_scope, 1);
+    }
+    let batch = state.batch(clock(), &old, domain, &mut vec![Permission::Capture(first[0])], &|| Ok(()))?.unwrap();
     assert!(batch.permits(1, elevated.source, Permission::Capture(first[0])).is_err());
     append(&owner, 20, Source::Loss { first: QpcTick(9), count: 2 });
     let mut broken = owner.snapshot(Flush::Buffered, &|| Ok(()))?;
@@ -131,6 +196,12 @@ fn r17_png_prefix_is_scoped_and_commits_only_complete_reads() -> io::Result<()> 
     assert_eq!(shortcut(&mut state, &old, domain, &first)?, Some(vec![true]));
     let current = owner.snapshot(Flush::Buffered, &|| Ok(()))?;
     assert!(shortcut(&mut state, &current, domain, &first)?.is_none());
+    #[cfg(feature = "dev-log")]
+    {
+        let mut counts = crate::package::revocation::history::FallbackCounts::default();
+        state.describe_fallback(domain, &[Permission::Capture(first[0])], 0, &mut counts);
+        assert_eq!(counts.no_grant, 1);
+    }
     assert_eq!(full(&dir, &current, domain, &first)?, [false]);
     assert!(shortcut(&mut state, &old, domain, &first).is_err());
 

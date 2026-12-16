@@ -131,6 +131,22 @@ pub(super) fn preceding_records<'a, T: Copy>(
     BeforeSeen { before: before.ok_or(missing), seen: seen_boundary.and_then(|_| seen.ok_or(missing)) }
 }
 
+pub(super) fn inside_window(frame: &FrameMetadata, window: crate::package::revocation::timeline::Bounds) -> bool {
+    let (_, bounds) = frame.retained_source();
+    bounds.earliest >= window.earliest && bounds.latest <= window.latest
+}
+
+pub(super) fn preceding_in_window(
+    history: &FrameHistory, interval: Interval, adjustment: Adjustment, refresh: (u32, u32),
+    window: Option<crate::package::revocation::timeline::Bounds>,
+) -> BeforeSeen<&NativeFrame> {
+    let Some(window) = window else { return preceding(history, interval, adjustment, refresh); };
+    let eligible = history.records.iter().rev().filter(|frame| inside_window(&frame.metadata, window)
+        && frame.metadata.retained_source().1.latest < adjustment.boundary);
+    preceding_records(eligible.map(|frame| (frame, frame.metadata.as_ref())),
+        history.last_evicted.is_some(), interval, adjustment, refresh)
+}
+
 pub(super) fn preceding(
     history: &FrameHistory, interval: Interval, adjustment: Adjustment, refresh: (u32, u32),
 ) -> BeforeSeen<&NativeFrame> {

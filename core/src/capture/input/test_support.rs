@@ -13,20 +13,20 @@ use super::{CorrelatedInput, Correlation, HeldInput, NormalizedInput, PendingInp
 /// The device of every raw record built here.
 pub(super) const DEVICE: DeviceId = DeviceId(1);
 
-pub(super) fn raw_key(virtual_key: u16, make_code: u16, flags: u16) -> InputSample {
+pub(crate) fn raw_key(virtual_key: u16, make_code: u16, flags: u16) -> InputSample {
     InputSample::RawKey(RawKey { device: Some(DEVICE), make_code, virtual_key, flags, message: 0, extra_information: 0 })
 }
 
-pub(super) fn hook_key(virtual_key: u32, scan_code: u32, flags: u32) -> InputSample {
+pub(crate) fn hook_key(virtual_key: u32, scan_code: u32, flags: u32) -> InputSample {
     InputSample::HookKey(HookKey { virtual_key, scan_code, flags, message: 0, extra_information: 0 })
 }
 
 /// A raw pointer packet of `DEVICE` without flags or motion.
-pub(super) fn raw_pointer() -> RawPointer {
+pub(crate) fn raw_pointer() -> RawPointer {
     RawPointer { device: Some(DEVICE), move_flags: 0, button_flags: 0, button_data: 0, raw_buttons: 0, x: 0, y: 0, extra_information: 0 }
 }
 
-pub(super) fn hook_pointer(message: u32, mouse_data: u32) -> InputSample {
+pub(crate) fn hook_pointer(message: u32, mouse_data: u32) -> InputSample {
     InputSample::HookPointer(HookPointer {
         point: PhysicalPoint { x: 0, y: 0 }, mouse_data, flags: 0, message, extra_information: 0,
     })
@@ -45,7 +45,7 @@ pub(super) fn time(at_us: i64) -> RecordTime {
 }
 
 /// The first part of `packet` as a pending record received at its QPC.
-pub(super) fn pending(packet: CollectedInput) -> PendingInput {
+pub(crate) fn pending(packet: CollectedInput) -> PendingInput {
     let action = normalize::parts(&packet, |_| None)[0].expect("a normalized part");
     PendingInput {
         id: RequestId(1), admission: AdmissionEpoch(1), time: time(packet.receipt.qpc.0), tick_anchor: None,
@@ -67,4 +67,12 @@ pub(crate) fn observe_packet(held: &mut PhysicalHeld, packet: CollectedInput) ->
         promotion: None, cluster: None, absorbed: Vec::new(),
     };
     held.observe(NormalizedInput::new(correlated, false, |_, _| None))
+}
+
+/// Diagnostic only. Tick equality cannot establish event identity.
+#[cfg(feature="dev-log")]
+pub(crate) fn pair_tick_delta(row: &CorrelatedInput) -> Option<u32> {
+    let a = row.first.packet.receipt.message_tick_ms?.0;
+    let b = row.partners.first()?.packet.receipt.message_tick_ms?.0;
+    Some(a.wrapping_sub(b).min(b.wrapping_sub(a)))
 }

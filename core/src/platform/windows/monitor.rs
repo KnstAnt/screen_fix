@@ -282,6 +282,12 @@ struct AdmissionLog {
     before_copy: u64,
     closed_before: u64,
     open_rejected: u64,
+    open_monitor: Option<MonitorId>,
+    open_foreground_only: u64,
+    open_admission_only: u64,
+    open_both: u64,
+    open_rejected_copy_us: u128,
+    open_rejected_copy_max_us: u128,
     open_cleared: u64,
     new_ban: u64,
     source_or_stop: u64,
@@ -365,6 +371,9 @@ impl Drop for AdmissionLog {
             devlog!("wgc_approval", "before_copy={} closed_before={} open_rejected={} open_cleared={} new_ban={} source_or_stop={} elevated_changed={} final_ban={}",
                 self.before_copy, self.closed_before, self.open_rejected, self.open_cleared, self.new_ban,
                 self.source_or_stop, self.elevated_changed, self.final_ban);
+            devlog!("wgc_open", "monitor={:?} foreground_only={} admission_only={} both={} rejected={} copy_total_us={} copy_max_us={}",
+                self.open_monitor.map(|id| id.0), self.open_foreground_only, self.open_admission_only, self.open_both, self.open_rejected,
+                self.open_rejected_copy_us, self.open_rejected_copy_max_us);
             self.summarize();
         }
     }
@@ -1233,6 +1242,8 @@ impl CaptureOwner<'_> {
         let (epoch, bounds) = metadata.retained_source();
         #[cfg(feature = "dev-log")]
         let mut open_before = false;
+        #[cfg(feature = "dev-log")]
+        let mut open_sources = (false, false);
         let reject_before_copy = if borrowed.content_size() != size {
             false // Preserve the existing size-mismatch outcome.
         } else if !permit_m1_publication(&metadata, self.selected, receipt.boundary) {
@@ -1244,6 +1255,7 @@ impl CaptureOwner<'_> {
             {
                 intake.log.closed_before += u64::from(closed);
                 open_before = !closed && bans.prohibited(epoch, bounds);
+                if open_before { open_sources = bans.open_sources(epoch, bounds); }
             }
             closed || self.worker.closing()
         };
@@ -1260,6 +1272,8 @@ impl CaptureOwner<'_> {
             return Ok(());
         }
         let images = &mut self.images;
+        #[cfg(feature = "dev-log")]
+        let copy_start = open_before.then(Instant::now);
         let copied = timed_video!(self.video.diagnostics, CaptureCopy,
             borrowed.with_texture(size, images.format,
                 |source| images.native.copy(source, images.tone_map.as_ref())));
@@ -1278,12 +1292,26 @@ impl CaptureOwner<'_> {
             }
         };
         self.images.native.finish_copy(&owned, &self.painter, self.images.tone_map.as_ref())?;
+        #[cfg(feature = "dev-log")]
+        let copy_us = copy_start.map(|start| start.elapsed().as_micros()).unwrap_or_default();
         intake.last_source = Some(frame.wgc_time_100ns);
         intake.sequence = sequence;
         let banned = self.media.latest().bans.rejects(&metadata);
         #[cfg(feature = "dev-log")]
         match (open_before, banned) {
-            (true, true) => intake.log.open_rejected += 1,
+            (true, true) => {
+                let log = &mut intake.log;
+                log.open_monitor = Some(metadata.id.monitor);
+                log.open_rejected += 1;
+                log.open_rejected_copy_us += copy_us;
+                log.open_rejected_copy_max_us = log.open_rejected_copy_max_us.max(copy_us);
+                match open_sources {
+                    (true, false) => log.open_foreground_only += 1,
+                    (false, true) => log.open_admission_only += 1,
+                    (true, true) => log.open_both += 1,
+                    (false, false) => {}
+                }
+            }
             (true, false) => intake.log.open_cleared += 1,
             (false, true) => intake.log.new_ban += 1,
             (false, false) => {}

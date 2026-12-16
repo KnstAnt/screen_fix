@@ -956,3 +956,87 @@ fn evidence_tail_yields_to_stills_in_the_same_group() {
 
 #[path = "png_prefix_tests.rs"]
 mod png_prefix;
+
+#[test]
+fn r17_winevent_delayed_prohibition_prefix_and_seal() {
+    use super::super::raw::{Capture, Read, Source};
+    use crate::protocol::{ClockOrigin, MessageTickAnchor, MessageTickMs, QpcFrequency, QpcTick};
+    let frequency = QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap());
+    let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: frequency };
+    // Two possible projections of the same coarse tick. The second anchor
+    // would move the lower boundary past a capture at 88 ms.
+    for (offset, prohibited) in [(0i64, true), (8_000, true), (0, false), (8_000, false)] {
+        let dir = Directory::new();
+        let owner = Owner::start(dir.path("native.jsonl"), |_| {}).unwrap();
+        let capture = Capture { observer_qpc: QpcTick(0), frequency, recorder: owner.recorder() };
+        let grant = |at: i64, generation| Source::Snapshot {
+            read: Read { clock, before: QpcTick(at), after: QpcTick(at) }, admission: 1,
+            permission: Bounds::new(SessionTimeUs(at), SessionTimeUs(at)), generation: Some(generation),
+        };
+        capture.append(QpcTick(0), grant(0, 1));
+        capture.append(QpcTick(130_000), grant(130_000, 2));
+        let snapshot = || capture.recorder.snapshot(crate::package::journal::Flush::Os, &|| Ok(())).unwrap();
+        let prior = snapshot();
+        let anchor = MessageTickAnchor { qpc: QpcTick(100_000 + offset), tick64_ms: 100, qpc_bracket_ticks: 0 };
+        let lo = 83_999 + offset;
+        let hi = 116_001 + offset;
+        capture.append(QpcTick(150_000), Source::Transition { foreground: true,
+            prohibited: Some(prohibited), source_tick: Some(MessageTickMs(100)), anchor: Some(anchor),
+            bounds: Some((QpcTick(lo), QpcTick(hi))) });
+        let latest = snapshot();
+        let runs = |source: &SourceOrder| -> io::Result<Vec<Span>> {
+            source.with_resolved(1, &dir.path("resolved"), &|| Ok(()), |ordered| {
+                let mut out = Vec::new();
+                ordered.emit_allowed_checked(1, span(0, 180_000), |run| { out.push(run); Ok(()) }, &|| Ok(()))?;
+                Ok(out)
+            })
+        };
+        let old = prior.with_source(clock, &dir.path("prior"), &|| Ok(()), |source| runs(&source)).unwrap();
+        let live = latest.with_source(clock, &dir.path("live"), &|| Ok(()), |source| runs(&source)).unwrap();
+        assert_eq!(old, [span(0, 180_000)]);
+        if prohibited {
+            assert_eq!(live, [span(0, lo), span(130_000, 180_000)]);
+        } else {
+            assert_eq!(live, old);
+        }
+        let allowed = live.iter().any(|run| run.contains_point(SessionTimeUs(88_000)));
+        assert_eq!(allowed, !prohibited || offset == 8_000);
+        let sealed = owner.seal().unwrap();
+        let normalized = sealed.normalize(clock, &dir.path("normalized.jsonl"), || Ok(())).unwrap();
+        let mut records = Records::<Observation>::open(&normalized.path).unwrap();
+        let rows: Vec<_> = records.by_ref().collect();
+        records.check().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].evidence.bounds, Bounds::new(SessionTimeUs(lo), SessionTimeUs(hi)).unwrap());
+        assert_eq!(rows[2].evidence.received, SessionTimeUs(150_000));
+        let replay = runs(&normalized.sources(&dir.path("sealed")).unwrap()).unwrap();
+        assert_eq!(live, replay);
+        eprintln!("PERF_LAST phase=winevent_replay offset_us={offset} cutoff_us={lo} prohibited={prohibited} probe_88000_allowed={allowed} live_eq_seal=true");
+    }
+}
+
+#[test]
+fn r17_winevent_unknown_bounds_are_not_reconstructed() {
+    use super::super::raw::{Capture, Source};
+    use crate::protocol::{ClockOrigin, MessageTickAnchor, MessageTickMs, QpcFrequency, QpcTick};
+    let dir = Directory::new();
+    let frequency = QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap());
+    let clock = ClockOrigin { origin_qpc: QpcTick(100), qpc_frequency: frequency };
+    let owner = Owner::start(dir.path("native.jsonl"), |_| {}).unwrap();
+    let capture = Capture { observer_qpc: QpcTick(90), frequency, recorder: owner.recorder() };
+    let anchor = MessageTickAnchor { qpc: QpcTick(180), tick64_ms: 100, qpc_bracket_ticks: 0 };
+    for (at, tick, sample) in [(200, None, Some(anchor)), (210, Some(MessageTickMs(100)), None),
+        (220, Some(MessageTickMs(0x8000_0064)), Some(anchor))] {
+        capture.append(QpcTick(at), Source::Transition { foreground: true, prohibited: Some(true),
+            source_tick: tick, anchor: sample, bounds: None });
+    }
+    let normalized = owner.seal().unwrap().normalize(clock, &dir.path("normalized.jsonl"), || Ok(())).unwrap();
+    let mut records = Records::<Observation>::open(&normalized.path).unwrap();
+    let rows: Vec<_> = records.by_ref().collect();
+    records.check().unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, end) in rows.iter().zip([100, 110, 120]) {
+        assert_eq!(row.evidence.bounds, Bounds::new(SessionTimeUs(-10), SessionTimeUs(end)).unwrap());
+        assert_eq!(row.evidence.eligibility, Eligibility::Unknown);
+    }
+}
