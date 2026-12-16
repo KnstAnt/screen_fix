@@ -699,6 +699,121 @@ impl LinkChanges {
     }
 }
 
+// Stability belongs to an occurrence, not to the underlying PNG or FrameId.
+// The inclusive Bounds API represents [source, source + 500 ms) exactly.
+fn quiet_bounds(row: &serde_json::Value) -> io::Result<Option<Bounds>> {
+    if row["kind"] != "still" || !row["file"].is_string()
+        || !(row["trigger"] == "settled" || (row["trigger"] == "final" && row["role"] == "final_save_settled"))
+    { return Ok(None); }
+    let start = row["frame"]["source_t_us"].as_i64().ok_or_else(invalid)?;
+    let end = start.checked_add(super::stills::SETTLED_QUIET_US).ok_or_else(invalid)?;
+    if row["settled_confirmed_t_us"].as_i64().is_none_or(|t| t < end)
+        || still_file(row, true).is_some() { return Err(invalid()); }
+    Ok(Some(Bounds { earliest: SessionTimeUs(start), latest: SessionTimeUs(end - 1) }))
+}
+
+fn drop_interrupted(row: &mut serde_json::Value) {
+    drop_before(row, "capture_interval_changed");
+}
+
+fn drop_before(row: &mut serde_json::Value, reason: &str) {
+    use serde_json::json;
+    row["kind"] = json!("still_dropped");
+    row["reason"] = json!(reason);
+    row["outcome"] = json!({"kind":"dropped","reason":reason});
+    for field in ["file", "frame", "frame_obs_id", "source_t_us", "width", "height", "settled_confirmed_t_us"] {
+        row[field] = serde_json::Value::Null;
+    }
+}
+
+fn tail_requests(row: &serde_json::Value, uses: &StillUses, through: u64)
+    -> io::Result<[Option<CaptureRequest>; 2]> {
+    let mut second = uses.seen;
+    if row["seq"].as_u64().ok_or_else(invalid)? > through
+        && let Some(request) = uses.before && let Some(bounds) = quiet_bounds(row)?
+    {
+        second = Some(CaptureRequest { bounds, ..request });
+    }
+    Ok([uses.before, second])
+}
+
+fn apply_tail(row: &mut serde_json::Value, uses: StillUses, allowed: [bool; 2], quiet: bool,
+    record: &mut impl FnMut(&str, bool) -> io::Result<()>) -> io::Result<()> {
+    if quiet && allowed[0] && !allowed[1] {
+        // The capture itself remains authorized for other uses.
+        drop_interrupted(row);
+        return Ok(());
+    }
+    apply_still_permissions(row, uses, allowed[0], !quiet && allowed[1], record)
+}
+
+#[derive(Default)]
+pub(super) struct SweepStats { read: u64, checked: u64, dropped: u64, relocated: bool }
+
+/// Run on the Stills writer. Commit only the contiguous mature prefix.
+/// Later appends can refer to an older frame, so never use elapsed time as a cursor.
+pub(super) fn sweep_settled(mut writer: crate::package::journal::JournalFile,
+    now: SessionTimeUs, bans: &super::context::BanSnapshot, check: &dyn Fn() -> io::Result<()>,
+    stats: &mut SweepStats,
+) -> Result<crate::package::journal::JournalFile, crate::package::journal::JournalError> {
+    use crate::package::journal::{JournalError, JournalStep, ReadablePrefix};
+    #[cfg(feature = "dev-log")]
+    let started = std::time::Instant::now();
+    let version = writer.rewrite_version();
+    let (previous, mut cursor) = writer.settled_cursor().unwrap_or((version, ReadablePrefix { rows: 0, bytes: 0 }));
+    let from = cursor.rows;
+    if from == writer.written_rows() { return Ok(writer); }
+    let end = match writer.readable_prefix() {
+        Ok(end) => end,
+        Err(e) => { writer.abandon_buffer(); return Err(e); }
+    };
+    let path = writer.stills_path().to_owned();
+    let cutoff = now.0.saturating_sub(super::live_repair::CLEANUP_PERIOD.as_micros() as i64);
+    let mut changes = Vec::new();
+    let scan = (|| -> io::Result<()> {
+        if previous != version {
+            cursor.bytes = Rows::after_sequence(&path, from, end, check)?;
+            stats.relocated = true;
+        }
+        let mut rows = Rows::resume_prefix(&path, from, cursor.bytes, end)?;
+        while let Some(row) = rows.next(check)? {
+            stats.read += 1;
+            if let Some(bounds) = quiet_bounds(&row)? {
+                // Equality is still eligible for a withdrawal. A delayed sweep
+                // with incomplete history hands the remaining suffix to Stop.
+                if bounds.latest.0 + 1 >= cutoff || bans.settled_trimmed.is_some_and(|t| t > bounds.earliest) {
+                    break;
+                }
+                stats.checked += 1;
+                let epoch = AdmissionEpoch(row["admission_epoch"].as_u64().ok_or_else(invalid)?);
+                if bans.prohibited(epoch, bounds) { changes.push(cursor.rows + 1); }
+            }
+            cursor.rows += 1;
+            cursor.bytes += rows.last_size();
+        }
+        Ok(())
+    })();
+    if let Err(source) = scan {
+        writer.abandon_buffer();
+        return Err(JournalError { stream: StreamId::Stills, step: JournalStep::Read, source: Some(source) });
+    }
+    if !changes.is_empty() {
+        stats.dropped = changes.len() as u64;
+        let mut changes = changes.into_iter().peekable();
+        writer = writer.rewrite(&path.with_extension("live.pending"), |row| {
+            let seq = row["seq"].as_u64().ok_or_else(invalid)?;
+            if changes.next_if_eq(&seq).is_some() { drop_interrupted(row); }
+            Ok(())
+        }, check)?;
+    }
+    // A rewrite invalidates the byte offset, never the committed sequence.
+    writer.commit_settled(version, cursor);
+    #[cfg(feature = "dev-log")]
+    crate::devlog::devlog!("approval_repair", "action=settled_sweep from={} through={} read={} checked={} dropped={} relocated={} elapsed_us={}",
+        from, cursor.rows, stats.read, stats.checked, stats.dropped, stats.relocated, started.elapsed().as_micros());
+    Ok(writer)
+}
+
 fn stage_stills(root: &Path, stage: &Path, withdrawn: &dyn Fn(FrameId) -> io::Result<bool>, history: &History,
     ordered_batch: &mut impl FnMut(Domain, Vec<Permission>) -> io::Result<PermissionBatch>, worker: &WorkerSession, decisions: &mut ImageDecisions<'_>, original_summary: StreamSummary)
     -> io::Result<StreamSummary> {
@@ -716,18 +831,23 @@ fn stage_stills(root: &Path, stage: &Path, withdrawn: &dyn Fn(FrameId) -> io::Re
         let check_begin = std::time::Instant::now();
         let window = capture_window(&mut rows, history, ordered_batch, &check, |row| {
             let uses = still_uses(row, &|_| true, &mut |id| withdrawn(id))?;
-            let requests = uses.as_ref().map_or([None; 2], |uses| [uses.before, uses.seen]);
-            Ok((uses, requests))
+            let through = original_summary.settled_cursor.map_or(0, |(_, prefix)| prefix.rows);
+            let requests = match &uses {
+                Some(u) => tail_requests(row, u, through)?,
+                None => [None; 2],
+            };
+            let quiet = requests[1].is_some() && uses.as_ref().is_some_and(|u| u.seen.is_none());
+            Ok(((uses, quiet), requests))
         })?;
         #[cfg(feature = "dev-log")]
         { permission += check_begin.elapsed(); }
         if window.is_empty() { break; }
-        for (mut row, _, uses, [before, seen]) in window {
+        for (mut row, _, (uses, quiet), allowed) in window {
             #[cfg(feature = "dev-log")]
             let before_links = LinkChanges::presence(&row);
             let mut flags = std::collections::BTreeMap::new();
             if let Some(uses) = uses {
-                apply_still_permissions(&mut row, uses, before, seen, &mut |file, allowed| {
+                apply_tail(&mut row, uses, allowed, quiet, &mut |file, allowed| {
                     *flags.entry(file.to_owned()).or_default() |= image_flag(allowed);
                     Ok(())
                 })?;
@@ -810,9 +930,7 @@ fn apply_still_permissions(row: &mut serde_json::Value, uses: StillUses, before_
     let StillUses { before_file, seen_file, .. } = uses;
     if before_file.is_some() && !before_allowed {
         record(&format!("raw/{}", before_file.as_deref().ok_or_else(invalid)?), false)?;
-        row["kind"] = json!("still_dropped"); row["reason"] = json!("approval_revoked");
-        row["outcome"] = json!({"kind":"dropped", "reason":"approval_revoked"});
-        for field in ["file", "frame", "frame_obs_id", "source_t_us", "width", "height", "settled_confirmed_t_us"] { row[field] = serde_json::Value::Null; }
+        drop_before(row, "approval_revoked");
     }
     if seen_file.is_some() && !seen_allowed {
         record(&format!("raw/{}", seen_file.as_deref().ok_or_else(invalid)?), false)?;
@@ -1900,9 +2018,166 @@ mod tests {
             if calls.get() == 2 { Err(io::Error::other("late batch failure")) } else { Ok(vec![false; requests.len()]) }
         }, |_| Ok(false), &|| Ok(())).is_err());
     }
-    // Diagnostic only: a late ban can invalidate the quiet proof without
-    // invalidating the image. Compare the actual rewrite with a half-open
-    // 500 ms stability interval. Do not prescribe a repair policy here.
+    mod minute {
+        use super::*;
+        use crate::package::journal::JournalFile;
+        use crate::platform::windows::context::{BanSnapshot, FramePolicy, identity::WindowProcess};
+        use crate::protocol::{QpcTick, WindowId, ipc::ProcessInstance};
+        use crate::session::AdmissionBoundary;
+        use std::num::NonZeroU32;
+        use serde_json::{Value, json};
+
+        fn gap(start: i64, end: i64) -> BanSnapshot {
+            let policy = FramePolicy::default();
+            let window = WindowProcess { window: WindowId(1), thread: NonZeroU32::MIN,
+                process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 5 } };
+            let boundary = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(0), time: SessionTimeUs(0) };
+            let _ = policy.publish(Some(window), SessionTimeUs(0), boundary, false);
+            policy.fixture_foreground_change(SessionTimeUs(start));
+            let _ = policy.publish(Some(window), SessionTimeUs(end), boundary, false);
+            policy.fixture_bans()
+        }
+
+        fn row(t: i64, trigger: &str, role: &str) -> Value {
+            let file = format!("images/{}.png", "a".repeat(64));
+            json!({"kind":"still","trigger":trigger,"role":role,"admission_epoch":1,
+                "frame":{"id":{"monitor":0,"epoch":1,"sequence":t},"capture_source":"ordinary",
+                    "source_t_us":t,"recv_t_us":t,"source_uncertainty_us":null},
+                "source_t_us":t,"file":file,"frame_obs_id":t,
+                "settled_confirmed_t_us":t+520_000,
+                "outcome":{"kind":"saved","image":file,"deduplicated":false}})
+        }
+
+        fn append(w: &mut JournalFile, t: i64, mut r: Value) {
+            w.append_verified(SessionTimeUs(t), &mut r).unwrap();
+        }
+
+        fn sweep(w: JournalFile, now: i64, bans: &BanSnapshot) -> (JournalFile, SweepStats) {
+            let mut stats = SweepStats::default();
+            let w = sweep_settled(w, SessionTimeUs(now), bans, &|| Ok(()), &mut stats).unwrap();
+            (w, stats)
+        }
+
+        #[test]
+        fn r17_settled_gap_minute_exact_age_and_rewrite() {
+            let dir = Directory::new();
+            let file = dir.0.join("stills.jsonl");
+            let mut w = JournalFile::create(StreamId::Stills, file.clone()).unwrap();
+            for (trigger, role) in [("next","image"), ("settled","image"), ("final","final_save_settled"),
+                ("final","image"), ("pre_action","before")] {
+                append(&mut w, 10, row(100, trigger, role));
+            }
+            let bans = gap(500_099, 500_100);
+            let (w, a) = sweep(w, 60_500_099, &bans);
+            assert_eq!((a.checked, w.settled_cursor().unwrap().1.rows), (0,1));
+            let (w, b) = sweep(w, 60_500_100, &bans);
+            assert_eq!((b.checked, b.dropped), (0,0));
+            let (mut w, c) = sweep(w, 60_500_101, &bans);
+            assert_eq!((c.checked,c.dropped,w.rewrite_version()), (2,2,1));
+            append(&mut w, 11, row(100, "settled", "image"));
+            let (w, d) = sweep(w, 120_500_101, &bans);
+            assert!(d.relocated);
+            assert_eq!((d.read,d.checked,d.dropped), (1,1,1));
+            let (w, e) = sweep(w, 180_500_101, &bans);
+            assert_eq!(e.read, 0);
+            let summary = w.finish().unwrap();
+            assert_eq!(summary.rows, 6);
+            assert_eq!(summary.unavailable_by_reason.get("capture_interval_changed"), Some(&3));
+            let mut r = Rows::open(&file).unwrap();
+            for seq in 1..=6 {
+                let v = r.next(&|| Ok(())).unwrap().unwrap();
+                assert_eq!(v["seq"], seq);
+                let kept = matches!(seq, 1 | 4 | 5);
+                assert_eq!(v["file"].is_string(), kept);
+                if !kept { assert!(v["settled_confirmed_t_us"].is_null()); }
+            }
+        }
+
+        #[test]
+        fn r17_settled_gap_minute_out_of_order_and_stop() {
+            let dir = Directory::new();
+            let mut w = JournalFile::create(StreamId::Stills, dir.0.join("stills.jsonl")).unwrap();
+            for t in [100, 2_000_000, 200] { append(&mut w, 1, row(t,"settled","image")); }
+            let bans = gap(2_000_500,2_000_501);
+            let (w, a) = sweep(w, 61_000_000, &bans);
+            assert_eq!((a.checked,a.dropped,w.settled_cursor().unwrap().1.rows),(1,0,1));
+            let file = w.stills_path().to_owned();
+            let through = w.finish().unwrap().settled_cursor.unwrap().1.rows;
+            let mut r = Rows::open(&file).unwrap();
+            let mut checks = 0;
+            while let Some(mut v) = r.next(&|| Ok(())).unwrap() {
+                let uses = still_uses(&v, &|_| true, &mut |_| Ok(false)).unwrap().unwrap();
+                let requests = tail_requests(&v, &uses, through).unwrap();
+                let quiet = requests[1].is_some();
+                checks += usize::from(quiet);
+                let answers = requests.map(|request| request.is_some_and(|q|
+                    !bans.prohibited(AdmissionEpoch(q.epoch),q.bounds)));
+                apply_tail(&mut v, uses, answers, quiet, &mut |_,_| Ok(())).unwrap();
+                assert_eq!(v["kind"] == "still", v["seq"] != 2);
+            }
+            assert_eq!(checks,2);
+        }
+
+        #[test]
+        fn r17_settled_gap_minute_pruned_snapshot() {
+            for (end, checked) in [(100, 1), (101, 0)] {
+                let dir = Directory::new();
+                let mut w = JournalFile::create(StreamId::Stills, dir.0.join("stills.jsonl")).unwrap();
+                append(&mut w, 1, row(100, "settled", "image"));
+                let mut bans = BanSnapshot::default();
+                bans.settled_trimmed = Some(SessionTimeUs(end));
+                let (w, stats) = sweep(w, 200_000_000, &bans);
+                assert_eq!((stats.checked, stats.dropped), (checked, 0));
+                assert_eq!(w.finish().unwrap().settled_cursor.unwrap().1.rows, checked);
+            }
+        }
+
+        #[test]
+        fn r17_settled_gap_minute_long_history() {
+            let dir = Directory::new();
+            let file = dir.0.join("stills.jsonl");
+            let mut w = JournalFile::create(StreamId::Stills, file.clone()).unwrap();
+            let mut full = 0_u64;
+            let mut read = 0_u64;
+            let mut full_us = 0_u128;
+            let mut incremental_us = 0_u128;
+            let clean = BanSnapshot::default();
+            for batch in 0..24_i64 {
+                let base = batch*60_000_000;
+                for i in 0..512 {
+                    let t = base + i*100_000 + 100;
+                    append(&mut w,t-1,row(t,"settled","image"));
+                }
+                let end = w.readable_prefix().unwrap();
+                let start = std::time::Instant::now();
+                let mut all = Rows::prefix(&file,end.rows,end.bytes).unwrap();
+                while let Some(v) = all.next(&|| Ok(())).unwrap() {
+                    let bounds = quiet_bounds(&v).unwrap().unwrap();
+                    assert!(!clean.prohibited(AdmissionEpoch(1), bounds));
+                    full += 1;
+                }
+                drop(all);
+                full_us += start.elapsed().as_micros();
+                let start = std::time::Instant::now();
+                let (next,s) = sweep(w,base+120_000_000,&clean);
+                incremental_us += start.elapsed().as_micros();
+                assert_eq!((s.checked,s.read,s.dropped),(512,512,0));
+                read += s.read;
+                w = next;
+            }
+            assert_eq!((read,full),(12_288,153_600));
+            let t = 24*60_000_000 + 100;
+            append(&mut w,t-1,row(t,"settled","image"));
+            let ban = gap(t+1,t+2);
+            let start = std::time::Instant::now();
+            let (w,s) = sweep(w,t+61_000_000,&ban);
+            let rewrite_us = start.elapsed().as_micros();
+            assert_eq!((s.read,s.checked,s.dropped),(1,1,1));
+            assert_eq!(w.finish().unwrap().rows,12_289);
+            eprintln!("PERF_LAST phase=settled_minute batches=24 full_rows={full} incremental_rows={read} full_us={full_us} incremental_us={incremental_us} rewrite_rows=12289 rewrite_us={rewrite_us}");
+        }
+    }
+
     #[test]
     fn r17_settled_gap_late_repair_diagnostic() {
         let file = format!("images/{}.png", "a".repeat(64));
@@ -1924,15 +2199,22 @@ mod tests {
             let mut row = original.clone();
             let mut queries = Vec::new();
             let mut decisions = Vec::new();
-            correct_still_row(&mut row, &mut |epoch, _, bounds| {
-                assert_eq!(epoch, 1);
+            let uses = still_uses(&row, &|_| true, &mut |_| Ok(false)).unwrap().unwrap();
+            let requests = tail_requests(&row, &uses, 0).unwrap();
+            assert!(requests[1].is_some());
+            let answers = requests.map(|request| {
+                let bounds = request.unwrap().bounds;
                 queries.push((bounds.earliest.0, bounds.latest.0));
-                Ok(bounds.latest.0 < start || bounds.earliest.0 >= end)
-            }, &mut |_| Ok(false), &mut |_, kept| { decisions.push(kept); Ok(()) }).unwrap();
+                bounds.latest.0 < start || bounds.earliest.0 >= end
+            });
+            apply_tail(&mut row, uses, answers, true, &mut |_, kept| { decisions.push(kept); Ok(()) }).unwrap();
             let stable = end <= 100 || start >= 500_100;
             let saved = row["kind"] == "still" && row["file"].is_string();
             let confirmed = saved && row["settled_confirmed_t_us"].is_number();
-            assert_eq!(decisions, [saved]);
+            if answers[0] && !answers[1] {
+                assert!(decisions.is_empty());
+                assert_eq!(row["reason"], "capture_interval_changed");
+            } else { assert_eq!(decisions, [saved]); }
             assert!(!queries.is_empty());
             if confirmed != stable { discrepancies += 1; }
             eprintln!("PERF_LAST phase=settled_late case={case} ban_us=[{start},{end}) queries={queries:?} saved={saved} confirmed={confirmed} expected_stable={stable}");
@@ -1943,6 +2225,7 @@ mod tests {
             }
         }
         eprintln!("PERF_LAST phase=settled_late_summary cases=5 discrepancies={discrepancies}");
+        assert_eq!(discrepancies, 0);
     }
 
     #[test]

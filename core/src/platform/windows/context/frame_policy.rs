@@ -53,6 +53,7 @@ struct State {
     approval: Option<(WindowProcess, FrameApproval)>,
     event_revision: u64,
     bans_changed: bool,
+    settled_trimmed: Option<SessionTimeUs>,
     ban_outputs: Vec<channel::Sender<Arc<BanSnapshot>>>,
     media_outputs: Vec<channel::Sender<MediaSnapshot>>,
     media_bans: Arc<BanSnapshot>,
@@ -77,6 +78,7 @@ pub(in crate::platform::windows) struct MediaProgress {
 
 #[derive(Default)]
 pub(in crate::platform::windows) struct BanSnapshot {
+    pub(in crate::platform::windows) settled_trimmed: Option<SessionTimeUs>,
     foreground: Vec<Prohibition>,
     admissions: std::collections::BTreeMap<u64, Vec<Prohibition>>,
 }
@@ -329,7 +331,8 @@ impl State {
             self.bans_changed = false;
             return;
         }
-        let State { media, foreground_bans, admission_bans, grants, bans_changed, .. } = self;
+        let sweeping = !self.ban_outputs.is_empty() && self.media.iter().any(|(s, _)| matches!(s, ProgressSource::Stills(_)));
+        let State { media, foreground_bans, admission_bans, grants, bans_changed, settled_trimmed, .. } = self;
         for (source, current) in media.iter_mut() {
             let ProgressSource::Video(receive) = source else { continue };
             let update = receive.try_recv().ok();
@@ -340,16 +343,29 @@ impl State {
         }
         let owners = || media.iter().map(|(_, owner)| owner);
         if !changed || owners().any(|owner| owner.next.is_none()) { return; }
-        let trim = |runs: &mut Vec<Prohibition>, scope: Option<u64>| {
+        // Keep the 60 s maturity period, the next minute pass, and one
+        // missed pass. No time-based inference when an older ban was pruned.
+        let Some(next_source) = owners().filter_map(|owner| owner.next.map(|(_, at)| at)).min() else { return };
+        let sweep_floor = sweeping.then(|| {
+            let period = super::super::live_repair::CLEANUP_PERIOD.as_micros() as i64;
+            SessionTimeUs(next_source.0.saturating_sub(3 * period + super::super::stills::SETTLED_QUIET_US))
+        });
+        let mut trim = |runs: &mut Vec<Prohibition>, scope: Option<u64>| {
             let future = owners().filter_map(|owner| owner.next)
                 .filter(|(epoch, _)| scope.is_none_or(|id| id >= epoch.0))
                 .map(|(_, next)| next).min();
+            // An open ban from an obsolete admission cannot be released by a
+            // later epoch. Retire it when its start leaves the retained range.
+            let obsolete = future.is_none();
+            let future = future.into_iter().chain(sweep_floor).min();
             let past = future.map_or(runs.len(), |at|
-                runs.partition_point(|ban| ban.end.is_some_and(|end| end <= at)));
+                runs.partition_point(|ban| ban.end.map_or(obsolete && ban.start <= at, |end| end <= at)));
             let before = runs.len();
             runs.extract_if(..past, |ban| !owners().flat_map(|owner| owner.held.iter()).any(|(epoch, bounds)|
                 scope.is_none_or(|id| id == epoch.0) && bounds.latest >= ban.start
-                    && ban.end.is_none_or(|end| bounds.earliest < end))).for_each(drop);
+                    && ban.end.is_none_or(|end| bounds.earliest < end))).for_each(|ban| {
+                        *settled_trimmed = (*settled_trimmed).max(Some(ban.end.unwrap_or(next_source)));
+                    });
             before != runs.len()
         };
         *bans_changed |= trim(foreground_bans, None);
@@ -360,7 +376,7 @@ impl State {
         // Only the last grant at/before each query's lower bound can stop a
         // delayed notice before that query. Keep every grant above the first
         // possible future source or slot and the predecessors of held sources.
-        let future = owners().filter_map(|owner| owner.next.map(|(_, at)| at)).min().unwrap();
+        let future = sweep_floor.unwrap_or(next_source);
         let past = grants.partition_point(|at| *at <= future);
         if past > 1 {
             let mut keep = vec![past - 1];
@@ -388,7 +404,7 @@ impl State {
     }
 
     fn ban_snapshot(&self) -> BanSnapshot {
-        BanSnapshot { foreground: self.foreground_bans.clone(), admissions: self.admission_bans.clone() }
+        BanSnapshot { settled_trimmed: self.settled_trimmed, foreground: self.foreground_bans.clone(), admissions: self.admission_bans.clone() }
     }
 
     fn binding(&self) -> Option<(WindowProcess, ApprovalGeneration, Option<SessionTimeUs>)> {
@@ -1021,6 +1037,25 @@ mod tests {
         assert_eq!(bans.settled_resume(epoch, t(55)), Some(t(40)));
         assert_eq!(bans.settled_resume(AdmissionEpoch(2), t(55)), Some(t(50)));
         assert_eq!(bans.settled_resume(AdmissionEpoch(3), t(55)), Some(t(20)));
+    }
+
+    #[test]
+    fn r17_settled_gap_minute_policy_retention() {
+        let id = MonitorId(9);
+        let pipeline = Arc::new(crate::platform::windows::pipeline::Pipeline::new([id].into_iter()));
+        let policy = FramePolicy::with_notifications(pipeline.notifier());
+        let (_capture, video) = policy.connect_monitor(id).unwrap();
+        let mut png = policy.connect_bans(Default::default());
+        let _ = policy.publish(Some(window(1, 7)), SessionTimeUs(0), BOUNDARY, false);
+        policy.fixture_foreground_change(SessionTimeUs(100));
+        let _ = policy.publish(Some(window(1, 7)), SessionTimeUs(101), BOUNDARY, false);
+        let point = Bounds { earliest: SessionTimeUs(100), latest: SessionTimeUs(100) };
+        for (now, kept) in [(120_000_000, true), (180_500_100, true), (180_500_101, false)] {
+            video.media_progress(BOUNDARY.epoch, SessionTimeUs(now), vec![]);
+            policy.still_progress(id, BOUNDARY.epoch, SessionTimeUs(now), |_| {});
+            assert_eq!(png.latest().prohibited(BOUNDARY.epoch, point), kept);
+        }
+        assert_eq!(png.latest().settled_trimmed, Some(SessionTimeUs(101)));
     }
 
     #[test]

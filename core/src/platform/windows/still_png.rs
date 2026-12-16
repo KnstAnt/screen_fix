@@ -378,7 +378,7 @@ impl Worker {
         self.origin(session)?.time(clock::qpc().ok()?).ok()
     }
 
-    fn correct_live_images(&mut self, session: &WorkerSession,
+    fn correct_live_images(&mut self, session: &WorkerSession, journal: Option<&StillsCorrections>,
         mut reconcile: impl FnMut(&super::live_repair::Handle, super::live_repair::RevokedImages) -> io::Result<()>) -> Result<(), ProbeError> {
         crate::platform::windows::trace_result!(PngCorrection, [0; 3], {
         // Stop transfers correction to the package owner, while ordinary PNG
@@ -387,6 +387,15 @@ impl Worker {
             self.image_progress.receive_events();
             if let Some(now) = self.session_time(session) {
                 if let Some(rows) = &self.image_progress.rows { rows.send(Update::Sweep(now)); }
+                if !session.stop_requested()
+                    && let (Some(journal), Some(bans), Some(live)) = (journal, &self.image_progress.bans, &self.live)
+                {
+                    let snapshot = bans.snapshot().clone();
+                    let handle = live.clone();
+                    journal.correct_stills(move |writer| {
+                        super::repair::sweep_settled(writer, now, &snapshot, &|| handle.check_wait(), &mut Default::default())
+                    }).map_err(|error| live.failure(io::Error::other(error)))?;
+                }
                 self.image_progress.expire(now);
             }
             self.withdrawal_cleanup = Instant::now() + super::live_repair::CLEANUP_PERIOD;
@@ -569,7 +578,7 @@ impl Worker {
 
     #[cfg(test)]
     pub(super) fn fixture_correct_images(&mut self, session: &WorkerSession) -> Result<u64, ProbeError> {
-        self.correct_live_images(session, |_, _| Ok(()))?; Ok(self.image_progress.sequence())
+        self.correct_live_images(session, None, |_, _| Ok(()))?; Ok(self.image_progress.sequence())
     }
 
     /// One real queue/encode/publication step for capture integration fixtures.
@@ -642,7 +651,7 @@ impl Worker {
             self.receive_jobs();
             if let Some(boundaries) = &mut self.boundaries { boundaries.refresh(); }
             #[cfg(feature = "dev-log")] self.trace_correction_queue(false);
-            self.correct_live_images(session, |live, revoked| {
+            self.correct_live_images(session, Some(&journal), |live, revoked| {
                 let live = live.clone();
                 journal.correct_stills(move |writer| live.correct_current_stills(writer, &revoked))
                     .map_err(io::Error::other)

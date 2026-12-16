@@ -105,6 +105,10 @@ impl std::error::Error for JournalError {
 /// with a known count and policy suppressions.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct StreamSummary {
+    // In-memory Stills cursor survives writer rewrites and follows the closed
+    // summary into Stop. Never part of the published stream schema.
+    #[serde(skip)]
+    pub(crate) settled_cursor: Option<(u64, ReadablePrefix)>,
     pub rows: u64,
     pub data_rows: u64,
     /// Sum of the known counts of this stream's gap rows.
@@ -1129,6 +1133,13 @@ impl JournalFile {
             summary: StreamSummary::default(), counts: RowCounts::default() })
     }
 
+    pub(crate) fn stills_path(&self) -> &Path { &self.path }
+    pub(crate) fn settled_cursor(&self) -> Option<(u64, ReadablePrefix)> {
+        self.summary.settled_cursor
+    }
+    pub(crate) fn commit_settled(&mut self, version: u64, prefix: ReadablePrefix) {
+        self.summary.settled_cursor = Some((version, prefix));
+    }
     pub(crate) fn rewrite_version(&self) -> u64 { self.rewrite_version }
 
     /// The frames merge is itself the file owner: no second queue may detach

@@ -48,6 +48,7 @@ use private::Opening;
 pub(super) use scroll::SCROLL_US;
 use scroll::{MAX_SCROLLS, Scroll};
 use settle::Quiet;
+pub(in crate::platform::windows) const SETTLED_QUIET_US: i64 = settle::QUIET_US;
 use slot::{DropLog, Public, Selected, SlotOutcome, State};
 
 const CHANNEL: usize = 64;
