@@ -420,6 +420,8 @@ After the action end, select the first new candidate frame. For each following f
 
 A healthy desktop with no new WGC frame after an already valid candidate contributes elapsed quiet time; timers can confirm it. If no post-end candidate ever arrives, do not invent one. Pause, missing monitor or capture failure cancels the watcher. An app-hung flag does not establish completion even if its picture settles.
 
+A foreground or admission prohibition interrupts an unconfirmed quiet run, even if it opens and closes between polls. Use the latest completed prohibition end for this admission and the existing action cutoff. A candidate must follow the action strictly and may start exactly at reopening. Keep the prohibition history back to any retained candidate during metadata rotation. Wait for a new frame if necessary. Keep each original 10 s deadline and the exclusive input certification rule. This selection rule applies before confirmation. Late evidence affecting an already confirmed quiet interval is tested separately.
+
 This implements the PDF adjacent-frame threshold, not exact equality to the first candidate. Slow visible change may satisfy settled. Actual completion stays unknown without separate application evidence.
 
 pointer_rest and observe use their timer decision time and current eligible frame, not a fabricated input timestamp. They do not recursively generate before/seen pairs. Actual input-triggered pre_action/pre_motion use the two selectors above.

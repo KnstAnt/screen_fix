@@ -1900,6 +1900,51 @@ mod tests {
             if calls.get() == 2 { Err(io::Error::other("late batch failure")) } else { Ok(vec![false; requests.len()]) }
         }, |_| Ok(false), &|| Ok(())).is_err());
     }
+    // Diagnostic only: a late ban can invalidate the quiet proof without
+    // invalidating the image. Compare the actual rewrite with a half-open
+    // 500 ms stability interval. Do not prescribe a repair policy here.
+    #[test]
+    fn r17_settled_gap_late_repair_diagnostic() {
+        let file = format!("images/{}.png", "a".repeat(64));
+        let original = serde_json::json!({
+            "kind":"still", "trigger":"settled", "role":"image", "seq":1,
+            "admission_epoch":1, "recv_t_us":10, "trigger_t_us":10,
+            "source_t_us":100, "settled_confirmed_t_us":500_100,
+            "file":file, "outcome":{"kind":"saved","image":file,"deduplicated":false},
+            "frame":{"id":{"monitor":0,"epoch":1,"sequence":1},
+                "capture_source":"ordinary","approval_generation":1,
+                "recv_t_us":100,"source_t_us":100,"source_uncertainty_us":null}
+        });
+        let mut discrepancies = 0;
+        for (case, start, end) in [
+            ("before", 99_i64, 100_i64), ("frame", 100, 101),
+            ("middle", 250_000, 250_001), ("last_us", 500_099, 500_100),
+            ("after", 500_100, 500_101),
+        ] {
+            let mut row = original.clone();
+            let mut queries = Vec::new();
+            let mut decisions = Vec::new();
+            correct_still_row(&mut row, &mut |epoch, _, bounds| {
+                assert_eq!(epoch, 1);
+                queries.push((bounds.earliest.0, bounds.latest.0));
+                Ok(bounds.latest.0 < start || bounds.earliest.0 >= end)
+            }, &mut |_| Ok(false), &mut |_, kept| { decisions.push(kept); Ok(()) }).unwrap();
+            let stable = end <= 100 || start >= 500_100;
+            let saved = row["kind"] == "still" && row["file"].is_string();
+            let confirmed = saved && row["settled_confirmed_t_us"].is_number();
+            assert_eq!(decisions, [saved]);
+            assert!(!queries.is_empty());
+            if confirmed != stable { discrepancies += 1; }
+            eprintln!("PERF_LAST phase=settled_late case={case} ban_us=[{start},{end}) queries={queries:?} saved={saved} confirmed={confirmed} expected_stable={stable}");
+            if stable { assert_eq!(row, original); }
+            if case == "frame" {
+                assert!(!saved);
+                assert!(row["settled_confirmed_t_us"].is_null());
+            }
+        }
+        eprintln!("PERF_LAST phase=settled_late_summary cases=5 discrepancies={discrepancies}");
+    }
+
     #[test]
     fn shared_still_transform_retains_valid_seen_when_before_is_revoked() {
         let file = format!("images/{}.png", "a".repeat(64));

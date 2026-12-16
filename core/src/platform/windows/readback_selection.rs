@@ -283,7 +283,7 @@ impl History {
                     // A closed gap between two records also limits foreground fallback.
                     if let Some(first) = m.history.records.iter().find(|r| r.metadata.admission == epoch)
                         && let Some(span) = crate::package::revocation::timeline::Bounds::new(
-                            first.metadata.retained_source().1.earliest, at) {
+                            m.stills.settled_history_start(epoch, first.metadata.retained_source().1.earliest), at) {
                         held.push((epoch, span));
                     }
                 });

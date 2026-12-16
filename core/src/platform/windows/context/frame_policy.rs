@@ -201,6 +201,16 @@ impl MediaPolicy {
 }
 
 impl BanSnapshot {
+    /// Last completed interruption at an already admitted instant. Runs
+    /// are ordered, disjoint and half-open. A later ban cannot move this edge.
+    pub(in crate::platform::windows) fn settled_resume(&self, epoch: AdmissionEpoch, at: SessionTimeUs) -> Option<SessionTimeUs> {
+        let last = |runs: &[Prohibition]| {
+            let i = runs.partition_point(|ban| ban.end.is_some_and(|end| end <= at));
+            runs.get(i.checked_sub(1)?)?.end
+        };
+        last(&self.foreground).max(self.admissions.get(&epoch.0).and_then(|runs| last(runs)))
+    }
+
     /// Inclusive source range immediately preceding the foreground run at the action.
     pub fn preaction_window(&self, epoch: AdmissionEpoch, at: SessionTimeUs) -> Option<Bounds> {
         let i = self.foreground.partition_point(|ban| ban.end.is_some_and(|end| end <= at));
@@ -994,6 +1004,23 @@ mod tests {
         assert_eq!(next.origin(), None);
         next.bind_origin(later);
         assert_eq!(next.origin().unwrap().time(QpcTick(40)).unwrap(), SessionTimeUs(-70));
+    }
+
+    #[test]
+    fn r17_settled_gap_scope_and_future_bans() {
+        let mut bans = BanSnapshot::default();
+        let t = SessionTimeUs;
+        let epoch = AdmissionEpoch(1);
+        Prohibition::insert(&mut bans.foreground, t(10), Some(t(20)));
+        Prohibition::insert(&mut bans.foreground, t(60), None);
+        Prohibition::insert(bans.admissions.entry(1).or_default(), t(30), Some(t(40)));
+        Prohibition::insert(bans.admissions.entry(2).or_default(), t(45), Some(t(50)));
+        assert_eq!(bans.settled_resume(epoch, t(9)), None);
+        assert_eq!(bans.settled_resume(epoch, t(20)), Some(t(20)));
+        assert_eq!(bans.settled_resume(epoch, t(40)), Some(t(40)));
+        assert_eq!(bans.settled_resume(epoch, t(55)), Some(t(40)));
+        assert_eq!(bans.settled_resume(AdmissionEpoch(2), t(55)), Some(t(50)));
+        assert_eq!(bans.settled_resume(AdmissionEpoch(3), t(55)), Some(t(20)));
     }
 
     #[test]
