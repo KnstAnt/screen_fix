@@ -516,6 +516,34 @@ mod tests {
     const WM_LBUTTONDOWN: u32 = 0x0201;
 
     #[test]
+    fn r17_elevated_split_held_after_interruption() {
+        for reason in [HeldBoundary::FocusChanged, HeldBoundary::InputGap, HeldBoundary::Pause, HeldBoundary::Stop] {
+            for down in [false, true] {
+                let mut physical = PhysicalHeld::default();
+                let mut published = PublishedHeld::default();
+                let shift = || hook_key(0xa0, 0x2a, 0);
+                let first = observe(&mut physical, shift(), 10, None);
+                let bit = physical.snapshot().modifiers;
+                assert_ne!(bit, 0);
+                published.published(first.edge.unwrap());
+                physical.invalidate();
+                assert_eq!(published.close(reason, |_| true).len(), 1);
+                assert_eq!(published.modifiers_and_buttons(), (0, 0));
+                assert_eq!(physical.snapshot().modifiers_known, 0);
+                if matches!(reason, HeldBoundary::Stop) { continue; }
+                let edges = physical.synchronize(HeldSynchronization {
+                    modifiers: if down { bit } else { 0 }, physical_buttons: 0,
+                    swapped: false, caps_lock: false, keys: [0; 4],
+                });
+                assert_eq!(edges.len(), usize::from(down));
+                for edge in edges { published.published(edge.edge); }
+                assert_eq!(published.modifiers_and_buttons().0, if down { bit } else { 0 });
+                assert_eq!(observe(&mut physical, shift(), 20, None).repeat, Evidence::Observed(down));
+            }
+        }
+    }
+
+    #[test]
     fn r17_click_837_release_is_device_scoped() {
         let mut physical = PhysicalHeld::default();
         let mut published = PublishedHeld::default();

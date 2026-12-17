@@ -46,7 +46,6 @@ use super::{
 const MAX_SLOTS: usize = 1024;
 /// Confirmed text commits awaiting their place in the input order.
 const MAX_CONFIRMED_TEXT: usize = 16;
-const FOCUS_CONFIRM_US: i64 = 100_000;
 const MAX_WAIT_US: i64 = 500_000;
 /// Completed redacted visits kept apart; later ones merge into one unknown visit.
 const MAX_COMPLETED_REDACTIONS: usize = 64;
@@ -423,7 +422,7 @@ impl Gate {
                     let correlated = &input.input.normalized.correlated;
                     let promotion_covered = hook_before.is_none_or(|before| correlated.promotion.as_ref()
                         .is_none_or(|promotion| promotion.pen.receipt.qpc < before && promotion.pointer.receipt.qpc < before));
-                    if promotion_covered && correlated.records().all(|receipt| receipt.time.recv_t_us < before) {
+                    if promotion_covered && Self::covered(correlated, before) {
                         self.slots.push_back(Slot::Input(input));
                     } else {
                         if correlated.first.time.recv_t_us < close_at {
@@ -484,6 +483,12 @@ impl Gate {
         self.overflow
     }
 
+    // A matched row may straddle the exclusive context boundary.
+    // Keep the entire row private until every constituent is covered.
+    fn covered(row: &CorrelatedInput, before: SessionTimeUs) -> bool {
+        row.records().all(|record| record.time.recv_t_us < before)
+    }
+
     fn first_slot(&self) -> Option<SessionTimeUs> {
         self.slots.front().map(|slot| match slot {
             Slot::Input(input) => input.input.receipt(),
@@ -514,7 +519,8 @@ impl Gate {
         certified_before: Option<SessionTimeUs>, final_boundary: bool,
     ) -> Result<Option<SessionTimeUs>, ProbeError> {
         let mut resync_after = None;
-        let observed = if context.visit().is_some_and(Visit::is_elevated) {
+        let elevated = context.visit().is_some_and(Visit::is_elevated);
+        let observed = if elevated {
             receipt.clock.time(receipt.qpc)?.max(through)
         } else {
             through
@@ -528,6 +534,9 @@ impl Gate {
                 None => {}
             }
             let Some(at) = self.first_slot().filter(|at| *at <= through) else { break };
+            if elevated && !final_boundary && let Some(Slot::Input(row)) = self.slots.front()
+                && !Self::covered(&row.input.normalized.correlated, through)
+            { break; }
             self.flush_motion(at, false, receipt, output)?;
             let Front::Publish { approval, ime, into_redaction, cause } = self.decide_front(context, receipt, observed, at, final_boundary)
             else { break };
@@ -605,6 +614,14 @@ impl Gate {
         Ok(resync_after)
     }
 
+    fn wait_commit(elapsed: i64, before: Option<SessionTimeUs>, at: SessionTimeUs, closing: bool) -> bool {
+        !closing && elapsed < MAX_WAIT_US && before.is_none_or(|prefix| prefix <= at)
+    }
+
+    fn wait_focus(focus: ReceiptFocus, elapsed: i64) -> bool {
+        matches!(focus, ReceiptFocus::Pending(_)) && elapsed < MAX_WAIT_US
+    }
+
     /// Decide the front confirmed text commit when it precedes every slot:
     /// none without one, `Break` while it waits for focus confirmation, and
     /// `Continue` once it was published or lost.
@@ -623,9 +640,7 @@ impl Gate {
             return Ok(Some(ControlFlow::Continue(())));
         }
         let elapsed = observed.0.saturating_sub(at.0);
-        if !final_boundary && elapsed < MAX_WAIT_US
-            && (elapsed < FOCUS_CONFIRM_US || certified_before.is_none_or(|prefix| prefix <= at))
-        {
+        if Self::wait_commit(elapsed, certified_before, at, final_boundary) {
             return Ok(Some(ControlFlow::Break(())));
         }
         let (at, text) = self.confirmed_text.pop_front().expect("confirmed text was present");
@@ -704,7 +719,7 @@ impl Gate {
         if let Ok((proof, focus)) = approval && let Action::Key(key) = correlated.first.action {
             let at = correlated.first.time.recv_t_us;
             let elapsed = observed.0.saturating_sub(at.0);
-            if elapsed < FOCUS_CONFIRM_US || matches!(focus, ReceiptFocus::Pending(_)) && elapsed < MAX_WAIT_US {
+            if Self::wait_focus(focus, elapsed) {
                 if !final_boundary {
                     return Front::Wait;
                 }
@@ -1787,6 +1802,49 @@ mod tests {
         capture::input::{PhysicalHeld, test_support::{collected, observe_packet}},
         protocol::{WindowId, ipc::{HidReport, HidReportResult, ProcessInstance}},
     };
+
+    #[test]
+    fn r17_elevated_split_pair_and_closing_cut() {
+        use crate::capture::input::{InputMatcher, InputStep, NormalizedInput, test_support::{hook_key, pending, raw_key}};
+        use crate::protocol::ipc::Producer;
+        for (before, survives) in [(99, false), (100, false), (101, false), (102, true)] {
+            let (mut lanes, _journal) = crate::platform::windows::still_rows::StillJournal::new(1, Default::default());
+            let mut requests = ProvisionalRequests::new(BTreeMap::new(), lanes.pop().unwrap());
+            let mut gate = Gate::new(Vec::new());
+            let mut matcher = InputMatcher::new();
+            for (sample, at) in [(raw_key(0x41, 0x1e, 0), 100), (hook_key(0x41, 0x1e, 0), 101)] {
+                let packet = collected(sample, at, None);
+                let record = pending(packet.clone());
+                matcher.push(packet, record.admission, record.time, None, |_| None,
+                    |_| (record.monitor, record.geometry), (record.monitor, record.geometry), |_| {}).expect("id");
+            }
+            for producer in Producer::ALL { matcher.progress(producer, SessionTimeUs(102)); }
+            let Some(InputStep::Record(row)) = matcher.ready(SessionTimeUs(102)) else { panic!("pair delayed") };
+            assert_eq!(row.correlation, Correlation::Matched);
+            assert_eq!(Gate::covered(&row, SessionTimeUs(before)), survives);
+            let input = PhysicalHeld::default().observe(NormalizedInput::new(row, false, |_, _| None));
+            gate.push(ClassifiedControlInput { input, disposition: ControlDisposition::Application, boundary: None }, &mut requests);
+            gate.retain_prefix(SessionTimeUs(before), SessionTimeUs(110), None, &mut requests);
+            assert_eq!(!gate.slots.is_empty(), survives);
+        }
+    }
+
+    #[test]
+    fn r17_action_gate_without_floor() {
+        let at = SessionTimeUs(1);
+        let visit = crate::platform::windows::context::tests::visit(1,1,1,0);
+        let ready = ReceiptFocus::Classified(visit, TextTarget::NonText, Some(QpcTick(1)));
+        assert!(!Gate::wait_focus(ReceiptFocus::Pending(visit), MAX_WAIT_US));
+        for elapsed in [0, 1, 99_999, 100_000] {
+            assert!(!Gate::wait_focus(ready, elapsed));
+            assert!(Gate::wait_focus(ReceiptFocus::Pending(visit), elapsed));
+            assert!(!Gate::wait_commit(elapsed, Some(SessionTimeUs(2)), at, false));
+            assert!(Gate::wait_commit(elapsed, Some(at), at, false));
+            assert!(!Gate::wait_commit(elapsed, None, at, true));
+            assert!(!Gate::wait_focus(ReceiptFocus::Unknown, elapsed));
+        }
+        assert!(!Gate::wait_commit(MAX_WAIT_US, None, at, false));
+    }
 
     #[test]
     fn confirmed_text_overflow_leaves_ime_runs_untouched() {

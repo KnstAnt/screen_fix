@@ -208,6 +208,9 @@ impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self { Self(self.0.clone()) }
 }
 impl<T> Sender<T> {
+    /// Share the receiver's existing wake with an operation it is waiting for.
+    pub fn receiver_wake(&self) -> &Arc<Wake> { &self.0.0.wake }
+
     /// Attach static operation names during channel construction, before sharing.
     #[cfg(feature = "dev-log")]
     pub fn classify(&self, names: &[&'static str], index: fn(&T) -> usize) {

@@ -115,16 +115,14 @@ impl VisitTimeline {
         self.swept.filter(|_| !visit.is_elevated()).map_or(visit.started_at, |swept| swept.max(visit.started_at))
     }
 
-    /// Attribute a hook-only receipt `at` (remediation §6.4). A visit covers
-    /// it when the visit started before the receipt's uncertainty interval
-    /// `[at − HOOK_UNCERTAINTY_MS, at]` and a sweep verified it unchanged through `at`.
+    /// Elevated receipts are certified by their visit. Ordinary hook-only
+    /// attribution requires a sweep covering the whole uncertainty interval.
     pub fn hook_receipt(&self, at: QpcTick, clock: ClockOrigin) -> HookReceipt {
+        if let Some(visit) = self.current.filter(|visit| visit.is_elevated()) {
+            return if at > visit.started_at { HookReceipt::Covered(visit) } else { HookReceipt::Unknown };
+        }
         let uncertainty = clock.qpc_frequency.ticks_ceil(Duration::from_millis(HOOK_UNCERTAINTY_MS)).unwrap_or(i64::MAX);
         let lower = QpcTick(at.0.saturating_sub(uncertainty));
-        if let Some(visit) = self.current.filter(|visit| visit.is_elevated()) {
-            // Elevated records reach the matcher only inside the certified visit.
-            return if visit.started_at <= lower { HookReceipt::Covered(visit) } else { HookReceipt::Unknown };
-        }
         if self.swept.is_none_or(|swept| swept < at) {
             return HookReceipt::Pending;
         }

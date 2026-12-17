@@ -1675,6 +1675,57 @@ mod tests {
     }
 
     #[test]
+    fn r17_collector_sequence_multi_order_and_loss() {
+        use super::super::test_support::{hook_pointer, raw_pointer};
+        // The helper may deliver evidence early. Raw progress still follows
+        // the complete WM_INPUT drain. No partial prefix may escape.
+        for button in [false, true] {
+            for hz in [125, 250, 500, 1000, 2000, 4000, 8000] {
+                for missing in [None, Some((true, 0)), Some((false, 3)), Some((true, 7))] {
+                    let replay = |portions: bool, hook_first: bool| {
+                        let mut m = InputMatcher::new();
+                        let mut deferred = Vec::new();
+                        for i in 0..8 {
+                            let t = 1000 + i * (1_000_000 / hz);
+                            let mut pointer = raw_pointer();
+                            pointer.button_flags = if i % 2 == 0 { 1 } else { 2 };
+                            let r = if button { InputSample::RawPointer(pointer) } else { raw(t).0 };
+                            let h = if button { hook_pointer(if i % 2 == 0 { 0x201 } else { 0x202 }, 0) }
+                                else { hook(t + 50).0 };
+                            for is_raw in [!hook_first, hook_first] {
+                                if missing == Some((is_raw, i)) { continue; }
+                                if is_raw && !portions { deferred.push((r.clone(), t)); }
+                                else if is_raw { push(&mut m, r.clone(), t); }
+                                else { push(&mut m, h.clone(), t + 50); }
+                            }
+                            assert!(m.ready(SessionTimeUs(i64::MAX)).is_none());
+                        }
+                        for (sample, t) in deferred { push(&mut m, sample, t); }
+                        let result = steps(&mut m, 200_000);
+                        assert!(m.ready(SessionTimeUs(200_000)).is_none());
+                        result.iter().map(|step| {
+                            let InputStep::Record(row) = step else { panic!("unexpected step") };
+                            (row.correlation, row.first.time.recv_t_us.0, row.records().map(|slot|
+                                (slot.packet.sample.producer().index(), slot.packet.receipt.qpc.0, slot.part)
+                            ).collect::<Vec<_>>())
+                        }).collect::<Vec<_>>()
+                    };
+                    let reference = replay(false, true);
+                    assert!(!reference.is_empty());
+                    if missing.is_none() {
+                        assert_eq!(reference.len(), 8);
+                        assert!(reference.iter().all(|(c, _, ids)| *c == Correlation::Matched && ids.len() == 2));
+                    }
+                    for hook_first in [false, true] {
+                        assert_eq!(reference, replay(true, hook_first),
+                            "button={button} hz={hz} missing={missing:?} hook_first={hook_first}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn r17_joint_origin_shipping_sequence() {
         let repeated = || matcher([raw(1_000), hook(1_100), raw(5_000), hook(5_100)]);
         let mut active = repeated();

@@ -2243,3 +2243,56 @@ fn png_bounded_group_includes_proof_beyond_current_occurrence_cursor() {
 #[cfg(feature = "dev-log")]
 #[path = "tests/performance.rs"]
 mod performance;
+
+#[test]
+fn r17_prefix_live_stop_with_stalled_writer() {
+    use crate::package::journal::JournalGroup;
+    use super::super::pipeline::{Pipeline, Wake};
+    for png in [true, false] {
+        let f = Fixture::new();
+        let worker = &f.handle.0.worker;
+        worker.connect_fixture_pipeline(Arc::new(Pipeline::new(std::iter::once(MonitorId(1)))));
+        let mut group = JournalGroup::default();
+        let journal = Journal::<Raw>::in_group(&mut group, f.root.join("raw/stalled.jsonl"), |_| {});
+        let root = f.root.join("stalled");
+        fs::create_dir(&root).unwrap();
+        let live = Handle::fixture_create(&root, worker, journal.recorder()).unwrap();
+        let mut progress = ImageProgress::default();
+        if png {
+            let wake = Arc::new(Wake::default());
+            worker.pipeline_notify().connect_png(&wake);
+            progress.connect(&live, wake).unwrap();
+        } else {
+            worker.pipeline_notify().connect_repair(&live.0.wake);
+        }
+        worker.fixture_repair_handoff();
+        group.wake.bind();
+        group.wake.take();
+        let (done, result) = std::sync::mpsc::sync_channel(1);
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let outcome = live.snapshot(png).map(|p| p.prefix.revision()).map_err(|e| e.kind());
+                done.send(outcome).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !group.wake.take() && Instant::now() < deadline { group.wake.wait(Some(deadline)); }
+            let before = result.recv_timeout(Duration::from_millis(40));
+            let stop = Instant::now();
+            worker.request_stop();
+            let stopped = result.recv_timeout(if png { Duration::from_secs(1) } else { Duration::from_millis(40) });
+            let elapsed = stop.elapsed();
+            // No writer service until after the Stop observation.
+            let _ = group.service();
+            assert!(matches!(before, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            if png {
+                assert_eq!(stopped.unwrap(), Err(io::ErrorKind::Interrupted));
+            } else {
+                assert!(matches!(stopped, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+                assert_eq!(result.recv_timeout(Duration::from_secs(1)).unwrap(), Ok(0));
+            }
+            eprintln!("PERF_LAST phase=prefix_stop png={png} completed_before_writer={png} observation_us={}", elapsed.as_micros());
+        });
+        drop(journal);
+        group.finish();
+    }
+}

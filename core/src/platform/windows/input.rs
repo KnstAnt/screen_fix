@@ -101,7 +101,7 @@ impl Session {
                 attempt: self.layout.id().clone(),
                 qpc_frequency: frequency,
                 pen_hid: session.config().profile().pen_hid(),
-            })?;
+            }, &session.buffer_endpoint()?.wake)?;
             child_exit = Some(exit);
             session.update_standard_evidence(|evidence| evidence.launched = true);
             devlog!("input", "standard helper started pen_hid={}", session.config().profile().pen_hid());
@@ -265,8 +265,8 @@ async fn pump(
         }
         let cutoff = match pump.admit_once()? {
             ControlFlow::Break(cutoff) => cutoff,
-            ControlFlow::Continue(()) => {
-                yield_to_buffer(&pump.boundaries, Duration::from_millis(5)).await;
+            ControlFlow::Continue(delay) => {
+                yield_to_buffer(&pump.boundaries, delay).await;
                 continue;
             }
         };
@@ -389,7 +389,7 @@ impl HelperSlot {
         let session = env.session;
         let mut accepted = Ok(());
         // The helper may have delivered the first resumed record while we
-        // were reading. Never consume that batch as paused inventory.
+        // were polling. Leave the published prefix in IPC if Resume arrived.
         let result = self.poll_if(session, || poll.admitted || boundaries.pending(poll.cutoff), |record| {
             if poll.admitted {
                 keep_first_error(&mut accepted, || receiver.accept_closing(record, poll.receipt, poll.cutoff, poll.retired, native));
@@ -548,7 +548,7 @@ impl Pump<'_> {
 
     /// One poll of the admission state: `Break` with the closing cutoff once
     /// admission closed.
-    fn admit_once(&mut self) -> Result<ControlFlow<Option<AdmissionBoundary>>, ProbeError> {
+    fn admit_once(&mut self) -> Result<ControlFlow<Option<AdmissionBoundary>, Duration>, ProbeError> {
         let session = self.env.session;
         let observed_at = clock::qpc()?;
         let admission = self.boundaries.admission(observed_at);
@@ -557,7 +557,7 @@ impl Pump<'_> {
         }
         let receipt = match admission? {
             Admission::Closed(cutoff) => return Ok(ControlFlow::Break(cutoff)),
-            _ if session.closing() => return Ok(ControlFlow::Continue(())),
+            _ if session.closing() => return Ok(ControlFlow::Continue(PAUSED_SERVICE_STEP)),
             Admission::Starting => {
                 // Startup checks can receive Start during this very poll.
                 // Bind before yielding the loop to any further WinEvent callbacks.
@@ -566,12 +566,12 @@ impl Pump<'_> {
                     self.env.frame_policy.bind_origin(clock);
                 }
                 result?;
-                return Ok(ControlFlow::Continue(()));
+                return Ok(ControlFlow::Continue(PAUSED_SERVICE_STEP));
             }
             Admission::Open(receipt) => receipt,
         };
         if observed_at < receipt.boundary.qpc {
-            return Ok(ControlFlow::Continue(()));
+            return Ok(ControlFlow::Continue(PAUSED_SERVICE_STEP));
         }
         let opening = self.boundaries.source_opening(receipt.boundary)?;
         self.tick_source(Some(opening));
@@ -585,7 +585,7 @@ impl Pump<'_> {
         };
         // A Stop latch or Windows session end can precede the controller's
         // sampled cutoff. Leave the helper queue for the closing-prefix poll.
-        if session.closing() { return Ok(ControlFlow::Continue(())); }
+        if session.closing() { return Ok(ControlFlow::Continue(PAUSED_SERVICE_STEP)); }
         if lane != Lane::OrdinaryLive {
             self.drain_inactive_helper(lane, receipt)?;
         }
@@ -595,6 +595,7 @@ impl Pump<'_> {
                 self.context.event(event, timing)?;
             }
         }
+        self.input_minute(receipt, observed_at)?;
         // The focused window's placement, from this poll's or an elevated read's bounds.
         if let Some(unselected) = self.native_context.take_unselected_change() {
             session.focused_window_unselected(unselected);
@@ -620,7 +621,12 @@ impl Pump<'_> {
             Lane::OrdinaryLive | Lane::Latched | Lane::Inactive => {}
         }
         self.publish_tick(lane, receipt, observed_at, controls, wrote_control)?;
-        Ok(ControlFlow::Continue(()))
+        // The helper signals this owner on publication, including progress.
+        // Keep the existing stall deadline as a backstop if it dies silently.
+        let delay = if lane == Lane::OrdinaryLive && self.helper.is_live() {
+            receiver::STALL_BLIND
+        } else { PAUSED_SERVICE_STEP };
+        Ok(ControlFlow::Continue(delay))
     }
 
     /// Before admission opens: the countdown keeps startup modifiers, and
@@ -787,6 +793,16 @@ impl Pump<'_> {
         }
     }
 
+    // A displaced minute request cannot lose a revocation. Each snapshot
+    // includes prior cuts and Stop carries the complete set in the reserved tail.
+    fn input_minute(&mut self, receipt: Receipt, at: QpcTick) -> Result<(), ProbeError> {
+        self.input.minute(receipt.clock.time(at)?, || {
+            let mut cuts = self.source.coverage.input_cuts(receipt.clock)?;
+            cuts.extend_from_slice(&self.native_context.input_cuts);
+            Ok(cuts)
+        })
+    }
+
     /// Advance source selection, then poll the helper, while a boundary waits.
     fn tick_paused(&mut self, poll: PausedPoll) -> Result<(), ProbeError> {
         self.tick_source(None);
@@ -865,6 +881,7 @@ impl Pump<'_> {
         if let Some(tail) = tail.filter(|tail| tail.reason == Some(InputTailReason::ProducerProgress)) {
             self.receiver.open_blind(InputBlindReason::ProducerStall, tail.first_t_us);
         }
+        if ordinary { self.native_context.close_input_visit(receipt, closed.qpc)?; }
         self.receiver.close_blinds(closed.time);
         self.receiver.publish(&mut self.native_context, &mut self.input, receipt, closed.time, true)?;
         session.reject_pending_fixture_saves();
@@ -923,6 +940,7 @@ impl Pump<'_> {
         self.tick_source(None);
         if !self.boundaries.pending(closed) { return Ok(false); }
         if session.closing() { return Ok(true); }
+        self.input_minute(receipt, at)?;
         let discarded = self.native_context.discard_paused_notifications(closed.qpc, at);
         paused.discarded_context = paused.discarded_context.saturating_add(discarded);
         self.context.record_suppressed(SuppressionClass::Pause, discarded);
@@ -1118,6 +1136,7 @@ impl Pump<'_> {
                 note_helper_failure(session, env.reports, &mut receiver, HelperError::SuspectedHookLoss(producer), cutoff.time, true);
             }
             // Open input blind intervals end at the cutoff (already closed at a pause).
+            if certified.is_none() { native_context.close_input_visit(receipt, cutoff.qpc)?; }
             receiver.close_blinds(cutoff.time);
             receiver.publish(&mut native_context, &mut input, receipt, cutoff.time, true)?;
             receiver.finish_still_prefix(cutoff.time, true);
@@ -1174,7 +1193,9 @@ impl Pump<'_> {
             }
             publish_controls(final_controls, receipt, stopped.qpc, &mut context, |_, _| None)?;
             let limits = session.capture_drain_limits(boundaries.latest_limits());
-            input.revoke(source.coverage.take_input_cuts(receipt.clock)?, limits.finalization.into_iter().chain(limits.forced).min());
+            let mut cuts = source.coverage.take_input_cuts(receipt.clock)?;
+            cuts.append(&mut native_context.input_cuts);
+            input.revoke(cuts, limits.finalization.into_iter().chain(limits.forced).min());
             input.seal(cutoff.time)?;
             context.seal(stopped.time)?;
         } else if input.published().is_some() || context.last_receipt().is_some() {

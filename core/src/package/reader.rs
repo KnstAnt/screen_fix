@@ -483,6 +483,13 @@ impl<'a> JournalScan<'a> {
             if bytes == 0 { break; }
             if line.last() != Some(&b'\n') { return Err(error()); }
             let value: Value = serde_json::from_slice(&line).map_err(|_| error())?;
+            if stream == StreamId::Input && id_only(&value) {
+                let seq = count.checked_add(1).ok_or_else(error)?;
+                if value["seq"].as_u64() != Some(seq) { return Err(error()); }
+                self.gates.removed(seq);
+                count = seq;
+                continue;
+            }
             let envelope = Envelope::deserialize(&value).map_err(|_| error())?;
             if envelope.seq != count.saturating_add(1) || receipt.is_some_and(|previous| envelope.recv_t_us < previous) {
                 return Err(error());
@@ -774,9 +781,26 @@ struct Gates {
     next_pause: usize,
     /// Gate 2: a bit per input row sequence that is an action row.
     actions: Vec<u64>,
+    last_removed_seq: u64,
+}
+
+fn id_only(row: &Value) -> bool {
+    row.as_object().is_some_and(|fields| fields.len() == 1 && fields.contains_key("seq"))
 }
 
 impl Gates {
+    fn allow_reference(&mut self, seq: u64) {
+        let index = usize::try_from(seq / 64).unwrap_or(usize::MAX);
+        if self.actions.len() <= index { self.actions.resize(index.saturating_add(1), 0); }
+        self.actions[index] |= 1 << (seq % 64);
+    }
+
+    fn removed(&mut self, seq: u64) {
+        // Only the position survives. Never manufacture a time or a key identity.
+        self.last_removed_seq = seq;
+        self.allow_reference(seq);
+    }
+
     fn action(&self, seq: u64) -> bool {
         usize::try_from(seq / 64).ok().and_then(|index| self.actions.get(index)).is_some_and(|bits| bits & (1 << (seq % 64)) != 0)
     }
@@ -839,9 +863,7 @@ impl Gates {
         if (kind.is_some_and(RowKind::is_action) && value["synthetic"] != true)
             || (kind == Some(RowKind::Deleted) && value["was_action"] == true)
         {
-            let index = usize::try_from(seq / 64).unwrap_or(usize::MAX);
-            if self.actions.len() <= index { self.actions.resize(index.saturating_add(1), 0); }
-            self.actions[index] |= 1 << (seq % 64);
+            self.allow_reference(seq);
         }
         self.pass_pauses(Some(at));
         let Some(kind @ (RowKind::KeyDown | RowKind::KeyUp | RowKind::PointerDown | RowKind::PointerUp)) = kind else {
@@ -852,7 +874,8 @@ impl Gates {
         if matches!(kind, RowKind::KeyDown | RowKind::PointerDown) {
             // An autorepeat or an unknown repeat state (I4) does not open a press.
             let opens = synthetic || value.get("repeat").is_none_or(|repeat| *repeat == false);
-            if opens && let Some((row, opened)) = self.presses.insert(identity, (seq, at)) {
+            if opens && let Some((row, opened)) = self.presses.insert(identity, (seq, at))
+                && row > self.last_removed_seq {
                 self.findings.push(Finding { row, from: opened, to: at, reason: "a press has no release" });
             }
         } else if value["press_unavailable"] != true
@@ -873,6 +896,7 @@ impl Gates {
             // The span ends before the cutoff: the pause itself must not excuse it.
             let before = SessionTimeUs(cutoff.0.saturating_sub(1));
             for &(row, opened) in self.presses.values().filter(|(_, opened)| *opened < cutoff) {
+                if row <= self.last_removed_seq { continue; }
                 self.findings.push(Finding { row, from: opened, to: before, reason: "a press stays open across a pause boundary" });
             }
             self.presses.retain(|_, (_, opened)| *opened >= cutoff);
@@ -900,7 +924,8 @@ impl Gates {
                 self.pass_pauses(None);
                 let open = std::mem::take(&mut self.presses);
                 let end = SessionTimeUs(i64::MAX);
-                self.findings.extend(open.into_values().map(|(row, opened)| {
+                let removed = self.last_removed_seq;
+                self.findings.extend(open.into_values().filter(|(row, _)| *row > removed).map(|(row, opened)| {
                     Finding { row, from: opened, to: end, reason: "a press has no release" }
                 }));
                 self.findings.sort_unstable_by_key(|finding| finding.row);
@@ -931,6 +956,10 @@ impl Gates {
 pub(crate) fn check_input_pairs(rows: &[(SessionTimeUs, Value)]) -> bool {
     let mut gates = Gates::default();
     for (index, (at, row)) in rows.iter().enumerate() {
+        if id_only(row) {
+            gates.removed(index as u64 + 1);
+            continue;
+        }
         let kind = RowKind::parse(row["kind"].as_str().unwrap());
         gates.row(StreamId::Input, index as u64 + 1, *at, Some(kind), row).unwrap();
     }
@@ -945,6 +974,15 @@ pub(crate) fn check_input_pairs(rows: &[(SessionTimeUs, Value)]) -> bool {
 mod provenance_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn r17_id_only_pairing_scope() {
+        let at = SessionTimeUs(10);
+        let down = json!({"kind":"key_down","vk":65});
+        assert!(check_input_pairs(&[(at,down.clone()),(at,json!({"seq":2}))]));
+        assert!(!check_input_pairs(&[(at,json!({"seq":1})),(at,down)]));
+        assert!(!check_input_pairs(&[(at,json!({"seq":1})),(at,json!({"kind":"key_up","vk":65}))]));
+    }
 
     #[test]
     fn deleted_rows_keep_only_existing_action_references() {
@@ -1087,6 +1125,23 @@ mod provenance_tests {
 mod repeated_validation_tests {
     use super::*;
     use crate::package::tests::{complete_attempt, Scratch};
+
+    #[test]
+    fn r17_id_only_reader_and_still_target() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = Scratch::new("id-only-reader")?;
+        complete_attempt(&scratch.0)?;
+        let reader = PackageReader::open(&scratch.0)?;
+        let path = scratch.0.join(crate::package::journal_file(StreamId::Input));
+        let summary = StreamSummary { rows: 1, data_rows: 1, offered: 1, ..Default::default() };
+        for (line, ok) in [(r#"{"seq":1}"#,true),(r#"{"seq":2}"#,false),
+            (r#"{"seq":1,"vk":65}"#,false),(r#"{"seq":1,"recv_t_us":1}"#,false)] {
+            fs::write(&path, format!("{line}\n"))?;
+            let mut scan = JournalScan::new(&reader,&||Ok(()))?;
+            assert_eq!(scan.journal(StreamId::Input,&summary).is_ok(), ok);
+            assert_eq!(scan.gates.action(1),ok);
+        }
+        Ok(())
+    }
 
     #[test]
     fn png_cache_reuses_headers_but_preserves_row_dimensions_type_and_pass_lifetime() -> Result<(), Box<dyn std::error::Error>> {

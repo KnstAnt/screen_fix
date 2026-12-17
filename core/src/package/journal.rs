@@ -445,6 +445,7 @@ enum Entry {
     Gaps(SessionTimeUs, Vec<OrdinaryLoss>),
     Health(SessionTimeUs, Vec<OrdinaryLoss>, Box<[u8]>),
     Flush(Flush, SessionTimeUs, Vec<OrdinaryLoss>),
+    InputMinute(SessionTimeUs, Vec<InputRange>),
     CorrectStills(JournalCorrection),
 }
 
@@ -473,7 +474,7 @@ struct IngressTotals {
 
 /// The single reserved message an ingress sends when it closes.
 struct IngressTail {
-    correction: Option<JournalCorrection>,
+    correction: Option<(Vec<InputRange>, Option<Instant>)>,
     admission: Option<SessionTimeUs>,
     pending: Vec<OrdinaryLoss>,
     unreported_paused_health: BTreeMap<HealthKind, u64>,
@@ -483,7 +484,7 @@ struct IngressTail {
 /// Only the logical stream's receipt-order stage owns this endpoint.
 /// It does not expose Clone or any file access.
 pub(crate) struct JournalIngress {
-    correction: Option<JournalCorrection>,
+    correction: Option<(Vec<InputRange>, Option<Instant>)>,
     stream: StreamId,
     entries: fifo::Sender<QueuedEntry>,
     tail: SyncSender<IngressTail>,
@@ -505,68 +506,67 @@ impl StillsCorrections {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct InputRange {
+    pub keys_only: bool,
     pub epoch: crate::protocol::AdmissionEpoch,
     pub start: SessionTimeUs,
     pub end: SessionTimeUs,
 }
 
-fn delete_input(row: &mut Value) {
-    let Some(name) = row["kind"].as_str() else { return };
-    let kind = RowKind::parse(name);
-    if matches!(kind, RowKind::Gap | RowKind::InputHealth | RowKind::Blind
-        | RowKind::SuppressedInterval | RowKind::InputSourceLoss | RowKind::Deleted) { return; }
-    let was_action = kind.is_action() && row["synthetic"] != true;
-    *row = serde_json::json!({
-        "kind": "deleted", "seq": row["seq"], "recv_t_us": row["recv_t_us"], "was_action": was_action,
-    });
+// Only the Input journal owner holds unpublished rows. The stream sequence
+// and EventKey are resolved at admission, independently of physical writes.
+#[derive(Default)]
+struct InputMinute {
+    rows: VecDeque<(SessionTimeUs, Box<[u8]>, bool)>,
+    presses: BTreeMap<crate::capture::input::HeldIdentity, bool>,
+    last: Option<SessionTimeUs>,
+    last_data: Option<SessionTimeUs>,
+}
+
+impl InputMinute {
+    fn remove_payload(&mut self, row: &mut Value, at: SessionTimeUs, ranges: &[InputRange]) -> bool {
+        let Some(name) = row["kind"].as_str() else { return false };
+        if matches!(name, "redacted" | "deleted") { return true; }
+        let kind = RowKind::parse(name);
+        if matches!(kind, RowKind::Gap | RowKind::InputHealth | RowKind::Blind
+            | RowKind::SuppressedInterval | RowKind::InputSourceLoss | RowKind::Discontinuity) {
+            if kind == RowKind::Discontinuity { self.presses.clear(); }
+            return false;
+        }
+        let keyboard = matches!(kind, RowKind::KeyDown | RowKind::KeyUp) || name == "text_commit";
+        let removed = ranges.iter().take_while(|range| range.start <= at)
+            .any(|range| at < range.end && (!range.keys_only || keyboard)
+                && row["admission_epoch"].as_u64() == Some(range.epoch.0));
+        match kind {
+            RowKind::KeyDown | RowKind::PointerDown if row["synthetic"] == true
+                || row.get("repeat").is_none_or(|repeat| *repeat == false) => {
+                if let Some(key) = kind.press_identity(row) {
+                    self.presses.insert(key, removed);
+                }
+            }
+            RowKind::KeyUp | RowKind::PointerUp if row["press_unavailable"] != true => {
+                if let Some(key) = kind.press_identity(row)
+                    && crate::capture::input::unique_held(self.presses.keys(), key)
+                        .and_then(|id| self.presses.remove(&id)) == Some(true)
+                    && !removed && row["synthetic"] != true {
+                    row["press_unavailable"] = Value::Bool(true);
+                }
+            }
+            _ => {}
+        }
+        removed
+    }
 }
 
 impl JournalIngress {
-    // Carry the operation in the reserved tail. Ordinary FIFO pressure must
-    // never discard the correction after the original input has been written.
+    pub(crate) fn input_minute(&mut self, before: SessionTimeUs, ranges: Vec<InputRange>) -> Result<(), JournalError> {
+        self.queue(Entry::InputMinute(before, ranges))
+    }
+
     pub(crate) fn revoke_input(&mut self, ranges: Vec<InputRange>, deadline: Option<Instant>) {
-        if ranges.is_empty() { return; }
         debug_assert_eq!(self.stream, StreamId::Input);
-        self.correction = Some(Box::new(move |file| {
-            let pending = file.path.with_extension("revocation.pending");
-            let check = || {
-                if deadline.is_some_and(|until| Instant::now() >= until) {
-                    return Err(io::Error::from(io::ErrorKind::TimedOut));
-                }
-                Ok(())
-            };
-            let mut cursor = 0;
-            // Include retained presses in the candidate set: an unknown up
-            // must not be assigned to a removed device when another is held.
-            let mut presses = std::collections::BTreeMap::new();
-            file.rewrite(&pending, |row| {
-                let at = SessionTimeUs(row["recv_t_us"].as_i64().ok_or_else(super::revocation::rows::invalid)?);
-                while ranges.get(cursor).is_some_and(|range| range.end <= at) { cursor += 1; }
-                // Adjacent QPC intervals can share one rounded receipt bucket.
-                let removed = ranges[cursor..].iter().take_while(|range| range.start <= at)
-                    .any(|range| at < range.end && row["admission_epoch"].as_u64() == Some(range.epoch.0));
-                if let Some(kind) = row["kind"].as_str().map(RowKind::parse) {
-                    match kind {
-                        RowKind::KeyDown | RowKind::PointerDown if row["synthetic"] == true
-                            || row.get("repeat").is_none_or(|repeat| *repeat == false) => {
-                            let key = kind.press_identity(row).ok_or_else(super::revocation::rows::invalid)?;
-                            presses.insert(key, removed);
-                        }
-                        RowKind::KeyUp | RowKind::PointerUp if row["press_unavailable"] != true => {
-                            let key = kind.press_identity(row).ok_or_else(super::revocation::rows::invalid)?;
-                            if crate::capture::input::unique_held(presses.keys(), key)
-                                .and_then(|id| presses.remove(&id)) == Some(true) && !removed && row["synthetic"] != true {
-                                row["press_unavailable"] = Value::Bool(true);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if removed { delete_input(row); }
-                Ok(())
-            }, &check)
-        }));
+        self.correction = Some((ranges, deadline));
     }
 
     pub(crate) fn corrections(&self) -> StillsCorrections { StillsCorrections(self.entries.clone()) }
@@ -924,7 +924,7 @@ impl JournalGroup {
         if stream != StreamId::Input {
             entries.classify(&["Data", "Boundary", "Gaps", "Health", "Flush", "CorrectStills"], |queued: &QueuedEntry| match &queued.entry {
                 Entry::Data(..) => 0, Entry::Boundary(..) => 1, Entry::Gaps(..) => 2,
-                Entry::Health(..) => 3, Entry::Flush(..) => 4, Entry::CorrectStills(_) => 5,
+                Entry::Health(..) => 3, Entry::Flush(..) | Entry::InputMinute(..) => 4, Entry::CorrectStills(_) => 5,
             });
         }
         let (tail, closed) = mpsc::sync_channel::<IngressTail>(1);
@@ -980,10 +980,11 @@ impl JournalGroup {
                                     health.receive();
                                     health.write_through(journal, Some(through))?;
                                 }
-                                journal.flush(Flush::Os)?;
-                                if let Some(apply) = correction {
-                                    file = Some(apply(file.take().expect("active input journal"))?);
+                                if stream == StreamId::Input {
+                                    let (mut cuts, deadline) = correction.unwrap_or_default();
+                                    journal.write_input(None, &mut cuts, deadline)?;
                                 }
+                                journal.flush(Flush::Os)?;
                                 awaiting_finals = true;
                                 break;
                             }
@@ -1080,6 +1081,7 @@ impl JournalOwner {
 }
 
 pub(crate) struct JournalFile {
+    input: Option<Box<InputMinute>>,
     #[cfg(feature = "dev-log")] appended_bytes: u64,
     synced_rows: Option<u64>,
     rewrite_version: u64,
@@ -1129,7 +1131,7 @@ impl JournalFile {
     pub(crate) fn create(stream: StreamId, path: PathBuf) -> Result<Self, JournalError> {
         let file = File::create_new(&path)
             .map_err(|source| JournalError { stream, step: JournalStep::Create, source: Some(source) })?;
-        Ok(Self { #[cfg(feature = "dev-log")] appended_bytes: 0, synced_rows: None, rewrite_version: 0, stream, path, file: BufWriter::new(file),
+        Ok(Self { input: (stream == StreamId::Input).then(Box::default), #[cfg(feature = "dev-log")] appended_bytes: 0, synced_rows: None, rewrite_version: 0, stream, path, file: BufWriter::new(file),
             summary: StreamSummary::default(), counts: RowCounts::default() })
     }
 
@@ -1246,7 +1248,7 @@ impl JournalFile {
         let counts = RowCounts::of(&summary);
         let rewrite_version = rewrite_version.checked_add(1).ok_or_else(|| error(JournalStep::Rewrite,
             technical_error(io::ErrorKind::InvalidData, "Journal rewrite version overflow")))?;
-        Ok(Self { #[cfg(feature = "dev-log")] appended_bytes: 0, synced_rows: None, rewrite_version, stream, path, file: BufWriter::new(file), summary, counts })
+        Ok(Self { input: None, #[cfg(feature = "dev-log")] appended_bytes: 0, synced_rows: None, rewrite_version, stream, path, file: BufWriter::new(file), summary, counts })
     }
 
     // A timer or rotation carries no admission time. Keep later detections pending.
@@ -1283,12 +1285,18 @@ impl JournalFile {
             Entry::Data(row, gaps, identities) => {
                 for gap in gaps { self.gap(row.receipt, gap)?; }
                 health.write_through(self, Some(row.receipt))?;
-                self.data(row.receipt, &row.object, &row.tally)?;
+                if self.input.is_some() {
+                    self.register_input(row.receipt, row.object, true)?;
+                    self.summary.data_rows += 1;
+                    self.counts.count_row(&row.tally);
+                } else {
+                    self.data(row.receipt, &row.object, &row.tally)?;
+                }
                 if let Some(links) = identities {
                     let event = EventRef { stream: self.stream, seq: StreamSequence(self.summary.rows) };
                     #[cfg(feature = "dev-log")]
                     if !links.is_empty() {
-                        crate::devlog::devlog!("still_link", "stage=input_written recv_us={} input_seq={} operations={}",
+                        crate::devlog::devlog!("still_link", "stage=input_registered recv_us={} input_seq={} operations={}",
                             row.receipt.0, self.summary.rows, links.len());
                     }
                     for key in links {
@@ -1324,6 +1332,11 @@ impl JournalFile {
                 if matches!(kind, Flush::Os) {
                     *disk = *buffered;
                 }
+            }
+            Entry::InputMinute(before, mut cuts) => {
+                self.write_input(Some(before), &mut cuts, None)?;
+                self.flush(Flush::Buffered)?;
+                *buffered = Instant::now();
             }
             Entry::CorrectStills(apply) => return Ok(Service::Correct(apply)),
         }
@@ -1366,7 +1379,11 @@ impl JournalFile {
     }
 
     fn data(&mut self, receipt: SessionTimeUs, object: &[u8], tally: &RowTally) -> Result<(), JournalError> {
-        self.append(Some(receipt), object)?;
+        if self.input.is_some() {
+            self.register_input(receipt, object.into(), true)?;
+        } else {
+            self.append(Some(receipt), object)?;
+        }
         self.summary.data_rows += 1;
         self.summary.last_data_receipt = Some(receipt);
         self.counts.count_row(tally);
@@ -1410,11 +1427,77 @@ impl JournalFile {
         self.append(Some(receipt), &row)
     }
 
+    fn register_input(&mut self, at: SessionTimeUs, bytes: Box<[u8]>, data: bool) -> Result<(), JournalError> {
+        if self.summary.last_receipt.is_some_and(|last| at < last) {
+            return Err(self.error(JournalStep::Order, None));
+        }
+        self.summary.rows = self.summary.rows.checked_add(1).ok_or_else(|| self.error(JournalStep::Append, None))?;
+        self.summary.last_receipt = Some(at);
+        self.input.as_mut().expect("Input owner").rows.push_back((at, bytes, data));
+        Ok(())
+    }
+
+    // Only the strictly older prefix is mature. Stop consumes the remaining tail.
+    fn write_input(&mut self, before: Option<SessionTimeUs>, cuts: &mut [InputRange], deadline: Option<Instant>)
+        -> Result<(), JournalError>
+    {
+        // Merge cut metadata on the journal thread. Input events stay in FIFO order.
+        cuts.sort_unstable_by_key(|cut| cut.start);
+        let mut input = self.input.take().expect("Input owner");
+        #[cfg(feature = "dev-log")]
+        let (started, queued, mut stripped) = (Instant::now(), input.rows.len(), 0usize);
+        let mut cursor = 0;
+        while input.rows.front().is_some_and(|(at, ..)| before.is_none_or(|limit| *at < limit)) {
+            if deadline.is_some_and(|until| Instant::now() >= until) {
+                return Err(self.error(JournalStep::Append, Some(io::ErrorKind::TimedOut.into())));
+            }
+            let seq = self.summary.rows - input.rows.len() as u64 + 1;
+            let (at, bytes, data) = input.rows.pop_front().unwrap();
+            let mut row: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| self.error(JournalStep::Encode, Some(e.into())))?;
+            while cuts.get(cursor).is_some_and(|range| range.end <= at) { cursor += 1; }
+            if input.remove_payload(&mut row, at, &cuts[cursor..]) {
+                writeln!(self.file, "{{\"seq\":{seq}}}").map_err(|e| self.error(JournalStep::Append, Some(e)))?;
+                #[cfg(feature = "dev-log")]
+                { stripped += 1; self.appended_bytes += 10 + u64::from(seq.ilog10()); }
+            } else {
+                if row["press_unavailable"] == true {
+                    let updated = serde_json::to_vec(&row).map_err(|e| self.error(JournalStep::Encode, Some(e.into())))?;
+                    self.write_object(seq, &updated)?;
+                } else {
+                    self.write_object(seq, &bytes)?;
+                }
+                input.last = Some(at);
+                if data { input.last_data = Some(at); }
+            }
+        }
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("journal", "input_minute final={} written={} id_only={} remaining={} elapsed_us={}",
+            before.is_none(), queued - input.rows.len(), stripped, input.rows.len(), started.elapsed().as_micros());
+        if before.is_some() {
+            self.input = Some(input);
+        } else {
+            self.summary.last_receipt = input.last;
+            self.summary.last_data_receipt = input.last_data;
+        }
+        Ok(())
+    }
+
     fn append(&mut self, receipt: Option<SessionTimeUs>, object: &[u8]) -> Result<(), JournalError> {
+        if self.input.is_some() {
+            return self.register_input(receipt.ok_or_else(|| self.error(JournalStep::Order, None))?, object.into(), false);
+        }
         if receipt.zip(self.summary.last_receipt).is_some_and(|(received, previous)| received < previous) {
             return Err(self.error(JournalStep::Order, None));
         }
         let seq = self.summary.rows.checked_add(1).ok_or_else(|| self.error(JournalStep::Append, None))?;
+        self.write_object(seq, object)?;
+        self.summary.rows = seq;
+        self.summary.last_receipt = receipt.or(self.summary.last_receipt);
+        Ok(())
+    }
+
+    fn write_object(&mut self, seq: u64, object: &[u8]) -> Result<(), JournalError> {
         write!(self.file, "{{\"seq\":{seq},").and_then(|()| self.file.write_all(&object[1..]))
             .and_then(|()| self.file.write_all(b"\n"))
             .map_err(|source| self.error(JournalStep::Append, Some(source)))?;
@@ -1423,8 +1506,6 @@ impl JournalFile {
             // Replace the opening brace with {"seq":<decimal>, and add LF.
             self.appended_bytes += object.len() as u64 + 9 + u64::from(seq.ilog10());
         }
-        self.summary.rows = seq;
-        self.summary.last_receipt = receipt.or(self.summary.last_receipt);
         Ok(())
     }
 
@@ -1434,7 +1515,7 @@ impl JournalFile {
         self.summary.buffered_flushes += 1;
         if matches!(kind, Flush::Os) {
             self.file.get_ref().sync_all().map_err(|source| self.error(JournalStep::OsFlush, Some(source)))?;
-            self.synced_rows = Some(self.summary.rows);
+            self.synced_rows = Some(self.summary.rows - self.input.as_ref().map_or(0, |input| input.rows.len() as u64));
             self.summary.os_flushes += 1;
             let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             self.summary.os_flush_max_us = self.summary.os_flush_max_us.max(elapsed);
@@ -1594,8 +1675,9 @@ mod tests {
         rotation.send(());
         rotation.send(());
         let _ = group.service();
-        for (path, _, _) in &streams {
-            assert_eq!(fs::read_to_string(path)?.lines().count(), 3);
+        for (path, ingress, _) in &streams {
+            let expected = if ingress.stream == StreamId::Input { 0 } else { 3 };
+            assert_eq!(fs::read_to_string(path)?.lines().count(), expected);
         }
         assert_eq!(observations.try_recv()?, 0);
         evidence.send(())?;
@@ -1630,12 +1712,13 @@ mod tests {
         rotation.send(());
         drop(input);
         let _ = group.service();
+        assert!(fs::read(&path)?.is_empty());
+        drop(owner.final_rows.take());
+        group.finish();
         let rows = fs::read_to_string(path)?;
         let order = rows.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["n"].as_i64().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(order, [1, 2, 3, 4]);
-        drop(owner.final_rows.take());
-        group.finish();
         let summary = owner.finish()?;
         assert_eq!(summary.data_rows, 4);
         assert_eq!(summary.os_flushes, 2);
@@ -1660,6 +1743,7 @@ mod tests {
             |e| panic!("{e}"));
         let _ = group.service();
         input.try_submit(at(1), serde_json::json!({"n": 1}))?;
+        input.input_minute(at(2), vec![])?;
         stills.try_submit(at(1), serde_json::json!({"n": 1}))?;
         rotation.send(());
         let _ = group.service();
@@ -1939,14 +2023,14 @@ mod tests {
                 up[field] = json!(code);
                 input.try_submit(at(10), down)?;
                 input.try_submit(at(20), up)?;
-                input.revoke_input(vec![InputRange { epoch: crate::protocol::AdmissionEpoch(1),
+                input.revoke_input(vec![InputRange { keys_only: false, epoch: crate::protocol::AdmissionEpoch(1),
                     start: at(10), end: at(20) }], None);
                 input.seal(at(20))?;
                 let summary = owner.finish()?;
                 assert_eq!(summary.rows, 2);
                 let body = fs::read_to_string(path)?;
                 let rows: Vec<Value> = body.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
-                assert_eq!(rows[0]["kind"], "deleted");
+                assert_eq!(rows[0], serde_json::json!({"seq":1}));
                 assert_eq!(rows[1]["seq"], 2);
                 let marked = rows[1]["press_unavailable"] == true;
                 let pairs = [(at(10), rows[0].clone()), (at(20), rows[1].clone())];
@@ -1970,14 +2054,14 @@ mod tests {
             if device != 0 { row["device"] = json!({"status":"observed","detail":device}); }
             input.try_submit(at(t), row)?;
         }
-        input.revoke_input(vec![InputRange { epoch: crate::protocol::AdmissionEpoch(1),
+        input.revoke_input(vec![InputRange { keys_only: false, epoch: crate::protocol::AdmissionEpoch(1),
             start: at(1), end: at(2) }], None);
         input.seal(at(5))?;
         owner.finish()?;
         let body = fs::read_to_string(path)?;
         let rows: Vec<Value> = body.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
         assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0]["kind"], "deleted");
+        assert_eq!(rows[0], serde_json::json!({"seq":1}));
         assert_ne!(rows[2]["press_unavailable"], true);
         assert_eq!(rows[3]["press_unavailable"], true);
         assert_ne!(rows[4]["press_unavailable"], true);
@@ -2001,8 +2085,8 @@ mod tests {
             input.try_submit(at(t), value)?;
         }
         input.revoke_input(vec![
-            InputRange { epoch: crate::protocol::AdmissionEpoch(0), start: at(9), end: at(11) },
-            InputRange { epoch: crate::protocol::AdmissionEpoch(1), start: at(10), end: at(14) },
+            InputRange { keys_only: false, epoch: crate::protocol::AdmissionEpoch(0), start: at(9), end: at(11) },
+            InputRange { keys_only: false, epoch: crate::protocol::AdmissionEpoch(1), start: at(10), end: at(14) },
         ], None);
         input.seal(at(14))?;
         let summary = owner.finish()?;
@@ -2011,8 +2095,8 @@ mod tests {
         assert!(!body.contains("private"));
         let rows: Vec<Value> = body.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
         assert_eq!(rows[0]["kind"], "pointer_move");
-        assert_eq!(rows[1], serde_json::json!({"seq":2,"recv_t_us":10,"kind":"deleted","was_action":true}));
-        assert_eq!(rows[2], serde_json::json!({"seq":3,"recv_t_us":11,"kind":"deleted","was_action":false}));
+        assert_eq!(rows[1], serde_json::json!({"seq":2}));
+        assert_eq!(rows[2], serde_json::json!({"seq":3}));
         assert_eq!(rows[3]["kind"], "input_health");
         assert_eq!(rows[4]["kind"], "pointer_move");
         assert_eq!(rows[5]["press_unavailable"], true);
@@ -2021,25 +2105,92 @@ mod tests {
     }
 
     #[test]
-    fn failed_input_correction_does_not_publish_success_or_replace_existing_files() -> TestResult {
-        for collision in [false, true] {
-            let scratch = Scratch::new("input-correction-failure")?;
-            let path = scratch.0.join("input.jsonl");
-            let pending = path.with_extension("revocation.pending");
-            if collision { fs::write(&pending, b"existing")?; }
-            let (mut input, owner) = JournalOwner::spawn(StreamId::Input, path.clone(),
-                |_| {})?;
-            input.try_submit(at(1), serde_json::json!({"kind":"pointer_move","admission_epoch":1}))?;
-            input.revoke_input(vec![InputRange {
-                epoch: crate::protocol::AdmissionEpoch(1), start: at(1), end: at(2),
-            }], (!collision).then(Instant::now));
-            input.seal(at(2))?;
-            assert!(owner.finish().is_err());
-            let row: Value = serde_json::from_slice(&fs::read(path)?)?;
-            assert_eq!(row["kind"], "pointer_move");
-            if collision { assert_eq!(fs::read(pending)?, b"existing"); }
-            else { assert!(!pending.exists()); }
+    fn r17_id_only_link_before_disk_pause_resume_and_stop() -> TestResult {
+        use serde_json::json;
+        let scratch = Scratch::new("input-link")?;
+        let path = scratch.0.join("input.jsonl");
+        let mut group = JournalGroup::default();
+        let (mut input, mut owner) = group.add(StreamId::Input, path.clone(), |e| panic!("{e}"));
+        let key = Arc::new(at(1));
+        input.submit(at(1), json!({"kind":"pointer_move","admission_epoch":1}), Some(vec![key.clone()]))?;
+        let _ = group.service();
+        assert_eq!(group.events.take(&key).unwrap().seq.0, 1);
+        input.request_flush(Flush::Os, at(2))?;
+        input.pause();
+        let _ = group.service();
+        assert!(fs::read(&path)?.is_empty());
+        input.resume();
+        input.try_submit(at(3), json!({"kind":"pointer_move","admission_epoch":2}))?;
+        let cuts = vec![InputRange { keys_only:false, epoch:crate::protocol::AdmissionEpoch(1),
+            start:at(1), end:at(4) }];
+        input.input_minute(at(3), cuts.clone())?;
+        for _ in 0..2 { let _ = group.service(); }
+        assert_eq!(fs::read_to_string(&path)?, "{\"seq\":1}\n");
+        input.revoke_input(cuts,None);
+        input.seal(at(4))?;
+        drop(owner.final_rows.take());
+        group.finish();
+        let summary = owner.finish()?;
+        assert_eq!((summary.rows, summary.last_receipt), (2,Some(at(3))));
+        let body = fs::read_to_string(&path)?;
+        let last: Value = serde_json::from_str(body.lines().last().unwrap())?;
+        assert_eq!((last["seq"].as_u64(),last["admission_epoch"].as_u64()),(Some(2),Some(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn r17_id_only_all_private_no_summary_time() -> TestResult {
+        let scratch = Scratch::new("all-private")?;
+        let path = scratch.0.join("input.jsonl");
+        let (mut input, owner) = JournalOwner::spawn(StreamId::Input, path.clone(), |e| panic!("{e}"))?;
+        input.try_submit(at(7),serde_json::json!({"kind":"redacted","field_start_t_us":1,
+            "field_end_t_us":7,"key_count":5,"admission_epoch":1}))?;
+        input.seal(at(8))?;
+        let summary = owner.finish()?;
+        assert_eq!((summary.rows,summary.last_receipt,summary.last_data_receipt),(1,None,None));
+        assert_eq!(fs::read_to_string(path)?, "{\"seq\":1}\n");
+        Ok(())
+    }
+
+    #[test]
+    fn r17_id_only_minute_and_stop() -> TestResult {
+        use serde_json::json;
+        let scratch = Scratch::new("minute-input")?;
+        let path = scratch.0.join("input.jsonl");
+        let mut file = JournalFile::create(StreamId::Input, path.clone())?;
+        for (t, kind) in [(1,"pointer_move"),(2,"redacted"),(3,"key_down"),(4,"key_up"),(5,"redacted")] {
+            let bytes = serde_json::to_vec(&json!({"recv_t_us":t,"kind":kind,"vk":65,"admission_epoch":1}))?;
+            file.data(at(t), &bytes, &RowTally::Plain)?;
         }
+        file.flush(Flush::Os)?;
+        assert!(fs::read(&path)?.is_empty());
+        assert_eq!(file.written_rows(), 5);
+        let mut cuts = [InputRange { keys_only:true, epoch:crate::protocol::AdmissionEpoch(1), start:at(1), end:at(4) }];
+        file.write_input(Some(at(4)), &mut cuts, None)?;
+        file.flush(Flush::Os)?;
+        let text = fs::read_to_string(&path)?;
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.ends_with("{\"seq\":2}\n{\"seq\":3}\n"));
+        file.write_input(None, &mut [], None)?;
+        let summary = file.finish()?;
+        assert_eq!((summary.last_receipt, summary.last_data_receipt), (Some(at(4)),Some(at(4))));
+        let text = fs::read_to_string(path)?;
+        let rows: Vec<Value> = text.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+        assert_eq!(rows[3]["press_unavailable"], true);
+        assert_eq!(rows[4], json!({"seq":5}));
+        Ok(())
+    }
+
+    #[test]
+    fn r17_id_only_stop_deadline_never_writes_private_payload() -> TestResult {
+        let scratch = Scratch::new("input-stop")?;
+        let path = scratch.0.join("input.jsonl");
+        let (mut input, owner) = JournalOwner::spawn(StreamId::Input, path.clone(), |_| {})?;
+        input.try_submit(at(1), serde_json::json!({"kind":"redacted","field_start_t_us":1}))?;
+        input.revoke_input(vec![], Some(Instant::now()));
+        input.seal(at(2))?;
+        assert!(owner.finish().is_err());
+        assert!(fs::read(path)?.is_empty());
         Ok(())
     }
 
@@ -2051,6 +2202,7 @@ mod tests {
             let pending = path.with_extension("revocation.pending");
             let mut writer = JournalFile::create(StreamId::Input, path.clone())?;
             writer.data(at(1), br#"{"recv_t_us":1,"kind":"pointer_move"}"#, &RowTally::Plain)?;
+            writer.write_input(None, &mut [], None)?;
             writer.readable_prefix()?;
             let original = fs::read(&path)?;
             let first = std::cell::Cell::new(true);

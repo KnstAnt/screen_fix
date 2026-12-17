@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+probe-raw-portions = []
+probe-hook-backlog = []
 joint-input-probe = []
 dev-log = []
 context = [
@@ -53,3 +55,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# Independent session state for the manual desktop comparison only.
+windows-sys = { version = "0.61", features = ["Win32_System_RemoteDesktop"] }

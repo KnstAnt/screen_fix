@@ -337,19 +337,27 @@ fn run_native(wheel:bool,sequence:bool,sequence_multi:bool) {
         eprintln!("Manual probe disabled. Use tools/test-r17-joint.ps1 -Native");
         return;
     };
-    for feed in ["periodic","event"] {
-        let exe=std::path::PathBuf::from(&root).join(feed).join(HELPER_NAME);
+    let compare_wake = std::env::var_os("SCREEN_FIX_R17_COMPARE_WAKE").is_some();
+    let compare_collector = std::env::var_os("SCREEN_FIX_R17_COLLECTOR").is_some();
+    let feeds: &[&str] = if compare_collector {
+        assert!(!compare_wake && sequence_multi);
+        &["current", "raw", "hooks", "both"]
+    } else if compare_wake { &["idle5", "event"] } else { &["periodic", "event"] };
+    for &feed in feeds {
+        let binary = if compare_wake { "event" } else { feed };
+        let exe=std::path::PathBuf::from(&root).join(binary).join(HELPER_NAME);
         assert!(exe.is_absolute() && exe.is_file());
         let origin=ClockOrigin{origin_qpc:clock::qpc().ok().expect("QPC"),
             qpc_frequency:clock::frequency().ok().expect("QPF")};
+        let buffer=std::sync::Arc::new(WakeEvent::new(false).unwrap());
         let (_exit,mut h)=InputHelper::start_at(ConfigureInput{
             session:SessionId::new("joint-input").unwrap(),attempt:AttemptId::new("joint-input").unwrap(),
-            qpc_frequency:origin.qpc_frequency,pen_hid:false},exe).unwrap();
+            qpc_frequency:origin.qpc_frequency,pen_hid:false},exe,&buffer).unwrap();
         let launch=Instant::now();
         loop {
             if let Some(reg)=h.poll_status().unwrap() {assert!(reg.required_ready());break;}
             assert!(launch.elapsed()<READY_WAIT,"native startup timeout");
-            std::thread::sleep(Duration::from_millis(1));
+            buffer.wait_messages(250).unwrap();
         }
         let mut lanes=if sequence {
             let mut multi=Lane::shipping();
@@ -381,10 +389,21 @@ fn run_native(wheel:bool,sequence:bool,sequence_multi:bool) {
         while now(origin)<end+250_000 {
             let mut batch=Vec::new();
             h.poll(||true,|r|batch.push((now(origin),r))).unwrap();
-            if batch.is_empty() {std::thread::sleep(Duration::from_millis(1));continue;}
+            if batch.is_empty() {
+                if feed == "idle5" {
+                    // Reproduce the old idle service interval with no media wakeups.
+                    assert_eq!(unsafe { WaitForSingleObject(h.process.as_raw_handle(), 5) }, WAIT_TIMEOUT);
+                } else {
+                    buffer.wait_messages(250).unwrap();
+                }
+                continue;
+            }
             batches+=1;
             for (received,r) in &batch {
                 match r {
+                    HelperToCore::Gap(_) if compare_collector => {
+                        eprintln!("PERF_LAST phase=collector_gap feed={feed} packets={packets} batches={batches}");
+                    }
                     HelperToCore::Progress(p)=>progress[p.producer.index()]+=1,
                     HelperToCore::Input(p)=>{
                         let at=origin.time(p.receipt.qpc).unwrap().0;
@@ -423,7 +442,10 @@ fn run_native(wheel:bool,sequence:bool,sequence_multi:bool) {
             control.drain(||now(origin),&mut control_stats,start,end);
         }
         let stop=h.begin_shutdown(None).unwrap();
-        while !h.poll_shutdown(&stop,|_|{}).unwrap() {std::thread::sleep(Duration::from_millis(1));}
+        while !h.poll_shutdown(&stop,|_|{}).unwrap() {buffer.wait_messages(2).unwrap();}
+        if compare_collector {
+            eprintln!("PERF_LAST phase=collector_ipc feed={feed} packets={packets} batches={batches} progress={progress:?}");
+        }
         let [a,b,c]=lanes;
         let mut comparable=true;
         let stages=if sequence {["separate_saved","sequence_saved","sequence_vs_separate_saved"]}

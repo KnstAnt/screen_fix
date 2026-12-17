@@ -25,7 +25,7 @@ pub(crate) mod publication;
 mod sampling;
 #[cfg(test)]
 pub(crate) mod test_support;
-pub(crate) use control::{ClassifiedControlInput, ControlChords, ControlDisposition, ControlNotice, modifier_of};
+pub(crate) use control::{ClassifiedControlInput, ControlChords, ControlDisposition, modifier_of};
 pub(crate) use evidence::NormalizedInput;
 pub(crate) use held::{
     HeldBoundary, HeldIdentity, HeldInput, Holding, HeldSynchronization, PhysicalHeld, PublishedHeld, SyntheticHeldEdge,

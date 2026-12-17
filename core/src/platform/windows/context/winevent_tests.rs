@@ -173,3 +173,22 @@ fn r17_winevent_preaction_cutoff_and_callback_cap() {
         Some((83_998, 105_000, false)));
     eprintln!("PERF_LAST phase=winevent_preaction probe_us=88000 policy=false refreshed=true");
 }
+
+#[test]
+fn r17_elevated_split_hook_receipt_boundary() {
+    use super::super::{HookReceipt, VisitTimeline};
+    let mut timeline = VisitTimeline::new();
+    let clock = receipt(0).clock;
+    for start in [100_000, 200_000] {
+        let visit = elevated_visit(start);
+        timeline.activate(visit);
+        for delta in [-1, 0, 1, 15_999, 16_000, 16_001] {
+            let result = timeline.hook_receipt(QpcTick(start + delta), clock);
+            if delta <= 0 {
+                assert!(matches!(result, HookReceipt::Unknown));
+            } else {
+                assert!(matches!(result, HookReceipt::Covered(v) if v.started_at == visit.started_at));
+            }
+        }
+    }
+}

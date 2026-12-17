@@ -55,12 +55,37 @@ impl Outgoing for input::Item {
             InputEvidence::Progress(progress) => self.grant.input_progress(&self.focus, progress, published),
             // A gap carried from the previous binding only counts; a gap
             // reaching past the floor needs a resync (E3).
-            InputEvidence::Gap(gap) => if let Ok(floor) = self.grant.read_floor(false) && gap.last_qpc > floor {
-                self.grant.input_loss(&self.focus, InputLoss {
-                    before: gap.first_qpc.max(floor), reason: CoverageReason::NativeGap, gap: Some(gap),
-                });
+            InputEvidence::Gap(gap) => if let Ok(floor) = self.grant.read_floor(false)
+                && let Some(loss) = native_gap_loss(gap, floor)
+            {
+                self.grant.input_loss(&self.focus, loss);
             },
             _ => {}
+        }
+    }
+}
+
+fn native_gap_loss(gap: screen_fix_protocol::ipc::ProducerGap, floor: screen_fix_protocol::QpcTick) -> Option<InputLoss> {
+    (gap.last_qpc > floor).then_some(InputLoss {
+        before: gap.first_qpc.max(floor), reason: CoverageReason::NativeGap, gap: Some(gap),
+    })
+}
+
+#[test]
+fn r17_elevated_motion_native_gap() {
+    use screen_fix_protocol::{QpcTick, SourceSequence, ipc::{GapCause, Producer, ProducerGap}};
+    for producer in [Producer::PointerHook, Producer::RawInput, Producer::KeyboardHook] {
+        for cause in [GapCause::Overflow, GapCause::Malformed] {
+            for (first, last, expected) in [(98, 100, None), (99, 101, Some(100)), (101, 102, Some(101))] {
+                let gap = ProducerGap { producer, cause, first_sequence: SourceSequence(1),
+                    last_sequence: SourceSequence(2), first_qpc: QpcTick(first), last_qpc: QpcTick(last) };
+                let loss = native_gap_loss(gap, QpcTick(100));
+                assert_eq!(loss.map(|item| item.before.0), expected);
+                if let Some(item) = loss {
+                    assert_eq!(item.reason, CoverageReason::NativeGap);
+                    assert_eq!(item.gap, Some(gap));
+                }
+            }
         }
     }
 }

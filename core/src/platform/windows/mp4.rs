@@ -238,13 +238,19 @@ pub(super) struct Verified {
 #[cfg(test)]
 pub(super) fn verified_copy(original: &Path, path: PathBuf, segment: SegmentId,
     expected: Vec<(i64, i64)>, size: [u32; 2]) -> Verified {
+    released_copy(original, path, segment, expected, size)
+        .for_recording(|| None).unwrap_or_else(|error| panic!("{error}")).unwrap()
+}
+
+#[cfg(test)]
+pub(super) fn released_copy(original: &Path, path: PathBuf, segment: SegmentId,
+    expected: Vec<(i64, i64)>, size: [u32; 2]) -> SegmentToVerify {
     let pending = path.with_extension("mp4.part");
     fs::copy(original, &pending).unwrap();
     SegmentToVerify { segment, pending, path, expected, size, authorized: Some(Box::new(|end| {
         assert!(end.is_some(), "ordinary rotation must not run a decoder verification");
         true
     })) }
-        .for_recording(|| None).unwrap_or_else(|error| panic!("{error}")).unwrap()
 }
 
 impl SegmentToVerify {

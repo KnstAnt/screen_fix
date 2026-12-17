@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     convert::Infallible,
     os::windows::io::{AsRawHandle, OwnedHandle},
     ptr::null_mut,
@@ -46,9 +45,8 @@ const PROGRESS_TIMER: usize = 2;
 const WAKE: u32 = WM_APP + 1;
 const PROBE_PROGRESS: u32 = WM_APP + 2;
 const STOP: u32 = 1 << 31;
-pub(super) const RAW_QUEUE_CAPACITY: usize = 4096;
+const RAW_QUEUE_CAPACITY: usize = 4096;
 const RAW_THREAD: [Producer; 3] = [Producer::DeviceNotifications, Producer::RawInput, Producer::OptionalHid];
-const DEVICE_REQUESTS: usize = 64;
 
 pub(super) struct RawOwner {
     pending: Arc<AtomicU32>,
@@ -184,17 +182,7 @@ fn report_environment(raw: &mut RawWindow, output: &mut Evidence, changes: u32) 
 /// follows as a second arrival with the same session ID.
 struct DeviceWorker {
     requests: fifo::Sender<(DeviceDescriptor, Vec<u16>)>,
-    replies: fifo::Receiver<DeviceReply>,
-}
-
-enum DeviceReply {
-    Identified(DeviceDescriptor),
-    Refused(DeviceId),
-}
-impl DeviceReply {
-    fn id(&self) -> DeviceId {
-        match self { Self::Identified(descriptor) => descriptor.id, Self::Refused(id) => *id }
-    }
+    replies: fifo::Receiver<DeviceDescriptor>,
 }
 
 impl DeviceWorker {
@@ -204,26 +192,12 @@ impl DeviceWorker {
         // The worker remains detached if descriptor IO blocks at exit.
         thread::Builder::new().name("input-devices".into()).spawn(move || {
             pending.bind();
-            let mut waiting = VecDeque::with_capacity(DEVICE_REQUESTS);
-            let publish = |outcome| {
-                if matches!(reply.send_counted(outcome, |_| ()), fifo::Delivery::Closed) { return false; }
-                unsafe { PostThreadMessageW(raw_thread, WAKE, 0, 0) };
-                true
-            };
             loop {
-                let mut next = waiting.pop_front();
-                for _ in 0..fifo::CAPACITY {
-                    let Ok(job) = pending.try_recv() else { break; };
-                    if next.is_none() {
-                        next = Some(job);
-                    } else if waiting.len() < DEVICE_REQUESTS {
-                        waiting.push_back(job);
-                    } else if !publish(DeviceReply::Refused(job.0.id)) { return; }
-                }
-                if let Some((mut descriptor, path)) = next {
+                if let Ok((mut descriptor, path)) = pending.try_recv() {
                     device::identify(&path, &mut descriptor);
-                    if !publish(DeviceReply::Identified(descriptor)) { return; }
-                } else if pending.is_closed() && pending.is_empty() {
+                    if matches!(reply.send_counted(descriptor, |_| ()), fifo::Delivery::Closed) { return; }
+                    unsafe { PostThreadMessageW(raw_thread, WAKE, 0, 0) };
+                } else if pending.is_drained() {
                     return;
                 } else {
                     pending.wait(None);
@@ -239,14 +213,13 @@ impl DeviceWorker {
 struct Devices {
     worker: DeviceWorker,
     ids: DeviceIds,
-    ready: VecDeque<DeviceReply>,
     /// The last device-notification sequence number.
     sequence: u64,
 }
 
 impl Devices {
     fn new(worker: DeviceWorker) -> Self {
-        Self { worker, ids: DeviceIds::default(), ready: VecDeque::with_capacity(DEVICE_REQUESTS), sequence: 0 }
+        Self { worker, ids: DeviceIds::default(), sequence: 0 }
     }
 
     /// The next device-notification receipt.
@@ -327,8 +300,7 @@ impl Devices {
         self.request(output, descriptor, path)
     }
 
-    /// Queue identification of an announced device. A full queue leaves the
-    /// descriptor unidentified and is a device-notification loss.
+    /// Submit identification directly to the device worker.
     fn request(
         &mut self, output: &mut Evidence, descriptor: DeviceDescriptor, path: Option<Vec<u16>>,
     ) -> Result<(), NativeError> {
@@ -347,32 +319,15 @@ impl Devices {
         Ok(())
     }
 
-    /// Keep identified results pending until the existing scope check allows
-    /// publication. The local queue has the old result losses bound.
-    fn admit(&mut self, output: &mut Evidence, mut scope_open: impl FnMut() -> bool) -> Result<(), NativeError> {
+    /// Only read replies when the current inventory can accept them.
+    fn deliver(&mut self, output: &mut Evidence, allowed: impl FnOnce() -> bool) -> Result<(), NativeError> {
+        // DeviceWorker posts WAKE after enqueue. Empty polls require no focus read.
+        if self.worker.replies.is_empty() || !allowed() { return Ok(()); }
         for _ in 0..fifo::CAPACITY {
-            let Ok(reply) = self.worker.replies.try_recv() else { break; };
-            if self.ready.len() < DEVICE_REQUESTS {
-                self.ready.push_back(reply);
-            } else if self.ids.active(reply.id()) && scope_open() {
-                self.unidentified(output)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Announce results only for the current inventory, including an optional
-    /// descriptor the native owner could not admit.
-    fn deliver(&mut self, output: &mut Evidence) -> Result<(), NativeError> {
-        while let Some(reply) = self.ready.pop_front() {
-            if !self.ids.active(reply.id()) { continue; }
-            match reply {
-                DeviceReply::Identified(descriptor) => {
-                    let receipt = self.receipt(None, qpc()?)?;
-                    output.offer(HelperToCore::DeviceArrived { receipt, descriptor });
-                }
-                DeviceReply::Refused(_) => self.unidentified(output)?,
-            }
+            let Ok(descriptor) = self.worker.replies.try_recv() else { break; };
+            if !self.ids.active(descriptor.id) { continue; }
+            let receipt = self.receipt(None, qpc()?)?;
+            output.offer(HelperToCore::DeviceArrived { receipt, descriptor });
         }
         Ok(())
     }
@@ -488,7 +443,6 @@ impl RawThread<'_> {
         let own = message.hwnd == self.raw.handle();
         let scoped_message = own && matches!(message.message, WM_INPUT | WM_INPUT_DEVICE_CHANGE | WM_TIMER);
         let active = !scoped_message || self.scope.allowed(serial);
-        self.devices.admit(self.output, || self.inventory_serial == Some(serial) && self.scope.allowed(serial))?;
         if scoped_message && active && self.inventory_serial != Some(serial) {
             self.devices.rescope(&mut self.raw, self.output)?;
             self.inventory_serial = Some(serial);
@@ -508,8 +462,9 @@ impl RawThread<'_> {
             // The Recorder requests a registration check before it returns to this source (E4).
             report_environment(&mut self.raw, self.output, changes)?;
         }
-        if self.inventory_serial == Some(serial) && self.scope.allowed(serial) {
-            self.devices.deliver(self.output)?;
+        if self.inventory_serial == Some(serial) {
+            let scope = &mut self.scope;
+            self.devices.deliver(self.output, || scope.allowed(serial))?;
         }
         let progress_due = message.hwnd.is_null() && message.message == PROBE_PROGRESS;
         if self.inventory_serial == Some(serial) && active && let Some(before_qpc) = progress
@@ -531,11 +486,20 @@ impl RawThread<'_> {
                 return Err(error);
             }
         };
-        let Self { devices, raw, output, pending, scope, batch, .. } = self;
-        raw.read(message, qpc, true, |record| batch.push(record), || pending.load(Acquire) & STOP != 0)?;
-        // The scope is checked once per drained batch: before the read
-        // (`active`) and after it (E3).
-        if !scope.allowed(serial) { batch.clear(); }
+        let Self { devices, raw, output, pending, batch, .. } = self;
+        let scoped = self.scope.0.is_some();
+        raw.read(message, qpc, batch, scoped, || pending.load(Acquire) & STOP != 0,
+            |raw, batch| Self::deliver_read(devices, raw, output, batch))?;
+        if scoped {
+            // E3 retains the original check after the whole drain and cleanup.
+            if !self.scope.allowed(serial) { batch.clear(); }
+            Self::deliver_read(devices, raw, output, batch)?;
+        }
+        Ok(())
+    }
+
+    fn deliver_read(devices: &mut Devices, raw: &mut RawWindow, output: &mut Evidence,
+        batch: &mut Vec<RawRecord>) -> Result<(), NativeError> {
         for record in batch.drain(..) {
             let mut input = match record {
                 RawRecord::Input(input) => input,
@@ -612,3 +576,44 @@ impl Drop for Timer {
         }
     }
 }
+
+#[test]
+fn r17_device_replies_skip_removed_devices_and_keep_fifo_survivors() {
+    use std::os::windows::io::BorrowedHandle;
+    use screen_fix_protocol::ipc::DeviceKind;
+    let (requests, _jobs) = fifo::channel(Default::default());
+    let (reply, replies) = fifo::channel(Default::default());
+    let mut devices = Devices::new(DeviceWorker { requests, replies });
+    let (ingress, mut records) = fifo::channel(Default::default());
+    let wake = crate::wake::WakeEvent::new(false).unwrap();
+    // The event remains live until its duplicate has been created.
+    let handle = unsafe { BorrowedHandle::borrow_raw(wake.as_raw_handle()) };
+    let mut output = Evidence { ingress, data_wake: handle.try_clone_to_owned().unwrap(), losses: Losses::default() };
+    let mut checks = 0;
+    devices.deliver(&mut output, || { checks += 1; true }).unwrap();
+    assert_eq!(checks, 0);
+    for n in 1..=fifo::CAPACITY as u64 + 1 {
+        let id = devices.ids.assign(DeviceId(n)).unwrap();
+        reply.send(DeviceDescriptor { id, kind: DeviceKind::Keyboard, path_hash: None,
+            vendor_id: None, product_id: None, version: None, preparsed_data_available: false,
+            driver_version: None, hid: None });
+    }
+    assert_eq!(devices.ids.remove(DeviceId(2)), Some(DeviceId(2)));
+    devices.deliver(&mut output, || { checks += 1; false }).unwrap();
+    assert_eq!(checks, 1);
+    assert!(records.is_empty());
+    devices.deliver(&mut output, || { checks += 1; true }).unwrap();
+    assert_eq!(checks, 2);
+    for n in 3..=fifo::CAPACITY as u64 + 1 {
+        let Ok(HelperToCore::DeviceArrived { descriptor, .. }) = records.try_recv() else { panic!("missing descriptor") };
+        assert_eq!(descriptor.id, DeviceId(n));
+    }
+    assert!(records.is_empty());
+    assert!(devices.worker.replies.is_empty());
+    devices.deliver(&mut output, || { checks += 1; true }).unwrap();
+    assert_eq!(checks, 2);
+}
+
+#[cfg(test)]
+#[path = "collector_raw_tests.rs"]
+mod collector_raw_tests;

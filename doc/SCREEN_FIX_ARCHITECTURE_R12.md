@@ -32,7 +32,7 @@ IME и UI Automation читают запросы непосредственно 
 
 - Полномочия повышенного источника проверяются на входе. Изменение ревизии или поколения без запрета не закрывает MP4. Для уже принятого кадра независимо проверяются захват с его неопределённостью и каждый показ с допуском контейнера. После проверки MP4 границы показа берутся из фактической пары PTS и длительности относительно начала сегмента.
 - В §36 входная запись и результаты снимков сходятся у потока журналов. Одна операция сохраняет свою идентичность при совпадении времён. Поток связывает записанный номер Input с результатом, принимает части в любом порядке, исправляет каждую ссылку до объединения, формирует Stills и выполняет запись. При отсутствии записи ввода ссылка остаётся пустой. При отсутствии обоих результатов строка не создаётся. При наличии только одного сохраняется его собственная роль в паре.
-- В §37 готовые пиксели и повышение приоритета идут напрямую в один канал PNG. Выгрузка нужна для ещё не готовых данных. При завершении сегмента PNG возвращает результат закрытия. Видеопоток не ждёт отметки обработки ввода. В R7 и R8 результат предыдущего задания получает Frames по каналу своего монитора.
+- В §37 готовые пиксели и повышение приоритета идут напрямую в один канал PNG. Выгрузка нужна для ещё не готовых данных. При завершении сегмента PNG возвращает результат закрытия. Видеопоток не ждёт отметки обработки ввода. Frames получает результат по одноразовому каналу текущего сегмента на общем Wake журналов (§4.1).
 - Каждая полоса Stills сообщает достигнутую границу. Полоса Frames передаёт состояние, время и номер слота одним сообщением после пакета. Решения о выдаче, остановке и исключении зависшей полосы локальны для потока журналов. Поздняя и итоговая коррекция сохраняются. Авторизация установки манифеста сама по себе не означает успешного завершения.
 
 Для изменённых ниже тем действуют эти решения и [поправки к ТЗ](SCREEN_FIX_M1_SPEC_ADDENDUM.md#m1-decisions-of-13-december-2026).
@@ -76,7 +76,13 @@ Callback фиксирует Instant до запроса QPC. Первый сро
 
 При потере уведомлений об активном окне запрет начинается с начала известного интервала потери включительно. Отзывать все использования кадров, для которых нельзя достоверно определить окно, по исходному времени захвата. Достоверное определение окна после потери завершает период неопределённости. К позднему отзыву применяется общий предел 60 секунд включительно.
 
-Получатель сразу опустошает входной FIFO в свою ограниченную очередь. Ёмкость зависит от входа по таблице выше и конкретному контракту журнала. На путях с допустимыми потерями вытесняется старейшее сообщение, включая переполнение локальной очереди. Журнал обрабатывает полученные сведения о потерях. При переполнении канала старейший пакет удаляется молча. Не выполнять обработку или фильтрацию вытесненного пакета, в том числе Input, Done и Append. Для срочного входа помощника действует молчаливое вытеснение. Гарантии отдельных маршрутов действуют только там, где они явно предусмотрены. На очередь причин они не распространяются.
+### Обслуживание каналов
+
+**Уточнение от 17 декабря 2026 года.** Канал является единственной очередью доставки сообщений. Получатель извлекает сообщения непосредственно по мере обработки. Внутренние очереди допускаются исключительно при наличии самостоятельной алгоритмической необходимости, предусмотренной ТЗ. Дублирование транспортных очередей запрещено.
+
+За проход можно обработать несколько сообщений подряд. Для каждого извлечённого сообщения владелец сразу выполняет соответствующий шаг алгоритма. Например, он обновляет кандидата кадра, объединяет части строки или применяет приоритет задания PNG. Непрочитанные сообщения остаются в канале. При нескольких входах сохраняются действующие бюджеты прохода, порядок обслуживания и сроки. При закрытии дочитывается предусмотренный контрактом остаток.
+
+Ёмкость зависит от входа по таблице выше и конкретному контракту журнала. На путях с допустимыми потерями вытесняется старейшее ожидающее сообщение. Специальные правила владельцев для уже принятых операций сохраняются. Журнал обрабатывает полученные сведения о потерях. При переполнении канала старейший пакет удаляется молча. Не выполнять обработку или фильтрацию вытесненного пакета, в том числе Input, Done и Append. Для срочного входа помощника действует молчаливое вытеснение. Гарантии отдельных маршрутов действуют только там, где они явно предусмотрены. На очередь причин они не распространяются.
 
 Контроллер принимает переходы Pause, Resume и Stop и решает, когда публиковать Complete. Каждый обработчик владеет своим состоянием и сроками. Дисковые операции выполняет владелец файла вне общего мьютекса. Реализация переиспользует существующие алгоритмы и потоки. Новая реализация требует проверенной необходимости или прямого указания пользователя.
 
@@ -770,9 +776,11 @@ subsystem. Do not infer an owner loss from transport eviction.
 
 Keep a media operation and its own metadata together at transfer. A transport payload is not an atomic disk transaction. Input, operation registration and Done are distinct events under §36. A missing causal row leaves a null link. Never wait for an evicted payload, reconstruct its contents or remove an independent valid use of a shared image.
 
-When runnable, a handler promptly drains events into its bounded local queue, then
-processes work. Channel capacity is 10 packets; local queue and active-job limits remain
-the old handler limits, in their original units. The channel capacity is not an allowance
+The channel is the sole delivery queue. Receive each message when its handler can
+perform the next processing step. A handler may process several messages per turn.
+A bounded internal queue requires a distinct algorithmic purpose specified by the
+requirements. Duplicating the transport FIFO is prohibited. Existing limits on
+algorithmic state and active jobs retain their original units. The channel capacity is not an allowance
 to add 10 jobs to a handler or enlarge its queue. Existing GPU/RAM pool limits still apply
 to resources retained anywhere. No exact equality with the old aggregate metadata RAM
 budget is required. No unlimited intermediate queue. Local admission, priorities, eviction and loss
@@ -790,7 +798,7 @@ accepts this delay and the time needed to scan journals for a late event.
 
 | Route | Indivisible current operation and receiving owner |
 | --- | --- |
-| Capture -> video | Existing Observation/frame lease and its capture provenance together; no separate metadata queue. Video creates logical slot outcomes locally using existing selectors. |
+| Capture -> video | Existing Observation/frame lease and its capture provenance together; no separate metadata queue. Video reads directly from the channel until the first later frame. Keep the candidate, repeat source and one deferred head. Leave successors in the transport. Use the existing monitor Wake and deadlines for codec, Pause and unavailable waits. Preserve the first later admission across Resume and format changes. |
 | Video -> verifier -> frames publication | Current closed segment media/verification result, summary and all its associated resolved rows together. Resolve the whole existing index into the already bounded Publication.staged first; use published_through to take a contiguous prefix INCLUDING interleaved nonencoded rows. Do not send an encoded-only index ahead of an earlier unresolved slot. Keep existing segment/verifier ownership until its complete payload can be handed off, no new registry. |
 | Frames publication -> disk | Execute existing multi-monitor Merge within the existing frames journal owner, not a second lossy per-row hop. Its RowKey ordering remains local. This owner executes existing canonical media installation/bookkeeping before locally writing associated mappings. Keep current pending operation on local failure and use existing errors/Incomplete/final checks. No independent media/row queue after dequeue, no disk transaction guarantee. |
 | Readback -> PNG -> still selection | Pixels/result with its CURRENT operation provenance/outcome. Preserve shared FrameWork, owner deadlines and IMG rules. Detachment of a slot does not cancel PNG execution. A future slot attaching after Encoding is a separate reference operation with its own associated rows, not a retroactive member of an earlier message. Unknown future uses need not be bundled forever. |
@@ -804,11 +812,12 @@ owners remain single writers. Partial I/O failure still uses current error seman
 
 The user resolved the remaining capacity choice: each channel holds at most 10 complete
 operation payloads. A video payload contains at most the existing staged_slots logical
-rows, not merely its encoded index. Existing active-segment, staged-slot and two-verifying
-limits remain; moving a prefix does not clone it. Do not copy VERIFIER_QUEUE as another
-handler allowance or reinterpret old lane_rows as a number of packets.
+rows, not merely its encoded index. Keep Video's active segment and staging bounds. Move each prefix once.
+For each nonempty part Video includes the receive end of a single-result channel
+in the packet before handing the writer and sender to PNG. Reuse the journal Wake.
+The result bypasses the rows FIFO. There is no separate segment-count limit in Frames.
 
-Every available handler drains its incoming messages into bounded owner storage and applies its existing admission and loss policy. A future frame, unfinished packet, pending permission or cross-monitor ordering constraint delays selection or release only. After a blocking OS call the handler resumes intake. Frames preserves one current RowKey head per monitor for ordered release while admitting waiting operations separately under the existing logical backlog limits. Channel eviction discards the oldest complete operation at capacity 10. Owner limits and drop accounting keep their existing units.
+Apply the existing admission and loss policy when handling each message. Retain only the work required by the operation. A future frame, unfinished packet, pending permission or cross-monitor ordering constraint delays selection or release only. After a blocking OS call the handler resumes intake. Frames keeps one RowKey head per monitor. Admit whole packets while the held row count is below B = capacity_for(max_effective_fps(requested_fps)).staged_slots. Hold at most 2B − 1 logical rows per monitor including the written portion retained for registration. Only the head can have a partial index. Service admitted replies even at the threshold. Publish independent ready media before ordered release. Never evict admitted work to make room. Channel eviction discards the oldest complete operation at capacity 10. Owner limits and drop accounting keep their existing units.
 
 Metadata retention is finite for fixed format and monitor count; it need not equal the
 old byte footprint. Media bytes follow the existing format/resource limits. No credits,

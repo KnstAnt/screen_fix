@@ -217,8 +217,16 @@ impl VisitCoverage {
     pub(in crate::platform::windows) fn take_input_cuts(&mut self, clock: crate::protocol::ClockOrigin)
         -> Result<Vec<crate::package::journal::InputRange>, crate::protocol::ClockRangeError>
     {
+        let cuts = self.input_cuts(clock)?;
+        self.input.get_mut().clear();
+        Ok(cuts)
+    }
+
+    pub(in crate::platform::windows) fn input_cuts(&self, clock: crate::protocol::ClockOrigin)
+        -> Result<Vec<crate::package::journal::InputRange>, crate::protocol::ClockRangeError>
+    {
         let mut cuts = Vec::new();
-        for span in self.input.get_mut().drain(..) {
+        for span in self.input.borrow().iter() {
             let Some(cut) = span.cut else { continue };
             let first = cut.max(span.start);
             if first >= span.end { continue; }
@@ -227,7 +235,7 @@ impl VisitCoverage {
             let last = clock.time(QpcTick(span.end.0 - 1))?;
             let end = last.0.checked_add(1).ok_or(crate::protocol::ClockRangeError::OutOfRange)?;
             cuts.push(crate::package::journal::InputRange {
-                epoch: span.visit.epoch, start: clock.time(first)?, end: SessionTimeUs(end),
+                keys_only: false, epoch: span.visit.epoch, start: clock.time(first)?, end: SessionTimeUs(end),
             });
         }
         Ok(cuts)

@@ -376,6 +376,14 @@ impl<'a> Selector<'a> {
     }
 
     pub(in crate::platform::windows) fn input_certificate(&self, cutoff: Option<QpcTick>) -> Option<InputCertificate> {
+        self.ingress.as_ref()?.certificate(self.input_cutoff(cutoff))
+    }
+
+    pub(in crate::platform::windows) fn registration_before(&self, visit: VisitBinding) -> Option<QpcTick> {
+        self.ingress.as_ref().filter(|i| i.visit() == visit)?.registration_before(self.input_cutoff(None))
+    }
+
+    fn input_cutoff(&self, cutoff: Option<QpcTick>) -> Option<QpcTick> {
         let cutoff = match (cutoff, self.closed_before) {
             (Some(left), Some(right)) => Some(left.min(right)),
             (left, right) => left.or(right),
@@ -383,9 +391,8 @@ impl<'a> Selector<'a> {
         // A native notice can sit behind an optional completion in receipt
         // order. An unmaterialized notice reserves its conservative source
         // interval even if a later lane watermark already covers it.
-        let cutoff = self.queue.earliest_notice().map_or(cutoff,
-            |first| Some(cutoff.map_or(first, |bound| bound.min(first))));
-        self.ingress.as_ref()?.certificate(cutoff)
+        self.queue.earliest_notice().map_or(cutoff,
+            |first| Some(cutoff.map_or(first, |bound| bound.min(first))))
     }
 
     pub(in crate::platform::windows) fn context_before(&self) -> Option<QpcTick> {
@@ -417,9 +424,15 @@ impl<'a> Selector<'a> {
         self.queue.ready(before, at)
     }
 
-    pub(in crate::platform::windows) fn take_input(&mut self, certificate: InputCertificate, accept: impl FnMut(InputEvidence)) {
+    pub(in crate::platform::windows) fn take_input(&mut self, visit: VisitBinding, before: QpcTick, accept: impl FnMut(InputEvidence)) {
         if let Some(ingress) = &mut self.ingress {
-            ingress.take(certificate, accept);
+            ingress.take(visit, before, accept);
+        }
+    }
+
+    pub(in crate::platform::windows) fn confirm_input(&mut self, certificate: InputCertificate) {
+        if let Some(ingress) = &mut self.ingress {
+            ingress.confirm(certificate);
         }
     }
 

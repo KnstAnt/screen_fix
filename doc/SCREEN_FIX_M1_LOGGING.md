@@ -319,3 +319,28 @@ A positive scroll count alone does not establish why every retained copy was sti
 
 PNG publication delay starts at the source frame time. png_job age_us starts at the job offer.
 For Final, subtract source_t_us from the Stop time to separate existing frame age from work after Stop.
+
+## R17 input and scroll checks
+
+From the repository root on Windows run
+
+```powershell
+.\tools\test-event-pipeline.ps1 -Stress -CompareWake
+```
+
+This rebuilds both programs with dev-log and starts the interactive comparison before the workspace and stress suites. For each of the two 12-second passes, click and tap Shift on a safe surface for three seconds, then repeat while scrolling for nine seconds. Avoid sensitive input. The comparison alone runs with `.\tools\test-r17-joint.ps1 -CompareWake -Log .\input-wake.log`. Keep the recorder and helper on the same build.
+
+The combined run writes input-wake.log in the run directory. Both passes launch the same helper with event-driven producer progress. idle5 models the former 5 ms idle wait with no media wakeups. event waits on the buffer event. The passes use different physical input. Compare sample counts and p50, p95, p99 and maxima for raw_ipc, hook_ipc and matcher readiness. These start at native receipt. CLK-4 T8 injection-to-receipt timing and journal writes are separate measurements. A live comparison cannot establish event identity across passes.
+
+The fifo input_ipc line reports received records, deferred passes and full passes. A full pass alone does not establish loss. The Resume fixture verifies that unread records remain in IPC. The helper finish test checks a full ring and a single wake without a retry loop. r17_scroll_248 covers a long burst, the exact end, late input certification and the 500 ms quiet boundary. The 4K variant uses the full 22-buffer pool with -Stress.
+
+### R17 Frames admission
+
+With dev-log, MP4 emits `phase=frames_budget` on crossing the admission threshold.
+`monitor`, `held`, `limit`, `operations` and `queued` describe the lane after admission.
+Held counts logical rows including the partial correction index. Queued counts packets.
+Reaching the limit alone does not indicate loss. `phase=frames_reply_lost` identifies
+the monitor, segment and row count when an admitted job closes without a result.
+Use existing MP4 send and publication records for transport loss and rename timing.
+Synthetic tests use PERF_LAST with scope=wall for observation after a merge pass
+and scope=modeled for simulated time. Neither measures native encoder throughput.

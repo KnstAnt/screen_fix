@@ -25,7 +25,7 @@ use super::{
     grant::{BoundFocus, Cut, DeliveredProgress, Grant, LossReport, Report, REPORT_CAPACITY, UrgentTarget, Reopened, Session},
     input::{self, Native},
     lifetime::{Lifetime, qpc},
-    timing::{INPUT_HOLDBACK, LEASE, LONG_WAIT, POLL},
+    timing::{LEASE, LONG_WAIT, POLL},
     witness::Witness,
 };
 
@@ -761,7 +761,7 @@ impl Owner<'_> {
         let Some(result) = visit.held_result.take() else { return Err(Failure::Supervisor) };
         match visit.grant.finish_opening(result.completed, &visit.focus) {
             Ok(()) => {
-                let before = self.session.lifetime.after(result.completed, INPUT_HOLDBACK)?;
+                let before = result.completed;
                 let first = visit.resync.take().map_or(result.completed, |resync| resync.from);
                 self.send(&Status::ResyncAccepted {
                     visit: read.visit, after_qpc: result.completed, held: result.readiness,

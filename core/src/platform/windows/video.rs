@@ -1,6 +1,9 @@
 //! Each monitor owns its encoder. PNG closes the writer and Frames publishes the result.
 
 mod frames;
+#[cfg(all(test, feature = "dev-log"))]
+#[path = "video/selection_comparison.rs"]
+mod selection_comparison;
 #[cfg(test)]
 pub(super) use frames::publish_fixture_rotation;
 mod segment;
@@ -39,18 +42,19 @@ pub(super) use frames::{Frames, FramesAdmission, JournalCommand};
 use frames::{Lane, Mark};
 use segment::{Closed, Segment, Verifying};
 
-/// Only ordinary message routes travel back with the segment.
+type FinishMessage = (super::still_png::FinishResult, Option<channel::Sender<RecordingReport>>,
+    channel::Sender<encoder::Probe>);
+
+/// One reply per closed part. Dropping an unserviced job closes only its reply.
 pub(super) struct FinishReply {
-    destination: channel::Sender<frames::Packet>,
-    id: SegmentId,
+    destination: channel::Sender<FinishMessage>,
     reports: Option<channel::Sender<RecordingReport>>,
     probes: channel::Sender<encoder::Probe>,
 }
 
 impl FinishReply {
     pub(super) fn deliver(self, result: super::still_png::FinishResult) {
-        self.destination.send(frames::Packet { progress: None, rows: Vec::new(), media: Vec::new(), live: None,
-            finished: Some((self.id, result, self.reports, self.probes)) });
+        self.destination.send((result, self.reports, self.probes));
     }
 }
 
@@ -74,8 +78,6 @@ pub(super) fn capacity_for(fps: u32) -> VideoCapacity {
     VideoCapacity { segment_pictures, staged_slots: segment_pictures.saturating_add(STAGED_SLOT_MARGIN).saturating_mul(2) }
 }
 
-/// Converted frames waiting for selection inside the video owner.
-pub(super) const OBSERVATION_QUEUE: usize = 2;
 /// Frames the slot selection holds: the previous slot's frame, the
 /// undecided slot's candidate and a later slot's watermark frame.
 pub(super) const SELECTION_FRAMES: usize = 3;
@@ -167,7 +169,7 @@ pub(super) fn run(
     capture_setup.send(monitor::Setup { media: capture_policy, selected: monitor.clone(), video: video_input, png, rows: still_rows, ready, finished })
         .map_err(|_| unavailable("The capture thread stopped during setup"))?;
     drop(capture_setup);
-    let recording = record(monitor, layout, frames, lane, policy, CaptureGeometry { updates, current: None }, receive, changes, withdrawals, prefix,
+    let recording = record(monitor, layout, frames, lane, policy, CaptureGeometry { updates, current: None }, &wake, receive, changes, withdrawals, prefix,
         slots::CaptureMarks { receive: mark_receive, future: None }, encoder, geometry, &mut summary, loss, &evidence, probe.clone(), &finish, history);
     // No further row of this worker can follow (§6.5 closing).
     drop(exit);
@@ -237,8 +239,8 @@ struct RecordedSlot {
 
 struct Selection<'a> {
     receive: &'a mut channel::Receiver<Observation>,
-    pending: &'a mut VecDeque<Observation>,
-    /// First deferred frame: pending source proof or the next slot watermark.
+    wake: &'a channel::Wake,
+    /// First frame of a later slot or admission.
     future: Option<Observation>,
     /// The newest eligible frame of the undecided slot.
     candidate: Option<Observation>,
@@ -247,46 +249,39 @@ struct Selection<'a> {
 }
 
 impl Selection<'_> {
-    /// Intake is independent of slot eligibility and can run while approval is pending.
-    fn intake(&mut self, epoch: AdmissionEpoch, closed: bool, other_epoch: &mut u64, active: &super::live_repair::Withdrawals) {
-        for _ in 0..super::pipeline::channel::CAPACITY {
-            match self.receive.try_recv() {
-                Ok(frame) if closed && frame.metadata.admission <= epoch => {
-                    *other_epoch = other_epoch.saturating_add(1);
-                }
-                Ok(mut frame) => {
-                    if self.pending.len() == OBSERVATION_QUEUE { self.pending.pop_front(); }
-                    frame.withdrawn = active.contains(frame.metadata.id);
-                    self.pending.push_back(frame);
-                }
-                Err(concurrent_queue::PopError::Empty) => break,
-                Err(concurrent_queue::PopError::Closed) => {
-                    self.missing = true;
-                    break;
-                }
+    // A nonempty transport can contain only later slots. Wait for a new
+    // notification on the common monitor wake, regardless of FIFO depth.
+    fn wait(&self, deadline: Option<Instant>) {
+        if !self.wake.take() { self.wake.wait(deadline); }
+    }
+
+    fn next(&mut self, active: &super::live_repair::Withdrawals) -> Option<Observation> {
+        if let Some(head) = self.future.take() { return Some(head); }
+        match self.receive.try_recv() {
+            Ok(mut frame) => {
+                frame.withdrawn |= active.contains(frame.metadata.id);
+                Some(frame)
             }
+            Err(concurrent_queue::PopError::Empty) => None,
+            Err(concurrent_queue::PopError::Closed) => { self.missing = true; None }
         }
     }
 
-    /// Rebuilding the encoder drops its selection, including the deferred head.
-    /// A later admission belongs to Resume and must follow the normal FIFO handoff.
-    fn before_format_change(&mut self, epoch: AdmissionEpoch, other_epoch: &mut u64) {
-        if self.future.as_ref().is_some_and(|head| head.metadata.admission > epoch) {
-            self.retain_later(epoch, other_epoch);
-        }
+    fn before_format_change(&mut self, epoch: AdmissionEpoch) -> Option<Observation> {
+        self.future.take().filter(|frame| frame.metadata.admission > epoch)
     }
 
-    /// On closing an epoch the watermark rejoins the waiting FIFO as its oldest item.
-    fn retain_later(&mut self, closed: AdmissionEpoch, other_epoch: &mut u64) {
-        let previous = self.pending.len();
-        self.pending.retain(|frame| frame.metadata.admission > closed);
-        *other_epoch = other_epoch.saturating_add((previous - self.pending.len()) as u64);
-        if let Some(head) = self.future.take() {
-            if head.metadata.admission <= closed {
-                *other_epoch = other_epoch.saturating_add(1);
-            } else if self.pending.len() < OBSERVATION_QUEUE {
-                self.pending.push_front(head);
+    // Retire the closed prefix only. The first Resume frame stays ahead of
+    // every remaining message and still receives individual withdrawals.
+    fn retain_later(&mut self, closed: AdmissionEpoch, other_epoch: &mut u64,
+        active: &super::live_repair::Withdrawals) {
+        for _ in 0..channel::CAPACITY + usize::from(self.future.is_some()) {
+            let Some(frame) = self.next(active) else { break };
+            if frame.metadata.admission > closed {
+                self.future = Some(frame);
+                break;
             }
+            *other_epoch = other_epoch.saturating_add(1);
         }
     }
 
@@ -296,7 +291,8 @@ impl Selection<'_> {
     /// Frames not selected are counted by cause.
     fn collect(
         &mut self, epoch: AdmissionEpoch, start: SessionTimeUs, end: SessionTimeUs,
-        available_before: SessionTimeUs, accepts: impl Fn(&Observation) -> bool, counters: &mut VideoCounters,
+        available_before: SessionTimeUs, active: &super::live_repair::Withdrawals,
+        accepts: impl Fn(&Observation) -> bool, counters: &mut VideoCounters,
     ) {
         let count = |counter: &mut u64| *counter = counter.saturating_add(1);
         // A stop or pause can shorten a slot while its decision is pending.
@@ -305,7 +301,8 @@ impl Selection<'_> {
             self.candidate = None;
             count(&mut counters.frames_rejected);
         }
-        while let Some(frame) = self.future.take().or_else(|| self.pending.pop_front()) {
+        for _ in 0..channel::CAPACITY + usize::from(self.future.is_some()) {
+            let Some(frame) = self.next(active) else { break };
             let source = frame.metadata.source_t_us;
             if frame.metadata.admission > epoch || (frame.metadata.admission == epoch && source >= end) {
                 self.future = Some(frame);
@@ -341,7 +338,7 @@ impl VideoWithdrawals {
     }
 }
 
-// Selection::intake applies earlier individual withdrawals. receive_withdrawals
+// Selection::next applies earlier individual withdrawals. receive_withdrawals
 // marks every held source in place, including the watermark and repeats.
 fn source_permission(policy: &super::context::BanSnapshot,
     frame: &FrameMetadata) -> std::io::Result<bool> {
@@ -569,7 +566,8 @@ fn capture_probe(
 
 fn record(
     monitor: &SelectedMonitor, layout: &AttemptLayout, frames: &Frames, lane: &Lane,
-    mut policy: super::context::MediaPolicy, mut capture_geometry: CaptureGeometry, mut receive: channel::Receiver<Observation>, mut changes: channel::Receiver<monitor::FormatRequest>, withdrawals: channel::Receiver<Withdrawal>,
+    mut policy: super::context::MediaPolicy, mut capture_geometry: CaptureGeometry, wake: &channel::Wake,
+    mut receive: channel::Receiver<Observation>, mut changes: channel::Receiver<monitor::FormatRequest>, withdrawals: channel::Receiver<Withdrawal>,
     mut prefix: super::pipeline::InputPrefix, mut marks: slots::CaptureMarks, encoder: encoder::Encoder, mut geometry: Geometry,
     summary: &mut MonitorVideo, loss: VideoLoss<'_>, evidence: &slots::Evidence,
     probe: channel::Sender<encoder::Probe>, finish: &super::mp4::handoff::VideoPort,
@@ -588,7 +586,7 @@ fn record(
     let mut publication = Publication::default();
     let mut withdrawals = VideoWithdrawals::new(withdrawals);
     let mut power = worker.power().monitor(id, true).ok_or_else(|| unavailable("Connect video suspend events"))?;
-    let mut pending = VecDeque::with_capacity(OBSERVATION_QUEUE);
+    let mut future = None;
     publication.begin_epoch(progress.next, start.boundary, &lane.mark);
     loop {
         let capacity = capacity_for(fps);
@@ -605,7 +603,7 @@ fn record(
             marks: &mut marks, evidence, loss, timeline,
             opening: start.boundary, cutoff: None,
             selection: Selection {
-                receive: &mut receive, pending: &mut pending, future: None, candidate: None, previous: None, missing: false,
+                receive: &mut receive, wake, future: future.take(), candidate: None, previous: None, missing: false,
             },
             grace: decision_grace(worker, fps),
             suspends: SuspendWatch::new(initial),
@@ -650,8 +648,8 @@ fn record(
         };
         let feedback = transition.as_ref().map(|_| state.timeline.slot(state.progress.next)).transpose()?;
         if let Some((change, boundary)) = transition.zip(feedback) {
-            state.selection.before_format_change(state.opening.epoch,
-                &mut state.summary.counters.frames_other_epoch);
+            // The old format ends here. A later admission belongs to Resume.
+            future = state.selection.before_format_change(state.opening.epoch);
             drop(state);
             origin = boundary.start;
             let mut target = FormatOwner { history, prefix: &mut prefix, monitor, opening: start.boundary, probe: &probe, loss };
@@ -676,21 +674,15 @@ fn record(
         if state.publication.staged.is_empty() {
             lane.mark.close(closed);
         }
-        // A Resume already delivered with the close must carry the same waiting frames.
-        state.selection.retain_later(closed.epoch, &mut state.summary.counters.frames_other_epoch);
-        // Drain staged rows while waiting for Resume or Stop.
-        let reopened = if state.input_prefix.pending(closed) {
-            let mut pending = !state.publication.staged.is_empty();
-            loop {
-                state.selection.intake(state.opening.epoch,
-                    true, &mut state.summary.counters.frames_other_epoch, &state.withdrawals.active);
-                state.receive_withdrawals()?;
-                if let Some(reopened) = state.input_prefix.try_reopen(closed, state.clock)? { break reopened; }
-                if pending { pending = state.publish_paused(closed)?; }
-                state.selection.receive.wait(Some(state.withdrawals.cleanup_at));
-            }
-        } else {
-            state.input_prefix.try_reopen(closed, state.clock)?.flatten()
+        // A Resume delivered together with the close uses the same retained head.
+        let mut pending = !state.publication.staged.is_empty();
+        let reopened = loop {
+            state.selection.retain_later(closed.epoch, &mut state.summary.counters.frames_other_epoch,
+                &state.withdrawals.active);
+            state.receive_withdrawals()?;
+            if let Some(reopened) = state.input_prefix.try_reopen(closed, state.clock)? { break reopened; }
+            if pending { pending = state.publish_paused(closed)?; }
+            state.selection.wait(Some(state.withdrawals.cleanup_at));
         };
         let Some(opened) = reopened else {
             state.drain_lane()?;
@@ -710,6 +702,7 @@ fn record(
         };
         state.marks.apply(state.opening.epoch, state.timeline, state.evidence)?;
         state.freeze_late();
+        future = state.selection.future.take();
         drop(state);
         if summary.unavailable && let Some(active) = encoder.take() {
             loss.release(active, summary, &mut prefix);
@@ -814,7 +807,7 @@ impl encode::EncodeOwner for Video<'_> {
         [self.id.0 as u64, self.opening.epoch.0, slot]
     }
 
-    fn wait_for_work(&self, timeout: Duration) { self.selection.receive.wait(Some(Instant::now() + timeout)); }
+    fn wait_for_work(&self, timeout: Duration) { self.selection.wait(Some(Instant::now() + timeout)); }
 
     fn observe_admission(&mut self) -> Result<bool, ProbeError> {
         self.intake()?;
@@ -897,7 +890,7 @@ impl encode::EncodeOwner for Video<'_> {
                 && current.bounds.size() == frame.metadata.geometry.bounds.size()
         }) && approved(frame);
         let retained_candidate = self.selection.candidate.as_ref().map(|frame| frame.metadata.id);
-        self.selection.collect(self.opening.epoch, slot.start, end, available_before, accepts, &mut self.summary.counters);
+        self.selection.collect(self.opening.epoch, slot.start, end, available_before, &self.withdrawals.active, accepts, &mut self.summary.counters);
         if self.selection.candidate.as_ref().is_some_and(|frame| {
             retained_candidate == Some(frame.metadata.id) && !accepts(frame)
         }) {
@@ -1255,10 +1248,10 @@ impl Video<'_> {
                 }
                 Closed::Part { pending, job, last } => {
                     self.frames.mark_segment_end(self.publication.staged.get_mut(&last).into_iter());
-                    let id = pending.summary.segment;
-                    self.publish_packet(Some(pending))?;
+                    let (destination, reply) = channel::channel_with_capacity(self.lane.wake.clone(), 1);
+                    self.publish_packet(Some((pending, reply)))?;
                     self.finish.finish_to(job, FinishReply {
-                        destination: self.lane.rows.clone(), id,
+                        destination,
                         reports: self.loss.reports.cloned(), probes: self.loss.probes.clone(),
                     });
                 }
@@ -1327,7 +1320,7 @@ impl Video<'_> {
 
     // Output retires earlier skipped PTS before rotation. Encoder drain
     // resolves outstanding inputs before close, so one prefix owns the part.
-    fn publish_packet(&mut self, media: Option<Verifying>) -> Result<(), ProbeError> {
+    fn publish_packet(&mut self, media: Option<(Verifying, channel::Receiver<FinishMessage>)>) -> Result<(), ProbeError> {
         self.marks.apply(self.opening.epoch, self.timeline, self.evidence)?;
         self.receive_withdrawals()?;
         let publication = &mut *self.publication;
@@ -1371,14 +1364,17 @@ impl Video<'_> {
             }
         }
         if !rows.is_empty() {
-            let media = media.into_iter().collect();
+            let (media, reply) = match media {
+                Some((part, reply)) => (vec![part], Some(reply)),
+                None => (Vec::new(), None),
+            };
             // Advance history only with a real packet. Frames owns the
             // unresolved prefix until completion, append and registration.
             let last = rows.last().unwrap();
             let guard_us = (super::repair::REPAIR_GUARD_100NS + 9) / 10;
             let horizon = SessionTimeUs(last.pts_us.0.saturating_sub(guard_us));
             let mut held: Vec<_> = self.selection.previous.iter().chain(self.selection.candidate.iter())
-                .chain(self.selection.future.iter()).chain(self.selection.pending.iter())
+                .chain(self.selection.future.iter())
                 .map(|frame| frame.metadata.retained_source())
                 .filter(|(_, bounds)| bounds.earliest < horizon).collect();
             if let Some(first) = publication.staged.values().next()
@@ -1390,7 +1386,7 @@ impl Video<'_> {
                 }));
             }
             let progress = Some(self.policy.video_progress(last.admission_epoch, horizon, held));
-            let packet = frames::Packet { progress, finished: None, rows, media, live: self.policy.live.as_ref().cloned() };
+            let packet = frames::Packet { progress, reply, rows, media, live: self.policy.live.as_ref().cloned() };
             self.lane.send_packet(packet)?;
         }
         if publication.staged.is_empty() {
@@ -1429,7 +1425,7 @@ impl Video<'_> {
                 }
             }
             for frame in self.selection.previous.iter_mut().chain(self.selection.candidate.iter_mut())
-                .chain(self.selection.future.iter_mut()).chain(self.selection.pending.iter_mut()) {
+                .chain(self.selection.future.iter_mut()) {
                 if frame.metadata.id == withdrawal.id { frame.withdrawn = true; }
             }
         }
@@ -1444,8 +1440,6 @@ impl Video<'_> {
 
     fn intake(&mut self) -> Result<(), ProbeError> {
         self.marks.apply(self.opening.epoch, self.timeline, self.evidence)?;
-        self.selection.intake(self.opening.epoch, false,
-            &mut self.summary.counters.frames_other_epoch, &self.withdrawals.active);
         self.receive_withdrawals()?;
         Ok(())
     }
@@ -1476,7 +1470,7 @@ impl Video<'_> {
                 EpochAdmission::Open(now) => {
                     if self.change_at_slot(slot) { return Ok(()); }
                     if now < slot.end {
-                        self.selection.receive.wait(Some(Instant::now() + Duration::from_micros(slot.end.0.saturating_sub(now.0).unsigned_abs())));
+                        self.selection.wait(Some(Instant::now() + Duration::from_micros(slot.end.0.saturating_sub(now.0).unsigned_abs())));
                         continue;
                     }
                 }
@@ -1516,7 +1510,7 @@ mod ordinary_closing_tests {
         let id = MonitorId(1);
         let (frames, receiver) = Frames::fixture(id);
         let lane = frames.lane(id).unwrap_or_else(|e| panic!("{e}"));
-        let packet = || frames::Packet { progress: None, finished: None, rows: Vec::new(), media: Vec::new(), live: None };
+        let packet = || frames::Packet { progress: None, reply: None, rows: Vec::new(), media: Vec::new(), live: None };
         for _ in 0..=channel::CAPACITY {
             lane.send_packet(packet()).unwrap_or_else(|e| panic!("{e}"));
         }
@@ -1530,7 +1524,7 @@ mod ordinary_closing_tests {
     }
 
     #[test]
-    fn future_frame_does_not_hold_other_observations_in_transport() {
+    fn future_frame_leaves_successors_in_transport() {
         use crate::capture::frame::{CaptureColor, FrameExtent, MonitorGeometry};
         use crate::protocol::{CaptureEpoch, FrameId, FrameSequence, GeometryEpoch, GeometryId, PhysicalRect};
         let id = MonitorId(1);
@@ -1549,34 +1543,33 @@ mod ordinary_closing_tests {
             },
             available: SessionTimeUs(source), change: None,
         };
-        let (send, mut receive) = channel::channel(Arc::new(super::super::pipeline::Wake::default()));
-        let mut pending = VecDeque::new();
-        let mut selection = Selection { receive: &mut receive, pending: &mut pending, future: Some(frame(110)),
+        let wake = Arc::<channel::Wake>::default();
+        let (send, mut receive) = channel::channel(wake.clone());
+        let withdrawals = super::super::live_repair::Withdrawals::default();
+        let mut selection = Selection { receive: &mut receive, wake: &wake, future: Some(frame(110)),
             candidate: None, previous: None, missing: false };
         for at in [120, 130, 140] { send.send(frame(at)); }
         let mut counters = VideoCounters::default();
-        selection.intake(epoch, false, &mut counters.frames_other_epoch, &Default::default());
-        assert_eq!(selection.receive.depth(), 0);
-        selection.collect(epoch, SessionTimeUs(0), SessionTimeUs(100), SessionTimeUs(200), |_| true, &mut counters);
+        selection.collect(epoch, SessionTimeUs(0), SessionTimeUs(100), SessionTimeUs(200), &withdrawals, |_| true, &mut counters);
         assert!(selection.candidate.is_none());
-        assert_eq!(selection.pending.iter().map(|frame| frame.metadata.source_t_us.0).collect::<Vec<_>>(), [130, 140]);
-        selection.collect(epoch, SessionTimeUs(100), SessionTimeUs(200), SessionTimeUs(200), |_| true, &mut counters);
+        assert_eq!(selection.receive.depth(), 3);
+        selection.collect(epoch, SessionTimeUs(100), SessionTimeUs(200), SessionTimeUs(200), &withdrawals, |_| true, &mut counters);
         assert_eq!(selection.candidate.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(140));
         let mut stale = frame(145);
         stale.metadata.admission = AdmissionEpoch(epoch.0 - 1);
-        selection.pending.push_back(stale);
+        send.send(stale);
         let other = counters.frames_other_epoch;
-        selection.pending.push_back(frame(150));
-        selection.pending.push_back(frame(200));
+        send.send(frame(150));
+        send.send(frame(200));
         selection.collect(epoch, SessionTimeUs(100), SessionTimeUs(200), SessionTimeUs(200),
-            |_| false, &mut counters);
+            &withdrawals, |_| false, &mut counters);
         assert_eq!(selection.candidate.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(140));
         assert_eq!(counters.frames_other_epoch, other + 1);
         assert_eq!(selection.future.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(200));
         // Closing exactly at the candidate timestamp excludes it from [100, 140).
         let rejected = counters.frames_rejected;
         selection.collect(epoch, SessionTimeUs(100), SessionTimeUs(140), SessionTimeUs(200),
-            |_| true, &mut counters);
+            &withdrawals, |_| true, &mut counters);
         assert!(selection.candidate.is_none());
         assert_eq!(counters.frames_rejected, rejected + 1);
         // A pre-cutoff source whose conversion completed exactly at the cutoff is also too late.
@@ -1584,47 +1577,21 @@ mod ordinary_closing_tests {
         converted.available = SessionTimeUs(140);
         selection.candidate = Some(converted);
         selection.collect(epoch, SessionTimeUs(100), SessionTimeUs(140), SessionTimeUs(140),
-            |_| true, &mut counters);
+            &withdrawals, |_| true, &mut counters);
         assert!(selection.candidate.is_none());
         assert_eq!(counters.frames_rejected, rejected + 2);
         assert_eq!(counters.frames_other_epoch, other + 1);
         assert_eq!(selection.future.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(200));
 
-        // The retained watermark is independent of the two waiting observations.
-        for at in [40_000, 80_000, 120_000] { send.send(frame(at)); }
-        let mut withdrawals = super::super::live_repair::Withdrawals::default();
-        withdrawals.insert(frame(80_000).metadata.id, SessionTimeUs(80_000));
-        selection.intake(epoch, false, &mut counters.frames_other_epoch, &withdrawals);
-        withdrawals.expire(SessionTimeUs(80_001));
-        assert!(selection.pending.front().unwrap().withdrawn);
-        assert!(!selection.pending.back().unwrap().withdrawn);
-        assert_eq!(selection.pending.iter().map(|frame| frame.metadata.source_t_us.0).collect::<Vec<_>>(), [80_000, 120_000]);
-
-        let later = |at| {
-            let mut item = frame(at);
-            item.metadata.admission = AdmissionEpoch(2);
-            item
-        };
-        selection.retain_later(epoch, &mut counters.frames_other_epoch);
-        assert_eq!(counters.frames_other_epoch, other + 4);
-        assert!(selection.pending.is_empty() && selection.future.is_none());
-        selection.pending.push_back(later(150_000));
-        selection.pending.push_back(later(160_000));
-        selection.collect(epoch, SessionTimeUs(140_000), SessionTimeUs(170_000), SessionTimeUs(170_000),
-            |_| true, &mut counters);
-        assert!(selection.candidate.is_none());
+        let mut later = frame(150_000);
+        later.metadata.admission = AdmissionEpoch(2);
+        send.send(later);
+        selection.retain_later(epoch, &mut counters.frames_other_epoch, &withdrawals);
+        assert_eq!(counters.frames_other_epoch, other + 2);
         assert_eq!(selection.future.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(150_000));
-        selection.before_format_change(epoch, &mut counters.frames_other_epoch);
-        assert!(selection.future.is_none());
-        assert_eq!(selection.pending.front().unwrap().metadata.source_t_us, SessionTimeUs(150_000));
-        selection.future = Some(later(140_000));
-        selection.retain_later(epoch, &mut counters.frames_other_epoch);
-        assert_eq!(counters.frames_other_epoch, other + 4);
-        assert_eq!(selection.pending.iter().map(|frame| frame.metadata.source_t_us.0).collect::<Vec<_>>(), [150_000, 160_000]);
         selection.collect(AdmissionEpoch(2), SessionTimeUs(150_000), SessionTimeUs(160_000), SessionTimeUs(170_000),
-            |_| true, &mut counters);
+            &withdrawals, |_| true, &mut counters);
         assert_eq!(selection.candidate.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(150_000));
-        assert_eq!(selection.future.as_ref().unwrap().metadata.source_t_us, SessionTimeUs(160_000));
     }
 
     #[test]
@@ -1685,7 +1652,8 @@ mod ordinary_closing_tests {
         let previous = Observation { withdrawn: false, input: encode::Input::Memory(Arc::from(vec![0_u8;6])), metadata, available: SessionTimeUs(0), change: None };
         let (frames, mut resolved) = Frames::fixture(id);
         let lane = frames.lane(id).map_err(|error| error.to_error(FailureComponent::Video)).unwrap();
-        let (_send, mut receive) = channel::channel(Arc::new(super::super::pipeline::Wake::default()));
+        let wake = worker.pipeline_notify().video_wake(id).unwrap();
+        let (_send, mut receive) = channel::channel(wake.clone());
         let (_change, mut changes) = channel::channel(Default::default());
         let (probe, _probes) = channel::channel(Default::default());
         let loss = VideoLoss { worker: &worker, id, probes: &probe, reports: None };
@@ -1703,8 +1671,7 @@ mod ordinary_closing_tests {
         let mut summary: MonitorVideo = serde_json::from_value(serde_json::json!({"monitor":1,"fps":30,"degraded":false,
             "slots":0,"encoded":0,"approval_suppressed":0,"unavailable":false,"segments":[]})).unwrap();
         let geometry_video = Geometry { display_id:"fixture".into(), desktop_rect:[0,0,2,2],source_size:[2,2],video_size:[2,2],content_rect:None,video_scale:None };
-        let mut pending = VecDeque::new();
-            let (withdraw, withdrawal_input) = channel::channel(Default::default());
+        let (withdraw, withdrawal_input) = channel::channel(Default::default());
         let mut withdrawals = VideoWithdrawals::new(withdrawal_input);
         let (finish, _receiver) = super::super::mp4::handoff::open(Default::default()).unwrap_or_else(|e| panic!("{e}"));
         let finish = finish.bind().unwrap_or_else(|e| panic!("{e}"));
@@ -1713,7 +1680,7 @@ mod ordinary_closing_tests {
         let initial = power.receive();
         let mut state = Video { power: &mut power, policy: &mut updates, input_prefix: &mut prefix, finish: &finish, id, worker: &worker, layout: &layout, frames: &frames, lane,
             capture_geometry: &mut capture_geometry, changes: &mut changes, change: None, change_ready: false, marks: &mut slots::CaptureMarks { receive: channel::channel(Default::default()).1, future: None }, evidence: &evidence, loss,
-            timeline, opening, cutoff: None, selection: Selection { receive: &mut receive, pending: &mut pending, future: None, candidate: None, previous: Some(previous), missing: false },
+            timeline, opening, cutoff: None, selection: Selection { receive: &mut receive, wake: &wake, future: None, candidate: None, previous: Some(previous), missing: false },
             outstanding: VecDeque::from([RecordedSlot { slot: prior.slot, pts: 0, duration: prior_slot.duration(None).map_err(|error| error.to_error(FailureComponent::Video)).unwrap(), forced: true }]),
             headers: h264::Headers::default(), current: None, force_pending: true, summary: &mut summary,
             publication: &mut publication, progress: &mut progress, clock,

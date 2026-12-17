@@ -6,7 +6,6 @@ mod raw_loop;
 pub mod loss;
 
 use std::{
-    collections::VecDeque,
     io,
     mem::size_of,
     os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
@@ -220,19 +219,13 @@ pub fn run_with_scopes(
         keyboard_hook: true, pointer_hook: true, pen_hid: settings.pen_hid, touchpad, multi_axis, hook_timeout,
     };
     let handles = [owner.as_raw_handle(), control_wake.as_raw_handle(), data_wake.as_raw_handle()];
-    let mut pending_raw = VecDeque::new();
-    let result = output.ready(ready).and_then(|()| collect(output, &handles, &mut raw, &mut hooks, &mut pending_raw));
+    let result = output.ready(ready).and_then(|()| collect(output, &handles, &mut raw, &mut hooks));
 
     let stopped_hooks = hooks.stop();
     let stopped_raw = raw.finish(output.take_environment());
     if owner_exited(owner)? { return result; }
     // Stop both native owners first, then flush the records already collected.
-    // The caller retains records already accepted before a producer failure.
-    // These records already belong to the collector even if the raw thread
-    // could not be joined. Only its unread channel and producer gaps require RawExit.
-    let local_result = pending_raw.into_iter().try_for_each(|record| output.offer(record));
     let raw_result = stopped_raw.and_then(|mut raw| {
-        local_result?;
         while let Ok(record) = raw.records.try_recv() { output.offer(record)?; }
         for gap in raw.losses.finish() { output.offer(HelperToCore::Gap(gap))?; }
         raw.result
@@ -265,12 +258,11 @@ fn transition(record: &HelperToCore) -> bool {
 
 fn collect(
     output: &mut impl Collector, handles: &[HANDLE; 3], raw: &mut RawOwner, hooks: &mut Hooks,
-    pending_raw: &mut VecDeque<HelperToCore>,
 ) -> Result<(), NativeError> {
     let periodic_only = periodic_probe();
     let mut next_progress = Instant::now();
     loop {
-        let timeout = if pending_raw.is_empty() { HOOK_POLL_MS } else { 0 };
+        let timeout = if raw.records.is_empty() { hooks::poll_timeout(HOOK_POLL_MS) } else { 0 };
         let wait = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout) };
         if wait == WAIT_OBJECT_0 { return Ok(()); }
         if wait != WAIT_TIMEOUT && wait != WAIT_OBJECT_0 + 1 && wait != WAIT_OBJECT_0 + 2 {
@@ -281,15 +273,10 @@ fn collect(
         if output.stop_requested() { return Ok(()); }
         let settings = output.take_environment();
         if settings != 0 { raw.notify(settings)?; }
-        for _ in 0..raw_loop::RAW_QUEUE_CAPACITY {
-            let Ok(record) = raw.records.try_recv() else { break; };
-            if pending_raw.len() == raw_loop::RAW_QUEUE_CAPACITY { pending_raw.pop_front(); }
-            pending_raw.push_back(record);
-        }
         let mut urgent = false;
         // Keep both hooks eligible on every pass, including during a raw burst.
         for _ in 0..MAX_BATCH {
-            let Some(record) = pending_raw.pop_front() else { break; };
+            let Ok(record) = raw.records.try_recv() else { break; };
             urgent |= transition(&record);
             output.offer(record)?;
         }

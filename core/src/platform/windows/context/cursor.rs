@@ -41,6 +41,7 @@ struct State {
 
 pub(super) struct Tracker {
     previous: Option<State>,
+    retry_on_capacity: bool,
     standards: Vec<(usize, &'static str)>,
     next_poll: Instant,
     sender: channel::Sender<Job>,
@@ -99,7 +100,7 @@ impl Tracker {
             (!cursor.is_null()).then_some((cursor as usize, name))
         }).collect();
         Self {
-            previous: None, standards, next_poll: Instant::now(), sender, returned,
+            previous: None, retry_on_capacity: false, standards, next_poll: Instant::now(), sender, returned,
             pending: VecDeque::with_capacity(QUEUE), reported_exit: false,
         }
     }
@@ -109,6 +110,7 @@ impl Tracker {
             if entry.is_some_and(|observed| observed.at >= cutoff) { *entry = None; }
         }
         self.previous = None;
+        self.retry_on_capacity = false;
         self.next_poll = Instant::now();
     }
 
@@ -142,15 +144,22 @@ impl Tracker {
 
     fn observe(&mut self, state: State, stamp: impl FnOnce() -> Option<QpcTick>,
         pixels: impl FnOnce() -> Option<Pixels>) -> Option<Completion> {
-        if self.previous == Some(state) {
+        // A slot covers queued work, PNG processing and the unread reply.
+        let full = self.pending.len() >= QUEUE;
+        if self.previous == Some(state) && (!self.retry_on_capacity || full) {
             return None;
         }
         let at = stamp()?;
         self.previous = Some(state);
+        self.retry_on_capacity = false;
         let standard = self.standards.iter().find(|(handle, _)| *handle == state.handle).map(|(_, name)| *name);
         let observed = Observed { at, state, standard };
         if !state.approved || standard.is_some() || state.handle == 0 || !state.visible {
             return Some(Completion::state(observed, CustomAsset::NotNeeded));
+        }
+        if full {
+            self.retry_on_capacity = true;
+            return Some(Completion::state(observed, CustomAsset::Unavailable("cursor_overload")));
         }
         let Some(image) = pixels() else {
             return Some(Completion::state(observed, CustomAsset::Unavailable("pixels_unavailable")));
@@ -158,7 +167,6 @@ impl Tracker {
         if self.returned.is_closed() || self.sender.send_or_return(Job { observed, image }, |_| ()).is_err() {
             return Some(Completion::state(observed, CustomAsset::Unavailable("pixels_unavailable")));
         }
-        if self.pending.len() == QUEUE { self.pending.pop_front(); }
         self.pending.push_back(Some(observed));
         Some(Completion::state(observed, CustomAsset::Pending))
     }
@@ -569,31 +577,201 @@ fn cursor_assets_reuse_only_inventoried_files_and_keep_mask_failures_local() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn standard_cursor_skips_pixels_and_full_fifo_keeps_the_newest_asset() {
-    let (mut writer, port) = Writer::connect(Default::default(), Default::default());
-    let mut tracker = Tracker::start(port);
-    tracker.standards = vec![(1, "arrow")];
-    let state = |handle| State { handle, approved: true, visible: true, suppressed: false };
-    let pixels = || Some(Pixels { width: 1, height: 1, hotspot: (0, 0), rgba: vec![255; 4], invert: None });
-    let standard = tracker.observe(state(1), || Some(QpcTick(1)), || panic!()).unwrap();
-    assert_eq!(standard.observed.standard, Some("arrow"));
-    assert!(matches!(standard.kind, ResultKind::State { asset: CustomAsset::NotNeeded }));
-    assert!(tracker.observe(state(2), || None, || panic!()).is_none());
-    for id in 2..=QUEUE + 1 {
-        let row = tracker.observe(state(id), || Some(QpcTick(id as i64)), pixels).unwrap();
+#[cfg(test)]
+mod r17_cursor {
+    use super::*;
+    use std::cell::Cell;
+
+    fn start() -> (Writer, Tracker) {
+        let (writer, port) = Writer::connect(Default::default(), Default::default());
+        let mut tracker = Tracker::start(port);
+        tracker.standards = vec![(1, "arrow")];
+        (writer, tracker)
+    }
+
+    fn state(handle: usize) -> State {
+        State { handle, approved: true, visible: true, suppressed: false }
+    }
+
+    fn pixels() -> Option<Pixels> {
+        Some(Pixels { width: 1, height: 1, hotspot: (0, 0), rgba: vec![255; 4], invert: None })
+    }
+
+    fn submit(t: &mut Tracker, id: usize, at: i64) {
+        let row = t.observe(state(id), || Some(QpcTick(at)), pixels).expect("missing observation");
+        assert_eq!(row.received(), QpcTick(at));
         assert!(matches!(row.kind, ResultKind::State { asset: CustomAsset::Pending }));
     }
-    let next = state(QUEUE + 2);
-    let full = tracker.observe(next, || Some(QpcTick(10)), pixels).unwrap();
-    assert!(matches!(full.kind, ResultKind::State { asset: CustomAsset::Pending }));
-    assert_eq!(tracker.pending.len(), QUEUE);
-    let first = writer.jobs.try_recv().unwrap();
-    assert_eq!(first.observed.state.handle, 3);
-    writer.returning.send(Completion { observed: first.observed, resolved: None, kind: ResultKind::Asset });
-    assert_eq!(tracker.results().len(), 1);
-    assert_eq!(tracker.pending.len(), QUEUE - 1);
-    assert!(tracker.observe(next, || panic!(), || panic!()).is_none());
+
+    fn full() -> (Writer, Tracker) {
+        let (w, mut t) = start();
+        assert_eq!(QUEUE, 4);
+        for id in 2..=5 { submit(&mut t, id, id as i64); }
+        (w, t)
+    }
+
+    // Hold a real job outside the FIFO to model PNG work without thread timing.
+    fn reply(w: &Writer, job: Job) {
+        w.returning.send(Completion { observed: job.observed, resolved: None, kind: ResultKind::Asset });
+    }
+
+    fn drain(w: &mut Writer, t: &mut Tracker) -> Vec<usize> {
+        let mut ids = Vec::new();
+        while let Ok(job) = w.jobs.try_recv() {
+            reply(w, job);
+            ids.extend(t.results().iter().map(|row| row.observed.state.handle));
+        }
+        assert!(t.pending.is_empty());
+        ids
+    }
+
+    #[test]
+    fn standard_cursor_skips_pixels_and_full_fifo_preserves_admitted_jobs() {
+        let (mut w, mut t) = start();
+        let standard = t.observe(state(1), || Some(QpcTick(1)), || panic!()).unwrap();
+        assert_eq!(standard.observed.standard, Some("arrow"));
+        assert!(matches!(standard.kind, ResultKind::State { asset: CustomAsset::NotNeeded }));
+        assert!(t.observe(state(2), || None, || panic!()).is_none());
+        for id in 2..=5 { submit(&mut t, id, id as i64); }
+        let reads = Cell::new(0);
+        let row = t.observe(state(6), || Some(QpcTick(10)), || {
+            reads.set(reads.get() + 1);
+            pixels()
+        }).unwrap();
+        assert_eq!(row.received(), QpcTick(10));
+        assert_eq!(t.pending.len(), QUEUE);
+        let ids = drain(&mut w, &mut t);
+        eprintln!("PERF_LAST phase=cursor_full reads={} returned={ids:?}", reads.get());
+        assert_eq!(ids, [2, 3, 4, 5]);
+        assert_eq!(reads.get(), 0);
+        assert!(matches!(row.kind, ResultKind::State { asset: CustomAsset::Unavailable(_) }));
+    }
+
+    #[test]
+    fn active_png_preserves_every_admitted_reply() {
+        let (mut w, mut t) = full();
+        let active = w.jobs.try_recv().unwrap();
+        let fifth = t.observe(state(6), || Some(QpcTick(6)), pixels).unwrap();
+        let admitted = matches!(fifth.kind, ResultKind::State { asset: CustomAsset::Pending });
+        reply(&w, active);
+        let mut ids: Vec<_> = t.results().iter().map(|r| r.observed.state.handle).collect();
+        ids.extend(drain(&mut w, &mut t));
+        eprintln!("PERF_LAST phase=cursor_active fifth_pending={admitted} returned={ids:?}");
+        let mut expected = vec![2, 3, 4, 5];
+        if admitted { expected.push(6); }
+        assert_eq!(ids, expected, "an admitted observation lost its reply");
+        assert!(!admitted, "active PNG counts towards the limit");
+    }
+
+    #[test]
+    fn unread_results_still_occupy_slots() {
+        let (mut w, mut t) = full();
+        while let Ok(job) = w.jobs.try_recv() { reply(&w, job); }
+        let row = t.observe(state(6), || Some(QpcTick(6)), pixels).unwrap();
+        let queued = w.pending();
+        let ids: Vec<_> = t.results().iter().map(|r| r.observed.state.handle).collect();
+        eprintln!("PERF_LAST phase=cursor_unread queued={queued} returned={ids:?}");
+        assert_eq!(ids, [2, 3, 4, 5]);
+        assert!(!queued, "unread replies still count");
+        assert!(matches!(row.kind, ResultKind::State { asset: CustomAsset::Unavailable(_) }));
+        submit(&mut t, 6, 7);
+        assert_eq!(drain(&mut w, &mut t), [6]);
+    }
+
+    #[test]
+    fn retry_once_on_fresh_sample_after_consumption() {
+        let (mut w, mut t) = full();
+        let _ = t.observe(state(6), || Some(QpcTick(6)), pixels).unwrap();
+        for at in 7..10 {
+            assert!(t.observe(state(6), || Some(QpcTick(at)), || panic!("duplicate read")).is_none());
+        }
+        assert!(t.current_hint().is_some());
+        let job = w.jobs.try_recv().unwrap();
+        reply(&w, job);
+        assert_eq!(t.results().len(), 1);
+        let retry = t.observe(state(6), || Some(QpcTick(10)), pixels);
+        eprintln!("PERF_LAST phase=cursor_retry retried={}", retry.is_some());
+        let row = retry.expect("same visible shape must retry");
+        assert!(matches!(row.kind, ResultKind::State { asset: CustomAsset::Pending }));
+        assert_eq!(row.received(), QpcTick(10));
+        assert!(t.observe(state(6), || Some(QpcTick(11)), || panic!()).is_none());
+        for id in [3, 4, 5, 6] {
+            let job = w.jobs.try_recv().unwrap();
+            assert_eq!(job.observed.state.handle, id);
+            reply(&w, job);
+            let rows = t.results();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].received(), QpcTick(if id == 6 { 10 } else { id as i64 }));
+        }
+        assert!(!w.pending() && t.pending.is_empty());
+    }
+
+    #[test]
+    fn retry_respects_current_visibility_approval_and_shape() {
+        for next in [State { visible: false, ..state(6) }, State { approved: false, ..state(0) },
+            state(1), state(7)] {
+            let (mut w, mut t) = full();
+            let _ = t.observe(state(6), || Some(QpcTick(6)), pixels).unwrap();
+            let job = w.jobs.try_recv().unwrap();
+            reply(&w, job);
+            assert_eq!(t.results().len(), 1);
+            let row = t.observe(next, || Some(QpcTick(7)), || {
+                assert_eq!(next.handle, 7);
+                pixels()
+            }).unwrap();
+            assert!(row.observed.state == next);
+            assert!(t.observe(next, || Some(QpcTick(8)), || panic!()).is_none());
+            let mut expected = vec![3, 4, 5];
+            if next.handle == 7 {
+                assert!(matches!(row.kind, ResultKind::State { asset: CustomAsset::Pending }));
+                expected.push(7);
+            } else {
+                assert!(matches!(row.kind, ResultKind::State { asset: CustomAsset::NotNeeded }));
+            }
+            assert_eq!(drain(&mut w, &mut t), expected);
+        }
+    }
+
+    #[test]
+    fn pause_preserves_active_tombstone_and_equal_stamp_order() {
+        let (mut w, mut t) = start();
+        submit(&mut t, 2, 10);
+        let active = w.jobs.try_recv().unwrap();
+        t.reset_observation(QpcTick(10));
+        for id in 3..=5 { submit(&mut t, id, 20); }
+        let _ = t.observe(state(6), || Some(QpcTick(21)), pixels).unwrap();
+        reply(&w, active);
+        let withdrawn = t.results();
+        let ids = drain(&mut w, &mut t);
+        eprintln!("PERF_LAST phase=cursor_pause withdrawn_returned={} resumed={ids:?}", withdrawn.len());
+        assert!(withdrawn.is_empty(), "withdrawn reply escaped after resume");
+        assert_eq!(ids, [3, 4, 5]);
+    }
+
+    #[test]
+    fn stop_expires_only_admitted_live_jobs_at_capacity() {
+        use std::{future::Future, pin::pin, task::{Context, Poll, Waker}};
+        let (mut w, mut t) = full();
+        let first = w.jobs.try_recv().unwrap();
+        reply(&w, first);
+        let active = w.jobs.try_recv().unwrap();
+        t.reset_observation(QpcTick(5));
+        let _ = t.observe(state(6), || Some(QpcTick(6)), pixels).unwrap();
+        let wait = Cell::new(Duration::ZERO);
+        let mut cx = Context::from_waker(Waker::noop());
+        let polled = {
+            let mut close = pin!(t.close_until(&wait, Instant::now()));
+            close.as_mut().poll(&mut cx)
+        };
+        let Poll::Ready(rows) = polled else { panic!("expired Stop suspended"); };
+        let ids: Vec<_> = rows.iter().map(|r| r.observed.state.handle).collect();
+        eprintln!("PERF_LAST phase=cursor_stop returned={ids:?}");
+        assert_eq!(ids, [2, 3, 4]);
+        assert!(rows.iter().all(|r| r.resolved.is_none()));
+        assert!(w.jobs.is_closed() && t.pending.is_empty());
+        reply(&w, active);
+        assert!(t.results().is_empty());
+    }
 }
 
 #[test]

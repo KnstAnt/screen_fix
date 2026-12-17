@@ -18,7 +18,8 @@ use super::{ProbeError, encode, pixels, stage, unavailable, video};
 
 pub(super) const HARDWARE_CONVERSIONS: usize = 2;
 /// Downstream leases exclude the converter's own output surfaces.
-const VIDEO_INPUTS: usize = video::SELECTION_FRAMES + video::OBSERVATION_QUEUE + encode::MAX_INPUTS;
+/// Keep the two existing spare inputs independent of the delivery channel.
+const VIDEO_INPUTS: usize = video::SELECTION_FRAMES + 2 + encode::MAX_INPUTS;
 
 #[derive(Clone, Copy)]
 pub(super) struct VideoFormat {

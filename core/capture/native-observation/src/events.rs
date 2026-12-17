@@ -137,6 +137,12 @@ pub struct Notifications {
     notices: Arc<ConcurrentQueue<Notice>>,
 }
 
+// A pass ends on the first empty read or after one FIFO capacity.
+// Leave every unread notice in the producer's queue until the next request.
+fn drain_notices(queue: &ConcurrentQueue<Notice>) -> impl Iterator<Item = Notice> + '_ {
+    std::iter::from_fn(|| queue.pop().ok()).take(QUEUE_LENGTH)
+}
+
 impl Notifications {
     pub fn start() -> Result<Self, StartError> { Self::open(false) }
     pub fn start_scoped() -> Result<Self, StartError> { Self::open(true) }
@@ -165,9 +171,8 @@ impl Notifications {
             threads: [main_thread, locations_thread], progress, notices })
     }
 
-    pub fn drain(&self) -> impl Iterator<Item = Notice> + use<> {
-        let batch: [Option<Notice>; QUEUE_LENGTH] = std::array::from_fn(|_| self.notices.pop().ok());
-        batch.into_iter().flatten()
+    pub fn drain(&self) -> impl Iterator<Item = Notice> + '_ {
+        drain_notices(&self.notices)
     }
 
     /// Lost notices since the last drain.
@@ -256,10 +261,9 @@ impl BufferContext {
         Ok(Self { hooks: Some(hooks), pending, notices, lost: LossCounter::default(), location_losses, stop, locations, stop_wake })
     }
 
-    pub fn drain(&self) -> impl Iterator<Item = Notice> + use<> {
+    pub fn drain(&self) -> impl Iterator<Item = Notice> + '_ {
         flush_pending(&self.pending.0, &self.notices, &|span| self.lost.note(span), None);
-        let batch: [Option<Notice>; QUEUE_LENGTH] = std::array::from_fn(|_| self.notices.pop().ok());
-        batch.into_iter().flatten()
+        drain_notices(&self.notices)
     }
 
     pub fn take_loss(&mut self) -> Option<LossSpan> {
@@ -314,8 +318,8 @@ impl DisplayNotices {
 }
 
 impl ForegroundInbox {
-    pub fn drain(&self) -> Vec<Notice> {
-        std::iter::from_fn(|| self.0.notices.pop().ok()).take(QUEUE_LENGTH).collect()
+    pub fn drain(&self) -> impl Iterator<Item = Notice> + '_ {
+        drain_notices(&self.0.notices)
     }
     pub fn take_loss(&self) -> Option<LossSpan> {
         self.0.lost.take()
@@ -724,6 +728,22 @@ mod foreground_tests {
     }
 
     #[test]
+    fn r17_winevent_direct_foreground_final_drain() {
+        let observer = Arc::new(Observer::default());
+        let (mut owner, inbox) = local_foreground(observer.clone());
+        for id in 1..=4 {
+            owner.pending.get_mut().push(Notice { window: WindowId(id), receipt: QpcTick(50),
+                event: EVENT_SYSTEM_FOREGROUND, ..EMPTY });
+            if id == 2 { owner.flush(); }
+        }
+        owner.finish();
+        assert_eq!(observer.closed.get(), Some(ForegroundExit::Stopped));
+        assert!(!inbox.running());
+        assert_eq!(inbox.drain().map(|n| n.window.0).collect::<Vec<_>>(), [1,2,3,4]);
+        assert!(inbox.drain().next().is_none());
+    }
+
+    #[test]
     fn r17_winevent_same_tick_delivery_and_eviction() {
         #[derive(Default)]
         struct Seen(RefCell<Vec<Notice>>);
@@ -759,14 +779,14 @@ mod foreground_tests {
         }
         let observed: Vec<_> = expected.iter().copied().filter(|n| n.event != EVENT_OBJECT_FOCUS).collect();
         assert_eq!(*seen.0.borrow(), observed);
-        let delivered = inbox.drain();
+        let delivered = inbox.drain().collect::<Vec<_>>();
         assert_eq!(delivered.as_slice(), &expected[3..]);
-        assert!(inbox.drain().is_empty());
+        assert!(inbox.drain().next().is_none());
         // Normal shutdown flushes the final accepted callback once.
         let tail = Notice { event: EVENT_SYSTEM_DESKTOPSWITCH, receipt: QpcTick(121_000), ..EMPTY };
         owner.pending.get_mut().push(tail);
         owner.finish();
-        assert_eq!(inbox.drain(), vec![tail]);
+        assert_eq!(inbox.drain().collect::<Vec<_>>(), vec![tail]);
         assert_eq!(seen.0.borrow().last(), Some(&tail));
         assert_eq!(seen.0.borrow().len(), observed.len() + 1);
         assert!(!inbox.running());
@@ -813,10 +833,10 @@ mod foreground_tests {
         ring.overflow = Some(LossSpan::at(QpcTick(17)));
         owner.flush();
         assert_eq!(inbox.take_loss(), Some(LossSpan { first: QpcTick(17), last: QpcTick(17), count: 2 }));
-        assert!(inbox.drain().is_empty());
+        assert!(inbox.drain().next().is_none());
         owner.finish();
         assert_eq!(observer.0.get(), 2);
-        let notices = inbox.drain();
+        let notices = inbox.drain().collect::<Vec<_>>();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].window, WindowId(42));
         assert_eq!(inbox.take_loss(), None);
@@ -934,7 +954,7 @@ mod foreground_tests {
         assert_eq!(observer.closed.get(), Some(ForegroundExit::Unexpected));
         assert!(!inbox.running());
         assert_eq!(inbox.take_loss(), Some(LossSpan::at(QpcTick(10))));
-        let tail = inbox.drain();
+        let tail = inbox.drain().collect::<Vec<_>>();
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].receipt, QpcTick(20));
         drop(inbox);
@@ -987,9 +1007,9 @@ mod foreground_tests {
         observed.closed(ForegroundExit::Stopped);
         drop(send);
         assert!(!inbox.running());
-        assert_eq!(inbox.drain().iter().map(|n| n.window.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(inbox.drain().map(|n| n.window.0).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(inbox.take_loss(), Some(LossSpan::at(QpcTick(15))));
-        assert!(inbox.drain().is_empty());
+        assert!(inbox.drain().next().is_none());
         assert_eq!(inbox.take_loss(), None);
         assert_eq!(observer.closed.get(), Some(ForegroundExit::Stopped));
     }
@@ -1041,8 +1061,12 @@ mod foreground_tests {
         drop(enrichment);
         assert!(inbox.running());
         foreground.finish();
-        let _accepted_tail = inbox.drain();
+        inbox.drain().for_each(drop);
         assert_eq!(observer.closed.get(), Some(ForegroundExit::Stopped));
         assert!(!inbox.running());
     }
 }
+
+#[cfg(test)]
+#[path = "winevent_direct_tests.rs"]
+mod direct_tests;

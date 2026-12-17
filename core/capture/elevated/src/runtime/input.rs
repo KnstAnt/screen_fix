@@ -14,14 +14,14 @@ use screen_fix_native_observation::{
 use screen_fix_protocol::{
     QpcFrequency, QpcTick,
     ipc::{
-        HelperFailure, HelperFailureStage, HelperToCore, InputRegistration, Producer,
+        HelperFailure, HelperFailureStage, HelperToCore, InputRegistration, CollectedInput, ForegroundAtReceipt, Producer,
         elevated::{GrantedInput, HeldSnapshot, InputEvidence, VisitBinding, runtime::CoverageReason},
     },
 };
 
 use crate::win::{Failure, Result};
 
-use super::{grant::{BoundFocus, Grant, InputLoss}, timing::INPUT_HOLDBACK, witness::{HeldAccess, coarse_lower}};
+use super::{grant::{BoundFocus, Grant, InputLoss}, witness::HeldAccess};
 
 pub(super) use screen_fix_native_observation::channel::EVIDENCE_SLOTS as SLOTS;
 
@@ -65,7 +65,6 @@ impl Native {
             let wake = unsafe { BorrowedHandle::borrow_raw(grant.stop_event().raw()) };
             let mut output = Output {
                 sink: Sink { grant: Arc::clone(&grant), send, focus: initial }, updates, ready, owner_wake, backlog: Backlog::default(),
-                raw_source: None,
             };
             input::run_with_scopes(Settings { qpc_frequency: frequency, pen_hid }, owner, wake, &mut output, Some((hook, raw)))
         }).map_err(|_| Failure::Supervisor)?;
@@ -102,10 +101,6 @@ struct Output {
     owner_wake: Arc<fifo::Wake>,
     /// Pending gaps and status records waiting for queue room (E3).
     backlog: Backlog,
-    /// Source lower bound of the latest Raw Input record with a message time.
-    /// Records drained from the Raw Input buffer after it have no message
-    /// time and were queued after it, so it bounds their source time too.
-    raw_source: Option<QpcTick>,
 }
 
 /// The egress queue of the current binding. It is apart from the backlog,
@@ -134,11 +129,15 @@ impl Collector for Output {
             let grant = &self.sink.grant;
             let visit = self.sink.focus.visit;
             let serial = grant.scope_serial();
-            if proof.is_some_and(|proof| proof.serial != serial) { return Ok(()); }
             let target = visit.foreground;
-            if proof != Some(HookForeground { window: target.window, pid: target.process.pid.get(), thread: target.thread.get(), serial }) {
-                grant.mark_uncertain(&self.sink.focus);
-                return Ok(());
+            match proof {
+                Some(p) if p.serial != serial => return Ok(()),
+                Some(p) if p.window == target.window && p.pid == target.process.pid.get()
+                    && p.thread == target.thread.get() => {}
+                _ => {
+                    grant.mark_uncertain(&self.sink.focus);
+                    return Ok(());
+                }
             }
         }
         self.offer_current(record)
@@ -151,6 +150,7 @@ impl Collector for Output {
 
     fn flush(&mut self) -> std::result::Result<(), NativeError> {
         self.receive_focus();
+        if self.backlog.is_empty() { return Ok(()); }
         let sink = &self.sink;
         if sink.grant.read_floor(false).is_err() || sink.focus.abort.check().is_err() { return Ok(()) }
         self.backlog.flush(Producer::ALL, |record| sink.offer(record)).map(drop)
@@ -164,7 +164,6 @@ impl Output {
         if let Ok(next) = self.updates.try_recv() {
             if next.visit != self.sink.focus.visit {
                 self.backlog.discard_status();
-                self.raw_source = None;
             }
             self.sink.focus = next;
         }
@@ -175,11 +174,7 @@ impl Output {
         let floor = self.sink.grant.read_floor(false).ok().filter(|_| self.sink.focus.native.is_some() && self.sink.focus.abort.check().is_ok());
         // A native gap is never dropped: outside the open scope it waits as a
         // pending loss (E3).
-        let Some(floor) = floor else {
-            if matches!(record, HelperToCore::Gap(_)) { self.backlog.drop_record(&record); }
-            return Ok(());
-        };
-        if !self.eligible(&record, visit, floor) {
+        if !floor.is_some_and(|floor| self.eligible(&record, visit, floor)) {
             if matches!(record, HelperToCore::Gap(_)) { self.backlog.drop_record(&record); }
             return Ok(());
         }
@@ -189,40 +184,27 @@ impl Output {
         self.backlog.offer(record, |record| sink.offer(record))
     }
 
-    fn eligible(&mut self, record: &HelperToCore, visit: VisitBinding, floor: QpcTick) -> bool {
+    fn eligible(&self, record: &HelperToCore, visit: VisitBinding, floor: QpcTick) -> bool {
         let grant = &self.sink.grant;
         match record {
             HelperToCore::Input(input) => {
-                let horizon = floor.0.saturating_add(grant.session().lifetime.ticks(INPUT_HOLDBACK).unwrap_or(0));
-                if input.receipt.qpc.0 <= horizon { return false; }
-                let raw = input.sample.producer().raw_input();
-                let source = match input.receipt.message_tick_ms {
-                    Some(tick) => {
-                        let source = coarse_lower(tick.0, &grant.session().lifetime);
-                        if raw { self.raw_source = source; }
-                        source
-                    }
-                    None if raw => self.raw_source,
-                    None => None,
+                let expected = ForegroundAtReceipt {
+                    window: visit.foreground.window,
+                    process: visit.foreground.process,
+                    focus: self.sink.focus.native,
                 };
-                let in_scope = source.is_some_and(|source| source > floor && source <= input.receipt.qpc)
-                    && match input.sample.producer() {
-                        producer if producer.raw_input() => input.foreground_at_receipt.is_some_and(|foreground| {
-                            let target = visit.foreground;
-                            foreground.window == target.window && foreground.process == target.process
-                                && foreground.focus == self.sink.focus.native
-                        }),
-                        _ => true,
-                    };
-                if !in_scope {
-                    // No details or event counts from ambiguous input leave this process.
-                    grant.input_loss(&self.sink.focus, InputLoss {
-                        before: source.unwrap_or(grant.armed_qpc()).min(input.receipt.qpc),
-                        reason: CoverageReason::UncertifiedSource,
-                        gap: None,
-                    });
+                match scope_decision(input, floor, expected) {
+                    ScopeDecision::Accept => true,
+                    ScopeDecision::BeforeSnapshot => false,
+                    ScopeDecision::Resync => {
+                        grant.input_loss(&self.sink.focus, InputLoss {
+                            before: input.receipt.qpc,
+                            reason: CoverageReason::UncertifiedSource,
+                            gap: None,
+                        });
+                        false
+                    }
                 }
-                in_scope
             }
             HelperToCore::DeviceArrived { receipt, .. } | HelperToCore::DeviceRemoved { receipt, .. } => receipt.qpc > floor,
             HelperToCore::Gap(gap) => gap.first_qpc > floor,
@@ -249,3 +231,21 @@ impl Sink {
         }
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum ScopeDecision { Accept, BeforeSnapshot, Resync }
+
+fn scope_decision(input: &CollectedInput, floor: QpcTick, expected: ForegroundAtReceipt) -> ScopeDecision {
+    // The held snapshot includes the boundary. Buffered Raw records need no tick anchor.
+    if input.receipt.qpc <= floor {
+        ScopeDecision::BeforeSnapshot
+    } else if input.sample.producer().raw_input() && input.foreground_at_receipt != Some(expected) {
+        ScopeDecision::Resync
+    } else {
+        ScopeDecision::Accept
+    }
+}
+
+#[cfg(test)]
+#[path = "motion_resync_tests.rs"]
+mod motion_resync_tests;

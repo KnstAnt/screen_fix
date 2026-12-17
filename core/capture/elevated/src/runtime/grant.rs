@@ -630,15 +630,14 @@ impl Grant {
 
 
 #[cfg(test)]
-mod report_order_tests {
+pub(super) mod report_order_tests {
     use super::*;
 
     use screen_fix_protocol::{AdmissionEpoch, FocusGeneration, WindowId, ipc::{ProcessInstance, elevated::WindowInstance}};
     use std::num::NonZeroU32;
 
-    #[test]
-    fn delayed_report_retains_original_visit() {
-        let visit = VisitBinding {
+    fn binding() -> VisitBinding {
+        VisitBinding {
             epoch: AdmissionEpoch(1), source_generation: NonZeroU64::MIN, grant: NonZeroU64::MIN,
             witness_revision: 1, focus_generation: FocusGeneration(1), focus_revision: 1,
             resync_revision: NonZeroU64::MIN,
@@ -646,7 +645,31 @@ mod report_order_tests {
                 window: WindowId(1), thread: NonZeroU32::MIN,
                 process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 },
             },
-        };
+        }
+    }
+
+    // Only the owner handshake and native grant checks are modeled. Use
+    // the real loss accumulator and reset it exactly as replace_binding does.
+    pub(in crate::runtime) fn resync_probe() -> impl FnMut(QpcTick) {
+        let (senders, mut progress) = DeliveredProgress::channel(&Arc::default(), binding());
+        move |before| {
+            let _keep_open = &senders;
+            let previous = progress.binding();
+            assert!(progress.input_loss.is_none() && progress.earliest.is_none());
+            progress.record(LossReport::Input(InputLoss {
+                before, reason: CoverageReason::UncertifiedSource, gap: None,
+            }));
+            assert_eq!(progress.input_loss.unwrap().before, before);
+            let revision = NonZeroU64::new(previous.resync_revision.get() + 1).unwrap();
+            progress.rebind(VisitBinding { resync_revision: revision, ..previous });
+            assert!(progress.input_loss.is_none());
+            assert_eq!(progress.binding().resync_revision, revision);
+        }
+    }
+
+    #[test]
+    fn delayed_report_retains_original_visit() {
+        let visit = binding();
         let next = VisitBinding { focus_revision: 2, ..visit };
         let (tx, rx) = std::sync::mpsc::sync_channel(REPORT_CAPACITY);
         let (_, mut progress) = DeliveredProgress::channel(&Arc::default(), visit);

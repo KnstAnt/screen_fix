@@ -351,6 +351,7 @@ pub(super) struct Context<'a> {
     ordinary_access: VecDeque<(ProcessInstance, Instant, Result<screen_fix_elevated::ForegroundAccess, AccessUnknown>)>,
     scrubber: MetadataScrubber,
     timeline: VisitTimeline,
+    pub(super) input_cuts: Vec<crate::package::journal::InputRange>,
     hung: hung::Hung,
     observed_foreground_window: WindowId,
     observed_foreground: Option<WindowProcess>,
@@ -378,12 +379,26 @@ impl<'a> Context<'a> {
             routes: DisplayRoutes::new(config, topology, now),
             future_notices: VecDeque::with_capacity(FUTURE_NOTICE_LIMIT),
             approvals: ApprovedProcesses::new(config.profile()), ordinary_access: VecDeque::with_capacity(ACCESS_CACHE_LIMIT), scrubber,
-            timeline: VisitTimeline::new(),
+            timeline: VisitTimeline::new(), input_cuts: Vec::new(),
             hung: hung::Hung::new(now), observed_foreground_window: WindowId(0),
             observed_foreground: None, next_sweep: now,
             #[cfg(feature = "dev-log")] refresh_diagnostics: Default::default(),
             started: false,
         })
+    }
+
+    // Process the last ordinary notices before Pause resets the visit or Stop seals Input.
+    pub fn close_input_visit(&mut self, receipt: Receipt, end: QpcTick) -> Result<(), ProbeError> {
+        let Some(old) = self.timeline.current().filter(|v| !v.is_elevated()) else { return Ok(()) };
+        let (notices, lost) = self.take_notices(receipt, end);
+        let scan = self.scan_notices(&notices);
+        if (scan.invalidated || lost != 0 || self.queries.changed())
+            && let Some(cut) = ordinary_input_cut(receipt, old, self.timeline.swept(), end,
+                &notices, !scan.foreground && lost == 0)?
+        {
+            self.input_cuts.push(cut);
+        }
+        Ok(())
     }
 
     pub fn pause(&mut self, at: QpcTick) -> Result<u64, ProbeError> {
@@ -695,7 +710,20 @@ impl<'a> Context<'a> {
         refresh_trace.mark("routes");
         if sweep || foreground_changed || hung_sampled {
             let facts = PollFacts { foreground, invalidated, foreground_changed, display_changed };
+            let previous = self.timeline.current();
+            let verified = self.timeline.swept();
             let approved = self.sweep_foreground(&facts, now, at, origin, &mut output)?;
+            if let Some(old) = previous.filter(|visit| !visit.is_elevated())
+                && self.timeline.current().is_none_or(|visit| visit.generation != old.generation)
+            {
+                // A focus-only change affects keys and text, never an unrelated pointer action.
+                // UIA has no source timestamp. Bound it by the last verified observation.
+                let keys_only = !interrupted && approved.is_some_and(|new| new.process == old.foreground.process);
+                let end = self.timeline.focus_boundary().unwrap_or(at);
+                if let Some(cut) = ordinary_input_cut(receipt, old, verified, end, &notices, keys_only)? {
+                    self.input_cuts.push(cut);
+                }
+            }
             if foreground_changed {
                 let row = self.foreground_row(approved, &facts.foreground, &notices, lost, receipt)?;
                 output.push(row);
@@ -1501,6 +1529,24 @@ fn pin_notice(mut notice: Notice, receipt: Receipt) -> Notice {
     notice
 }
 
+fn ordinary_input_cut(receipt: Receipt, old: Visit, verified: Option<QpcTick>, end: QpcTick,
+    notices: &[Notice], keys_only: bool,
+) -> Result<Option<crate::package::journal::InputRange>, crate::protocol::ClockRangeError> {
+    let fallback = verified.unwrap_or(old.started_at).max(old.started_at);
+    let first = notices.iter().filter(|n| match n.event {
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH => true,
+        EVENT_OBJECT_FOCUS => keys_only && (n.thread == 0 || n.thread == old.foreground.thread.get()
+            || old.native.is_some_and(|native| native.focus.thread.get() == n.thread)),
+        _ => false,
+    }).map(|n| notice_interval(*n, receipt).map_or(fallback, |(lo, _)| lo.min(n.receipt)))
+        .min().unwrap_or(fallback).max(old.started_at).max(receipt.boundary.qpc);
+    if first >= end { return Ok(None); }
+    Ok(Some(crate::package::journal::InputRange {
+        epoch: receipt.boundary.epoch, keys_only, start: receipt.clock.time(first)?,
+        end: SessionTimeUs(receipt.clock.time(QpcTick(end.0 - 1))?.0.saturating_add(1)),
+    }))
+}
+
 fn notice_interval(notice: Notice, receipt: Receipt) -> Option<(QpcTick, QpcTick)> {
     pin_notice(notice, receipt).timing?.interval
 }
@@ -1893,3 +1939,7 @@ pub(super) mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "context/winevent_direct_tests.rs"]
+mod winevent_direct_tests;

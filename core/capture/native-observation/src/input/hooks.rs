@@ -263,6 +263,19 @@ fn callback_qpc() -> i64 {
     ticks
 }
 
+fn backlog_timeout(timeout: u32, keyboard: &HookRing, pointer: &HookRing) -> u32 {
+    if timeout != 0 && [keyboard, pointer].iter().any(|ring|
+        ring.read.load(Relaxed) != ring.write.load(Acquire)) { 0 } else { timeout }
+}
+
+pub(super) fn poll_timeout(timeout: u32) -> u32 {
+    backlog_timeout(timeout, &KEYBOARD, &POINTER)
+}
+
+#[cfg(test)]
+#[path = "collector_tests.rs"]
+mod collector_tests;
+
 struct HookRing {
     write: AtomicU64,
     read: AtomicU64,

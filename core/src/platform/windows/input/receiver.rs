@@ -6,7 +6,7 @@ use crate::{
     capture::{
         context::ControllerHint,
         input::{
-            ControlChords, ControlNotice, Discarded, HeldBoundary, InputGap,
+            ControlChords, Discarded, HeldBoundary, InputGap,
             InputMatcher, InputStep, Key, MotionSampler,
             NormalizedInput, PendingInput, PhysicalHeld, Sampled, ScanCode, ScanPrefix,
             modifier_bit, modifier_of, startup_modifier,
@@ -38,7 +38,7 @@ use super::super::{context::{ConfirmedText, Context, Visit}, elevated::InputCert
 
 /// A producer without progress for this long, suspend excluded, opens a
 /// `producer_stall` blind interval (§6.2 row 11, G).
-const STALL_BLIND: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const STALL_BLIND: std::time::Duration = std::time::Duration::from_millis(250);
 /// The REL-5 heartbeat interval: a stall this long is an input activity loss (L).
 const STALL_LOSS: std::time::Duration = std::time::Duration::from_secs(5);
 /// Resync not performed this long after its request opens `resync_unavailable`.
@@ -292,7 +292,6 @@ pub(super) struct Receiver {
     overflow: bool,
     devices: DeviceInventory,
     source: Option<VisitBinding>,
-    source_certificate: Option<InputCertificate>,
     past_hook_loss: HookLoss,
     blinds: Blinds,
     liveness: Liveness,
@@ -318,7 +317,7 @@ impl Receiver {
             physical: PhysicalHeld::default(), gate: Gate::new(injector_hints), sampler: MotionSampler::default(),
             controls: ControlChords::new(hotkey_keys), devices: DeviceInventory::default(),
             hook_health: HookHealth::default(), resync: Resync::new(),
-            source: None, source_certificate: None, past_hook_loss: HookLoss::default(),
+            source: None, past_hook_loss: HookLoss::default(),
             blinds: Blinds::default(), liveness: Liveness::new(),
             foreground_blind: false, foreground_losses: [ProducerLoss::default(); Producer::ALL.len()],
             optional_lost: Vec::new(), helper_checked: QpcTick(0),
@@ -445,34 +444,22 @@ impl Receiver {
         if self.elevated_hook_loss().is_some_and(|before| certificate.before > before) {
             return false;
         }
-        self.source_certificate = Some(certificate);
         context.certify_elevated_input(certificate);
         true
     }
 
-    pub fn accept_elevated(
-        &mut self, record: InputEvidence, receipt: Receipt, closing: Option<AdmissionBoundary>,
+    pub fn register_elevated(
+        &mut self, visit: VisitBinding, record: InputEvidence, receipt: Receipt, closing: Option<AdmissionBoundary>,
         context: &mut Context<'_>,
     ) -> Result<(), ProbeError> {
-        let Some(certificate) = self.source_certificate else { return Ok(()); };
-        if self.source != Some(certificate.visit) { return Ok(()); }
-        // Producer progress counts only through the certificate's bounds.
-        if matches!(record, InputEvidence::Progress(_)) || record.last_qpc() >= certificate.before {
-            return Ok(());
-        }
+        if self.source != Some(visit) || visit.epoch != receipt.boundary.epoch { return Ok(()); }
         self.accept(record.into(), receipt, closing, context)
     }
 
-    pub fn finish_elevated_delivery(&mut self, receipt: Receipt) -> Result<(), ProbeError> {
-        let Some(certificate) = self.source_certificate else { return Ok(()); };
-        for progress in certificate.producers {
-            // The matcher may consume only the part of each original
-            // producer bound materialized inside this certified delivery.
-            let eligible = progress.before_qpc.min(certificate.before).min(certificate.context_before);
-            let before = receipt.clock.time(eligible)?;
-            self.matcher.progress(progress.producer, before);
+    pub fn finish_elevated_delivery(&mut self, before: SessionTimeUs) {
+        for producer in Producer::ALL {
+            self.matcher.progress(producer, before);
         }
-        Ok(())
     }
 
     /// Pause and helper shutdown may both drain the retiring opening.
@@ -711,7 +698,6 @@ impl Receiver {
             }
         }
         self.source = source;
-        self.source_certificate = None;
         if source.is_some() {
             self.devices.ids.new_elevated_owner();
         }
@@ -741,10 +727,6 @@ impl Receiver {
                 || (notice.outcome == ControlOutcome::ResumeRequested && notice.activation.at <= receipt.boundary.qpc)
             {
                 self.controls.start_chord();
-            } else {
-                let at = receipt.clock.time(notice.activation.at)?;
-                let control = ControlNotice { virtual_key: notice.activation.virtual_key, message_tick: notice.activation.message_tick };
-                self.controls.confirm(control, at);
             }
         }
         if let Some(before) = prefix.before {
@@ -816,7 +798,7 @@ impl Receiver {
         if let Some(bound) = self.matcher.unresolved_before() {
             self.process_samples(|sampler, emit| sampler.advance(bound.min(admitted_through), emit));
         }
-        self.release_controls(self.sampled_before().map(|bound| bound.min(admitted_through)), admitted_through, false);
+        self.release_controls(admitted_through, false);
     }
 
     pub fn try_synchronize(&mut self, receipt: Receipt, now: SessionTimeUs, context: &Context<'_>) -> Result<(), ProbeError> {
@@ -1003,7 +985,6 @@ impl Receiver {
     pub fn reopen(&mut self, at: SessionTimeUs, hotkey: bool) {
         self.matcher.reopen();
         self.resync.reopen(at);
-        self.source_certificate = None;
         self.hook_health.reopen();
         self.provisional.clear_motion();
         self.controls.reopen(hotkey);
@@ -1035,7 +1016,7 @@ impl Receiver {
             && let Some(step) = self.matcher.finish(limit)
         { self.consume(step); }
         self.process_samples(|sampler, emit| sampler.flush(emit));
-        self.release_controls(Some(cutoff), cutoff, true);
+        self.release_controls(cutoff, true);
         self.controls.close_interval(cutoff);
         self.physical.invalidate();
         let hook_before = self.elevated_hook_loss();
@@ -1119,7 +1100,7 @@ impl Receiver {
                 if let InputSample::Hid(report) = &input.first.packet.sample && crate::capture::input::pen::continuity_uncertain(report) {
                     self.flush_motion();
                     let at = input.first.time.recv_t_us;
-                    self.release_controls(Some(at), at, true);
+                    self.release_controls(at, true);
                     self.physical.invalidate_pen(report.device);
                     self.gate.boundary(input.first.time.recv_t_us, HeldBoundary::HidReportUnavailable,
                         Selection::PenDevice(report.device), &mut self.provisional);
@@ -1158,7 +1139,7 @@ impl Receiver {
             InputStep::DeviceRemoved { id, at } => {
                 self.flush_motion();
                 self.controls.note_loss(at);
-                self.release_controls(Some(at), at, true);
+                self.release_controls(at, true);
                 self.controls.close_interval(at);
                 self.physical.remove(id);
                 self.gate.boundary(at, HeldBoundary::DeviceRemoved, Selection::Removed(id), &mut self.provisional);
@@ -1169,7 +1150,7 @@ impl Receiver {
             InputStep::Synchronize { state, at } => {
                 self.flush_motion();
                 self.blinds.close(InputBlindReason::DeviceRemoved, at);
-                self.release_controls(Some(at), at, true);
+                self.release_controls(at, true);
                 let omitted = self.controls.omitted_from_sync(state);
                 let mut edges = self.physical.synchronize(state);
                 edges.retain(|edge| modifier_of(edge.edge.identity).is_none_or(|modifier| omitted & modifier_bit(modifier) == 0));
@@ -1201,7 +1182,7 @@ impl Receiver {
         gaps: impl IntoIterator<Item = Option<InputGap>>,
     ) {
         self.controls.note_loss(through);
-        self.release_controls(Some(at), at, true);
+        self.release_controls(at, true);
         self.close_gap(at, through, reason, gaps);
     }
 
@@ -1240,8 +1221,8 @@ impl Receiver {
         });
     }
 
-    fn release_controls(&mut self, before: Option<SessionTimeUs>, at: SessionTimeUs, closing: bool) {
-        for classified in self.controls.release(before, at, closing) {
+    fn release_controls(&mut self, at: SessionTimeUs, closing: bool) {
+        for classified in self.controls.release(closing) {
             if let Some(boundary) = classified.boundary && (!closing || boundary.at <= at) {
                 self.gate.boundary(classified.input.receipt(),
                     HeldBoundary::RecorderControl, Selection::Modifiers(boundary.modifiers), &mut self.provisional);

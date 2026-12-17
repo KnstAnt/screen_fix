@@ -66,7 +66,7 @@ fn evidence_fifo_drops_oldest_without_failing_the_sender() {
         }
         let (reply, result) = mpsc::sync_channel(1);
         if request_prefix {
-            assert!(recorder.send(Command::Prefix { kind: Flush::Buffered, published: None, reply }));
+            assert!(recorder.send(Command::Prefix { kind: Flush::Buffered, published: None, reply: PrefixReply::Final(reply) }));
         } else {
             assert!(recorder.append(event(0, EVIDENCE_CAPACITY as i64, Eligibility::Forbidden)));
         }
@@ -98,7 +98,7 @@ fn displaced_prefix_closes_its_reply_and_preserves_surviving_appends() {
     let owner = Owner::in_group(&mut group, dir.path("evicted-request.jsonl"), |_| {});
     let recorder = owner.recorder();
     let (reply, result) = mpsc::sync_channel(1);
-    assert!(recorder.send(Command::Prefix { kind: Flush::Buffered, published: None, reply }));
+    assert!(recorder.send(Command::Prefix { kind: Flush::Buffered, published: None, reply: PrefixReply::Final(reply) }));
     for n in 0..EVIDENCE_CAPACITY {
         assert!(recorder.append(event(0, n as i64, Eligibility::Allowed)));
     }
@@ -483,7 +483,7 @@ fn disk_sync_outside_a_prefix_request_covers_only_the_written_rows() {
     let _ = group.service();
     for expected in [1, 2] {
         let (reply, result) = mpsc::sync_channel(1);
-        assert!(recorder.send(Command::Prefix { kind: Flush::Os, published: None, reply }));
+        assert!(recorder.send(Command::Prefix { kind: Flush::Os, published: None, reply: PrefixReply::Final(reply) }));
         let (inspect, state) = mpsc::sync_channel(1);
         assert!(recorder.send(Command::Inspect(inspect)));
         let _ = group.service();
@@ -516,7 +516,9 @@ fn buffered_prefix_has_exact_rows_and_bytes_without_claiming_durability() {
     assert_eq!((first.revision(), second.revision()), (1, 2));
     // A caller can still hold the previous boundary. Reuse the writer's
     // current one without another flush or a false durability claim.
-    let reused = recorder.snapshot_from(Flush::Buffered, Some(first.readable_prefix()), &|| Ok(())).unwrap();
+    let wake = Arc::new(fifo::Wake::default());
+    wake.bind();
+    let reused = recorder.live_snapshot(Some(first.readable_prefix()), &wake, || Ok(()), || None).unwrap();
     assert_eq!((reused.revision(), reused.bytes), (second.revision(), second.bytes));
     assert_eq!(recorder.snapshot_counts(), (3, 2));
     assert!(first.bytes < second.bytes);
@@ -539,8 +541,7 @@ fn paused_reader_keeps_original_prefix_across_new_appends() {
                 let calls = std::cell::Cell::new(0);
                 old.snapshot(crate::package::journal::Flush::Os, &|| {
                     calls.set(calls.get() + 1);
-                    // First check is before enqueue; the second is before receiving
-                    // its prefix. The writer remains free to service later commands.
+                    // Hold the reader after receipt. The writer remains free to append.
                     if calls.get() == 2 { entered.send(()).unwrap(); resume.recv_timeout(std::time::Duration::from_secs(10)).unwrap(); }
                     Ok(())
                 }).unwrap().records.revision
@@ -574,27 +575,12 @@ fn seal_preserves_prefix_reply_already_admitted_to_writer_fifo() {
         let owner = Owner::<Evidence>::start(dir.path("seal-race.jsonl"), |_| {}).unwrap();
         let recorder = owner.recorder();
         assert!(recorder.append(event(0, 10, Eligibility::Allowed)));
-        let (queued, notice) = mpsc::sync_channel(1);
-        let (resume, wait) = mpsc::sync_channel(1);
-        std::thread::scope(|scope| {
-            let snapshot = scope.spawn(move || {
-                let checks = std::cell::Cell::new(0);
-                recorder.snapshot(kind, &|| {
-                    checks.set(checks.get() + 1);
-                    if checks.get() == 2 {
-                        queued.send(()).unwrap();
-                        wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-                    }
-                    Ok(())
-                }).unwrap()
-            });
-            notice.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-            let sealed = owner.seal().unwrap();
-            resume.send(()).unwrap();
-            let prefix = snapshot.join().unwrap();
-            assert_eq!(prefix.revision(), sealed.revision());
-            assert_eq!(prefix.bytes, fs::metadata(&sealed.path).unwrap().len());
-        });
+        let (reply, result) = mpsc::sync_channel(1);
+        recorder.request_prefix(kind, None, PrefixReply::Final(reply)).unwrap();
+        let sealed = owner.seal().unwrap();
+        let prefix = result.try_recv().unwrap();
+        assert_eq!(prefix.rows, sealed.revision());
+        assert_eq!(prefix.bytes, fs::metadata(&sealed.path).unwrap().len());
     }
 }
 
@@ -604,29 +590,15 @@ fn durable_reply_cannot_evict_evidence_from_full_input() {
     let mut group = JournalGroup::default();
     let owner = Owner::<Evidence>::in_group(&mut group, dir.path("full-input.jsonl"), |_| {});
     let recorder = owner.recorder();
-    let (queued, notice) = mpsc::sync_channel(1);
-    let (resume, wait) = mpsc::sync_channel(1);
-    std::thread::scope(|scope| {
-        let reader = recorder.clone();
-        let task = scope.spawn(move || {
-            let checks = std::cell::Cell::new(0);
-            reader.snapshot(Flush::Os, &|| {
-                checks.set(checks.get() + 1);
-                if checks.get() == 2 {
-                    queued.send(()).unwrap();
-                    wait.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-                }
-                Ok(())
-            }).unwrap()
-        });
-        notice.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-        let _ = group.service();
-        for n in 0..EVIDENCE_CAPACITY {
-            assert!(recorder.append(event(0, n as i64, Eligibility::Allowed)));
-        }
-        resume.send(()).unwrap();
-        assert_eq!(task.join().unwrap().revision(), 0);
-    });
+    // Admit the request before servicing the group. No timeout or second
+    // cancellation check is required to establish this ordering.
+    let (reply, result) = mpsc::sync_channel(1);
+    recorder.request_prefix(Flush::Os, None, PrefixReply::Final(reply)).unwrap();
+    let _ = group.service();
+    for n in 0..EVIDENCE_CAPACITY {
+        assert!(recorder.append(event(0, n as i64, Eligibility::Allowed)));
+    }
+    assert_eq!(result.try_recv().unwrap().rows, 0);
     recorder.input.close();
     group.finish();
     assert_eq!(owner.seal().unwrap().revision(), EVIDENCE_CAPACITY as u64);
@@ -864,7 +836,7 @@ fn raw_bursts_preserve_fifo_and_prefix_boundaries() {
                 if mixed && (i == 0 || i % 256 == 255 || i % 256 == 0 || i + 1 == n) {
                     let (reply, result) = mpsc::sync_channel(1);
                     let kind = if i == 255 { Flush::Os } else { Flush::Buffered };
-                    assert!(recorder.send(Command::Prefix { kind, published: None, reply }));
+                    assert!(recorder.send(Command::Prefix { kind, published: None, reply: PrefixReply::Final(reply) }));
                     replies.push((i, survivors.len(), result));
                 } else {
                     let ok = recorder.append(Raw { legacy_frequency: None, revision: 0,
@@ -1039,4 +1011,91 @@ fn r17_winevent_unknown_bounds_are_not_reconstructed() {
         assert_eq!(row.evidence.bounds, Bounds::new(SessionTimeUs(-10), SessionTimeUs(end)).unwrap());
         assert_eq!(row.evidence.eligibility, Eligibility::Unknown);
     }
+}
+
+#[test]
+fn r17_prefix_final_stalled_writer_checks_only_before_and_after() {
+    use std::time::{Duration, Instant};
+    for cancel in [false, true] {
+        let dir = Directory::new();
+        let mut group = JournalGroup::default();
+        let owner = Owner::<Evidence>::in_group(&mut group, dir.path("final.jsonl"), |_| {});
+        let reader = owner.recorder();
+        let checks = AtomicU64::new(0);
+        let expired = AtomicBool::new(false);
+        group.wake.bind();
+        group.wake.take();
+        std::thread::scope(|scope| {
+            let task = scope.spawn(|| reader.snapshot(Flush::Buffered, &|| {
+                checks.fetch_add(1, Ordering::Relaxed);
+                if expired.load(Ordering::Acquire) { return Err(io::ErrorKind::TimedOut.into()); }
+                Ok(())
+            }).map(|p| p.revision()));
+            let end = Instant::now() + Duration::from_secs(3);
+            while !group.wake.take() && Instant::now() < end { group.wake.wait(Some(end)); }
+            let admitted = reader.input.counts().depth;
+            expired.store(cancel, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(40));
+            let during = checks.load(Ordering::Relaxed);
+            let waiting = !task.is_finished();
+            // Always release the writer before asserting or joining the reader.
+            reader.input.close();
+            group.finish();
+            let outcome = task.join().unwrap();
+            assert_eq!(admitted, 1);
+            assert!(waiting);
+            assert_eq!(during, 1);
+            assert_eq!(checks.load(Ordering::Relaxed), 2);
+            if cancel { assert_eq!(outcome.unwrap_err().kind(), io::ErrorKind::TimedOut); }
+            else { assert_eq!(outcome.unwrap(), 0); }
+            eprintln!("PERF_LAST phase=prefix_final stalled_ms=40 checks_during={during} expired={cancel}");
+        });
+        owner.seal().unwrap();
+    }
+}
+
+#[test]
+fn r17_prefix_live_stalled_writer_real_deadline() {
+    use std::time::{Duration, Instant};
+    let dir = Directory::new();
+    let mut group = JournalGroup::default();
+    let owner = Owner::<Evidence>::in_group(&mut group, dir.path("deadline.jsonl"), |_| {});
+    let reader = owner.recorder();
+    let wake = Arc::new(fifo::Wake::default());
+    wake.bind();
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(60);
+    let checks = std::cell::Cell::new(0);
+    let err = reader.live_snapshot(None, &wake, || {
+        checks.set(checks.get() + 1);
+        if Instant::now() >= deadline { Err(io::ErrorKind::TimedOut.into()) } else { Ok(()) }
+    }, || Some(deadline)).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(Instant::now() >= deadline);
+    eprintln!("PERF_LAST phase=prefix_deadline wait_us={} checks={}", start.elapsed().as_micros(), checks.get());
+    // The abandoned reply cannot block later appends or change the sealed tail.
+    assert!(reader.append(event(0, 10, Eligibility::Allowed)));
+    reader.input.close();
+    group.finish();
+    assert_eq!(owner.seal().unwrap().revision(), 1);
+}
+
+#[test]
+fn r17_prefix_live_displaced_request_wakes_reader() {
+    let dir = Directory::new();
+    let mut group = JournalGroup::default();
+    let owner = Owner::<Evidence>::in_group(&mut group, dir.path("displaced.jsonl"), |_| {});
+    let reader = owner.recorder();
+    let wake = Arc::new(fifo::Wake::default());
+    let (reply, result) = fifo::channel_with_capacity(wake.clone(), 1);
+    reader.request_prefix(Flush::Buffered, None, PrefixReply::Live(reply)).unwrap();
+    assert!(!wake.take());
+    for i in 0..EVIDENCE_CAPACITY {
+        assert!(reader.append(event(0, i as i64, Eligibility::Allowed)));
+    }
+    assert!(wake.take());
+    assert!(result.is_drained());
+    reader.input.close();
+    group.finish();
+    assert_eq!(owner.seal().unwrap().revision(), EVIDENCE_CAPACITY as u64);
 }

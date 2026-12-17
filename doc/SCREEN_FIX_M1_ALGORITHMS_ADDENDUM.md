@@ -50,6 +50,8 @@ Preserve the immutable Start origin. Timestamp each command at its event and ret
 1. Associate received halves by operation. Resolve event_ref only from a successfully written matching Input. Preserve the available side of an incomplete pair. Leave the link null when unavailable at ordinary publication. Do not reconstruct evicted messages or use reference counts to infer delivery.
 2. Apply each timely individual withdrawal to affected uses even when a pending job, a paced retry, a Saved result or a delayed row reaches its owner after the minute sweep. At 60,000,000 microseconds accept the withdrawal. At 60,000,001 ignore a new one. Check file and seen_file independently. Delete orphan files only at final cleanup.
 3. Keep Append and Prefix in their existing FIFO. Number records at extraction. Seal after draining the accepted tail and checking actual writer results. A silent eviction triggers no action. A closed reply ends that Prefix request without a retry.
+   - Live PNG and video repair use one reply slot with the requesting owner's existing Wake. Delivery, disconnection and controller changes wake the owner. Recheck cancellation and the actual repair and disk deadlines after waking. Preserve notifications for the outer pass. Stop interrupts PNG and lets video finish admitted work subject to its existing limits.
+   - The final package owner checks repair eligibility before submitting Prefix and after receiving the response. It blocks on the single response without a polling interval. Ordinary Stop has already initiated this phase. A permanently stalled writer retaining the sender can block completion, including seal. No deadline is enforced inside the final receive.
 4. Handle the pre-close and post-cleanup reports as separate events. For Complete, prepare and flush the pending manifest, report readiness and return to event processing on the metadata thread. Apply the single controller decision for this attempt under C6–C6.1. Only a successful replacement permits Recorded. Preserve the existing Published path. Do not synchronously wait for a report or decision.
 
 **R17 §5.1 implementation.** CaptureEnded reaches the controller after producer results. It closes its Context health output and sends only the journal bounds, input losses, registration, clock origin and limits. Context closes after the other journals. An admitted closed prefix leads to the repair decision. Local cleanup also runs on failure. CleanupFinished stays on the launch route until the diagnostic writer exits. The controller incorporates the last outcomes before sending the package snapshot. A Published disposition is final. A prepared Complete returns to the same event loop with its two paths until the publication decision arrives. On disconnection no local snapshot or positive decision is inferred. The dev-log markers repair_wait and wait_authorization identify handoffs into event processing.
@@ -70,7 +72,7 @@ Video attaches a fresh MFCreateMediaBufferWrapper view to a new tracked sample a
 
 **R17 §6, foreground callbacks.** BufferForeground owns the ordinary subscription on the CPU message loop through final delivery. After removing the hooks, it delivers the accepted callback tail before closing the observer. Only an orderly finish with a successful final drain reports Stopped. An unexpected exit still closes the inbox. The native ring records the original receipt bounds and count of overwritten callbacks. A batch supplies one loss span to Context, preserving known bounds if QPC failed for other callbacks. Foreground policy receives the original loss indications, including unknown times. Later receipt FIFO eviction is separate. Accounting of that transport loss and delivery of distinct location loss batches remain open.
 
-**R17 §6, Context health intake.** The journal closes its capture health queue before its final read and before notifying the caller of an early journal failure. A later send returns the undelivered report as disconnected. Development counters attribute each replacement to the displaced category. The per-attempt limit on written rows and ordinary eviction accounting in omitted_health remain open.
+**R17 §6, Context health intake.** The journal closes its capture health queue before its final read and before notifying the caller of an early journal failure. A later send returns the undelivered report as disconnected. Development counters attribute each replacement to the displaced category. The 256-message capacity applies to the FIFO. There is no per-attempt limit on capture health rows.
 
 **R17 §6, input shutdown and transport.** For Recorder IPC, the failing lane offers its specific error on the connection's one first-failure channel before cancellation and data-channel closure (R12 §32). The owner keeps the first received cause across later reports, including when a write FIFO closes after its live check. Accepted read data still drains first. Collector-side cancellation remains immediate. Standard helper device logging state exists only with dev-log. During ordinary Stop certification, each existing service pass uses the earlier Stop bound, including a late session end, with the two-second reserve of §13.3.
 
@@ -96,7 +98,7 @@ Apply the [M1 decisions of 13 December 2026](SCREEN_FIX_M1_SPEC_ADDENDUM.md#m1-d
 
 Use the original capture timestamp for every repeat. Convert the half-open display interval to 100 ns units, expand each end by the existing MP4 tolerance plus one tick, round outwards to microseconds and compare through the last included microsecond. Use the slot until mux timing exists, then the planned sample duration and finally the verified container interval. Re-evaluate when timing or evidence changes. A fully excluded part is discarded. A mixed part stays available for correction. Keep final validation against the sealed evidence.
 
-Register the operation before sending its results. The journal thread services Input and Stills in the same loop. Only a successful Input append yields a sequence. If an earlier result arrives first, yield to the other streams. An absent input record leaves event_ref null. Apply changes to the typed halves before joining them. A separate rewrite still covers already submitted rows. When a digest is shared, removing the before reference leaves an explicit seen_file for the surviving use.
+Register the operation before sending its results. The journal thread services Input and Stills in the same loop. The journal assigns the sequence when it registers an Input row in memory and resolves EventKey immediately, before disk publication. If an earlier result arrives first, yield to the other streams. An absent input record leaves event_ref null. Apply changes to the typed halves before joining them. A separate rewrite still covers already submitted rows. When a digest is shared, removing the before reference leaves an explicit seen_file for the surviving use.
 
 A history change or direct withdrawal can affect a previously settled occurrence before first_pending. Restart the occurrence scan in this case. On a fence retry use the first unresolved position. On append alone resume at the previous end. The cost of these passes remains unmeasured.
 
@@ -284,13 +286,13 @@ When Gate consumes a NotApproved release in receipt order, mark only the uniquel
 
 Ending a keyboard visit preserves ordinary mouse buttons for continued dragging. Full lifecycle and loss boundaries keep their existing scope.
 
-Register and validate hotkeys as in INP-9. Buffer a possible recorder-only modifier prefix until it is resolved by a chord or ordinary application use; bound the buffer, and resolve overflow with explicit uncertainty rather than infinite retention. A confirmed recorder chord is a control event and its exclusively control-owned transitions/releases are suppressed. A modifier already published for an earlier application interaction is not retroactively deleted: close its published holding synthetically at the control boundary if needed, and consume only the new control-owned transitions. Never leave an unmatched published down or swallow a later unrelated key.
+Register and validate hotkeys as in INP-9. FastControl holds a candidate modifier prefix until the next non-prefix action. A configured physical down with exactly one Ctrl and one Alt and no AltGr consumes the chord and corresponding releases. Any other use, including motion, resolves the prefix for the application. An unresolved modifier at closure is uncertain. A lone modifier can therefore remain pending until use or closure. No fixed confirmation interval applies. Command execution remains with the hotkey owner. A previously published modifier is closed synthetically at a control boundary when needed.
 
 M1 checkpoint control is recorded as a request; it is not a confirmed save. Only a confirmation from the narrow checkpoint input (test producer in M1) triggers checkpoint observations.
 
 ### 6.4 Gaps
 
-For dedicated hotkey outcomes apply [Controller event loop](#controller-event-loop). On overflow of any ordinary loss-tolerant FIFO, discard the oldest waiting record and retain the new arrival under the [REL-2 amendment](SCREEN_FIX_M1_SPEC_ADDENDUM.md). Apply the same rule to local staging. For separately reported source losses, keep counts and first and last missing times where permitted. Do not count or inspect silently evicted channel payloads. Emit the gap marker before the first retained post-gap data once capacity returns. Marker receipt time is its publication/admission time; its range preserves the earlier loss times.
+For dedicated hotkey outcomes apply [Controller event loop](#controller-event-loop). On overflow of any ordinary loss-tolerant FIFO, discard the oldest waiting record and retain the new arrival under the [REL-2 amendment](SCREEN_FIX_M1_SPEC_ADDENDUM.md). Process records directly from the channel. Do not copy the waiting FIFO into a local queue. Keep the existing rules for required algorithmic state. For separately reported source losses, keep counts and first and last missing times where permitted. Do not count or inspect silently evicted channel payloads. Emit the gap marker before the first retained post-gap data once capacity returns. Marker receipt time is its publication/admission time; its range preserves the earlier loss times.
 
 Close or invalidate known held interactions at the gap boundary and clear pending matches. When desktop checks permit, synchronize modifiers/buttons with marked synthetic changes. Do not infer missing ordinary key presses, motion paths or pen pressure.
 
@@ -302,7 +304,7 @@ On the collector path, explicit producer gaps retain their conservative missing 
 
 On focus/layout/approval change, increment focus generation and immediately invalidate old text evidence. Enqueue a focus request carrying generation, HWND/process identity and request time. New generation supersedes queued obsolete requests. One active UIA call is allowed; no new worker is spawned to evade a stuck call.
 
-Use the PDF UIA timeouts. Per input batch, classification waiting is bounded by a 500 ms engineering deadline from first unresolved key; a queue wait is included, not followed by another unbounded call wait. A later result cannot retroactively reveal a batch already conservatively redacted.
+Ready keys and certified commits have no 100 ms minimum wait. Use the PDF UIA timeouts. Per input batch, classification waiting is bounded by a 500 ms engineering deadline from first unresolved key; a queue wait is included, not followed by another unbounded call wait. A later result cannot retroactively reveal a batch already conservatively redacted.
 
 On result:
 - Wrong generation/window or stale evidence: do not apply to current keys.
@@ -593,8 +595,8 @@ Emission:
 Health rows:
 - They are written when the condition occurs, never with a null `recv_t_us`. A condition before the session clock exists goes to diagnostics and the manifest only.
 - While paused they are counted and reported with the resume row, or at Stop in a `paused_summary` row.
-- The Context journal owns accepted capture diagnostics through the final flush, including when input exits without handing off a prefix. It records each accepted condition once. A condition detected during a pause contributes only to that pause's counts, including on Stop. A PNG write failure detected during the Stop drain is recorded with its original detection time. If the journal cannot accept the report, it counts toward `omitted_health`.
-- More than 256 capture health records are counted in `omitted_health` instead of written.
+- The Context journal owns capture diagnostics through the final flush, including when input exits without handing off a prefix. It accounts for each report it receives exactly once. A condition detected during a pause contributes only to that pause's counts, including on Stop. A PNG write failure detected during the Stop drain is recorded with its original detection time. A failed send because the capture health sender is unavailable or the queue is closed increments `omitted_health`.
+- The capture health FIFO holds up to 256 waiting reports. On overflow the newest report replaces the oldest waiting report. The send succeeds. Only dev-log tracks replacements, separately from `omitted_health`. Draining the FIFO frees capacity for further reports throughout the attempt.
 
 The manifest `health` block holds pauses, gap rows, blind intervals, dropped stills, `recovered_prefix: false`, per-stream dropped totals by reason and suppressed totals by class, the activity losses (13.2) and `omitted_health`. The reader reconciles it with the stream summaries.
 
@@ -621,7 +623,7 @@ The controller owns the classification. Owners report typed `FaultReport` values
 | 12 | Required Raw Input registration loss or required hook loss (D-2 B) | L-required (input), blind until Stop |
 | 13 | Opening or resume resync not possible; non-ordinary foreground | G (bounded blind interval) |
 | 14 | UIA client open failure, or one UIA call blocked longer than 1 s | L-auxiliary (UIA) |
-| 15 | Identity resolver blocked in one native call longer than 2 s | L-auxiliary (identity resolution) |
+| 15 | After consuming ready identity replies, the oldest unanswered request is at least 2 s old from submission. Approval takes effect only at receipt by Context. | L-auxiliary (identity resolution) |
 | 16 | PNG encoder exit | L-auxiliary (stills) |
 | 17 | Clipboard worker exit | L-auxiliary (clipboard) |
 | 18 | Queue overflow, malformed packet, unknown device, optional device failure, display enumeration race, identity failure for one spelling, hotkey stall, late suspend finalization, per-request UIA, IME or element timeout | G |
@@ -679,9 +681,11 @@ Run `cargo test -p screen-fix-core --release --lib --features dev-log -- r17_joi
 
 There is no separate Receiver-owned timeline. The Context owner's visit history plays that role (`Context::hook_receipt`). It holds the current approved visit and up to 32 ended visits, each with its start and the receipt through which a context sweep verified it unchanged. `Context::prune_visits` drops ended visits whose end lies more than the 16 ms uncertainty before the published input prefix, except the visit of the active key focus.
 
-A hook-only record with receipt r is approved when:
+For elevated input use the certified visit with receipt r strictly after the accepted held sample. Apply no 16 ms opening offset. The ordinary sweep and seam rules below do not apply to that visit.
+
+An ordinary hook-only record with receipt r is approved when:
 1. one approved visit started at or before r − 16 ms and was verified unchanged through r, so no change lies in [r − 16 ms, r];
-2. that visit has ordinary access (an elevated visit covers only receipts inside its certified visit);
+2. that visit has ordinary access;
 3. a context sweep has processed notices through r. Until then the receipt is pending.
 
 If condition 3 is not yet met, the record waits within the existing classification wait. Otherwise a failed condition suppresses it as `approval_unknown` (Sensitive).
@@ -804,14 +808,16 @@ Receipt rule (amended, accepted by the user 2026-11-17). Rows are per monitor, i
 - A transient approval read (`Contended`, or an approval observed after the reader's own clock sample, `NewerThanReceipt`) is retried for every source, not only for elevated visits: frames within the same 20 ms bound, still openings and saves within `ELEVATED_FRAME_WAIT_US` (250 ms) of their receipt. Before, an ordinary still opening that hit this race was dropped as `no_approved_interval`.
 - So every monitor's receipts are non-decreasing by construction. In normal operation no frame is rejected: WGC delivers a monitor's frames in source order and receipts are stamped in processing order, and every later slot's frame has source time, and so receipt, at or after e_k.
 
-Merge (no loss, no blocking between monitors):
-- Each video worker decides every non-paused slot in real time, including while its monitor is absent and after its own video L fault. Rows go to a bounded per-monitor lane of ceil(T × effective FPS) rows; a row that does not fit stays in the worker's staging. After each enqueue the worker publishes an atomic mark (epoch, receipt, next slot); all its rows below the mark are already in the lane.
+Frames merge (R17)
+- Video decides each non-paused slot, including absence and monitor-local failures. After sending a contiguous prefix to the monitor FIFO it advances the progress mark. The mark bounds future rows and cannot prove delivery.
+- Fix B = 2 × (61 × max(requested FPS, 15) + 6) for the attempt using Video's capacity function. Count pending rows plus the encoded rows retained in the head's correction index. Receive a whole packet of at most B rows if the current count is below B. The last admitted packet can bring the count to 2B − 1. The ten queued packets are separate transport capacity. A format change leaves B unchanged.
+- Process every available individual PNG reply independently of admission. A ready segment may publish behind a blocked head. Keep its mappings until written and registered. A dropped finish sender with no queued value retires only that unfinished packet. Treat an actual error or revocation through the existing outcome paths. Recheck eligible backlog before sleeping, using the shared journal wake.
 - The merge thread releases the smallest lane head by (`recv_t_us`, monitor, slot) while every other monitor's constraint admits it: the monitor's mark for the current epoch, the opening floor R until that monitor publishes a mark of the new epoch, and no constraint after its closing mark until the next opening. A row the writer cannot take stays at the lane head.
-- Opening: at Start and every resume the controller sends Opening(e, R) to the merge thread and waits up to 1 s for its acknowledgement before any video worker sees epoch e. The merge thread does no file IO, so a missing acknowledgement is a journal failure (F).
-- On actual MP4 rotation the monitor worker notifies the journal owner directly. It drains its bounded intake for Input, Context and Stills in stream order and synchronizes their files under REL-1.
+- At Start and Resume the journal owner uses the opening floor until the corresponding mark arrives. During Pause it reports completion when the closed lane is empty and no admitted result is outstanding. Stop drains the surviving rows and replies under the existing deadlines.
+- On actual MP4 rotation the monitor worker notifies the journal owner directly. It services Input, Context and Stills in stream order and synchronizes their published prefixes under REL-1. Pending Input rows stay in memory until mature or Stop.
 - Frames receives a transient flush marker on the last row of each closed segment, including a withdrawn row. After appending that row in journal order, Frames synchronizes the written prefix to disk before releasing the next row. Packet eviction drops its markers. An empty segment requests an immediate sync of the written prefix. Periodic and final syncs also cover surviving unmarked rows.
-- Row 20 (F): staging that still exceeds its bound after one slot interval of waiting for lane space.
-- Row 21 (F): the merge thread's watchdog reports a worker whose mark does not advance for T = segment duration + IDR allowance + verification allowance + one slot, measured as suspend-excluded elapsed time; an unknown interval restarts the measurement. It applies only while the controller is Recording. It skips a monitor whose full lane still holds rows, because those rows wait for another monitor's mark. It also watches an older epoch's mark that was never closed: at a pause a worker publishes its closing mark only when no staged row remains, so while rows of that epoch still await publication its last mark keeps constraining. On a report the lane is closed at its last mark, later rows of that worker are discarded and the undelivered slot range is recorded in diagnostics and the manifest.
+- Row 20 (F): Video staging overflow. The Frames threshold never blocks the producer.
+- Row 21 (F): the merge thread's watchdog reports a worker whose mark does not advance for T = segment duration + IDR allowance + verification allowance + one slot, measured as suspend-excluded elapsed time; an unknown interval restarts the measurement. It applies only while the controller is Recording. The nonblocking producer can advance its mark even with a full FIFO. The Frames admission threshold does not suspend this watchdog. It also watches an older epoch's mark that was never closed: at a pause a worker publishes its closing mark only when no staged row remains, so while rows of that epoch still await publication its last mark keeps constraining. On a report the lane is closed at its last mark, later rows of that worker are discarded and the undelivered slot range is recorded in diagnostics and the manifest.
 - Each row also keeps its publication time as `published_t_us`; `recv_t_us` is never taken from publication time.
 
 ## Event scheduling clarification — 2026-12-03
@@ -944,3 +950,8 @@ validates membership and uniqueness before iterating the selected monitors in
 their original order. Missing geometry or endpoints still affect the actual
 admission result, including partial admission. The fixture UI discards the
 previous attempt's message and reply receiver when another attempt starts.
+
+
+### R17 Input minute pass
+
+Use the existing session clock and active or paused input pump. The existing Input FIFO delivers the minute cutoff and the applicable cuts to the journal. A later snapshot includes earlier cuts so loss of a minute request delays disk publication without authorizing withdrawn data. The reserved closing tail carries the final cuts. Consume the eligible prefix once, retaining press pairing across writes. Skip ID-only slots when comparing timestamps. Gate 3 cannot infer a missing release across a removed slot, but still rejects unmatched new presses after that slot and orphan releases lacking press_unavailable. No timestamp is interpolated.

@@ -145,7 +145,8 @@ impl<'a> ApprovedProcesses<'a> {
     pub fn poll(&mut self) -> (u64, bool) {
         let mut unresolved = 0_u64;
         if self.lost { return (0, false); }
-        let mut lost = self.start_failed || self.pending.iter().any(|(_, submitted)| submitted.elapsed() >= RESOLUTION_WAIT);
+        // A delayed poll must still consume replies already in the FIFO.
+        let mut lost = self.start_failed;
         while !lost {
             match self.results.try_recv() {
                 Ok((proof, index)) => {
@@ -175,6 +176,10 @@ impl<'a> ApprovedProcesses<'a> {
                     break;
                 }
             }
+        }
+        // Only unanswered requests can time out. Pending is in submission order.
+        if self.pending.front().is_some_and(|(_, submitted)| submitted.elapsed() >= RESOLUTION_WAIT) {
+            lost = true;
         }
         // A request queued as the previous thread exits remains in the queue.
         // Only this owner may start another thread, after observing the exit.
@@ -258,5 +263,74 @@ impl Drop for ApprovedProcesses<'_> {
                     self.requests.len(), self.results.counts(), self.pending.len(), self.lost);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ClipboardMode;
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    fn profile() -> ResolvedProfile {
+        ResolvedProfile::m1_stub(NonZeroU16::MIN,
+            vec![ExecutableIdentity::new(r"C:\approved.exe").unwrap()],
+            ClipboardMode::Disabled, Default::default()).unwrap()
+    }
+
+    fn instance(creation_filetime: u64) -> ProcessInstance {
+        ProcessInstance { pid: NonZeroU32::MAX, creation_filetime }
+    }
+
+    #[test]
+    fn r17_identity_ready_before_late_poll() {
+        let profile = profile();
+        let mut owner = ApprovedProcesses::new(&profile);
+        let proof = instance(1);
+        owner.pending.push_back((proof, Instant::now() - RESOLUTION_WAIT));
+        owner.completed.send((proof, Ok(Some(0))));
+        assert_eq!(owner.poll(), (0, false));
+        assert!(owner.pending.is_empty() && !owner.requests.is_closed());
+        let bound = owner.cache.front().unwrap().not_before.unwrap();
+        assert_ne!(bound.0, i64::MAX);
+        assert!(owner.get_at(proof, QpcTick(bound.0 - 1)).is_none());
+        assert_eq!(owner.get_at(proof, bound), profile.approved_identities().first());
+    }
+
+    #[test]
+    fn r17_identity_partial_reply_preserves_other_instance() {
+        let profile = profile();
+        let mut owner = ApprovedProcesses::new(&profile);
+        let old = Instant::now() - RESOLUTION_WAIT;
+        owner.pending.push_back((instance(1), old));
+        owner.pending.push_back((instance(2), Instant::now()));
+        owner.completed.send((instance(1), Err(ResolutionError::ProcessIdentityUnavailable)));
+        assert_eq!(owner.poll(), (0, false));
+        assert!(owner.cache.is_empty());
+        assert_eq!(owner.pending.len(), 1);
+        assert_eq!(owner.pending[0].0, instance(2));
+        owner.pending[0].1 = old;
+        assert_eq!(owner.poll(), (0, true));
+        assert!(owner.requests.is_closed() && owner.pending.is_empty());
+        assert_eq!(owner.poll(), (0, false));
+    }
+
+    #[test]
+    fn r17_identity_ready_prefix_before_unanswered_timeout() {
+        let profile = profile();
+        let mut owner = ApprovedProcesses::new(&profile);
+        let old = Instant::now() - RESOLUTION_WAIT;
+        for id in 1..=3 { owner.pending.push_back((instance(id), old)); }
+        owner.completed.send((instance(1), Ok(Some(0))));
+        owner.completed.send((instance(2), Err(ResolutionError::ExecutablePathUnavailable)));
+        assert_eq!(owner.poll(), (1, true));
+        assert_eq!(owner.cache.len(), 2);
+        assert_eq!(owner.cache[0].process, instance(1));
+        assert_eq!(owner.cache[0].index, Some(0));
+        assert_eq!(owner.cache[1].process, instance(2));
+        assert_eq!(owner.cache[1].index, None);
+        owner.completed.send((instance(3), Ok(Some(0))));
+        assert_eq!(owner.poll(), (0, false));
+        assert_eq!(owner.cache.len(), 2);
     }
 }

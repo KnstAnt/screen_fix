@@ -174,17 +174,34 @@ impl ContextWriter {
 
 /// The input stream, published by the gate in receipt order.
 pub(super) struct InputWriter {
+    next_minute: i64,
     prefix: ReceiptPrefix,
     journal: JournalIngress,
 }
 
 impl InputWriter {
+    const MINUTE: i64 = 60_000_000;
+
+    fn mature_before(next_minute: &mut i64, now: SessionTimeUs) -> Option<SessionTimeUs> {
+        if now.0 < *next_minute { return None; }
+        *next_minute = now.0.saturating_add(Self::MINUTE - now.0 % Self::MINUTE);
+        Some(SessionTimeUs(now.0 - Self::MINUTE))
+    }
+
+    pub(super) fn minute(&mut self, now: SessionTimeUs,
+        cuts: impl FnOnce() -> Result<Vec<crate::package::journal::InputRange>, crate::protocol::ClockRangeError>,
+    ) -> Result<(), ProbeError> {
+        let Some(before) = Self::mature_before(&mut self.next_minute, now) else { return Ok(()) };
+        self.journal.input_minute(before, cuts()?)?;
+        Ok(())
+    }
+
     pub(super) fn revoke(&mut self, ranges: Vec<crate::package::journal::InputRange>, deadline: Option<std::time::Instant>) {
         self.journal.revoke_input(ranges, deadline);
     }
 
     pub(super) fn new(journal: JournalIngress) -> Self {
-        Self { prefix: ReceiptPrefix::default(), journal }
+        Self { next_minute: Self::MINUTE, prefix: ReceiptPrefix::default(), journal }
     }
 
     /// The latest receipt the stream published.
@@ -330,6 +347,15 @@ mod tests {
             tick_anchor: Some(MessageTickAnchor { qpc: QpcTick(10_000_000), tick64_ms: 1_000, qpc_bracket_ticks: 10 }),
         };
         input_timing(receipt, QpcTick(received), Some(MessageTickMs(tick)))
+    }
+
+    #[test]
+    fn r17_id_only_minute_schedule() {
+        let mut next = InputWriter::MINUTE;
+        for (now, before) in [(59_999_999,None),(60_000_000,Some(0)),(60_000_001,None),
+            (119_999_999,None),(120_000_000,Some(60_000_000)),(240_000_010,Some(180_000_010))] {
+            assert_eq!(InputWriter::mature_before(&mut next, SessionTimeUs(now)), before.map(SessionTimeUs));
+        }
     }
 
     #[test]

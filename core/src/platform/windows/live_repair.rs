@@ -417,9 +417,17 @@ impl Handle {
     }
 
     fn read_prefix(&self, stop_sensitive: bool, worker: &WorkerSession, published: Option<crate::package::journal::ReadablePrefix>) -> io::Result<Provisional<Raw>> {
-        self.0.evidence.snapshot_from(crate::package::journal::Flush::Buffered, published, &|| {
-            self.check_operation(stop_sensitive, worker)
-        })
+        let wake = if stop_sensitive {
+            self.0.png_updates.get().ok_or_else(invalid)?.receiver_wake()
+        } else {
+            &self.0.wake
+        };
+        // Inline fixtures run the owner's pass without its thread entry point.
+        #[cfg(test)]
+        wake.bind();
+        self.0.evidence.live_snapshot(published, wake,
+            || self.check_operation(stop_sensitive, worker),
+            || worker.media_repair_wait_deadline())
     }
 
     fn read_snapshot(&self, stop_sensitive: bool, worker: &WorkerSession, origin: Option<ClockOrigin>, prefix: impl FnOnce() -> io::Result<Provisional<Raw>>) -> io::Result<Snapshot> {

@@ -50,9 +50,9 @@ Each journal is UTF-8 JSON Lines with LF endings, at most 1 MiB per row.
 | Field | Mark | Rule |
 | --- | --- | --- |
 | `seq` | PDF | Starts at 1 and increases by one per row of the stream. Rewrites preserve sequence numbers. JSON key order may change. |
-| `recv_t_us` | PDF | Present on every row. Never decreases within a stream; ties keep `seq` order. |
-| `source_t_us` | PDF | Omitted on `deleted` (§4.7). Required on all other rows, with `null` when the provider has no session-clock time. |
-| `kind` | PDF | Present on every row except in `frames.jsonl`. |
+| `recv_t_us` | PDF | Present except on ID-only Input rows (§4.7). Timed receipts never decrease. Ties keep `seq` order. |
+| `source_t_us` | PDF | Omitted on ID-only rows (§4.7). Required on all other rows, with `null` when the provider has no session-clock time. |
+| `kind` | PDF | Omitted in `frames.jsonl` and on ID-only Input rows. |
 
 The order of the other fields is not significant.
 
@@ -171,7 +171,7 @@ The summary is derived from the closed stream summaries and counts persisted row
 | `suppressed_intervals`, `suppressed_interval_us` | ext | Sums over streams; absent when 0. |
 | `streams` | ext | `{stream: {dropped_by_reason, suppressed_by_class}}` for streams with losses or suppressions. |
 | `activity_losses` | ext | `[{component, activity, monitor, operation, native_code, first_t_us}]` in report order; `activity` is `required` or `auxiliary`. |
-| `omitted_health` | ext | Capture and video conditions beyond the runtime row bound; absent when 0. |
+| `omitted_health` | ext | Number of capture and video reports that could not be sent because the sender was unavailable or the queue was closed. Excludes FIFO evictions. Absent when zero. |
 | `undelivered_frames` | ext | `[{monitor, first_slot, after_t_us}]` for a video worker blocked in a native call (§6.2 row 21, an attempt failure). |
 
 ## 4. input.jsonl
@@ -257,31 +257,33 @@ For an observed repeated mouse down, `repeat: true` retains the public pair and 
 | Kind | Mark | Fields |
 | --- | --- | --- |
 | `text_commit` | PDF | `text`, `status` (`inferred`, `confirmed`, `injected`, `invalid`, `unknown`; PDF); `provenance` (`layout_inferred`, `injected_unicode`, `text_edit_composition_finalized`), `focus_generation`, `admission_epoch`, `text_edit_receipt_t_us` (ext). Under IME, one `unknown` with `text:null` is written per composition run without an observed commit, timed at its last composing key (ALG §7.2). |
-| `redacted` | ext | `field_start_t_us`, `field_end_t_us`, `key_count`, `admission_epoch`: one row per password or possibly sensitive field visit. |
+| `redacted` | ext | Internal password or sensitive visit aggregate. The writer emits only its sequence number (§4.7). |
 | `suppressed_interval` | ext | `reason` (`ineligible_token`, `elevated_source_unavailable`, `non_approved_app`, `unknown_foreground`), `start_t_us`, `end_t_us`, `input_suppressed` (count), `admission_epoch` (C5, D-3 A). |
 | `blind` | PDF | `reason`, `start_us`, `end_us` (PDF); `producers` (ext, present only when the interval covers some producers). `reason` is an input blind reason (`helper_exited`, `registration_lost`, `hook_lost`, `helper_communication_failed`, `helper_cleanup_failed`, `producer_stall`, `resync_unavailable`, `elevated_window`, `foreground_inaccessible`, `device_removed`) or, for a pause interval, `secure_desktop`, `elevation_transition`, `user`, `sleep` or `low_disk`. |
 | `input_health` | PDF kind | A health condition (§2.3), or per-second counts (ext): `session_second`, `raw_packets_coalesced`, `motion_rows_thinned`, `suppressed` (`{class: count}`; an AltGr companion key is counted only in the stream summary), `raw_motion[{device, packets, delta}]`, `admission_epoch`. |
 | `gap` | ext | §2.1. |
 
-### 4.7 Deleted input events
+### 4.7 ID-only Input rows
 
-Before final publication, correction replaces a revoked event in the closed input
-prefix with a row containing exactly four fields.
+A withdrawn event (`deleted`) and a sensitive visit (`redacted`) have separate
+causes in memory. Both become exactly one field on disk.
 
 ```json
-{"seq":2,"recv_t_us":10,"kind":"deleted","was_action":true}
+{"seq":2}
 ```
 
-Keep the original sequence number and receipt time. Remove all payload and
-identifiers. Even a null `source_t_us` is invalid here. The boolean `was_action`
-is true only for an original non-synthetic `key_down`, `key_up`, `pointer_down`,
-`pointer_up`, `pointer_move`, `scroll` or `pen`. It preserves eligibility as a
-Still `event_ref` target. Never replay a deleted event.
+No receipt, source time, kind, count, field bounds, device, state or payload
+survives. Neither case generates a replay action. A sensitive visit still
+uses a single aggregate slot, never one slot per password key. Count these
+slots in the stream sequence. The last receipt in the closed summary is the
+last remaining timed receipt or null. A still may retain its original link.
+The reader cannot recover the former event type. A legacy four-field
+`deleted` row retains the old `was_action` validation when read.
 
 Match the original `admission_epoch` and receipt time. For a covered QPC tick
 range `[first, end)`, include whole session microseconds in
 `[time(first), time(end - 1) + 1)`. Preserve `gap`, `blind`, `input_health`,
-`suppressed_interval`, `input_source_loss` and existing `deleted` rows.
+`suppressed_interval`, `input_source_loss` and discontinuities.
 A surviving non-synthetic release whose press was removed carries
 `press_unavailable`. This describes successful correction before publication.
 It gives no crash recovery guarantee.
@@ -352,7 +354,7 @@ One row per trigger and target monitor. A keyboard action spanning multiple sele
 | `source_t_us` | PDF | Present time (WGC `SystemRelativeTime`) of the chosen frame, or `null`. |
 | `monitor`, `trigger` | PDF | `trigger`: `start`, `pre_motion`, `pointer_rest`, `pre_action`, `next`, `settled`, `observe`, `checkpoint`, `final`. |
 | `frame_obs_id` | PDF | Sequence of the chosen frame, or `null`. |
-| `event_ref` | PDF | Causal input row `{stream: "input", seq}`, or `null`. A deleted target remains valid only with `was_action` set to true (§4.7). A recordable still keeps a null reference when overflow loses its causal input row; silent eviction creates no additional loss row. |
+| `event_ref` | PDF | Causal input row `{stream: "input", seq}`, or `null`. An existing link to an ID-only slot stays valid (§4.7). A recordable still keeps a null reference when overflow loses its causal input row; silent eviction creates no additional loss row. |
 | `file` | PDF | `images/<digest>.png` relative to `raw/`, or `null`. |
 | `width`, `height` | PDF | Image size, or `null`. |
 | `seen_obs_id` | PDF | `pre_motion` and `pre_action` rows; may be `null`. |
@@ -411,11 +413,11 @@ A repeated row keeps the `obs_id`, `source_t_us`, `frame_id`, `capture_recv_t_us
 
 | Stream | Checks |
 | --- | --- |
-| All (gate 1) | Each line ends with LF, parses, has `seq` = previous + 1 and a non-decreasing `recv_t_us`. Gap rows deserialize and are valid (§2.1). Health rows have a receipt and a known `HealthKind`. At the end: `rows`, `last_receipt` and `dropped` match the summary, `gap_rows` matches when `profile` is present, and with a `health` block the per-reason gap totals, `unavailable_by_reason`, `uia_unavailable`, `health_rows`, `pause_rows`, `blind_rows`, `suppressed_interval_rows`/`suppressed_interval_us` and the `offered` identity reconcile. |
+| All (gate 1) | Each line ends with LF, parses, has `seq` = previous + 1 and a non-decreasing `recv_t_us` except that §4.7 slots advance only the sequence. Gap rows deserialize and are valid (§2.1). Health rows have a receipt and a known `HealthKind`. At the end: `rows`, `last_receipt` and `dropped` match the summary, `gap_rows` matches when `profile` is present, and with a `health` block the per-reason gap totals, `unavailable_by_reason`, `uia_unavailable`, `health_rows`, `pause_rows`, `blind_rows`, `suppressed_interval_rows`/`suppressed_interval_us` and the `offered` identity reconcile. |
 | context | Gate 4: between a `pause` row and its `resume` row only `pause`, `resume`, `discontinuity`, `gap`, `health`, `recorder_control`, `recorder_control_gap`, `input_source_loss` and unapproved `foreground` rows. A pause interval runs from its `cutoff_t_us` to the resume receipt, or to the end when not resumed. `cursor_asset` rows: an available asset references an inventoried cursor PNG and an XOR mask of the same size or `null`; an unavailable one has `image: null`. |
-| input | Gate 2 action rows: non-synthetic `key_down`, `key_up`, `pointer_down`, `pointer_up`, `pointer_move`, `scroll`, `pen`. Gate 3: a release closes the unique compatible held identity under §6.3, using `source_device` when supplied and `device` otherwise. A down opens a press unless `repeat` is true or `null` (synthetic downs always open); a down for an open press, a non-synthetic release without a press or `press_unavailable`, a press open across a pause cutoff, and a press never released are findings, excused when the span overlaps a pause (a press open across a pause cutoff is not excused by that pause), `blind` (`start_us`–`end_us`), gap (`first_recv_t_us`–`last_recv_t_us`), `discontinuity` or `suppressed_interval` interval. Pen tip and contact transitions are not part of gate 3 (spec addendum A7.10). Gate 4: inside a pause interval only `gap`, `blind`, `input_health` and `suppressed_interval` rows. |
+| input | Gate 2 action rows: non-synthetic `key_down`, `key_up`, `pointer_down`, `pointer_up`, `pointer_move`, `scroll`, `pen`. Gate 3: a release closes the unique compatible held identity under §6.3, using `source_device` when supplied and `device` otherwise. A down opens a press unless `repeat` is true or `null` (synthetic downs always open); a down for an open press, a non-synthetic release without a press or `press_unavailable`, a press open across a pause cutoff, and a press never released are findings, excused when the span overlaps a pause (a press open across a pause cutoff is not excused by that pause), `blind` (`start_us`–`end_us`), gap (`first_recv_t_us`–`last_recv_t_us`), `discontinuity` or `suppressed_interval` interval. An ID-only slot can account for a missing release of a previously opened press. It does not excuse a later unmatched press or an orphan release. Pen tip and contact transitions are not part of gate 3 (spec addendum A7.10). Gate 4: inside a pause interval only `gap`, `blind`, `input_health` and `suppressed_interval` rows. |
 | frames | Rows without `kind` deserialize; optional `approval_generation` is nonzero, and supplying it or `source_uncertainty_us` requires `frame_id`, `source_t_us` and `capture_recv_t_us`; legacy omissions remain valid. `monitor` is selected and matches `frame_id` and `geometry`, whose epoch equals `geometry_version`. Strict: per-monitor `slot` is contiguous from 0, except that it jumps from `first_paused_slot` to `end_slot_exclusive` across a paused range that a context `resume` row names in `paused_slots`, and a row with `kind` fails. Encoded rows: a listed segment, `pts_100ns` and a positive `duration_100ns`, a `frame_id`, no `reason`, `frame_in_segment` consecutive from 0, a first PTS within 1 ms of 0, increasing PTS, the segment's admission epoch, first frame and first geometry, and at most `frame_count` rows. Rows without a sample: a `reason` and no segment, index, PTS or duration. Strict end: each segment's frame count and end PTS, and each monitor's `slots` (its count of frames rows), match. Gate 4: no row whose `pts_us` lies inside a pause interval. |
-| stills | A non-null `event_ref` names an input action row within the input stream (gate 2). A `still` row has a `geometry` and `frame.id` on the same selected monitor, and its `raw/` + `file` is an inventoried PNG whose header, size and dimensions match `images` and the row's `width` and `height`. A `seen_file` differs from `file` and is a valid inventoried PNG. Gate 4: no `still` or `still_dropped` row whose `trigger_t_us` lies inside a pause interval. |
+| stills | A non-null `event_ref` names an input action or a retained ID-only slot within the input stream (gate 2). A `still` row has a `geometry` and `frame.id` on the same selected monitor, and its `raw/` + `file` is an inventoried PNG whose header, size and dimensions match `images` and the row's `width` and `height`. A `seen_file` differs from `file` and is a valid inventoried PNG. Gate 4: no `still` or `still_dropped` row whose `trigger_t_us` lies inside a pause interval. |
 
 Ordinary recording publishes the segment with the timing supplied to the sink writer. Before Submit, the closed-package gate compares each decoded picture with the Frames journal within 1 ms. The existing `verify_attempt` check performs this comparison after the row-level gates.
 

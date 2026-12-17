@@ -167,6 +167,12 @@ pub struct Backlog {
 }
 
 impl Backlog {
+    /// Includes pending loss reports even after a visit change discards status.
+    pub fn is_empty(&self) -> bool {
+        self.status.environment.is_none() && self.status.notices.is_empty()
+            && self.losses.0.iter().all(VecDeque::is_empty)
+    }
+
     /// Send `record`, or account for it. A status record waits behind the
     /// pending status records. Any other record follows its producer's pending
     /// gaps and never overtakes one (E3): while a gap stays pending, and when
@@ -273,6 +279,41 @@ mod tests {
 
     fn pending(losses: Losses) -> Vec<ProducerGap> {
         losses.finish().collect()
+    }
+
+    #[test]
+    fn r17_collector_empty_flush_and_visit_change() {
+        let mut backlog = Backlog::default();
+        assert!(backlog.is_empty());
+        for status in [
+            HelperToCore::Environment(EnvironmentState {
+                observed_qpc: QpcTick(10), changes: 1, swapped_buttons: false,
+            }),
+            HelperToCore::OptionalUnavailable {
+                collection: screen_fix_protocol::ipc::OptionalCollection::Touchpad,
+                observed_qpc: QpcTick(11),
+            },
+        ] {
+            backlog.offer::<()>(status, |item| Ok(Sent::Full(item))).unwrap();
+            assert!(!backlog.is_empty());
+            backlog.discard_status();
+            assert!(backlog.is_empty());
+        }
+        for producer in Producer::ALL {
+            backlog.malformed(producer, receipt(1));
+            backlog.discard_status();
+            assert!(!backlog.is_empty());
+            assert!(!backlog.flush::<()>(Producer::ALL, |item| Ok(Sent::Full(item))).unwrap());
+            assert!(!backlog.is_empty());
+            let mut sent = 0;
+            assert!(backlog.flush::<()>(Producer::ALL, |item| {
+                assert!(matches!(item, HelperToCore::Gap(gap) if gap.producer == producer));
+                sent += 1;
+                Ok(Sent::Accepted)
+            }).unwrap());
+            assert_eq!(sent, 1);
+            assert!(backlog.is_empty());
+        }
     }
 
     #[test]

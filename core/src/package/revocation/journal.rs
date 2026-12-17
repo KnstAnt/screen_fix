@@ -8,6 +8,7 @@ use std::{
     marker::PhantomData,
 };
 use crate::protocol::SessionTimeUs;
+use screen_fix_native_observation::fifo;
 #[cfg(test)]
 use crate::protocol::StreamId;
 use crate::package::journal::{JournalError, JournalGroup, JournalFile, JournalStep, StreamSummary, Flush, ReadablePrefix};
@@ -58,9 +59,16 @@ const RECORD_BYTES: u64 = 4096;
 const EVIDENCE_CAPACITY: usize = 10_000;
 const EVIDENCE_BATCH: usize = 256;
 
+// One reply per request. The live FIFO wakes its owner on both delivery
+// and sender drop (including displacement of the request before service).
+enum PrefixReply {
+    Final(mpsc::SyncSender<ReadablePrefix>),
+    Live(fifo::Sender<ReadablePrefix>),
+}
+
 enum Command<T> {
     Append(T),
-    Prefix { kind: Flush, published: Option<ReadablePrefix>, reply: mpsc::SyncSender<ReadablePrefix> },
+    Prefix { kind: Flush, published: Option<ReadablePrefix>, reply: PrefixReply },
     #[cfg(test)]
     Inspect(mpsc::SyncSender<(Option<u64>, (u64, u64))>),
 }
@@ -157,7 +165,12 @@ impl<T: JournalRecord> Recorder<T> {
     }
 
     pub fn snapshot(&self, kind: Flush, check: &dyn Fn() -> io::Result<()>) -> io::Result<Provisional<T>> {
-        self.snapshot_from(kind, None, check)
+        check()?;
+        let (reply, result) = mpsc::sync_channel(1);
+        self.request_prefix(kind, None, PrefixReply::Final(reply))?;
+        let prefix = result.recv().map_err(|_| io::Error::other("Evidence prefix disconnected"))?;
+        check()?;
+        self.written_prefix(prefix)
     }
 
     fn send(&self, command: Command<T>) -> bool {
@@ -166,24 +179,35 @@ impl<T: JournalRecord> Recorder<T> {
         self.input.send_or_return(command, |_| ()).is_ok() && !self.failed()
     }
 
-    pub(crate) fn snapshot_from(&self, kind: Flush, published: Option<ReadablePrefix>,
-        check: &dyn Fn() -> io::Result<()>) -> io::Result<Provisional<T>> {
-        check()?;
+    fn request_prefix(&self, kind: Flush, published: Option<ReadablePrefix>, reply: PrefixReply) -> io::Result<()> {
         check_open_failure(&self.failed)?;
-        let (reply, result) = mpsc::sync_channel(1);
         if !self.send(Command::Prefix { kind, published, reply }) {
             return Err(io::Error::other("Evidence prefix request unavailable"));
         }
+        Ok(())
+    }
+
+    pub(crate) fn live_snapshot(&self, published: Option<ReadablePrefix>, wake: &Arc<fifo::Wake>,
+        check: impl Fn() -> io::Result<()>, deadline: impl Fn() -> Option<std::time::Instant>,
+    ) -> io::Result<Provisional<T>> {
+        check()?;
+        let (reply, mut result) = fifo::channel_with_capacity(wake.clone(), 1);
+        self.request_prefix(Flush::Buffered, published, PrefixReply::Live(reply))?;
+        // Clear before checking state, never between the check and park.
+        // Return a consumed shared notification to the outer owner loop.
+        let mut consumed = false;
         let prefix = loop {
-            match result.recv_timeout(std::time::Duration::from_millis(5)) {
-                Ok(value) => break value,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    check()?;
-                    check_open_failure(&self.failed)?;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::other("Evidence prefix disconnected")),
+            consumed |= wake.take();
+            let until = deadline();
+            if let Err(error) = check().and_then(|_| check_open_failure(&self.failed)) {
+                break Err(error);
             }
+            if let Ok(value) = result.try_recv() { break Ok(value); }
+            if result.is_drained() { break Err(io::Error::other("Evidence prefix disconnected")); }
+            wake.wait(until);
         };
+        if consumed { wake.publish(); }
+        let prefix = prefix?;
         check()?;
         self.written_prefix(prefix)
     }
@@ -300,11 +324,14 @@ impl<T: JournalRecord> Owner<T> {
                             file.flushed_prefix()?
                         };
                         readable = Some(prefix);
-                        let _response = reply.try_send(prefix);
+                        let _delivered = match reply {
+                            PrefixReply::Final(tx) => tx.try_send(prefix).is_ok(),
+                            PrefixReply::Live(tx) => tx.send_or_return(prefix, |_| ()).is_ok(),
+                        };
                         #[cfg(feature = "dev-log")]
                         {
                             stats.prefix_us += started.elapsed().as_micros();
-                            stats.unread_replies += u64::from(_response.is_err());
+                            stats.unread_replies += u64::from(!_delivered);
                             match kind {
                                 Flush::Buffered => stats.buffered_requests += 1,
                                 Flush::Os => stats.disk_requests += 1,

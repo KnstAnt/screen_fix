@@ -135,6 +135,23 @@ impl Pump<'_> {
             self.env.fail_source(&mut self.source, &mut self.native_context, screen_fix_elevated::Failure::Witness);
             return Ok(());
         }
+        if !self.visit_live(receipt) {
+            self.leave_visit();
+            if !self.source.current_visit() {
+                self.source.observe_focus_loss(certificate.map_or(opened.completed, |value| value.before));
+            }
+            return Ok(());
+        }
+        // Run the existing matcher once, independently of notification latency.
+        // No context, media or journal coverage is advanced by this step.
+        if let Some(before) = self.source.registration_before(opened.binding) {
+            register_prefix(&mut self.source, opened.binding, before, &mut self.receiver,
+                &mut self.native_context, receipt, None)?;
+            self.receiver.advance(receipt.clock.time(before)?);
+            if close_failed_hooks(&mut self.source, &mut self.receiver, &mut self.native_context, session, receipt)?.is_some() {
+                return Ok(());
+            }
+        }
         let frames = self.env.frame_policy;
         let (Some(certificate), Some(through)) = (certificate, certified) else {
             if self.visit_live(receipt) {
@@ -151,20 +168,7 @@ impl Pump<'_> {
             }
             return Ok(());
         };
-        if !self.source.current_visit() {
-            self.leave_visit();
-            self.source.observe_focus_loss(certificate.before);
-            return Ok(());
-        }
-        if !self.source.source_active(&mut self.boundaries, epoch, true) {
-            self.leave_visit();
-            return Ok(());
-        }
-        if !accept_elevated_certificate(&mut self.source, certificate, &mut self.receiver, &mut self.native_context, receipt, None)? {
-            return Ok(());
-        }
-        self.receiver.advance(through);
-        if close_failed_hooks(&mut self.source, &mut self.receiver, &mut self.native_context, session, receipt)?.is_some() {
+        if !confirm_prefix(&mut self.source, certificate, &mut self.receiver, &mut self.native_context, receipt) {
             return Ok(());
         }
         if !self.visit_live(receipt) {
@@ -347,19 +351,35 @@ fn close_failed_hooks(
     Ok(Some(before))
 }
 
+fn register_prefix(
+    source: &mut Selector<'_>, visit: VisitBinding, before: QpcTick, receiver: &mut Receiver,
+    native: &mut Context<'_>, receipt: Receipt, closing: Option<AdmissionBoundary>,
+) -> Result<(), ProbeError> {
+    let mut accepted = Ok(());
+    source.take_input(visit, before, |record| {
+        keep_first_error(&mut accepted, || receiver.register_elevated(visit, record, receipt, closing, native));
+    });
+    accepted?;
+    receiver.finish_elevated_delivery(receipt.clock.time(before)?);
+    Ok(())
+}
+
 fn accept_elevated_certificate(
     source: &mut Selector<'_>, certificate: InputCertificate, receiver: &mut Receiver,
     native: &mut Context<'_>, receipt: Receipt, closing: Option<AdmissionBoundary>,
 ) -> Result<bool, ProbeError> {
-    if !receiver.adopt_elevated_certificate(certificate, receipt, native) { return Ok(false); }
-    let mut accepted = Ok(());
-    source.take_input(certificate, |record| {
-        keep_first_error(&mut accepted, || receiver.accept_elevated(record, receipt, closing, native));
-    });
-    accepted?;
-    receiver.finish_elevated_delivery(receipt)?;
+    register_prefix(source, certificate.visit, certificate.before, receiver, native, receipt, closing)?;
+    Ok(confirm_prefix(source, certificate, receiver, native, receipt))
+}
+
+fn confirm_prefix(
+    source: &mut Selector<'_>, certificate: InputCertificate, receiver: &mut Receiver,
+    native: &mut Context<'_>, receipt: Receipt,
+) -> bool {
+    if !receiver.adopt_elevated_certificate(certificate, receipt, native) { return false; }
+    source.confirm_input(certificate);
     source.coverage.delivered_input(certificate.visit, certificate.opening, certificate.before);
-    Ok(true)
+    true
 }
 
 /// Collect once before the ordinary poll or final gate drain. The Context
