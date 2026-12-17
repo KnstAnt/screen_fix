@@ -261,3 +261,172 @@ mod raw_registration;
 
 #[cfg(all(test, feature="dev-log"))]
 pub(in crate::platform::windows) use raw_registration::compare_native_gate;
+
+// The packet prehistory is synthetic. Only the public receipt times of #237
+// and #238 come from the trace. Admission is supplied as in the #837 fixture.
+#[cfg(feature = "dev-log")]
+mod click237 {
+    use super::*;
+    use crate::capture::input::{InputMatcher, InputStep};
+    use crate::protocol::{PhysicalPoint, SourceSequence};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Delivery { Both, RawOnly, HookOnly, Neither }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Prior { Clean, Private(Delivery), SyncDown, SyncUp, OtherDevice, ReportedGap }
+
+    fn replay237(prior: Prior, reverse: bool, expect_repeat: bool, expected_prior: &str) {
+        let target = GeometryId { monitor: MonitorId(0), epoch: GeometryEpoch(1) };
+        let route = (Evidence::Observed(target.monitor), Evidence::Observed(target));
+        let approved = ForegroundAtReceipt { window: WindowId(1), focus: None,
+            process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 } };
+        let outside = ForegroundAtReceipt { window: WindowId(2), focus: None,
+            process: ProcessInstance { pid: NonZeroU32::new(2).unwrap(), creation_filetime: 2 } };
+        let (mut lanes, _journal) = still_rows::StillJournal::new(2, Default::default());
+        let (tx, mut owner) = stills::Stills::new(lanes.pop().unwrap(), Default::default());
+        let mut requests = ProvisionalRequests::new(BTreeMap::from([(target.monitor, tx)]), lanes.pop().unwrap());
+        let mut gate = Gate::new(Vec::new());
+        let mut physical = PhysicalHeld::default();
+        let mut matcher = InputMatcher::new();
+        let sync = HeldSynchronization { modifiers: 0, physical_buttons: 0,
+            swapped: false, caps_lock: false, keys: [0; 4] };
+        assert!(physical.synchronize(sync).is_empty());
+        let mut serial = 0u64;
+        let mut feed = |matcher: &mut InputMatcher, tick: i64, down: bool, delivery: Delivery, device: u64,
+                        proof: ForegroundAtReceipt, requests: &mut ProvisionalRequests| {
+            let (mut raw, hook) = packets(Control::Mouse, down);
+            if let InputSample::RawPointer(ref mut p) = raw { p.device = Some(DeviceId(device)); }
+            for is_raw in [!reverse, reverse] {
+                if delivery == Delivery::Neither || (is_raw && delivery == Delivery::HookOnly)
+                    || (!is_raw && delivery == Delivery::RawOnly) { continue; }
+                let at = if is_raw { tick } else { tick + 80 };
+                let mut packet = collected(if is_raw { raw.clone() } else { hook.clone() }, at, None);
+                serial += 1;
+                packet.receipt.sequence = SourceSequence(serial);
+                packet.position_at_receipt = Some(PhysicalPoint { x: 100, y: 100 });
+                packet.swapped_buttons = Some(false);
+                if is_raw { packet.foreground_at_receipt = Some(proof); }
+                let time = RecordTime { recv_t_us: SessionTimeUs(at), source_t_us: None,
+                    source_uncertainty_us: None, coarse: None };
+                matcher.push(packet, AdmissionEpoch(1), time, None, |_| None, |_| route, route,
+                    |change| requests.stage(change, None, &[])).unwrap();
+            }
+            let bound = SessionTimeUs(tick + 40_000);
+            for p in Producer::ALL { matcher.progress(p, bound); }
+            let row = matcher.ready(bound).map(|step| {
+                let InputStep::Record(row) = step else { panic!("unexpected non-record") };
+                assert_eq!(row.correlation, if delivery == Delivery::Both {
+                    Correlation::Matched
+                } else { Correlation::Unmatched });
+                row
+            });
+            assert_eq!(row.is_some(), delivery != Delivery::Neither);
+            assert!(matcher.ready(bound).is_none());
+            row
+        };
+        if matches!(prior, Prior::SyncDown | Prior::SyncUp) {
+            assert_eq!(physical.synchronize(HeldSynchronization { physical_buttons: 1, ..sync }).len(), 1);
+            if matches!(prior, Prior::SyncUp) { assert_eq!(physical.synchronize(sync).len(), 1); }
+        }
+        if matches!(prior, Prior::Private(_) | Prior::OtherDevice | Prior::ReportedGap) {
+            let device = if matches!(prior, Prior::OtherDevice) { 5 } else { 4 };
+            let release = if let Prior::Private(d) = prior { d } else { Delivery::Neither };
+            for (at, down, mode) in [(2_000_000, true, Delivery::Both), (2_100_000, false, release)] {
+                let Some(row) = feed(&mut matcher, at, down, mode, device, outside, &mut requests) else { continue };
+                let input = physical.observe(NormalizedInput::new(row, false, |_, _| None));
+                gate.suppress_input(input, SuppressionClass::NotApproved, false, SessionTimeUs(at),
+                    |_| {}, &mut requests);
+                assert!(owner.take_test_opening().is_none());
+            }
+        }
+        if matches!(prior, Prior::ReportedGap) {
+            // Exercise the held-state part of Receiver::close_gap before resync.
+            // There are no earlier public holds to close in this fixture.
+            let at = SessionTimeUs(2_200_000);
+            matcher.gap(crate::capture::input::InputGap::logical(Producer::RawInput,
+                LossReason::NativeQueueOverflow, at));
+            let bound = SessionTimeUs(at.0 + 1);
+            for p in Producer::ALL { matcher.progress(p, bound); }
+            let Some(InputStep::Gap(gap)) = matcher.ready(bound) else { panic!("missing producer gap") };
+            requests.note_gap(gap);
+            physical.invalidate();
+            assert!(!gate.held.buttons_down());
+        }
+        // A subsequent clean pair must recover PreAction and Next in every case.
+        for (i, tick) in [10_517_723, 10_565_797, 11_197_802, 11_237_813].into_iter().enumerate() {
+            let down = i % 2 == 0;
+            let row = feed(&mut matcher, tick, down, Delivery::Both, 4, approved, &mut requests).unwrap();
+            let input = physical.observe(NormalizedInput::new(row, false, |_, _| None));
+            let edge = input.edge.unwrap();
+            assert_eq!((edge.down, edge.identity.device), (down, Some(DeviceId(4))));
+            let Action::Button { logical, .. } = input.first().action else { panic!("not a button") };
+            let public_before = gate.held.contains(edge);
+            let mut draft = gate.button_draft(&input, logical, down, false, None);
+            assert!(gate.held.finish_suppression().is_empty());
+            let time = gate.decorate(&mut draft.row, &input, None, draft.publish_edge, approved,
+                None, None, None, receipt(tick)).ok().expect("approved pointer");
+            assert_eq!(time.recv_t_us, SessionTimeUs(tick));
+            let expected_link = i >= 2 || !expect_repeat;
+            assert_eq!(public_before, !down && expected_link);
+            if down {
+                if i == 0 && matches!(prior, Prior::ReportedGap) {
+                    assert!(matches!(input.repeat, Evidence::Uncertain { value: false, .. }));
+                } else {
+                    assert_eq!(input.repeat.observed(), Some(!expected_link));
+                }
+                if expected_link { assert!(!draft.row.as_object().unwrap().contains_key("repeat")); }
+                else { assert_eq!(draft.row.get("repeat"), Some(&Value::Null)); }
+                if i == 0 { assert_eq!(format!("{:?}", input.button_prior), expected_prior); }
+            } else {
+                assert_eq!(draft.row["press_unavailable"] == true, !expected_link);
+            }
+            let kind = if down { ProvisionalInputKind::PreAction } else { ProvisionalInputKind::Next };
+            let chosen = draft.permit_observation.then(|| requests.choose(&input, route.1, approved, kind)).flatten();
+            requests.retire_except(&input, chosen);
+            let linked = draft.permit_observation && requests.complete_action(chosen, route.1, Some(target.monitor),
+                approved, edge.identity.device, time, kind, input.first().admission,
+                matched_hardware_down(&input, approved)).is_some();
+            assert_eq!((draft.permit_observation, linked), (expected_link, expected_link));
+            let decision = button_decision(&draft.row, draft.permit_observation, linked);
+            assert_eq!(decision, if linked { "linked" } else if down { "repeat_without_public_down" }
+                else { "up_without_public_down" });
+            if draft.publish_edge { gate.held.published(edge); }
+            let opening = owner.take_test_opening();
+            assert_eq!(opening.map(|item| item.kind), expected_link.then_some(kind));
+            assert!(owner.take_test_opening().is_none());
+            if i < 2 {
+                eprintln!("PERF_LAST phase=click_237 prior={prior:?} reversed={reverse} down={down} physical_prior={:?} held_before={public_before} decision={decision}",
+                    input.button_prior);
+            }
+        }
+        assert!(!gate.held.buttons_down());
+    }
+
+    #[test]
+    fn r17_click_237_change_of_admission() {
+        replay237(Prior::Clean, false, false, "None");
+        replay237(Prior::Private(Delivery::Both), false, false, "None");
+        replay237(Prior::OtherDevice, false, false, "None");
+    }
+
+    #[test]
+    fn r17_click_237_missing_release_witnesses() {
+        for reverse in [false, true] {
+            replay237(Prior::Private(Delivery::RawOnly), reverse, false, "None");
+            replay237(Prior::Private(Delivery::HookOnly), reverse, false, "None");
+            replay237(Prior::Private(Delivery::Neither), reverse, true, "Exact");
+        }
+    }
+
+    #[test]
+    fn r17_click_237_reported_gap_before_resync() {
+        replay237(Prior::ReportedGap, false, false, "None");
+    }
+
+    #[test]
+    fn r17_click_237_synchronization() {
+        replay237(Prior::SyncDown, false, true, "Anonymous");
+        replay237(Prior::SyncUp, false, false, "None");
+    }
+}

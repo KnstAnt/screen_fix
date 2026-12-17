@@ -27,6 +27,10 @@ For a published pointer down, compare the input receipt with the following dev-l
 
 Context opens `suppressed_interval` at the last verification of the previous visit, or the previous sweep when available. Gate counts suppressed items inside that range. The range can overlap a pointer row approved independently from foreground evidence at receipt. Gate's development log of suppressed runs follows actual input decisions and can have different endpoints.
 
+With `dev-log`, inspect `pointer_down_submitted` and `pointer_up_submitted` for submitted unlinked transitions and historical or unknown-focus downs. `physical_prior` describes the existing button match before update. Exact means the same known identity, Anonymous means a prior identity without device evidence, Compatible means a unique nonidentical match, None means absent. Ambiguous and Uncertain cannot establish a unique prior. Compare `physical_repeat`, `correlation`, public `held_before`, `publish_edge` and `decision`. The latter distinguishes a denied repeat, an up lacking a public press and a permitted action without a link. No separate log is emitted for a suppressed packet.
+
+Run `cargo test -p screen-fix-core --release --lib --features dev-log -- r17_click_237 r17_click_837 --nocapture --test-threads=1`. The #237 fixture supplies the approval decisions and synthetic prehistory. Check the real matcher, physical state, public draft and opening queue. A lost pair of release messages and a physically continuous hold yield identical observations. No diagnostic can distinguish those two histories from the surviving packets alone.
+
 `gate: held_suppression_end count=N` counts prior public holdings closed together on return. It logs no device, key, button or private receipt. Run the `r17_click_837` tests to check pairs with and without suppression interval exemptions. A private re-press intentionally stays absent from public pointer masks.
 
 With `dev-log`, `gate: pointer_down_submitted` covers submitted button downs with an unknown or historical visit or without a still link. Match `recv_us` to input receipt time. `raw_proof` indicates raw receipt evidence. `held_before` checks the compatible published holding before the update. `permit_observation` gates opening the action. `linked` records a journal link and does not guarantee a saved image. No device, window identity, button number or position is added.
@@ -299,3 +303,19 @@ Run the focused checks from the workspace root on Windows.
 ```powershell
 cargo test -p screen-fix-core --release --lib --features dev-log -- r17_diag_ r17_final_reports_ban_release r17_png open_ban_can_end --nocapture --test-threads=1
 ```
+
+## Still links, retention and PNG age
+
+With dev-log enabled, compare the journal producer's still_link records in emission order.
+input_written follows the input write and reports the receipt, sequence and number of operations supplied.
+missing follows a published PreAction, PreMotion, Next or Settled row with no input reference.
+Use still_seq and input_seq to inspect the corresponding journal rows. A receipt can be shared.
+Only operation identity establishes a link. Missing log lines alone cannot prove message loss.
+
+still_capacity reports a rejected CPU copy once a public slot uses it. The trigger belongs to that slot.
+Occupancy, open scroll count, incoming and victim ranks (selected, priority) and victim busy state
+are captured at rejection. A rank tie rejects the incoming copy. A busy victim also prevents replacement.
+A positive scroll count alone does not establish why every retained copy was still needed.
+
+PNG publication delay starts at the source frame time. png_job age_us starts at the job offer.
+For Final, subtract source_t_us from the Stop time to separate existing frame age from work after Stop.

@@ -20,7 +20,7 @@ $passportComplete = $false
 $logEncoding = [System.Text.UTF8Encoding]::new($true)
 
 $startClockLine = '^\d+\.\d{6} t_us=\d+ \[session-controller\] session: phase Starting -> Recording opened=AdmissionBoundary \{ epoch: AdmissionEpoch\(\d+\), qpc: QpcTick\(-?\d+\), time: SessionTimeUs\(0\) \} qpc_frequency=[1-9]\d*$'
-function ConvertTo-SafeCargoLine([string]$Line) {
+function ConvertTo-SafeCargoLine([string]$Line, [bool]$HashFixture = $false) {
     # Never retain arbitrary panic bodies, stderr, local source locations,
     # user names, compiler snippets, window metadata or clipboard/input payloads.
     if ($Line -cmatch '^\s*Running (?:unittests |tests[\\/]).*?[\\/]([A-Za-z0-9_-]+)\.exe\)\s*$') { return "TARGET $($Matches[1])" }
@@ -38,6 +38,12 @@ function ConvertTo-SafeCargoLine([string]$Line) {
     }
     if ($Line -cmatch $script:startClockLine) { return $prefix + $Line }
     if ($Line -cmatch '\] session: phase Starting -> Recording ') { return $prefix + 'PRIVATE_RECORD_OMITTED' }
+    # Only the synthetic BLAKE3 fixture prints full digests. Keep the two
+    # exact BGRA layouts and the fixed 8 frames x 3 colours per layout.
+    if ($HashFixture -and (
+        $Line -cmatch '^PERF_HASH_VECTOR (?:1920 1080|3840 2160) [0-7] [0-2] [0-9a-f]{64}\z' -or
+        $Line -cmatch '^PERF_HASH_US,(?:1920,1080,8294400|3840,2160,33177600),96(?:,[0-9]+){4}\z'
+    )) { return $prefix + $Line }
     # Retain the old hardware probes' measured fields. Strip pixel digests
     # and test colours even when the probe controls the window contents.
     if ($Line -cmatch '^E1 (generation=[01] source_100ns=-?\d+ close_us=\d+) pixels=[0-9a-f]+$') { return $prefix + 'E1 ' + $Matches[1] }
@@ -1365,6 +1371,19 @@ function Test-StageAssessment {
     Test-PngPrefixMetrics $sample 'png' $prefixGaps
     if ('png/prefix_counts' -notin $prefixGaps) { throw 'Inconsistent PNG prefix counters accepted' }
     if ((ConvertTo-SafeCargoLine 'E1 generation=1 source_100ns=22 close_us=9 pixels=abcdef') -cne 'E1 generation=1 source_100ns=22 close_us=9') { throw 'WGC timing redaction failed' }
+    $digest = 'ab' * 32
+    $vector = "PERF_HASH_VECTOR 1920 1080 0 0 $digest"
+    $timing = 'PERF_HASH_US,3840,2160,33177600,96,724000,7540,7860,8020'
+    foreach ($line in @($vector, "test fixture ... $vector", "PERF_HASH_VECTOR 3840 2160 7 2 $digest",
+            $timing, 'PERF_HASH_US,1920,1080,8294400,96,187000,1900,2010,2110')) {
+        if ((ConvertTo-SafeCargoLine $line $true) -cne $line) { throw 'Synthetic hash telemetry rejected' }
+    }
+    foreach ($line in @("$vector private", $vector.Substring(0, $vector.Length - 1),
+            "PERF_HASH_VECTOR 1920 1080 8 0 $digest", "$timing,1", "$timing/path",
+            'PERF_HASH_US,3840,2160,8294400,96,1,1,1,1')) {
+        if ((ConvertTo-SafeCargoLine $line $true) -cne 'PRIVATE_RECORD_OMITTED') { throw 'Invalid hash telemetry accepted' }
+    }
+    if ((ConvertTo-SafeCargoLine $vector) -cne 'PRIVATE_RECORD_OMITTED') { throw 'Hash outside fixture accepted' }
     $feed = 'PERF_JOINT_FEED {"image":[1,2,3]}'
     if ((ConvertTo-SafeCargoLine $feed) -cne $feed -or (ConvertTo-SafeCargoLine 'PERF_JOINT_FEED {"image":"private"}') -cne 'PRIVATE_RECORD_OMITTED') { throw 'Joint field redaction failed' }
     foreach ($code in 0,1) {
@@ -1497,6 +1516,7 @@ function Test-StageAssessment {
 }
 
 function Invoke-CargoStage([string]$Name, [string]$Command, [switch]$ExactTest) {
+    $hashFixture = $ExactTest.IsPresent -and $Name -ceq 'platform::windows::still_png::hash_tests::r17_png_hash_comparison'
     $script:stageNumber++
     $stageLog = Join-Path $run ('{0:D3}.log' -f $script:stageNumber)
     $stageCmd = Join-Path $run ('{0:D3}.cmd' -f $script:stageNumber)
@@ -1561,7 +1581,7 @@ function Invoke-CargoStage([string]$Name, [string]$Command, [switch]$ExactTest) 
                         $before = $watch.ElapsedMilliseconds
                         for ($row = 0; $row -lt $parts.Length - 1; $row++) {
                             $native = $parts[$row].TrimEnd([char]13)
-                            try { $safe = ConvertTo-SafeCargoLine $native }
+                            try { $safe = ConvertTo-SafeCargoLine $native $hashFixture }
                             catch { $readFailed = $true; $safe = 'COLLECTION_ERROR' }
                             if ($safe) {
                                 $safeLines.Add($safe)

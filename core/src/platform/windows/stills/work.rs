@@ -17,6 +17,16 @@ use super::{
 use super::diagnostics::Event as LogEvent;
 
 
+// Keep only the decision until a public slot actually uses the rejected copy.
+#[cfg(feature = "dev-log")]
+struct CapacityTrace {
+    occupied: usize,
+    scrolls: usize,
+    incoming: (bool, still_png::Priority),
+    victim: (bool, still_png::Priority),
+    busy: bool,
+}
+
 /// One job per source frame. Slots can share the outcome in history after
 /// the PNG owner has released the pixels.
 pub(in crate::platform::windows) struct FrameWork {
@@ -27,6 +37,8 @@ pub(in crate::platform::windows) struct FrameWork {
     consumer_at: SessionTimeUs,
     /// Retention rank of the live consumers.
     priority: still_png::Priority,
+    #[cfg(feature = "dev-log")]
+    rejection: Option<CapacityTrace>,
     stage: WorkStage,
 }
 
@@ -42,6 +54,8 @@ enum WorkStage {
 impl FrameWork {
     fn pending(metadata: std::sync::Arc<crate::capture::frame::FrameMetadata>) -> Self {
         Self { publication: None, selected: false, consumer_at: metadata.source_t_us, metadata,
+            #[cfg(feature = "dev-log")]
+            rejection: None,
             priority: still_png::Priority::Idle, stage: WorkStage::Readback }
     }
 
@@ -277,9 +291,17 @@ impl Stills {
             } else if let Some((prefix, reason)) = slot.closed_selection
                 && (meta.admission != prefix.epoch || meta.source_t_us >= prefix.time || meta.recv_t_us >= prefix.time) {
                 slot.state = State::dropped(reason);
-            } else if matches!(slot.state, State::Selected(_)) {
-                slot.record_frame(meta);
-                slot.state = State::Work(id);
+            } else {
+                #[cfg(feature = "dev-log")]
+                if let Some(trace) = work.rejection.take() {
+                    crate::devlog::devlog!("still_capacity", "trigger_us={} frame={},{},{} occupied={} scrolls={} incoming={:?} victim={:?} busy={}",
+                        slot.at.0, id.monitor.0, id.epoch.0, id.sequence.0, trace.occupied,
+                        trace.scrolls, trace.incoming, trace.victim, trace.busy);
+                }
+                if matches!(slot.state, State::Selected(_)) {
+                    slot.record_frame(meta);
+                    slot.state = State::Work(id);
+                }
             }
         }
     }
@@ -359,6 +381,15 @@ impl Stills {
         let (Some(victim), Some(rank)) = (victim, rank) else { return false };
         // Compare categories before roles. Never bypass a busy victim.
         if rank <= (victim.selected, victim.priority) || !matches!(victim.stage, WorkStage::Ready(_)) {
+            #[cfg(feature = "dev-log")]
+            {
+                let trace = CapacityTrace {
+                    occupied, scrolls: self.scrolls.len(), incoming: rank,
+                    victim: (victim.selected, victim.priority),
+                    busy: !matches!(victim.stage, WorkStage::Ready(_)),
+                };
+                if let Some(work) = self.copies.get_mut(&incoming) { work.rejection = Some(trace); }
+            }
             return false;
         }
         #[cfg(any(test, feature = "dev-log"))]

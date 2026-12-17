@@ -2,6 +2,10 @@
 
 ## R17 clarification of 16 December 2026
 
+**INP-4 and IMG-2.** Determine input eligibility from the foreground process observed at native receipt, subject to the existing approval, privacy and withdrawal rules. A later Context sweep may date the start of a `suppressed_interval` back to the last verification of the previous visit. The interval describes uncertainty about the foreground transition. It can overlap an independently admitted pointer event. Overlap alone neither removes the event nor overrides missing receipt evidence. Count only actually suppressed input.
+
+Apply image prohibitions independently, including the uncertainty of a timed foreground transition. Admitting an action grants no permission to use a frame inside a prohibition. Preserve the existing conservative Before and Seen cutoffs. This clarification changes no time stamps, matching rules or waits.
+
 IMG-2 permits an already admitted ordinary hardware button down with matched Raw Input and receipt proof to use the immediately preceding continuous interval when a timed foreground transition covers the action. This only changes PreAction frame selection. All source prohibitions, late withdrawals, event admission and publication rules still apply. The original action and calibrated thresholds remain unchanged. See [selection rules](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md).
 
 ## R17 clarifications of 15 December 2026

@@ -422,7 +422,18 @@ impl Merge {
                 } else {
                     let value = row.value().map_err(|error| super::io_error("Encode a still row", error.into()))?;
                     if let Some(writer) = file.as_deref_mut() {
+                        #[cfg(feature = "dev-log")]
+                        let missing = if event.is_none() {
+                            ["pre_action", "pre_motion", "next", "settled"].into_iter()
+                                .find(|name| value.get("trigger").and_then(|v| v.as_str()) == Some(*name))
+                                .map(|name| (name, value.get("monitor").and_then(|v| v.as_u64())))
+                        } else { None };
                         journal.append_still(writer, key.0, value)?;
+                        #[cfg(feature = "dev-log")]
+                        if let Some((trigger, monitor)) = missing {
+                            crate::devlog::devlog!("still_link", "stage=missing trigger_us={} still_seq={} trigger={} monitor={:?} finishing={}",
+                                key.0.0, writer.written_rows(), trigger, monitor, finishing);
+                        }
                     } else {
                         journal.try_submit(key.0, value)?;
                     }

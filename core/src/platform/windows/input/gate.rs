@@ -882,11 +882,15 @@ impl Gate {
         };
         #[cfg(feature = "dev-log")]
         let linked = links.is_some();
+        #[cfg(feature = "dev-log")]
+        let diagnostic = match first.action {
+            Action::Button { down, .. } if !linked || (down && matches!(focus, ReceiptFocus::Unknown | ReceiptFocus::Historical(_))) =>
+                Some((down, button_decision(&row, permit_observation, linked))),
+            _ => None,
+        };
         output.submit_linked(at, row, links)?;
         #[cfg(feature = "dev-log")]
-        if matches!(first.action, Action::Button { down: true, .. })
-            && (!linked || matches!(focus, ReceiptFocus::Unknown | ReceiptFocus::Historical(_)))
-        {
+        if let Some((down, decision)) = diagnostic {
             // The published holding still describes the state before after_submit.
             let prior = input.edge.is_some_and(|edge| self.held.contains(edge));
             let visit_state = match focus {
@@ -894,9 +898,11 @@ impl Gate {
                 ReceiptFocus::Historical(_) => "historical",
                 _ => "current",
             };
-            devlog!("gate", "pointer_down_submitted recv_us={} raw_proof={} visit={} edge={} held_before={} permit_observation={} linked={}",
+            devlog!("gate", "{} recv_us={} raw_proof={} visit={} edge={} held_before={} permit_observation={} linked={} physical_prior={:?} physical_repeat={:?} correlation={:?} publish_edge={} decision={}",
+                if down { "pointer_down_submitted" } else { "pointer_up_submitted" },
                 at.0, input.normalized.correlated.slots().any(receipt_proven), visit_state,
-                input.edge.is_some(), prior, permit_observation, linked);
+                input.edge.is_some(), prior, permit_observation, linked, input.button_prior,
+                input.repeat, input.normalized.correlated.correlation, draft.publish_edge, decision);
         }
         self.after_submit(draft, &input, visit, proof, report_reference, context, output, requests, receipt)?;
         Ok(())
@@ -1440,6 +1446,17 @@ fn matched_hardware_down(input: &HeldInput, proof: ForegroundAtReceipt) -> bool 
         && input.normalized.correlated.correlation == Correlation::Matched
         && input.normalized.correlated.slots().any(|slot| matches!(slot.packet.sample, InputSample::RawPointer(_))
             && slot.packet.foreground_at_receipt == Some(proof))
+}
+
+#[cfg(feature = "dev-log")]
+fn button_decision(row: &Value, permit: bool, linked: bool) -> &'static str {
+    if linked { "linked" }
+    else if permit { "no_link" }
+    else if row.get("repeat").is_some_and(Value::is_null) { "repeat_without_public_down" }
+    else if row["repeat"] == true { "repeat_public" }
+    else if row["press_unavailable"] == true { "up_without_public_down" }
+    else if row["physical_press"] == false { "promotion" }
+    else { "no_new_edge" }
 }
 
 fn receipt_proven(slot: &PendingInput) -> bool {

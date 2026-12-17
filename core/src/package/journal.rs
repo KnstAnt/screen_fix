@@ -1286,6 +1286,11 @@ impl JournalFile {
                 self.data(row.receipt, &row.object, &row.tally)?;
                 if let Some(links) = identities {
                     let event = EventRef { stream: self.stream, seq: StreamSequence(self.summary.rows) };
+                    #[cfg(feature = "dev-log")]
+                    if !links.is_empty() {
+                        crate::devlog::devlog!("still_link", "stage=input_written recv_us={} input_seq={} operations={}",
+                            row.receipt.0, self.summary.rows, links.len());
+                    }
                     for key in links {
                         events.written(key, event);
                     }

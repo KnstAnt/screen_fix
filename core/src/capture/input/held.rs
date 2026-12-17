@@ -82,7 +82,15 @@ pub(crate) enum HeldBoundary {
     Synchronization,
 }
 
+// Captured before apply can upgrade an anonymous holding to a known device.
+// No identifiers, payloads or private receipt times travel with this diagnostic.
+#[cfg(feature = "dev-log")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ButtonPrior { None, Exact, Anonymous, Compatible, Ambiguous, Uncertain }
+
 pub(crate) struct HeldInput {
+    #[cfg(feature = "dev-log")]
+    pub button_prior: ButtonPrior,
     pub normalized: NormalizedInput,
     pub held: HeldSnapshot,
     pub edge: Option<HeldEdge>,
@@ -188,9 +196,31 @@ impl PhysicalHeld {
         };
         let edge = holding.map(|(holding, down)| HeldEdge { identity: HeldIdentity { device, holding }, down });
         let uncertain_edge = normalized.correlated.correlation == Correlation::Ambiguous && device.is_none();
+        #[cfg(feature = "dev-log")]
+        let mut button_prior = ButtonPrior::None;
         let repeat = match edge {
-            Some(edge) if !uncertain_edge => self.apply(edge),
-            Some(_) => Evidence::Unavailable(UnavailableReason::Ambiguous),
+            Some(edge) if !uncertain_edge => {
+                let prior = held_match(self.held.iter(), edge.identity);
+                #[cfg(feature = "dev-log")]
+                if matches!(edge.identity.holding, Holding::Button { .. }) {
+                    button_prior = match &prior {
+                        Err(_) => ButtonPrior::Ambiguous,
+                        Ok(None) => ButtonPrior::None,
+                        Ok(Some(old)) if old.device.is_none() => ButtonPrior::Anonymous,
+                        Ok(Some(old)) if *old == edge.identity => ButtonPrior::Exact,
+                        Ok(Some(_)) => ButtonPrior::Compatible,
+                    };
+                }
+                match prior {
+                    Ok(existing) => self.apply(edge, existing),
+                    Err(reason) => Evidence::Unavailable(reason),
+                }
+            }
+            Some(_) => {
+                #[cfg(feature = "dev-log")]
+                { button_prior = ButtonPrior::Uncertain; }
+                Evidence::Unavailable(UnavailableReason::Ambiguous)
+            }
             None => Evidence::Unavailable(UnavailableReason::Unsupported),
         };
         if let Action::Key(Key { virtual_key: VK_CAPITAL, down: true, .. }) = action {
@@ -202,6 +232,8 @@ impl PhysicalHeld {
         }
         let held = self.snapshot();
         HeldInput {
+            #[cfg(feature = "dev-log")]
+            button_prior,
             normalized, held, edge, repeat,
             held_motion: held.buttons != 0 || self.held.iter().any(|id| matches!(id.holding, Holding::PenTip { .. })),
             motion_thinned: false,
@@ -297,12 +329,8 @@ impl PhysicalHeld {
         up
     }
 
-    fn apply(&mut self, edge: HeldEdge) -> Evidence<bool> {
+    fn apply(&mut self, edge: HeldEdge, existing: Option<HeldIdentity>) -> Evidence<bool> {
         let own = edge.identity;
-        let existing = match held_match(self.held.iter(), own) {
-            Ok(id) => id,
-            Err(reason) => return Evidence::Unavailable(reason),
-        };
         if edge.down {
             if let Some(old) = existing {
                 if old.device.is_none() && own.device.is_some() {
