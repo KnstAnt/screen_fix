@@ -354,6 +354,7 @@ pub(super) fn buffer_service(worker: super::controller::WorkerSession, monitors:
                     });
             }
             if let Ok(request) = start.try_recv() {
+                history.input_finished = false;
                 session = Some(Box::pin(request.run(policy.clone(), step.clone())));
             }
             let mut delay = None;
@@ -361,6 +362,7 @@ pub(super) fn buffer_service(worker: super::controller::WorkerSession, monitors:
                 step.wait.set(Duration::ZERO);
                 if input.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready() {
                     session = None;
+                    history.input_finished = true;
                 } else {
                     delay = Some(step.wait.get());
                 }

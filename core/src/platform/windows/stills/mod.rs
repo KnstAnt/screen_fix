@@ -51,7 +51,6 @@ use settle::Quiet;
 pub(in crate::platform::windows) const SETTLED_QUIET_US: i64 = settle::QUIET_US;
 use slot::{DropLog, Public, Selected, SlotOutcome, State};
 
-const CHANNEL: usize = 64;
 /// Confirmed saves queued for this owner; one step drains at most this many.
 const SAVE_QUEUE: usize = readback::BURST_IMAGES;
 const PUBLIC_SLOTS: usize = 128;
@@ -88,19 +87,6 @@ impl Command {
         match self {
             Self::Opening(opening) => opening.request.time.recv_t_us,
             Self::Rest(rest) => rest.at,
-        }
-    }
-
-    /// A delayed scroll tick may not be overtaken by another tick of that
-    /// stream. Rest observations share quiet-state dependencies with all inputs.
-    fn blocks(&self, later: &Self) -> bool {
-        use crate::capture::observation::ProvisionalInputKind::Scroll;
-        match (self, later) {
-            (Self::Rest(_), _) | (_, Self::Rest(_)) => true,
-            (Self::Opening(old), Self::Opening(new)) => match (old.request.kind, new.request.kind) {
-                (Scroll { axis: a }, Scroll { axis: b }) => a == b && old.request.device == new.request.device,
-                _ => false,
-            },
         }
     }
 }
@@ -216,10 +202,7 @@ pub(super) struct Stills {
     rows: still_rows::Rows,
     receipt: SessionTimeUs,
     saves: channel::Receiver<Save>,
-    deferred: VecDeque<Command>,
     deferred_save: Option<Save>,
-    #[cfg(any(test, feature = "dev-log"))]
-    rejected_commands: u64,
     signals: Signals,
     marks: channel::Receiver<Signals>,
     seen_action: SessionTimeUs,
@@ -264,7 +247,7 @@ impl Stills {
     pub fn open(inputs: Inputs) -> Self {
         let Inputs { input, saves, marks, rows } = inputs;
         let observer = Observer { activity: SessionTimeUs(0), at: SessionTimeUs(OBSERVE_US), frame: None, change: None };
-        Self { again: false, input, rows, receipt: SessionTimeUs(0), saves, deferred: VecDeque::new(), deferred_save: None, #[cfg(any(test, feature = "dev-log"))] rejected_commands: 0, signals: Signals::default(), marks,
+        Self { again: false, input, rows, receipt: SessionTimeUs(0), saves, deferred_save: None, signals: Signals::default(), marks,
              seen_action: SessionTimeUs(0), observer, scrolls: Vec::with_capacity(MAX_SCROLLS), copies: Default::default(),
              public: VecDeque::with_capacity(PUBLIC_SLOTS), start: None,
              quiet: Quiet::default(), drop_log: DropLog::default(), diagnostics: Default::default(), #[cfg(any(test, feature = "dev-log"))] counters: Default::default() }
@@ -284,7 +267,7 @@ impl Stills {
         self.again = false;
         let step = Step { history, mode, policy, config, admission, now };
         if let Ok(latest) = self.marks.try_recv() { self.signals = latest; }
-        let input_before = SessionTimeUs(self.signals.input_before);
+        let input_before = Some(SessionTimeUs(self.signals.input_before));
         self.receipt = self.receipt.max(now);
         let action = SessionTimeUs(self.signals.last_action);
         if action > self.seen_action && action <= now {
@@ -293,9 +276,8 @@ impl Stills {
         }
         self.start_step(history, self.receipt);
         self.drain_saves(step);
-        let openings_drained = self.drain_commands(step);
+        self.drain_commands(step, false);
         let interval = policy.still_interval(mode.geometry.id, mode.capture_epoch, admission, now, None);
-        let input_before = openings_drained.then_some(input_before);
         let scroll_before = self.scroll_step(history, now, input_before);
         self.settle_step(step, interval, input_before);
         self.observe(step, interval);
@@ -303,7 +285,7 @@ impl Stills {
         self.release_history(step, input_before);
         // Input can transfer a previously reserved action to this monitor.
         // Do not pass an unresolved input or a command still awaiting selection.
-        (openings_drained && self.saves.is_empty() && self.deferred_save.is_none())
+        (self.saves.is_empty() && self.deferred_save.is_none())
             .then(|| before.min(scroll_before).min(SessionTimeUs(self.signals.rows_before)))
     }
 
@@ -325,25 +307,12 @@ impl Stills {
         self.again |= serviced == SAVE_QUEUE && !self.saves.is_empty();
     }
 
-    /// Take recognized actions and pointer rests received by `now`. True when every command received by `now` was taken.
-    fn drain_commands(&mut self, step: Step<'_>) -> bool {
-        let now = step.now;
-        // Input ran on this thread before selection. Only a genuinely future
-        // receipt or a blocked stream needs to survive until another step.
-        let deferred = self.deferred.len();
-        for index in 0..deferred + channel::CAPACITY {
-            let Some(command) = (if index < deferred { self.deferred.pop_front() }
-                else { self.input.try_recv().ok() }) else { break };
+    // Input runs on this thread before the live selection clock is sampled.
+    // Only a historical Pause/Stop boundary can precede a queued receipt.
+    fn drain_commands(&mut self, step: Step<'_>, closing: bool) {
+        while let Ok(command) = self.input.try_recv() {
             let at = command.received();
-            if at > now || self.deferred.iter().skip(deferred.saturating_sub(index + 1)).any(|old| old.blocks(&command)) {
-                if self.deferred.len() == CHANNEL {
-                    self.deferred.pop_front();
-                    #[cfg(any(test, feature = "dev-log"))]
-                    { self.rejected_commands = self.rejected_commands.saturating_add(1); }
-                }
-                self.deferred.push_back(command);
-                continue;
-            }
+            if closing && at >= step.now { continue; }
             match command {
                 Command::Opening(opening) => {
                     #[cfg(any(test, feature = "dev-log"))]
@@ -351,7 +320,7 @@ impl Stills {
                         u64::try_from(opening.dispatched.elapsed().as_micros()).unwrap_or(u64::MAX)); }
                     #[cfg(any(test, feature = "dev-log"))]
                     { self.counters.receipt_to_handle_max_us = self.counters.receipt_to_handle_max_us.max(
-                        now.0.saturating_sub(at.0).max(0) as u64); }
+                        step.now.0.saturating_sub(at.0).max(0) as u64); }
                     #[cfg(feature = "dev-log")]
                     if let Some(delay) = opening.dispatched_session_us.and_then(|dispatch|
                         u64::try_from(dispatch - i128::from(at.0)).ok())
@@ -366,8 +335,6 @@ impl Stills {
                 }
             }
         }
-        self.again |= !self.input.is_empty();
-        self.deferred.is_empty() && self.input.is_empty()
     }
 
     fn start_step(&mut self, history: &FrameHistory, now: SessionTimeUs) {
@@ -609,18 +576,7 @@ impl Stills {
         self.start_step(history, cutoff.time);
         self.select_waiting(history, cutoff.time);
         self.drain_saves(Step { now: SessionTimeUs(cutoff.time.0.saturating_sub(1)), ..step });
-        // The producer has closed the prefix. Consume deferred receipts and
-        // then the remaining input directly, without staging another batch.
-        while let Some(command) = self.deferred.pop_front().or_else(|| self.input.try_recv().ok()) {
-            if command.received() >= cutoff.time { continue; }
-            match command {
-                Command::Opening(opening) => self.select_action(opening, step),
-                Command::Rest(rest) => {
-                    let interval = step.receipt_interval(rest.proof, rest.visit, rest.at);
-                    self.rest(rest, step, interval);
-                }
-            }
-        }
+        self.drain_commands(step, true);
         if certified {
             self.finish_scroll_prefix(history, cutoff.time, stopping);
         } else {
@@ -649,8 +605,8 @@ impl Stills {
         #[cfg(feature = "dev-log")]
         crate::devlog::batch(|batch| {
             for op in self.input.operation_counts() { crate::devlog::devlog!(batch; "fifo", "still_command={op:?}"); }
-            crate::devlog::devlog!(batch; "stills", "commands={:?} saves={:?} owner_rejected_commands={}",
-                self.input.counts(), self.saves.counts(), self.rejected_commands);
+            crate::devlog::devlog!(batch; "stills", "commands={:?} saves={:?}",
+                self.input.counts(), self.saves.counts());
         });
     }
     pub fn drained(&self) -> bool {
@@ -662,7 +618,7 @@ impl Stills {
 #[cfg(test)]
 mod scheduling_tests {
     use super::*;
-    use crate::{capture::{input::WheelAxis, observation::ProvisionalInputKind}, protocol::{
+    use crate::{capture::observation::ProvisionalInputKind, protocol::{
         DeviceId, Evidence, ObservationId, RecordTime, UnavailableReason,
     }};
 
@@ -857,50 +813,35 @@ mod scheduling_tests {
     }
 
     #[test]
-    fn future_commands_evict_oldest_at_both_fifo_limits() {
-        let (_, mut rows, _worker) = still_png::Worker::new(1);
-        let (requests, mut stills) = Stills::new(rows.remove(0), Default::default());
-        let push = |id| {
-            assert!(!matches!(requests.commands.send_counted(opening(ProvisionalInputKind::PreAction, 1, id), |_| ()), channel::Delivery::Closed));
-        };
-        for id in 0..12 { push(id); }
+    fn r17_stills_fifo_survivors_and_exclusive_cutoff() {
         let worker = super::super::controller::WorkerSession::still_fixture(std::env::temp_dir());
         let (mode, history) = command_fixture();
         let mut policy = super::super::context::FramePolicy::default().connect_media(Default::default());
         let step = Step { history: &history, mode: &mode, policy: policy.latest(), config: worker.config(),
-            admission: AdmissionEpoch(1), now: SessionTimeUs(0) };
-        assert!(!stills.drain_commands(step));
-        assert_eq!(stills.deferred.len(), channel::CAPACITY);
-        #[cfg(feature = "dev-log")]
-        assert_eq!(requests.commands.counts().evicted, 2);
-        for id in 12..=66 { push(id); assert!(!stills.drain_commands(step)); }
-        assert!(stills.input.is_empty());
-        assert_eq!(stills.rejected_commands, 1);
-        let ids = stills.deferred.iter().map(|command| {
-            let Command::Opening(item) = command else { panic!("expected opening") };
-            item.request.time.recv_t_us.0
-        }).collect::<Vec<_>>();
-        assert_eq!(ids, (3..=66).collect::<Vec<_>>());
-
-        // The surviving queue is already bounded. Process every due action,
-        // including the ninth, while leaving future receipts in order.
-        let step = Step { now: SessionTimeUs(63), ..step };
-        assert!(!stills.drain_commands(step));
-        assert_eq!(stills.deferred.iter().map(|command| command.received().0).collect::<Vec<_>>(), [64, 65, 66]);
-        assert!(stills.drain_commands(Step { now: SessionTimeUs(66), ..step }));
-        assert!(stills.deferred.is_empty());
-        assert_eq!(stills.counters.receipt_to_handle_max_us, 60);
-    }
-
-    #[test]
-    fn deferred_scroll_tick_fences_its_stream_but_not_independent_requests() {
-        use ProvisionalInputKind::{Scroll, PreAction};
-        let old = opening(Scroll { axis: WheelAxis::Vertical }, 1, 100);
-        let newer = opening(Scroll { axis: WheelAxis::Vertical }, 1, 200);
-        assert!(old.blocks(&newer));
-        assert!(!old.blocks(&opening(Scroll { axis: WheelAxis::Vertical }, 2, 200)));
-        assert!(!old.blocks(&opening(Scroll { axis: WheelAxis::Horizontal }, 1, 200)));
-        assert!(!old.blocks(&opening(PreAction, 1, 200)));
+            admission: AdmissionEpoch(1), now: SessionTimeUs(12) };
+        for closing in [false, true] {
+            let (_, mut rows, _worker) = still_png::Worker::new(1);
+            let (requests, mut stills) = Stills::new(rows.remove(0), Default::default());
+            for id in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 11, 10] {
+                let mut cmd = opening(ProvisionalInputKind::PreAction, 1, id);
+                let Command::Opening(item) = &mut cmd else { unreachable!() };
+                item.request.geometry = Evidence::Observed(mode.geometry.id);
+                requests.commands.send(cmd);
+            }
+            if closing {
+                let cutoff = AdmissionBoundary { epoch: step.admission, qpc: crate::protocol::QpcTick(11), time: SessionTimeUs(11) };
+                stills.finish_input_prefix(cutoff, &history, &mode, step.policy, worker.config(), true, false);
+            } else {
+                stills.drain_commands(step, false);
+            }
+            let actual: Vec<_> = stills.public.iter().map(|slot| slot.at.0).collect();
+            let expected: Vec<_> = [3, 4, 5, 6, 7, 8, 9, 12, 11, 10].into_iter()
+                .filter(|&t| !closing || t < 11).flat_map(|t| [t, t]).collect();
+            assert_eq!(actual, expected);
+            assert!(stills.input.is_empty());
+            #[cfg(feature = "dev-log")]
+            assert_eq!(requests.commands.counts().evicted, 2);
+        }
     }
 }
 

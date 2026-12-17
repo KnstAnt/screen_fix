@@ -1,7 +1,7 @@
 //! Existing selection deadlines exposed to the CPU buffer owner.
 use std::time::{Duration, Instant};
 use crate::protocol::SessionTimeUs;
-use super::{Stills, Command, NEXT_US, SETTLED_US, slot::{State, Selected}};
+use super::{Stills, NEXT_US, SETTLED_US, slot::{State, Selected}};
 
 impl Stills {
     pub fn next_deadline(&self, session: SessionTimeUs, now: Instant) -> Option<Instant> {
@@ -28,10 +28,6 @@ impl Stills {
             if at > session { offer(at); }
         }
         offer(self.observer.at);
-        for command in &self.deferred {
-            let at = match command { Command::Opening(entry) => entry.request.time.recv_t_us, Command::Rest(rest) => rest.at };
-            if at > session { offer(at); }
-        }
         if let Some(save) = self.deferred_save.as_ref() {
             let at = save.confirmation.time().recv_t_us;
             offer(at);
@@ -44,8 +40,8 @@ impl Stills {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{slot::{Public, Trigger, Role}, scheduling_tests::opening};
-    use crate::{capture::observation::ProvisionalInputKind, protocol::{AdmissionEpoch, GeometryId, GeometryEpoch, MonitorId}};
+    use super::super::slot::{Public, Trigger, Role};
+    use crate::protocol::{AdmissionEpoch, GeometryId, GeometryEpoch, MonitorId};
     fn fixture() -> Stills {
         let (_, mut rows, _worker) = super::super::still_png::Worker::new(1);
         let (_, stills) = Stills::new(rows.remove(0), Default::default());
@@ -87,11 +83,9 @@ mod tests {
     }
 
     #[test]
-    fn e4_deferred_and_batch_work_cannot_lose_its_next_service() {
+    fn e4_batch_work_cannot_lose_its_next_service() {
         let mut stills = fixture();
         let now = Instant::now();
-        stills.deferred.push_back(opening(ProvisionalInputKind::PreAction, 1, 100_000));
-        assert_eq!(stills.next_deadline(SessionTimeUs(50_000), now), Some(now + Duration::from_micros(50_000)));
         assert_eq!(stills.next_deadline(SessionTimeUs(100_000), now),
             Some(now + Duration::from_micros(1_900_000)));
         stills.again = true;

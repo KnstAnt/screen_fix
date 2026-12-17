@@ -1,5 +1,5 @@
 //! CPU still owner. Metadata, measurements and packed images arrive in capture order.
-use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use crate::{capture::frame::FrameMetadata, package::metadata::MonitorCapture,
     protocol::{FrameId, MonitorId, SessionTimeUs}, session::AdmissionBoundary};
 use super::{controller::{StillDrainUpdate, WorkerSession}, context::{FramePolicy, MediaSnapshot}, native::{FrameHistory, NativeFrame},
@@ -156,7 +156,7 @@ pub(super) fn final_frame(frame: &FrameMetadata, scope: Interval, cutoff: Sessio
 struct StillDrain {
     prefix: AdmissionBoundary,
     cutoff: AdmissionBoundary,
-    input_deadline: Option<Instant>,
+    input_pending: bool,
     available: bool,
     stop: Option<DrainLimits>,
     reported: Option<StillDrainUpdate>,
@@ -201,6 +201,8 @@ impl Monitor {
 
 #[derive(Default)]
 pub(super) struct History {
+    // Capture closure and Input completion are independent.
+    pub(super) input_finished: bool,
     monitors: HashMap<MonitorId, Monitor>,
 }
 
@@ -230,8 +232,9 @@ impl History {
                 // Controller publishes Resume only after the prior input and
                 // journal prefixes. Consume a co-delivered cutoff before reset.
                 if let Some(end) = m.drain.take() {
-                    if end.input_deadline.is_some() {
-                        m.stills.finish_input_prefix(end.prefix, &m.history, &m.mode, policy, worker.config(), true, false);
+                    if end.input_pending {
+                        let certified = m.stills.prefix_processed(end.prefix);
+                        m.stills.finish_input_prefix(end.prefix, &m.history, &m.mode, policy, worker.config(), certified, false);
                         m.stills.finish_boundary(end.prefix, end.cutoff, &m.history, &m.mode, false, false);
                         m.stills.work(&m.history, &policy.bans, &m.png, end.cutoff.time);
                     }
@@ -251,12 +254,10 @@ impl History {
             },
             Command::Boundary { monitor, prefix, cutoff, available, stop } =>
                 if let Some(m) = self.monitors.get_mut(&monitor) {
-                    let deadline = m.drain.as_ref().and_then(|prior| prior.input_deadline)
-                        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3));
                     // Stop can replace Pause in the same receive batch as the
                     // last PNG result. Finish the period actually reported.
                     let reported = m.drain.as_ref().and_then(|prior| prior.reported);
-                    m.drain = Some(StillDrain { prefix, cutoff, available, stop, reported, input_deadline: Some(deadline) });
+                    m.drain = Some(StillDrain { prefix, cutoff, available, stop, reported, input_pending: true });
                 },
             Command::Mode(mode, _) => if let Some(m) = self.monitors.get_mut(&mode.geometry.id.monitor) {
                 m.stills.geometry_changed(mode.geometry.id);
@@ -321,20 +322,19 @@ impl History {
                 // Finalization advances with still progress. Only forced closure cuts it short.
                 forced = limits.forced;
                 let expired = forced.is_some_and(|bound| now >= bound);
-                if let Some(deadline) = end.input_deadline {
+                if end.input_pending {
                     let bound = if stopping { limits.stop } else { limits.segment };
-                    let deadline = bound.map_or(deadline, |at| at.min(deadline));
                     let certified = stills.prefix_processed(end.prefix);
-                    if certified || now >= deadline || expired {
+                    if certified || self.input_finished || expired || bound.is_some_and(|at| now >= at) {
                         stills.finish_input_prefix(end.prefix, history, mode, policy, worker.config(), certified, stopping);
                         stills.finish_boundary(end.prefix, end.cutoff, history, mode, stopping, end.available);
-                        end.input_deadline = None;
+                        end.input_pending = false;
                         *start = None;
-                    } else { offer(deadline); }
+                    } else if let Some(at) = bound { offer(at); }
                 }
                 if expired { stills.expire_drain(stopping); }
                 let before = stills.work(history, &policy.bans, png, end.prefix.time);
-                if end.input_deadline.is_none() && !stills.drained() { row_prefix = Some(before); }
+                if !end.input_pending && !stills.drained() { row_prefix = Some(before); }
             } else if let (Some(open), Some(at)) = (*start, at) {
                 row_prefix = stills.step(history, mode, policy, worker.config(), open.epoch, at, png);
                 if let Some(deadline) = stills.next_deadline(at, now) { offer(deadline); }
@@ -360,7 +360,7 @@ impl History {
             }
             if let Some(end) = drain {
                 let stopping = end.stop.is_some();
-                let done = end.input_deadline.is_none() && stills.drained() && deadline.is_none();
+                let done = !end.input_pending && stills.drained() && deadline.is_none();
                 if let Some(until) = deadline && end.reported.is_none_or(|prior|
                     prior.at != until || prior.cutoff != end.cutoff || prior.stopping != stopping) {
                     let report = StillDrainUpdate { monitor: id, cutoff: end.cutoff, stopping, at: until, finished: false };
@@ -382,7 +382,7 @@ impl History {
         self.monitors.retain(|_, m| {
             if let Some(end) = &m.drain {
                 if end.stop.is_none() && closed { return false; }
-                return end.input_deadline.is_some() || !m.stills.drained() || m.png_since.is_some() || m.readback_since.is_some();
+                return end.input_pending || !m.stills.drained() || m.png_since.is_some() || m.readback_since.is_some();
             }
             !closed
         });
@@ -393,6 +393,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use super::super::{readback::fixture_pixels, still_time::{self, Adjustment, Missing}};
 
     fn fixture() -> (Monitor, Interval, still_png::Worker) {
@@ -602,14 +603,69 @@ mod tests {
         history.monitors.insert(monitor, owner);
         history.command(Command::Boundary { monitor, prefix, cutoff: prefix, available: false, stop: None },
             &snapshot, &session);
-        let input = history.monitors[&monitor].drain.as_ref().unwrap().input_deadline.unwrap();
-        let at = input - Duration::from_secs(1);
+        let at = Instant::now() + Duration::from_secs(4);
         let mut step = |now, forced| history.step(&session, &policy, &snapshot, false, now, None,
             DrainLimits { forced, ..Default::default() }).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(step(at - Duration::from_secs(1), Some(at)), Some(at));
-        assert_eq!(step(at, None), Some(input));
+        assert_eq!(step(at, None), None);
         assert_eq!(step(at, Some(at)), None);
         assert!(history.monitors[&monitor].drain.is_none());
+    }
+
+    #[test]
+    fn r17_stills_fifo_late_progress_or_input_exit() {
+        for failed in [false, true] {
+            let (mut owner, scope, _worker) = fixture();
+            let (_, mut rows, _rows_worker) = still_png::Worker::new(1);
+            let (requests, stills) = Stills::new(rows.remove(0), Default::default());
+            owner.stills = stills;
+            let monitor = scope.geometry.monitor;
+            let prefix = AdmissionBoundary { epoch: scope.admission, qpc: crate::protocol::QpcTick(10), time: SessionTimeUs(10) };
+            let policy = FramePolicy::default();
+            let snapshot = policy.still_snapshot();
+            let session = WorkerSession::still_fixture(std::env::temp_dir());
+            let mut history = History::default();
+            history.monitors.insert(monitor, owner);
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(10);
+            history.command(Command::Boundary { monitor, prefix, cutoff: prefix, available: false,
+                stop: Some(DrainLimits { stop: Some(deadline), ..Default::default() }) }, &snapshot, &session);
+            requests.input_progress(prefix.time, true);
+            let step = |h: &mut History, us| h.step(&session, &policy, &snapshot, true,
+                start + Duration::from_micros(us), None, DrainLimits::default()).unwrap_or_else(|e| panic!("{e}"));
+            for us in [2_999_999, 3_000_000, 3_000_001, 4_000_000] {
+                assert_eq!(step(&mut history, us), Some(deadline));
+                assert!(history.monitors[&monitor].drain.as_ref().unwrap().input_pending);
+            }
+            if failed { history.input_finished = true; }
+            else { requests.input_progress(SessionTimeUs(11), true); }
+            assert_eq!(step(&mut history, 4_000_001), None);
+            assert!(!history.monitors.contains_key(&monitor));
+        }
+    }
+
+    #[test]
+    fn r17_stills_fifo_pause_and_resume_in_one_pass() {
+        let (mut owner, scope, _worker) = fixture();
+        let (_, mut rows, _rows_worker) = still_png::Worker::new(1);
+        let (requests, stills) = Stills::new(rows.remove(0), Default::default());
+        owner.stills = stills;
+        let monitor = scope.geometry.monitor;
+        let prefix = AdmissionBoundary { epoch: scope.admission, qpc: QpcTick(10), time: SessionTimeUs(10) };
+        let resume = AdmissionBoundary { epoch: AdmissionEpoch(scope.admission.0 + 1), qpc: QpcTick(20), time: SessionTimeUs(20) };
+        let policy = FramePolicy::default();
+        let snapshot = policy.still_snapshot();
+        let session = WorkerSession::still_fixture(std::env::temp_dir());
+        let mut history = History::default();
+        history.monitors.insert(monitor, owner);
+        requests.input_progress(SessionTimeUs(11), true);
+        history.command(Command::Boundary { monitor, prefix, cutoff: prefix, available: false, stop: None }, &snapshot, &session);
+        history.command(Command::Resume(monitor, resume), &snapshot, &session);
+        let m = history.monitors.get_mut(&monitor).unwrap();
+        assert!(m.drain.is_none());
+        assert_eq!(m.start, Some(resume));
+        assert!(m.stills.prefix_processed(prefix));
+        assert!(!m.stills.prefix_processed(resume));
     }
 
     #[test]
@@ -621,13 +677,14 @@ mod tests {
         let at = Instant::now() + still_png::PROGRESS_WAIT;
         let pause = StillDrainUpdate { monitor, cutoff: prefix, stopping: false, at, finished: false };
         owner.drain = Some(StillDrain { prefix, cutoff: prefix, available: true,
-            input_deadline: None, stop: None, reported: Some(pause) });
+            input_pending: false, stop: None, reported: Some(pause) });
         let mut history = History::default();
         history.monitors.insert(monitor, owner);
         let policy = FramePolicy::default();
         let session = WorkerSession::still_fixture(std::env::temp_dir());
+        let deadline = Instant::now() + Duration::from_secs(10);
         history.command(Command::Boundary { monitor, prefix, cutoff, available: true,
-            stop: Some(DrainLimits::default()) }, &policy.still_snapshot(), &session);
+            stop: Some(DrainLimits { stop: Some(deadline), ..Default::default() }) }, &policy.still_snapshot(), &session);
         let end = history.monitors[&monitor].drain.as_ref().unwrap();
         assert!(end.stop.is_some());
         assert_eq!(end.cutoff, cutoff);
@@ -635,7 +692,7 @@ mod tests {
         assert_eq!(reported.cutoff, prefix);
         assert_eq!(reported.at, at);
         assert!(!reported.stopping);
-        let deadline = end.input_deadline.unwrap();
+        assert!(end.input_pending);
         let now = deadline - Duration::from_secs(1);
         let previous = DrainLimits { forced: Some(now), ..Default::default() };
         assert_eq!(history.step(&session, &policy, &policy.still_snapshot(), true, now, None, previous)
