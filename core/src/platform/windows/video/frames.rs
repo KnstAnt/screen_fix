@@ -807,15 +807,15 @@ impl Merge {
 pub(in crate::platform::windows) use packet_contract_tests::publish_fixture_rotation;
 
 #[cfg(test)]
-mod packet_contract_tests {
+pub(super) mod packet_contract_tests {
     mod reply_tests { include!("frames_reply_tests.rs"); }
     use super::*;
     use crate::protocol::QpcTick;
     use crate::platform::windows::pipeline::{channel, Wake};
 
-    struct Directory(std::path::PathBuf);
+    pub(in super::super) struct Directory(pub(in super::super) std::path::PathBuf);
     impl Directory {
-        fn new(name: &str) -> Self {
+        pub(in super::super) fn new(name: &str) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_nanos();
             let path = std::env::temp_dir().join(format!("screen-fix-frames-{name}-{}-{nonce}-{}",
@@ -850,6 +850,20 @@ mod packet_contract_tests {
                 epoch: AdmissionEpoch(1), qpc: QpcTick(0), time: SessionTimeUs(0) }),
             stall: Duration::from_secs(10), published, live: None };
         Ok((directory, merge, senders))
+    }
+
+    pub(in super::super) fn publish_recovery(input: channel::Receiver<Packet>) -> Vec<slots::Row> {
+        let (_directory, mut merge, _) = fixture("encoder-restart", 1).unwrap_or_else(|e| panic!("{e}"));
+        merge.lanes[0].rows = input;
+        merge.receive_packets(false).unwrap_or_else(|e| panic!("{e}"));
+        let rows = merge.lanes[0].current.iter().flat_map(|packet| packet.rows.as_slice().iter().cloned()).collect();
+        assert!(merge.release(&[Constraint::Free]).unwrap_or_else(|e| panic!("{e}")));
+        let segments = &merge.published[0].segments;
+        assert_eq!(segments.len(), 2);
+        for segment in segments {
+            assert!(segment.published_bytes.unwrap_or_default() > 0);
+        }
+        rows
     }
 
     pub(in crate::platform::windows) fn publish_fixture_rotation(

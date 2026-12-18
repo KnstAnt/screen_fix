@@ -101,7 +101,7 @@ pub(super) fn encode_run(pictures: &mut Pictures<'_>, pieces: &[Piece], path: &P
     let encoder = encoder::for_repair(size, fps)?;
     let mut run = Run { pictures, pieces, path, worker, submitted: 0, received: 0,
         headers: h264::Headers::default(), mux: None };
-    let encoded = encode::record(&encoder.transform, None, &mut run);
+    let encoded = encode::record(&encoder, &mut run);
     let released = encoder.finish();
     let submitted = encoded?; released?;
     if submitted != pieces.len() || run.received != pieces.len() { return Err(unavailable("Repair encoder omitted retained pictures")); }
@@ -250,7 +250,7 @@ mod tests {
         let encoder = encoder::for_repair(SIZE, fps).unwrap_or_else(|e| panic!("{e}"));
         let mut source = Source { path, fps, pattern, sent: 0, received: 0,
             headers: h264::Headers::default(), mux: None, non_idr: Vec::new() };
-        assert_eq!(encode::record(&encoder.transform, None, &mut source).unwrap_or_else(|e| panic!("{e}")), 8);
+        assert_eq!(encode::record(&encoder, &mut source).unwrap_or_else(|e| panic!("{e}")), 8);
         encoder.finish().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(source.non_idr.len(), 8);
         (source.mux.take().unwrap(), source.non_idr)

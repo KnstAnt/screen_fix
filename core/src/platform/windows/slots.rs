@@ -32,6 +32,8 @@ impl Timeline {
         self
     }
 
+    pub(super) fn fps(self) -> u32 { self.fps }
+
     pub(super) fn first(self) -> u64 {
         self.first
     }
@@ -122,10 +124,15 @@ pub(super) struct CaptureMarks {
 
 impl CaptureMarks {
     pub(super) fn apply(&mut self, epoch: AdmissionEpoch, timeline: Timeline, evidence: &Evidence) -> Result<(), ProbeError> {
+        self.apply_before(epoch, timeline, evidence, None)
+    }
+
+    pub(super) fn apply_before(&mut self, epoch: AdmissionEpoch, timeline: Timeline, evidence: &Evidence,
+        until: Option<SessionTimeUs>) -> Result<(), ProbeError> {
         let start = timeline.slot(timeline.first())?.start;
         for _ in 0..evidence.slots() {
             let Some(mark) = self.future.take().or_else(|| self.receive.try_recv().ok()) else { break };
-            if mark.epoch > epoch {
+            if mark.epoch > epoch || (mark.epoch == epoch && until.is_some_and(|at| mark.time >= at)) {
                 self.future = Some(mark);
                 break;
             }
@@ -468,6 +475,27 @@ mod tests {
         assert_eq!(slot.duration(Some(SessionTimeUs(200_000))).ok(), Some(333_330));
         assert!(slot.duration(Some(SessionTimeUs(1_000))).is_err());
         assert!(slot.duration(Some(SessionTimeUs(500))).is_err());
+    }
+
+    #[test]
+    #[ignore = "R17 software transition with markers across the FPS boundary"]
+    fn r17_mf_epochs_software_marks() {
+        let old = Timeline::new(SessionTimeUs(0), 30).ok().unwrap();
+        let at = old.slot(8).ok().unwrap().start;
+        let new = Timeline::new(at, 15).ok().unwrap().with_first(8);
+        let (send, receive) = super::super::pipeline::channel::channel(Default::default());
+        let mut marks = CaptureMarks { receive, future: None };
+        let evidence = Evidence::new(16);
+        let epoch = AdmissionEpoch(1);
+        CaptureMark::Conversion.send(&send, epoch, SessionTimeUs(at.0 - 1));
+        CaptureMark::Changed.send(&send, epoch, SessionTimeUs(at.0 + 40_000));
+        marks.apply_before(epoch, old, &evidence, Some(at)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(evidence.pressure(7), Some(Missing::ConversionPressure));
+        assert!(marks.future.is_some());
+        marks.apply(epoch, new, &evidence).unwrap_or_else(|e| panic!("{e}"));
+        assert!(evidence.late(8) && !evidence.late(9));
+        assert_eq!(new.slot(8).ok().unwrap().start, old.slot(7).ok().unwrap().end);
+        assert_eq!(new.slot(23).ok().unwrap().start.0, at.0 + 1_000_000);
     }
 
     #[test]

@@ -490,7 +490,7 @@ impl Stills {
         let at_boundary = |stop, pause| DropReason::at_boundary(stopping, stop, pause);
         self.receipt = self.receipt.max(cutoff.time);
         if stopping {
-            self.select_final(prefix, cutoff, history, mode, capture_available);
+            self.select_final(prefix, history, mode, capture_available);
         }
         self.drop_queued_saves(at_boundary(DropReason::StopBeforeSaveSelection, DropReason::PauseBeforeSaveSelection));
         self.close_settled(prefix, at_boundary(DropReason::StopBeforeSelection, DropReason::PauseBeforeSelection));
@@ -508,7 +508,7 @@ impl Stills {
 
     /// The final still at Stop: the latest covered frame of the capture epoch
     /// before the admitted prefix.
-    fn select_final(&mut self, prefix: AdmissionBoundary, cutoff: AdmissionBoundary, history: &FrameHistory,
+    fn select_final(&mut self, prefix: AdmissionBoundary, history: &FrameHistory,
         mode: &MonitorCapture, capture_available: bool,
     ) {
         let scope = Interval { geometry: mode.geometry.id, capture: mode.capture_epoch, admission: prefix.epoch, elevated: false };
@@ -528,7 +528,7 @@ impl Stills {
             candidate.map_or_else(|| State::dropped(DropReason::NoEligibleFinalFrameInCaptureEpoch),
                     |frame| State::Selected(self.retain(Ok(frame))))
         };
-        self.push_public(Public::new(Trigger::Final, Role::Image, cutoff.time, mode.geometry.id, prefix.epoch, state));
+        self.push_public(Public::new(Trigger::Final, Role::Image, prefix.time, mode.geometry.id, prefix.epoch, state));
     }
 
     /// End every queued confirmed save with `reason`.
@@ -730,7 +730,7 @@ mod scheduling_tests {
         stills.release_history(Step { history: &history, mode: &mode, policy: policy.latest(),
             config: worker.config(), admission, now: cutoff.time }, None);
         assert!(!stills.copies.contains_key(&id));
-        let log = crate::devlog::capture_fixture(|| stills.select_final(cutoff, cutoff, &history, &mode, true));
+        let log = crate::devlog::capture_fixture(|| stills.select_final(cutoff, &history, &mode, true));
         assert!(log.contains("candidate=true newest=true work_present=false released_by_ban=true"), "{log}");
         stills.remember(readback::fixture_pixels(2).metadata.into());
         assert!(!stills.diagnostics.newest_released_by_ban);

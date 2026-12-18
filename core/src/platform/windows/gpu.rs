@@ -323,9 +323,10 @@ impl Converter {
         let [width, height] = self.format.encoded.map(|side| side as usize);
         let rows = height + height / 2;
         if let Some(copy) = &mut self.copy {
-            let Some(result) = copy.poll()? else { return Ok(Pending) };
+            let Some(result) = copy.poll().transpose() else { return Ok(Pending) };
+            // A disconnected CPU reply also consumes the copy.
             let mut completed = self.copy.take().unwrap();
-            match result {
+            match result? {
                 Ok(super::readback::Copied::Native(written)) => {
                     // This reply retires the only writer to completed's lock.
                     let frame = unsafe { completed.finish(written, #[cfg(feature = "dev-log")] sample.timing.ready_at())? };

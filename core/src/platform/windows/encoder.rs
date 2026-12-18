@@ -41,7 +41,10 @@ pub(super) struct SelectError {
 
 pub(super) struct Encoder {
     pub transform: IMFTransform,
+    pub asynchronous: bool,
     pub format: gpu::VideoFormat,
+    strategy: EncoderStrategy,
+    type_index: Option<u32>,
     activation: Option<IMFActivate>,
     _manager: Option<IMFDXGIDeviceManager>,
     pub device: Option<ID3D11Device>,
@@ -59,12 +62,13 @@ pub(super) fn for_repair(size: [u32; 2], fps: u32) -> Result<Encoder, ProbeError
     configure(None, gpu::VideoFormat { source: size, content: size, encoded: size, fps }, EncoderStrategy::Full, None)
 }
 
-/// A request for one self-check picture of a candidate format. The capture
-/// owner converts it on its device, so the selecting video thread never uses
-/// that device's immediate context (VID-12).
-pub(super) struct Probe {
-    pub encoding: gpu::Encoding,
-    pub reply: super::pipeline::channel::Sender<Result<encode::Input, ProbeError>>,
+pub(super) type ProbeReply = super::pipeline::channel::Sender<Result<encode::Input, ProbeError>>;
+
+/// The capture owner keeps the converter on its device. Only the probe
+/// picture crosses back to video, exactly as for a display change.
+pub(super) enum Probe {
+    Picture { encoding: gpu::Encoding, reply: ProbeReply, recovery: bool },
+    InstallSoftware(gpu::Encoding),
 }
 
 impl Encoder {
@@ -78,6 +82,22 @@ impl Encoder {
 
     pub(super) fn finish(mut self) -> Result<(), ProbeError> {
         self.shutdown()
+    }
+
+    /// Reopen only the selected hardware configuration. The caller owns the
+    /// retry decision. Release the old transform before ActivateObject.
+    pub(super) fn reactivate(mut self, report: &mut dyn FnMut(EncoderAttempt)) -> Result<Self, ProbeError> {
+        let (Some(activation), Some(device)) = (self.activation.clone(), self.device.clone()) else {
+            return Err(unavailable("Hardware encoder configuration is unavailable"));
+        };
+        let (format, strategy, type_index) = (self.format, self.strategy, self.type_index);
+        let rejected = std::mem::take(&mut self.rejected);
+        let hardware = Some((&activation, &device));
+        let result = self.finish().and_then(|()| configure(hardware, format, strategy, type_index));
+        report_attempt(hardware, format, strategy, type_index, result.as_ref().err(), report);
+        let mut next = result?;
+        next.rejected = rejected;
+        Ok(next)
     }
 
     fn shutdown(&mut self) -> Result<(), ProbeError> {
@@ -116,6 +136,7 @@ pub(super) fn select(
     probe: &mut dyn FnMut(gpu::Encoding) -> Result<encode::Input, ProbeError>,
     report: &mut dyn FnMut(EncoderAttempt),
 ) -> Result<Encoder, SelectError> {
+    let mut check = |encoder: &Encoder| self_check(encoder, probe(encoder.encoding())?, None);
     let filter = discovery_filter(luid).map_err(|last| SelectError { last, rejected: Vec::new() })?;
     let mut rejected = Vec::new();
     let reject = |name: Option<String>, error: ProbeError| RejectedEncoder {
@@ -140,7 +161,7 @@ pub(super) fn select(
     if !candidates.is_empty() {
         match capture_device(adapter) {
             Ok(device) => for candidate in &candidates {
-                match qualify(source, requested_fps, Some((candidate, &device)), probe, report) {
+                match qualify(source, requested_fps, Some((candidate, &device)), &mut check, report) {
                     Ok(mut encoder) => {
                         encoder.rejected = rejected;
                         return Ok(encoder);
@@ -152,7 +173,7 @@ pub(super) fn select(
             Err(error) => rejected.push(reject(None, error)),
         }
     }
-    match qualify(source, SOFTWARE_FPS, None, probe, report) {
+    match qualify_software(source, &mut check, report) {
         Ok(mut encoder) => {
             encoder.rejected = rejected;
             Ok(encoder)
@@ -180,9 +201,16 @@ fn friendly_name(candidate: &IMFActivate) -> Option<String> {
     Some(String::from_utf16_lossy(&name[..length as usize]))
 }
 
+pub(super) fn qualify_software(
+    source: [u32; 2], check: &mut dyn FnMut(&Encoder) -> Result<(), ProbeError>,
+    report: &mut dyn FnMut(EncoderAttempt),
+) -> Result<Encoder, ProbeError> {
+    qualify(source, SOFTWARE_FPS, None, check, report)
+}
+
 fn qualify(
     source: [u32; 2], fps: u32, hardware: Option<(&IMFActivate, &ID3D11Device)>,
-    probe: &mut dyn FnMut(gpu::Encoding) -> Result<encode::Input, ProbeError>,
+    check: &mut dyn FnMut(&Encoder) -> Result<(), ProbeError>,
     report: &mut dyn FnMut(EncoderAttempt),
 ) -> Result<Encoder, ProbeError> {
     let native_limit = (source[0].max(source[1]).min(4096) + 1) & !1;
@@ -193,9 +221,10 @@ fn qualify(
     let mut last_error = unavailable("No H.264 encoder accepted the display format");
     while low <= high {
         let format = gpu::VideoFormat::fit(source, candidate, fps)?;
-        match try_format(hardware, format, probe, report) {
-            Ok((encoder, strategy, type_index)) => {
+        match try_format(hardware, format, check, report) {
+            Ok(encoder) => {
                 if candidate == native_limit { return Ok(encoder); }
+                let (strategy, type_index) = (encoder.strategy, encoder.type_index);
                 best = Some((format, strategy, type_index));
                 // Release the successful probe before opening the next session.
                 if let Err(error) = encoder.finish() {
@@ -213,7 +242,7 @@ fn qualify(
         candidate = (low + (high.saturating_sub(low) / 2)) & !1;
     }
     let (format, strategy, type_index) = best.ok_or(last_error)?;
-    check_configuration(hardware, format, strategy, type_index, probe, report)
+    check_configuration(hardware, format, strategy, type_index, check, report)
 }
 
 fn terminal_probe(error: &ProbeError) -> bool {
@@ -224,9 +253,9 @@ fn terminal_probe(error: &ProbeError) -> bool {
 /// reduces it. The software fallback retains its established configuration.
 fn try_format(
     hardware: Option<(&IMFActivate, &ID3D11Device)>, format: gpu::VideoFormat,
-    probe: &mut dyn FnMut(gpu::Encoding) -> Result<encode::Input, ProbeError>,
+    check: &mut dyn FnMut(&Encoder) -> Result<(), ProbeError>,
     report: &mut dyn FnMut(EncoderAttempt),
-) -> Result<(Encoder, EncoderStrategy, Option<u32>), ProbeError> {
+) -> Result<Encoder, ProbeError> {
     let mut last = unavailable("No H.264 negotiation strategy qualified");
     for strategy in [EncoderStrategy::Full, EncoderStrategy::TypesFirst,
         EncoderStrategy::MinimalOutput, EncoderStrategy::EncoderType]
@@ -235,8 +264,8 @@ fn try_format(
         let count = if strategy == EncoderStrategy::EncoderType { MAX_OUTPUT_TYPES } else { 1 };
         for index in 0..count {
             let type_index = (strategy == EncoderStrategy::EncoderType).then_some(index);
-            match check_configuration(hardware, format, strategy, type_index, probe, report) {
-                Ok(encoder) => return Ok((encoder, strategy, type_index)),
+            match check_configuration(hardware, format, strategy, type_index, check, report) {
+                Ok(encoder) => return Ok(encoder),
                 Err(error) => {
                     if terminal_probe(&error) { return Err(error); }
                     let enumeration_ended = error.kind() == ProbeKind::EncoderTypesUnavailable;
@@ -272,11 +301,11 @@ fn report_attempt(
 fn check_configuration(
     hardware: Option<(&IMFActivate, &ID3D11Device)>, format: gpu::VideoFormat,
     strategy: EncoderStrategy, type_index: Option<u32>,
-    probe: &mut dyn FnMut(gpu::Encoding) -> Result<encode::Input, ProbeError>,
+    check: &mut dyn FnMut(&Encoder) -> Result<(), ProbeError>,
     report: &mut dyn FnMut(EncoderAttempt),
 ) -> Result<Encoder, ProbeError> {
     let result = configure(hardware, format, strategy, type_index).and_then(|encoder| {
-        match probe(encoder.encoding()).and_then(|input| self_check(&encoder, input)) {
+        match check(&encoder) {
             Ok(()) => Ok(encoder),
             Err(error) => {
                 // ShutdownObject clears IMFActivate's cached instance. Never
@@ -300,15 +329,19 @@ fn configure(
             "Activate the Microsoft software H.264 encoder"),
     }.map_err(|error| type_setup_error(error, strategy, false))?;
     let mut encoder = Encoder {
-        transform, format, activation: hardware.map(|(activation, _)| activation.clone()),
+        transform, asynchronous: false, format, strategy, type_index, activation: hardware.map(|(activation, _)| activation.clone()),
         _manager: None, device: hardware.map(|(_, device)| device.clone()), rejected: Vec::new(),
     };
     let mut advertised_read = false;
     let configured = (|| {
         if let Some((_, device)) = hardware {
             let attributes = stage(unsafe { encoder.transform.GetAttributes() }, "Read the hardware H.264 encoder properties")?;
-            let asynchronous = unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0;
-            if asynchronous {
+            // An absent flag denotes a synchronous MFT. Preserve other HRESULTs.
+            encoder.asynchronous = match unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) } {
+                Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => false,
+                result => stage(result, "Read the H.264 encoder asynchronous mode")? != 0,
+            };
+            if encoder.asynchronous {
                 stage(unsafe { attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }, "Unlock the asynchronous encoder")?;
             }
             if unsafe { attributes.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0) == 0 {
@@ -402,6 +435,12 @@ pub(super) struct ProbeInput {
     pub deadline: Instant,
 }
 impl ProbeInput {
+    pub fn into_converter(self) -> gpu::Converter { self.converter }
+
+    pub fn release_discarded_copy(&mut self) -> Result<bool, ProbeError> {
+        self.converter.release_discarded_copy()
+    }
+
     pub fn start(device: &ID3D11Device, encoding: gpu::Encoding,
         completion: Option<std::rc::Rc<super::gpu_completion::Owner>>,
         downloads: Option<(super::readback::Downloads, super::pipeline::Notify)>,
@@ -442,9 +481,15 @@ pub(super) fn probe_input(device: &ID3D11Device, encoding: gpu::Encoding) -> Res
     }
 }
 
+pub(super) type LiveCheck<'a> = (
+    std::sync::Arc<super::pipeline::channel::Wake>,
+    &'a mut dyn FnMut() -> Result<(), ProbeError>,
+);
+
 /// The startup self-check: `SELF_CHECK_PICTURES` copies of one picture,
 /// paced at the format's rate, with an IDR forced halfway.
-struct Check {
+struct Check<'a> {
+    admission: Option<LiveCheck<'a>>,
     format: gpu::VideoFormat,
     input: encode::Input,
     pace_origin: Instant,
@@ -453,14 +498,19 @@ struct Check {
     headers: h264::Headers,
 }
 
-impl Check {
+impl Check<'_> {
     fn ticks(&self, index: u32) -> i64 {
         i64::from(index) * 10_000_000 / i64::from(self.format.fps)
     }
 }
 
-impl encode::EncodeOwner for Check {
+impl encode::EncodeOwner for Check<'_> {
+    fn codec_wake(&self) -> std::sync::Arc<super::pipeline::channel::Wake> {
+        self.admission.as_ref().map(|(wake, _)| wake.clone()).unwrap_or_default()
+    }
+
     fn observe_admission(&mut self) -> Result<bool, ProbeError> {
+        if let Some((_, check)) = &mut self.admission { check()?; }
         Ok(false)
     }
 
@@ -513,7 +563,7 @@ impl encode::EncodeOwner for Check {
 // Reuse the production H.264 output checks without startup pacing.
 #[cfg(all(test, feature = "dev-log"))]
 pub(super) fn fixture_output_check(format: gpu::VideoFormat, input: encode::Input) -> (u32, impl encode::EncodeOwner) {
-    (SELF_CHECK_PICTURES, Check {
+    (SELF_CHECK_PICTURES, Check { admission: None,
         format, input,
         pace_origin: Instant::now(), sent: 0, received: 0, headers: h264::Headers::default(),
     })
@@ -527,16 +577,17 @@ pub(super) fn check_nv12_contract(info: &MFT_INPUT_STREAM_INFO, length: u32) -> 
     Ok(())
 }
 
-fn self_check(encoder: &Encoder, input: encode::Input) -> Result<(), ProbeError> {
+pub(super) fn self_check(encoder: &Encoder, input: encode::Input,
+    admission: Option<LiveCheck<'_>>) -> Result<(), ProbeError> {
     if let encode::Input::Nv12(frame) = &input {
         let mut info = MFT_INPUT_STREAM_INFO::default();
         stage(unsafe { encoder.transform.GetInputStreamInfo(0, &mut info) }, "Read software NV12 input contract")?;
         check_nv12_contract(&info, frame.length)?;
     }
-    let mut probe = Check {
+    let mut probe = Check { admission,
         format: encoder.format, input, pace_origin: Instant::now(), sent: 0, received: 0, headers: h264::Headers::default(),
     };
-    let submitted = encode::record(&encoder.transform, encoder.device.as_ref(), &mut probe)?;
+    let submitted = encode::record(encoder, &mut probe)?;
     if submitted != SELF_CHECK_PICTURES as usize || probe.received != SELF_CHECK_PICTURES {
         return Err(unavailable("The startup encoder probe did not encode all 30 submitted pictures"));
     }
@@ -575,6 +626,9 @@ pub(super) fn signal_color(media_type: &IMFMediaType) -> Result<(), ProbeError> 
 }
 
 #[cfg(test)]
+pub(super) mod empty_epochs;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -603,7 +657,7 @@ mod tests {
         let input = probe_input(&device, software.encoding()).unwrap_or_else(|e| panic!("{e}"));
         assert!(matches!(&input, encode::Input::Nv12(_)));
         let started = Instant::now();
-        self_check(&software, input).unwrap_or_else(|e| panic!("{e}"));
+        self_check(&software, input, None).unwrap_or_else(|e| panic!("{e}"));
         println!("E5 encoder forced software size={:?} fps={} pictures={} encode_ms={}",
             format.encoded, format.fps, SELF_CHECK_PICTURES, started.elapsed().as_millis());
         software.finish().unwrap_or_else(|e| panic!("{e}"));

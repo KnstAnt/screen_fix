@@ -79,7 +79,7 @@ Read in order:
 
 The PDF text governs behavior; screenshots govern visual inspiration only. target.txt and the PDF are not changed. The [capture architecture](SCREEN_FIX_ARCHITECTURE.md) summarizes the current M1 ownership and runtime boundaries.
 
-M1 covers the capture core. Hardware acceptance requires results from the applicable Windows, pen and instrumentation scenarios. M1 reports detected failures without restarting workers, the helper, devices or encoders. Automatic failure recovery belongs to a later milestone.
+M1 covers the capture core. Hardware acceptance requires results from the applicable Windows, pen and instrumentation scenarios. The video owner may reactivate its selected hardware encoder once per incident under M1 A2. That attempt retains the input path and device. On unsuccessful reactivation Video qualifies the existing software mode. Capture owns and installs the converter used for that probe. Both operations reuse the format probe channel. Video owns the slot boundary and segment change. Worker, helper and GPU device restarts remain deferred.
 
 The goal is extension without replacement of the capture architecture. This does not mean freezing every private struct or implementing every future subsystem now. Stable boundaries are observable data contracts, ownership and package formats. Private code may evolve without forcing unrelated subsystems to change.
 

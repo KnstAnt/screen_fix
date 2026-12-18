@@ -297,12 +297,12 @@ fn run_case(size: [u32; 2], round: usize, repeat: bool, shared: Option<SharedInp
     let mut run = Run { wake: Arc::default(), probe, check, sent: 0, received: 0,
         source, origin: None };
     if run.probe.gate.is_some() {
-        pending::execute(&encoder.transform, &mut run)?;
+        pending::execute(&encoder, &mut run)?;
         encoder.finish()?;
         pending::finish(&mut run.probe, run.received, &run.wake)?;
         return Ok(run.probe.rows);
     }
-    let submitted = record(&encoder.transform, None, &mut run)?;
+    let submitted = record(&encoder, &mut run)?;
     assert_eq!((submitted, run.received), (count, count));
     encoder.finish()?;
     let probe = run.probe;

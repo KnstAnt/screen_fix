@@ -264,6 +264,29 @@ fn r17_settled_compare_group_packet() {
 }
 
 #[test]
+fn r17_stop_final_uses_pause_boundary() {
+    for available in [true, false] {
+        let mut r = Replay::new(Next);
+        let frame = r.frame(153_620_674, 0.0);
+        let pause = AdmissionBoundary { epoch: r.interval.admission, qpc: QpcTick(159_546_357), time: Us(159_546_357) };
+        let stop = AdmissionBoundary { qpc: QpcTick(161_682_519), time: Us(161_682_519), ..pause };
+        r.boundary(pause.time.0, false);
+        r.owner.finish_boundary(pause, stop, &r.history, &r.monitor, true, available);
+        let slot = r.owner.public.back().unwrap();
+        assert!(matches!(slot.trigger, Trigger::Final));
+        assert_eq!(slot.at, pause.time);
+        assert_eq!(r.owner.receipt, stop.time);
+        if available {
+            assert!(matches!(&slot.state, State::Selected(Selected::Retained(id)) if *id == frame));
+        } else {
+            assert!(matches!(&slot.state, State::Done(SlotOutcome::Dropped {
+                reason: DropReason::NoEligibleFinalFrameInCaptureEpoch
+            })));
+        }
+    }
+}
+
+#[test]
 fn r17_settled_compare_pause_resume_stop() {
     for mode in [Legacy, Next] {
         for stopping in [false, true] {

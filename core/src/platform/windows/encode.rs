@@ -11,7 +11,7 @@ use windows::{
 
 pub(super) mod nv12;
 
-use super::{ProbeError, mf, pipeline::channel, stage, unavailable};
+use super::{ProbeError, ProbeKind, mf, pipeline::channel, stage, unavailable};
 
 #[cfg(all(test, feature = "dev-log"))]
 pub(super) mod mf_input;
@@ -53,6 +53,8 @@ pub(super) enum Next {
 /// The owner of one encoder stream: it supplies pictures and takes the
 /// encoded output, on the encoder's thread.
 pub(super) trait EncodeOwner {
+    #[cfg(test)]
+    fn fixture_reject_input(&mut self, _pts: i64) -> bool { false }
     #[cfg(all(test, feature = "dev-log"))]
     fn mf_probe(&mut self) -> Option<&mut mf_input::Probe> { None }
     #[cfg(all(test, feature = "dev-log"))]
@@ -225,7 +227,7 @@ struct Events {
 impl Events {
     fn arm(&mut self) -> Result<(), ProbeError> {
         if !self.armed {
-            stage(unsafe { self.source.BeginGetEvent(&self.callback, &self.source) }, "Request H.264 encoder event")?;
+            mft(unsafe { self.source.BeginGetEvent(&self.callback, &self.source) }, "Request H.264 encoder event")?;
             self.armed = true;
         }
         Ok(())
@@ -247,25 +249,23 @@ fn wait_for_codec(owner: &mut impl EncodeOwner, stream: &Stream, wake: &channel:
 }
 
 pub(super) fn record(
-    encoder: &IMFTransform,
-    device: Option<&ID3D11Device>,
-    owner: &mut impl EncodeOwner,
+    configured: &super::encoder::Encoder, owner: &mut impl EncodeOwner,
 ) -> Result<usize, ProbeError> {
     let mut peaks = ResourcePeaks::default();
-    let asynchronous = unsafe { encoder.GetAttributes() }.ok()
-        .and_then(|attributes| unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.ok())
-        .is_some_and(|enabled| enabled != 0);
+    let encoder = &configured.transform;
+    let device = configured.device.as_ref();
+    let asynchronous = configured.asynchronous;
     let wake = owner.codec_wake();
     wake.bind();
     let mut events = if asynchronous {
         let (send, reply) = channel::channel_with_capacity(wake.clone(), 1);
         Some(Events {
-            source: stage(encoder.cast(), "Get encoder events")?,
+            source: mft(encoder.cast(), "Get encoder events")?,
             callback: EncoderEvent { reply: send }.into(), reply, armed: false,
         })
     } else { None };
-    let codec: ICodecAPI = stage(encoder.cast(), "Get the H.264 encoder controls")?;
-    let info = stage(unsafe { encoder.GetOutputStreamInfo(0) }, "Read the H.264 output buffer contract")?;
+    let codec: ICodecAPI = mft(encoder.cast(), "Get the H.264 encoder controls")?;
+    let info = mft(unsafe { encoder.GetOutputStreamInfo(0) }, "Read the H.264 output buffer contract")?;
     let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
     let mut output_buffer = if info.dwFlags & provides != 0 { None } else {
         Some(allocate_sample(info.cbSize, info.cbAlignment.saturating_sub(1), &mut peaks)?)
@@ -282,6 +282,10 @@ pub(super) fn record(
         let mut sync_output = false;
         #[cfg(test)]
         let (mut need_input, mut have_output, mut drains, mut turns) = (0u64, 0u64, 0u64, 0u64);
+        #[cfg(test)]
+        let mut prefix_drains = 0u64;
+        #[cfg(test)]
+        let (mut accepted_requests, mut discarded_requests, mut peak) = (0usize, 0usize, 0u32);
         let active = Arc::new(());
         #[cfg(feature = "dev-log")]
         let mut last_input = Weak::<nv12::Frame>::new();
@@ -298,13 +302,13 @@ pub(super) fn record(
             if ((stream.draining || stream.outstanding != 0) && stream.activity.elapsed() >= PROGRESS_TIMEOUT)
                 || stream.pending.as_ref().is_some_and(|(_, since)| since.elapsed() >= PROGRESS_TIMEOUT)
             {
-                return Err(unavailable(PROGRESS_TIMEOUT_MESSAGE));
+                return Err(unavailable(PROGRESS_TIMEOUT_MESSAGE).with_kind(ProbeKind::EncoderStream));
             }
             let mut slot_deadline = None;
             if let Some(events) = &mut events {
                 if events.armed && let Ok(result) = events.reply.try_recv() {
                         events.armed = false;
-                        let kind = stage(result, "Read H.264 encoder event")?;
+                        let kind = mft(result, "Read H.264 encoder event")?;
                         #[cfg(test)]
                         {
                             need_input += u64::from(kind == METransformNeedInput.0 as u32);
@@ -312,6 +316,8 @@ pub(super) fn record(
                             drains += u64::from(kind == METransformDrainComplete.0 as u32);
                         }
                         if kind == METransformNeedInput.0 as u32 && !stream.draining {
+                            #[cfg(test)]
+                            { accepted_requests += 1; }
                             stream.requested = stream.requested.checked_add(1)
                                 .filter(|value| *value <= MAX_INPUT_REQUESTS)
                                 .ok_or_else(|| unavailable("The encoder issued too many outstanding input requests"))?;
@@ -325,6 +331,8 @@ pub(super) fn record(
                             if !stream.prefix_drain {
                                 break;
                             }
+                            #[cfg(test)]
+                            { discarded_requests += stream.requested as usize; prefix_drains += 1; }
                             stream.restart_after_prefix(owner, encoder)?;
                             continue;
                         }
@@ -367,9 +375,9 @@ pub(super) fn record(
                     }
                     Next::End => {
                         message(encoder, MFT_MESSAGE_NOTIFY_END_OF_STREAM)?;
-                        if stream.submitted == 0 {
-                            break;
-                        }
+                        // An async Start can queue NeedInput even without a picture.
+                        // Finish its Drain before reusing this transform.
+                        if stream.submitted == 0 && !asynchronous { break; }
                         stream.drain(encoder)?;
                         continue;
                     }
@@ -413,7 +421,8 @@ pub(super) fn record(
                 #[cfg(all(test, feature = "dev-log"))]
                 owner.fixture_attached(&sample, Arc::strong_count(&active) - 1);
                 if force_idr {
-                    codec_value(&codec, &CODECAPI_AVEncVideoForceKeyFrame, 1, "Request a boundary IDR")?;
+                    codec_value(&codec, &CODECAPI_AVEncVideoForceKeyFrame, 1, "Request a boundary IDR")
+                        .map_err(|error| error.with_kind(ProbeKind::EncoderStream))?;
                 }
                 // Import and key-frame configuration can both block. Recheck
                 // the held source after both, immediately before native submission.
@@ -422,9 +431,25 @@ pub(super) fn record(
                 let began = owner.mf_probe().map(|_| Instant::now());
                 #[cfg(feature = "dev-log")]
                 let before_input = (timing.is_some() || cfg!(test)).then(Instant::now);
-                crate::platform::windows::trace_result!(MftInput, [0; 3], {
-                    stage(unsafe { encoder.ProcessInput(0, &sample, 0) }, "Submit an NV12 frame to the encoder")
-                })?;
+                #[cfg(test)]
+                if asynchronous {
+                    peak = peak.max(stream.requested);
+                    assert_eq!(accepted_requests, discarded_requests + stream.submitted + stream.requested as usize);
+                }
+                let submission = crate::platform::windows::trace_result!(MftInput, [0; 3], {
+                    const SUBMIT: &str = "Submit an NV12 frame to the encoder";
+                    #[cfg(test)]
+                    if owner.fixture_reject_input(pts) {
+                        return mft(Err(win_core::Error::from_hresult(MF_E_NOTACCEPTING)), SUBMIT);
+                    }
+                    mft(unsafe { encoder.ProcessInput(0, &sample, 0) }, SUBMIT)
+                });
+                #[cfg(test)]
+                if let Err(error) = &submission {
+                    eprintln!("MF_REJECT pts={pts} submitted={} requested={} outstanding={} need={need_input} accepted={accepted_requests} discarded={discarded_requests} peak_before_input={peak} output={have_output} drains={drains} error={error}",
+                        stream.submitted, stream.requested, stream.outstanding);
+                }
+                submission?;
                 #[cfg(all(test, feature = "dev-log"))]
                 owner.fixture_input(before_input.unwrap());
                 #[cfg(all(test, feature = "dev-log"))]
@@ -450,9 +475,11 @@ pub(super) fn record(
         #[cfg(test)]
         {
             eprintln!("PERF_LAST phase=codec_events async={asynchronous} submitted={} turns={turns} need_input={need_input} have_output={have_output} drain_complete={drains}", stream.submitted);
-            if asynchronous && stream.submitted != 0 {
+            if asynchronous {
+                assert_eq!(accepted_requests, discarded_requests + stream.submitted + stream.requested as usize);
+                eprintln!("MF_BALANCE accepted={accepted_requests} discarded={discarded_requests} unused={} peak_before_input={peak} outstanding={}", stream.requested, stream.outstanding);
+                assert_eq!(drains, prefix_drains + 1);
                 assert!(need_input >= stream.submitted as u64);
-                assert!(drains > 0);
             }
         }
         Ok(stream.submitted)
@@ -618,8 +645,14 @@ impl IMFAsyncCallback_Impl for ReleaseInput_Impl {
     }
 }
 
+// Only errors from the transform itself carry this kind. In particular,
+// owner callbacks, input preparation and MP4 writes keep their own errors.
+fn mft<T>(result: win_core::Result<T>, operation: &'static str) -> Result<T, ProbeError> {
+    stage(result, operation).map_err(|error| error.with_kind(ProbeKind::EncoderStream))
+}
+
 fn message(encoder: &IMFTransform, message: MFT_MESSAGE_TYPE) -> Result<(), ProbeError> {
-    stage(unsafe { encoder.ProcessMessage(message, 0) }, "Control the H.264 encoder stream")
+    mft(unsafe { encoder.ProcessMessage(message, 0) }, "Control the H.264 encoder stream")
 }
 
 fn allocate_sample(size: u32, alignment: u32, _peaks: &mut ResourcePeaks) -> Result<(IMFSample, IMFMediaBuffer), ProbeError> {
@@ -665,7 +698,7 @@ fn read_output(
     drop(ManuallyDrop::into_inner(output.pEvents));
     match result {
         Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(Output::NeedInput),
-        result => stage(result, "Read encoded H.264 output")?,
+        result => mft(result, "Read encoded H.264 output")?,
     }
     let Some(sample) = sample else { return Ok(Output::Empty) };
     let length = stage(unsafe { sample.GetTotalLength() }, "Read the H.264 sample size")?;
@@ -675,7 +708,7 @@ fn read_output(
         return Ok(Output::Empty);
     }
     if output_buffer.is_some() {
-        let info = stage(unsafe { encoder.GetOutputStreamInfo(0) }, "Read the H.264 output buffer contract")?;
+        let info = mft(unsafe { encoder.GetOutputStreamInfo(0) }, "Read the H.264 output buffer contract")?;
         *output_buffer = Some(allocate_sample(info.cbSize, info.cbAlignment.saturating_sub(1), _peaks)?);
     }
     Ok(Output::Sample(sample))
@@ -773,7 +806,7 @@ mod event_wait_tests {
                     });
                 }
                 let began = Instant::now();
-                let count = record(&encoder.transform, None, &mut idle).unwrap_or_else(|e| panic!("{e}"));
+                let count = record(&encoder, &mut idle).unwrap_or_else(|e| panic!("{e}"));
                 assert_eq!(count, 0);
                 began.elapsed()
             });

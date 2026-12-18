@@ -186,7 +186,7 @@ pub(super) fn record(mut live: LiveFixture, receive: pipeline::channel::Receiver
         headers: Default::default(), mux: None, clock: slots::Timeline::new(SessionTimeUs(0), RATE)?,
         inputs: VecDeque::new(), current: Vec::new(), closing: VecDeque::new(), submitted: 0,
         output: 0, registered: 0, bytes: 0, lengths: Vec::new() };
-    let submitted = encode::record(&encoder.transform, None, &mut run)?;
+    let submitted = encode::record(&encoder, &mut run)?;
     run.queue()?;
     encoder.finish()?;
     run.collect(true)?;

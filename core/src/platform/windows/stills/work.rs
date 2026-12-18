@@ -600,7 +600,7 @@ mod tests {
             let bans = &media.latest().bans;
             assert!(!bans.rejects(&meta));
             assert!(history.last_evicted.is_none());
-            stills.select_final(cutoff, cutoff, &history, &mode, true);
+            stills.select_final(cutoff, &history, &mode, true);
             assert!(matches!(stills.public.back().unwrap().state, State::Selected(Selected::Retained(key)) if key == id));
             stills.attach_shared_work(bans);
             let result = match &stills.public.back().unwrap().state {

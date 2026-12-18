@@ -122,6 +122,8 @@ pub(crate) enum ProbeKind {
     ProbeInterrupted,
     /// The startup encoder probe found a B-frame.
     BFrameFound,
+    /// A live transform call or the codec progress watchdog failed.
+    EncoderStream,
     /// A probe could not release its transform; another activation is unsafe.
     EncoderReleaseFailed,
     /// Enumeration cannot supply another output type for this configuration.

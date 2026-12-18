@@ -106,9 +106,11 @@ T8b and the full T20 matrix remain pending until suitable equipment is available
 
 Plan and perform the applicable partial checks on the available Windows 10, Windows 11 and pen equipment separately, subject to execution authorization. Do not postpone those checks merely because the special rig is unavailable. Record their results independently of implementation completion; the full bench remains pending.
 
-### A2. Defer automatic fault recovery
+### A2. Fault recovery in M1
 
-For M1, detected failures produce a clear user-facing error and a local diagnostic report suitable for manual submission. Report generation does not imply automatic transmission.
+R17 covers per-monitor encoder recovery under REL-6. A stream failure on one monitor allows one local reactivation of its selected hardware MFT using the same device, format and configuration. The first verified IDR accepted by the next segment completes recovery. If configuration fails or the reactivated hardware stream fails before that IDR, qualify software H.264 at 15 fps. Remain on software for this format. Failure to release the transform, exhaustion of software candidates or failure of the active software stream ends video for that monitor. Retain the interruption in CaptureHealth and record missing slots in Frames. Apply the existing completion criteria to the resulting package.
+
+For M1, terminal failures produce a clear user-facing error and a local diagnostic report suitable for manual submission. Report generation does not imply automatic transmission.
 
 Diagnostic reports are written directly into the selected recording output directory, including preflight failures before an attempt exists. A temporary directory is used only for errors before any output directory has been selected. Failure to write to a selected directory is reported as unavailable; it must not silently redirect the report elsewhere. Report workers handle recording diagnostic file I/O.
 
@@ -116,7 +118,7 @@ Deferred to the next development stage:
 - REL-3 startup recovery scan, repair/truncation of damaged journals, segment repair and automatic recovered-prefix reconstruction.
 - REL-5 replacement of stalled workers, abandoned-worker generations and automatic process restart.
 - Automatic input-helper restart after failure.
-- Runtime recreation/retry of a failed encoder or GPU capture device and automatic fallback used to recover from that failure.
+- GPU device recreation and retry of a failed software encoder.
 - Recovery acceptance criteria attached to those mechanisms.
 
 M1 must not silently continue presenting a failed recording as healthy. Stop the affected activity and report the recording as failed/incomplete when required data can no longer be produced. Do not delete already saved data. Perform ordinary bounded cleanup where possible; do not introduce recovery machinery under the name of cleanup.
@@ -250,7 +252,7 @@ These amendments record the decisions taken during the round-2 refactor and the 
 - The M1 user interface stays the minimal M1-01 control window and recording indicator. The PDF's mockup interface (one window and a tray icon with the task list, pre-flight, floating bar, review and upload; PDF p. 2) is the v1 product and is built with the milestones that own its screens (PDF §17 build order: M2 tasks and pre-flight, M3 review and own-window exclusion, M4 upload). M1 does not change the product name, layout or visual style to match the mockups.
 
 **A7.10 Documented M1 narrowings (user decision, 2026-11-18).**
-- **Encoder selection (amends the "startup" wording of A2 and M1-04).** The encoder is selected at Start and again at a monitor format change (resolution or size), using the same capability probe. After a format change, the remaining attempt may continue on the software 15 fps path. This is capability selection, not encoder recovery: an encoder failure still loses that monitor's video for the attempt (§6.2 row 9, ALG §13.10).
+- **Encoder selection (amends the "startup" wording of A2 and M1-04).** The encoder is selected at Start and again at a monitor format change (resolution or size), using the same capability probe. After a format change, the remaining attempt may continue on the software 15 fps path. The same-format hardware reactivation and subsequent software selection in A2 follow ALG §13.10. Terminal loss follows §6.2 row 9.
 - **INP-6 stroke tools are deferred to M2.** M1 keeps every motion sample while a button is held. The "configured stroke tool is active" condition depends on app-pack profiles, which arrive in M2.
 - **Gate 3 does not check pen continuity.** The reader's gate 3 checks key and button press boundaries only, as the PDF defines it. Pen tip and contact transitions (`pen` rows, `contact_transition`) are not checked for open strokes at a pause or Stop (schema §8).
 - **IMG-3.** Each selected monitor has four native history textures and 22 interchangeable packed CPU buffers for its active extent. Retain up to 20 distinct images, leaving two places for arrivals. On resize release idle old storage immediately. Old allocations still in use may temporarily take the total above 22. Release each on last use without waiting for PNG.
@@ -269,7 +271,7 @@ These amendments record the decisions taken during the round-2 refactor and the 
 - **INP-11 pen driver mode is not detected** (user decision, 2026-11-27). The PDF defines `driver_mode` ∈ {`windows_ink`, `wintab`, `unknown`} and `pen_pressure` ∈ {`captured`, `unavailable_wintab`, `unavailable_no_hid_collection`, `unavailable_vm_or_remote`, `unavailable_unknown`}, but no detection method. HID reports show the input path, not the driver mode (INP-8); `wintab32.dll` is installed in both Wacom modes; the Wacom mode is set per application. Inventing a value would break A1. M1 therefore always writes `driver_mode: unknown` and never `unavailable_wintab`; `pen_pressure` is derived from the observed HID evidence (`core/src/session/labels.rs` `pen_capture`). Detection, for example a tester-declared mode, is deferred.
 
 **A7.11 Adaptive hardware encoder negotiation (user decision, 2026-11-29).**
-An H.264 media-type rejection does not establish that the GPU cannot encode the required format. At Start and normal monitor-format selection, extend the existing capability check with `full → types_first → minimal_output → encoder_type` at each size before reducing that size. The first strategy preserves the existing setup; every alternative uses a fresh transform and must pass the existing 30-picture self-check. High profile (SPS profile_idc 100), 8-bit 4:2:0, no B-frames, required IDRs, peak-constrained VBR, bitrate/GOP requirements and the converter's color contract remain mandatory. No vendor-specific utility or GPU-name branch is added. The software fallback remains 15 fps. This is not recovery of a failed active encoder (A2).
+An H.264 media-type rejection does not establish that the GPU cannot encode the required format. At Start and normal monitor-format selection, extend the existing capability check with `full → types_first → minimal_output → encoder_type` at each size before reducing that size. The first strategy preserves the existing setup; every alternative uses a fresh transform and must pass the existing 30-picture self-check. High profile (SPS profile_idc 100), 8-bit 4:2:0, no B-frames, required IDRs, peak-constrained VBR, bitrate/GOP requirements and the converter's color contract remain mandatory. No vendor-specific utility or GPU-name branch is added. The software fallback remains 15 fps. A2 also uses this software path after unsuccessful hardware recovery.
 
 The manifest and development log record negotiation steps and native errors, including a selection that fails before its first segment. Diagnostic storage is bounded and counts omitted entries. Implementation completion does not establish AMD or Intel hardware acceptance: repeat a recording and package verification on the affected machine, checking actual FPS, selected mode and negotiation history (A1).
 
@@ -505,7 +507,7 @@ The following is an implementation checklist, not a list of completed work.
 - Approximately 60-second independently decodable segments with required IDR/header boundaries. VID-7 governs ordinary closure: finalize, release the writer, flush and rename. Independent decodability is an output requirement; ordinary closure has no decode pass. The closed-package gate before Submit compares each decoded picture with Frames within 1 ms (PDF pp. 68–69). REL-3 separately concerns crash recovery of a remaining .part (PDF p. 55; recovery scope per A2). Actual media correction retains its decode and replacement checks.
 - Bounded handoff during rotation, ordinary finalization and temporary-to-final file publication.
 - Manual pause/resume segmentation and source-time/PTS mapping.
-- No automatic runtime encoder recovery in M1.
+- One same-configuration hardware reactivation per incident followed, if unsuccessful, by qualified software encoding at 15 fps under A2 and ALG §13.10.
 
 ### M1-05. Input helper and raw input (ARCH, INP)
 
@@ -580,7 +582,7 @@ The following is an implementation checklist, not a list of completed work.
 | PDF test | M1 handling |
 | --- | --- |
 | T1 | Retain long-session capture and gates 1–4 scope. Gate 3 includes the ELC-1–6 same-session approved elevated exception, actual readiness and blind/uncertified boundaries. Include standard capture with the usual token and with inherited administrator rights, and both handoff directions between the standard source and the collector. Execute when the required configuration is available; record missing coverage. |
-| T2 | Recovery assertions deferred under A2. Ordinary segment/flush behavior, helper parent-lifetime cleanup and independent bounded collector termination remain implementation requirements; do not claim full T2 passed. |
+| T2 | Recovery assertions outside the encoder scope remain deferred under A2. Ordinary segment/flush behavior, helper parent-lifetime cleanup and independent bounded collector termination remain implementation requirements; do not claim full T2 passed. |
 | T3 | Retain normal scaling and display topology transitions. Device-loss fault recovery is deferred. |
 | T7 | Retain held pointer sampling and modifiers; derived-action interpretation remains excluded. |
 | T8 | Retain software timing instrumentation and test procedure. Execution/measurements are reported separately. |
@@ -588,7 +590,7 @@ The following is an implementation checklist, not a list of completed work.
 | T11 | Retain layouts, IME, password handling and injected Unicode with the stub allow-list. Untested configurations remain pending. |
 | T20 | Full two-week peripheral/security/hardware bench deferred; use available Win10/Win11 and pen equipment for partial evidence. |
 | T22 | Retain still triggers, timing provenance, deduplication, priorities and write-delay measurements. M2-dependent signals use test producers, not a premature production adapter. |
-| T23 | Retain bounded queue/gap behavior, low-disk control and HDR behavior. Replace helper/worker/encoder recovery expectations with failure notification and diagnostics for M1; original recovery assertions remain deferred. Include pre-admission cancellation/failure and admitted protected-source failure with the retained prefix. |
+| T23 | Retain bounded queue/gap behavior, low-disk control and HDR behavior. Check hardware MFT reactivation and fallback to software under A2. Verify segment boundaries, slot continuity and software mode in the package. Check terminal loss and diagnostics for helper, worker and unrecoverable encoder failures. Include pre-admission cancellation/failure and admitted protected-source failure with the retained prefix. |
 
 M1 implementation completion requires integration of the mandatory scoped paths, with concrete verification status for each. Hardware acceptance requires evidence from the applicable hardware scenarios. Neither a source review nor a successful build proves timing, memory, performance or hardware compatibility.
 

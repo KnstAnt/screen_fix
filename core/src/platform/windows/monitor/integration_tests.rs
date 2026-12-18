@@ -49,6 +49,7 @@ impl Drop for PngGate { fn drop(&mut self) { let _ = self.release.try_send(()); 
 
 // Production still messages reach a CPU-owned history, independently of capture.
 struct Cpu {
+    probes: pipeline::channel::Sender<encoder::Probe>,
     history: super::super::readback_selection::History,
     requests: stills::Requests,
     input: super::super::readback_selection::Inboxes,
@@ -184,7 +185,7 @@ fn with_owner_format(software: bool, gate_png: bool, joint: bool, format: Option
     let (requests, inputs) = stills::Stills::inputs(rows.remove(0), Default::default());
     let (selection, input) = super::super::readback_selection::inputs(Default::default());
     selection.commands.send(StillCommand::Open(mode.clone(), inputs, png.clone(), clock.origin_qpc));
-    let cpu = Cpu { history: Default::default(), input, requests };
+    let cpu = Cpu { probes: _probe_send.clone(), history: Default::default(), input, requests };
     #[allow(unused_mut)]
     let (mut ingress, journal) = writer.fixture_journal(root.join("raw/stills.jsonl"));
     #[cfg(feature = "dev-log")]
@@ -357,6 +358,55 @@ fn prime_input(owner: &mut CaptureOwner<'_>, open: Receipt) {
     let job = queued_input(owner, open, &mut jobs);
     thread::spawn(move || job.copy()).join().unwrap();
     owner.video.converter.as_mut().unwrap().downloads = None;
+}
+
+#[test]
+#[ignore = "Windows D3D11 and Microsoft H.264 MFT, live converter handover"]
+fn r17_mf_epochs_software_capture() {
+    with_owner(false, false, |mut owner, cpu, open, mut receive, _, _| {
+        let _mf = super::super::mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}"));
+        let geometry = owner.mode.geometry.id;
+        let epochs = owner.epochs.len();
+        let source = owner.video.target.encoding.format.source;
+        authorize(&owner, open);
+        let (texture, frame) = image(&owner, open, 1, 0);
+        owner.video.submit(&texture, &frame, SIZE, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
+        deliver(&mut owner, open);
+        let software = encoder::qualify_software(source, &mut |candidate| {
+            let (reply, mut result) = pipeline::channel::channel_with_capacity(Default::default(), 1);
+            cpu.probes.send(encoder::Probe::Picture { encoding: candidate.encoding(), reply, recovery: true });
+            owner.service_ready(open, Instant::now())?;
+            while matches!(owner.format.probe, Some(ProbeState::Checking { .. })) {
+                wait_gpu(&owner);
+                owner.service_ready(open, Instant::now())?;
+            }
+            let input = result.try_recv().ok().expect("software probe reply")?;
+            assert!(matches!(input, super::super::encode::Input::Nv12(_)));
+            encoder::self_check(candidate, input, None)
+        }, &mut |_| {}).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(software.format.fps, 15);
+        assert!(software.software());
+        assert!(!owner.video.target.encoding.software);
+        cpu.probes.send(encoder::Probe::InstallSoftware(software.encoding()));
+        owner.service_ready(open, Instant::now()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(owner.video.target.encoding.software && owner.format.probe.is_none());
+        assert_eq!(owner.mode.geometry.id, geometry);
+        assert_eq!(owner.epochs.len(), epochs);
+        refresh(&owner, open);
+        let (texture, frame) = image(&owner, open, 2, 0);
+        owner.video.submit(&texture, &frame, SIZE, Instant::now(), owner.counters).unwrap_or_else(|e| panic!("{e}"));
+        deliver(&mut owner, open);
+        let old = receive.try_recv().ok().expect("retained HW input");
+        let new = receive.try_recv().ok().expect("first SW input");
+        assert!(matches!(old.input, super::super::encode::Input::Texture(_)));
+        assert!(matches!(new.input, super::super::encode::Input::Nv12(_)));
+        assert_eq!(new.metadata.id, frame.id);
+        assert_eq!(new.metadata.source_t_us, frame.source_t_us);
+        assert_eq!(new.metadata.geometry.id, geometry);
+        drop(new);
+        software.finish().unwrap_or_else(|e| panic!("{e}"));
+        eprintln!("MF_SOFTWARE_CAPTURE fps=15 hw_tail=1 nv12=1 geometry_unchanged=true");
+    });
 }
 
 #[test]
@@ -709,7 +759,7 @@ fn e5_capture_retirement_format_and_fault() {
         assert_eq!(owner.retirement, Some(adjusted));
         let (reply, result) = sync_channel(1);
         assert!(reply.send(FormatReply::ChangedAgain).is_ok());
-        owner.format.pending = Some(PendingFormat { probe: None, reply: result, probe_device: None });
+        owner.format.pending = Some(PendingFormat { reply: result, probe_device: None });
         let mut intake = Intake::new(owner.worker);
         assert!(owner.on_format_reply(None, None, &mut intake).unwrap_or_else(|e| panic!("{e}")).is_none());
         assert!(owner.format.pending.is_some(), "format reply consumed before old registrations retired");

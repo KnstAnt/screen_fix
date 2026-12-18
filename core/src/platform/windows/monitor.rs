@@ -543,6 +543,7 @@ struct CaptureOwner<'a> {
 /// The capture owner's format request to the video owner (VID-9).
 #[derive(Default)]
 struct FormatState {
+    probe: Option<ProbeState>,
     pending: Option<PendingFormat>,
     /// The last reply found the monitor missing.
     requested_missing: bool,
@@ -550,9 +551,25 @@ struct FormatState {
     rejected_snapshot: Option<QpcTick>,
 }
 
+enum ProbeState {
+    Checking { reply: encoder::ProbeReply, input: encoder::ProbeInput, recovery: bool },
+    Software(gpu::Converter),
+    // The reply was sent. Capture still owns the map until the CPU finishes.
+    Retiring(encoder::ProbeInput),
+}
+
+impl FormatState {
+    fn release_probe(&mut self) -> Result<bool, ProbeError> {
+        if let Some(ProbeState::Checking { input, .. } | ProbeState::Retiring(input)) = &mut self.probe {
+            if !input.release_discarded_copy()? { return Ok(false); }
+            self.probe = None;
+        }
+        Ok(true)
+    }
+}
+
 /// A request awaiting the video owner's reply.
 struct PendingFormat {
-    probe: Option<(encoder::Probe, encoder::ProbeInput)>,
     reply: Receiver<FormatReply>,
     /// The device its self-check pictures use; none for a missing monitor.
     probe_device: Option<ID3D11Device>,
@@ -737,8 +754,10 @@ impl CaptureOwner<'_> {
     /// One service pass shared by the capture loop and integration probes.
     fn service_ready(&mut self, open: Receipt, now: Instant) -> Result<(), ProbeError> {
         let epoch = open.boundary.epoch;
+        self.service_probe(false)?;
         self.readbacks.bans = self.media.latest().bans.clone();
         if self.video.target.probes.is_closed() {
+            if matches!(self.format.probe, Some(ProbeState::Software(_))) { self.format.probe = None; }
             self.video.discard(self.counters);
             if self.video.discarded_copy_released()? { self.video.converter = None; }
         }
@@ -770,9 +789,7 @@ impl CaptureOwner<'_> {
         if self.native_capture.is_some() { offer(intake.next_device_check); }
         for pending in self.video.pending.iter().flatten() { offer(pending.deadline); }
         if let Some(at) = self.readbacks.deadline() { offer(at); }
-        if let Some(pending) = &self.format.pending {
-            if let Some((_, probe)) = &pending.probe { offer(probe.deadline); }
-        }
+        if let Some(ProbeState::Checking { input, .. }) = &self.format.probe { offer(input.deadline); }
         drop(offer);
         Ok(CapturePoll::Wait(deadline))
     }
@@ -869,7 +886,8 @@ impl CaptureOwner<'_> {
         }
         if let PauseStage::Retiring { until, suspends } = stage {
             self.completion.service()?;
-            if self.completion.has_pending() || !self.video.discarded_copy_released()? {
+            let probe_busy = !self.format.release_probe()?;
+            if self.completion.has_pending() || probe_busy || !self.video.discarded_copy_released()? {
                 if suspends.slept(self.video.power.receive()) { *until = Instant::now() + CONVERSION_DEADLINE; }
                 if Instant::now() >= *until { return Err(unavailable("The destination GPU retirement timed out")); }
                 return Ok(PausePoll::Wait(Some(*until)));
@@ -1038,6 +1056,10 @@ impl CaptureOwner<'_> {
         let mut images = Resources::new(&self.device, &self.painter, size, color, white, self.readbacks.budget())?;
         images.thumbnails.completion = Some(self.completion.clone());
         self.images = ResourceSlot(Some(images));
+        self.replace_converter(encoding)
+    }
+
+    fn replace_converter(&mut self, encoding: Option<gpu::Encoding>) -> Result<(), ProbeError> {
         self.video.converter = encoding.map(|encoding| gpu::Converter::new(&self.device, encoding)).transpose()?;
         if let Some(converter) = &mut self.video.converter {
             converter.completion = Some(self.completion.clone());
@@ -1074,7 +1096,7 @@ impl CaptureOwner<'_> {
             None => self.format.rejected_snapshot = received,
             Some(super::pipeline::channel::Delivery::Queued | super::pipeline::channel::Delivery::Evicted(())) => {
                 self.still_command(StillCommand::Retire(self.mode.geometry.id, now_session));
-                self.format.pending = Some(PendingFormat { probe: None, reply: result, probe_device: request_device.flatten() });
+                self.format.pending = Some(PendingFormat { reply: result, probe_device: request_device.flatten() });
                 if !needs_missing && !self.reconfiguring {
                     self.video.target.geometry_updates.send(None);
                     self.topology.reconfiguring(self.mode.geometry.id);
@@ -1088,30 +1110,67 @@ impl CaptureOwner<'_> {
         Ok(())
     }
 
-    /// While the monitor is missing or reconfiguring, the stills keep working
-    /// and the video owner's self-check pictures are converted here (VID-12).
-    fn serve_reconfiguring(&mut self, now: Instant) -> Result<(), ProbeError> {
-        if let Some(pending) = &mut self.format.pending && let Some(device) = &pending.probe_device {
-            if pending.probe.is_none() && self.completion.available(super::gpu_completion::Kind::Conversion) {
-                let mut newest = None;
-                for _ in 0..super::pipeline::channel::CAPACITY {
-                    let Ok(probe) = self.video.target.probes.try_recv() else { break };
-                    newest = Some(probe);
+    /// One conversion slot for both topology selection and live fallback.
+    fn service_probe(&mut self, changing: bool) -> Result<(), ProbeError> {
+        use encoder::Probe;
+        let available = match self.format.probe {
+            Some(ProbeState::Checking { .. }) => false,
+            Some(ProbeState::Retiring(_)) => self.format.release_probe()?,
+            _ => true,
+        };
+        if available && !self.video.target.probes.is_empty()
+            && self.completion.available(super::gpu_completion::Kind::Conversion)
+            && let Ok(request) = self.video.target.probes.try_recv()
+        {
+            match request {
+                Probe::InstallSoftware(encoding) => {
+                    let Some(ProbeState::Software(converter)) = self.format.probe.take() else {
+                        return Err(unavailable("The qualified software converter is missing"));
+                    };
+                    if !changing {
+                        // Only the hardware converter is replaced. It has no CPU mapping.
+                        self.video.discard(self.counters);
+                        self.video.converter = Some(converter);
+                        self.video.target.encoding = encoding;
+                    }
                 }
-                if let Some(probe) = newest {
-                    match encoder::ProbeInput::start(device, probe.encoding, Some(self.completion.clone()), self.readbacks.downloads.clone()) {
-                        Ok(input) => pending.probe = Some((probe, input)),
-                        Err(error) => { probe.reply.send(Err(error)); }
+                Probe::Picture { encoding, reply, recovery } => {
+                    let device = if recovery && !changing { Some(&self.device) }
+                        else if !recovery && changing { self.format.pending.as_ref().and_then(|p| p.probe_device.as_ref()) }
+                        else { None };
+                    self.format.probe = None;
+                    if let Some(device) = device {
+                        match encoder::ProbeInput::start(device, encoding, Some(self.completion.clone()), self.readbacks.downloads.clone()) {
+                            Ok(input) => self.format.probe = Some(ProbeState::Checking { reply, input, recovery }),
+                            Err(error) => reply.send(Err(error)),
+                        }
+                    } else {
+                        reply.send(Err(encoder::interruption()));
                     }
                 }
             }
-            if let Some((probe, input)) = &mut pending.probe {
-                if let Some(result) = input.poll().transpose() {
-                    probe.reply.send(result);
-                    pending.probe = None;
+        }
+        if let Some(ProbeState::Checking { input, .. }) = &mut self.format.probe
+            && let Some(result) = input.poll().transpose() {
+            let Some(ProbeState::Checking { reply, input, recovery }) = self.format.probe.take() else { unreachable!() };
+            let result = if recovery == changing { Err(encoder::interruption()) } else { result };
+            match result {
+                Ok(picture) => {
+                    if recovery { self.format.probe = Some(ProbeState::Software(input.into_converter())); }
+                    reply.send(Ok(picture));
+                }
+                Err(error) => {
+                    reply.send(Err(error));
+                    self.format.probe = Some(ProbeState::Retiring(input));
+                    self.format.release_probe()?;
                 }
             }
         }
+        Ok(())
+    }
+
+    fn serve_reconfiguring(&mut self, now: Instant) -> Result<(), ProbeError> {
+        self.service_probe(true)?;
         self.readbacks.bans = self.media.latest().bans.clone();
         self.readbacks.poll(&self.images.native, now)?;
         self.readbacks.queue_oldest(&self.device, &mut self.images.native)?;

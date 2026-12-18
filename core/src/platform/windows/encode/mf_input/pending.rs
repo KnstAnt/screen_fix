@@ -93,15 +93,15 @@ impl Probe {
 
 }
 
-pub(super) fn execute<T: EncodeOwner>(transform: &IMFTransform, run: &mut Run<T>) -> Result<(), ProbeError> {
-    let codec: ICodecAPI = stage(transform.cast(), "Read configured M6 controls")?;
+pub(super) fn execute<T: EncodeOwner>(encoder: &encoder::Encoder, run: &mut Run<T>) -> Result<(), ProbeError> {
+    let codec: ICodecAPI = stage(encoder.transform.cast(), "Read configured M6 controls")?;
     let latency = unsafe { codec.GetValue(&CODECAPI_AVLowLatencyMode) }.ok()
         .and_then(|v| bool::try_from(&v).ok());
     let width = run.probe.width;
     let case = run.probe.gate.as_ref().unwrap().case;
     println!("PERF_MF_M6_CONFIG {}", json!({"case":"M6.1","run":case,"width":width,"low_latency":latency}));
     drop(codec);
-    let result = record(transform, None, run);
+    let result = record(encoder, run);
     let g = run.probe.gate.as_ref().unwrap();
     if result.is_err() {
         println!("PERF_MF_M6_ERROR {}", json!({"case":case,"width":width,"output":run.received,
@@ -347,7 +347,7 @@ pub(in crate::platform::windows) fn run_native(size: [u32;2], case: &'static str
         fresh_us: Vec::new(), repeated: 0, watches: Vec::new() };
     use crate::platform::windows::video_diagnostics::{self as diag, Stage};
     diag::fixture_begin();
-    let result = record(&encoder.transform, None, &mut run);
+    let result = record(&encoder, &mut run);
     let elapsed = |stage| diag::fixture_intervals(stage).into_iter()
         .map(|(start,end)| end.duration_since(start).as_micros()).collect::<Vec<_>>();
     let fresh = elapsed(Stage::ReadyToInput);

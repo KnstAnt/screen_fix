@@ -1,5 +1,13 @@
 # Still pipeline logging and diagnostics
 
+## R17 encoder recovery
+
+Correlate the monitor and timestamps in the existing video, health and MP4 records. CaptureHealth records a hardware interruption as `video_failure` with `ongoing=false`. Terminal video loss uses `ongoing=true`. The original operation and available HRESULT identify the failure.
+
+The video log records `encoder negotiation` for each attempt. At selection, `qualified=true` includes the 30-picture check. At same-configuration hardware reactivation it means configuration succeeded. For recovery, `encoder ready` follows acceptance of the verified IDR into the new segment. Check the actual FPS and software flag against segment metadata. Frames supplies the missing slots and the first encoded slot after the interruption. The MP4 publication result establishes file publication.
+
+`MF_INJECT`, `MF_REJECT`, `MF_BALANCE` and `MF_VIDEO_RECOVERY` are fixture output. A normal recording does not emit these test markers.
+
 ## R17 PreAction foreground fallback
 
 With dev-log, filter still_selection for selector=preaction_fallback. recv_us identifies the receipt, adjusted_us is the original corrected action and last_us is the last microsecond before the transition. before_age_us_present and seen_age_us_present each report Ok((age from receipt in microseconds, work entry present)) or Err(reason). An entry may still await pixels or have failed. Presence does not certify publication. A missing entry for selected metadata leads to HistoryLost at attachment. See selector=opening for rejected interval lookups and the ordinary Before and Seen traces for successful normal lookups.

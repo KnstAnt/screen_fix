@@ -131,7 +131,7 @@ pub enum SuppressionClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthKind {
-    /// One monitor's video can no longer be produced.
+    /// An encoder interruption or terminal video loss on one monitor.
     VideoFailure,
     /// An HDR monitor without an SDR white level is captured through the
     /// system BGRA8 conversion (VID-8).
