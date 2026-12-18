@@ -15,7 +15,9 @@
 //! Each line is `<unix secs>.<micros> t_us=<session µs> [thread] tag: msg`;
 //! `t_us` is `-` until the attempt clock is set at Start and is on the journals' clock.
 
-use std::{borrow::Cow, fmt::Arguments, path::Path, time::{Duration, Instant}};
+use std::{fmt::Arguments, path::Path};
+#[cfg(feature = "dev-log")]
+use std::{borrow::Cow, time::{Duration, Instant}};
 
 use crate::{config::ResolvedCaptureConfig, protocol::QpcTick};
 #[cfg(feature = "dev-log")]
@@ -973,7 +975,8 @@ impl std::fmt::Display for NativeCode {
 /// full, then the count of the further ones once per second while the run
 /// lasts. A note at least `WINDOW` after the previous one first prints the
 /// pending count of the last run, then starts a new run with a full line.
-/// The pending count is also printed on drop. Inert without `dev-log`.
+/// The pending count is also printed on drop.
+#[cfg(feature = "dev-log")]
 pub(crate) struct RunLog {
     tag: &'static str,
     what: Cow<'static, str>,
@@ -982,6 +985,7 @@ pub(crate) struct RunLog {
     previous: Option<Instant>,
 }
 
+#[cfg(feature = "dev-log")]
 impl RunLog {
     pub(crate) const WINDOW: Duration = Duration::from_secs(1);
 
@@ -1023,6 +1027,7 @@ impl RunLog {
     }
 }
 
+#[cfg(feature = "dev-log")]
 impl Drop for RunLog {
     fn drop(&mut self) {
         self.summarize();

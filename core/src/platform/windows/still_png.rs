@@ -31,7 +31,9 @@ use crate::{
 };
 
 #[cfg(test)]
-use crate::package::{raw_relative, journal::{JournalGroup, JournalIngress}};
+use crate::package::journal::{JournalGroup, JournalIngress};
+#[cfg(all(test, feature = "dev-log"))]
+use crate::package::raw_relative;
 
 use super::{ProbeError, clock, pipeline::channel, readback::Pixels, still_rows::{Rows, StillJournal, Update}};
 

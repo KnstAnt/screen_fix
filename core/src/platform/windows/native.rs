@@ -80,6 +80,7 @@ impl NativeImages {
             cpu, still_staging, context, extent, allocation_bytes, pool, history: VecDeque::with_capacity(HISTORY) })
     }
 
+    #[cfg(any(test, feature = "dev-log"))]
     pub fn cpu_allocation_bytes(&self) -> u64 {
         image_bytes(self.extent).unwrap_or(0) as u64 * super::readback::CPU_IMAGES as u64
     }

@@ -11,7 +11,7 @@ use crate::package::diagnostics::cause::technical_error;
 #[cfg(test)]
 use crate::package::diagnostics::cause::IoFailure;
 
-#[cfg(any(test, feature = "dev-log"))]
+#[cfg(feature = "dev-log")]
 use std::sync::atomic::Ordering;
 
 use std::{

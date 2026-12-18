@@ -163,6 +163,7 @@ pub(in crate::platform::windows) enum DropReason {
     ScrollEndUncertified,
     SettledDeadline,
     /// The slot did not finish by the ordered still deadline.
+    #[cfg(test)]
     StillOrderedDeadline,
     /// The still owner closed before the slot finished.
     StillOwnerClosed,
