@@ -105,10 +105,9 @@ impl std::error::Error for JournalError {
 /// with a known count and policy suppressions.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct StreamSummary {
-    // In-memory Stills cursor survives writer rewrites and follows the closed
-    // summary into Stop. Never part of the published stream schema.
+    // Only the contiguous prefix checked before append is exempt at Stop.
     #[serde(skip)]
-    pub(crate) settled_cursor: Option<(u64, ReadablePrefix)>,
+    pub(crate) settled_through: u64,
     pub rows: u64,
     pub data_rows: u64,
     /// Sum of the known counts of this stream's gap rows.
@@ -444,7 +443,7 @@ enum Entry {
     Boundary(SessionTimeUs, Vec<OrdinaryLoss>, Vec<(Box<[u8]>, RowTally)>),
     Gaps(SessionTimeUs, Vec<OrdinaryLoss>),
     Health(SessionTimeUs, Vec<OrdinaryLoss>, Box<[u8]>),
-    Flush(Flush, SessionTimeUs, Vec<OrdinaryLoss>),
+    Flush(Flush, SessionTimeUs, Vec<OrdinaryLoss>, Option<Box<dyn FnOnce() + Send>>),
     InputMinute(SessionTimeUs, Vec<InputRange>),
     CorrectStills(JournalCorrection),
 }
@@ -691,11 +690,6 @@ impl JournalIngress {
         file.data(at, &row.object, &row.tally)
     }
 
-    pub(crate) fn append_stall(&mut self, file: &mut JournalFile, record: HealthRecord) -> Result<(), JournalError> {
-        self.append_pending(file, record.detected)?;
-        file.final_row(FinalRow::Health(record))
-    }
-
     fn prepare(&mut self, receipt: SessionTimeUs, value: Value) -> Result<QueuedRow, JournalError> {
         let tally = RowTally::of(&value);
         let object = self.encode(receipt, value)?;
@@ -750,7 +744,13 @@ impl JournalIngress {
 
     pub(crate) fn request_flush(&mut self, kind: Flush, admission: SessionTimeUs)
         -> Result<(), JournalError> {
-        self.queue_with_gaps(admission, |gaps| Entry::Flush(kind, admission, gaps))
+        self.queue_with_gaps(admission, |gaps| Entry::Flush(kind, admission, gaps, None))
+    }
+
+    /// The Context writer reports this pause only after its own OS flush succeeds.
+    pub(crate) fn request_pause_flush(&mut self, admission: SessionTimeUs,
+        finished: impl FnOnce() + Send + 'static) -> Result<(), JournalError> {
+        self.queue_with_gaps(admission, |gaps| Entry::Flush(Flush::Os, admission, gaps, Some(Box::new(finished))))
     }
 
     /// Queue the rewrite in append order. The writer reports any failure through its usual owner.
@@ -818,7 +818,7 @@ enum StreamPoll {
     Finished,
 }
 
-type StillPoll = Box<dyn FnMut(&mut JournalFile, &mut EventRefs) -> Option<Option<Instant>> + Send>;
+type StillPoll = Box<dyn FnMut(&mut JournalFile, &mut EventRefs) -> bool + Send>;
 type StreamStep = Box<dyn FnMut(bool, &mut EventRefs, &mut Option<StillPoll>) -> StreamPoll + Send>;
 
 #[derive(Default)]
@@ -831,7 +831,7 @@ pub(crate) struct JournalGroup {
 }
 
 impl JournalGroup {
-    pub(crate) fn add_still_rows(&mut self, poll: impl FnMut(&mut JournalFile, &mut EventRefs) -> Option<Option<Instant>> + Send + 'static) {
+    pub(crate) fn add_still_rows(&mut self, poll: impl FnMut(&mut JournalFile, &mut EventRefs) -> bool + Send + 'static) {
         self.still_rows = Some(Box::new(poll));
     }
 
@@ -943,15 +943,11 @@ impl JournalGroup {
                     file = Some(JournalFile::create(stream, path)?);
                 }
                 if !awaiting_finals {
-                    let mut next_row = None;
                     // Corrections already queued belong before the next append.
                     if stream == StreamId::Stills && pending.is_empty() && let Some(poll) = still_rows.as_mut() {
                         let writer = file.as_mut().expect("active Stills journal");
                         let prior = writer.summary.os_flushes;
-                        match poll(writer, events) {
-                            Some(deadline) => next_row = deadline,
-                            None => *still_rows = None,
-                        }
+                        if !poll(writer, events) { *still_rows = None; }
                         if prior != writer.summary.os_flushes {
                             disk = Instant::now();
                             buffered = disk;
@@ -967,7 +963,7 @@ impl JournalGroup {
                             }
                             Service::Idle if !rotated => {
                                 let timer = (buffered + BUFFER_INTERVAL).min(disk + DISK_INTERVAL);
-                                return Ok(StreamPoll::Pending(Some(next_row.map_or(timer, |row| row.min(timer)))));
+                                return Ok(StreamPoll::Pending(Some(timer)));
                             }
                             Service::Idle => (),
                             Service::Closed => {
@@ -1135,12 +1131,8 @@ impl JournalFile {
             summary: StreamSummary::default(), counts: RowCounts::default() })
     }
 
-    pub(crate) fn stills_path(&self) -> &Path { &self.path }
-    pub(crate) fn settled_cursor(&self) -> Option<(u64, ReadablePrefix)> {
-        self.summary.settled_cursor
-    }
-    pub(crate) fn commit_settled(&mut self, version: u64, prefix: ReadablePrefix) {
-        self.summary.settled_cursor = Some((version, prefix));
+    pub(crate) fn commit_settled(&mut self) {
+        self.summary.settled_through = self.summary.rows;
     }
     pub(crate) fn rewrite_version(&self) -> u64 { self.rewrite_version }
 
@@ -1323,11 +1315,12 @@ impl JournalFile {
                 self.append(Some(receipt), &row)?;
                 self.counts.count_health();
             }
-            Entry::Flush(kind, admission, gaps) => {
+            Entry::Flush(kind, admission, gaps, finished) => {
                 let result = gaps.into_iter().try_for_each(|gap| self.gap(admission, gap))
                     .and_then(|()| health.write_through(self, Some(admission)))
                     .and_then(|()| self.flush(kind));
                 result?;
+                if let Some(finished) = finished { finished(); }
                 *buffered = Instant::now();
                 if matches!(kind, Flush::Os) {
                     *disk = *buffered;
@@ -1576,7 +1569,7 @@ mod tests {
         let row = QueuedRow { receipt: at(1), object: Box::from(&b"{}"[..]), tally: RowTally::Plain };
         let submit = |entry| send.send(QueuedEntry { entry });
         submit(Entry::Data(row, Vec::new(), Some(vec![reference])));
-        submit(Entry::Flush(Flush::Os, at(1), Vec::new()));
+        submit(Entry::Flush(Flush::Os, at(1), Vec::new(), None));
         for _ in 0..JOURNAL_CAPACITY { submit(Entry::Gaps(at(1), Vec::new())); }
         drop(send);
         for _ in 0..JOURNAL_CAPACITY { assert!(matches!(receive.try_recv().unwrap().entry, Entry::Gaps(..))); }
@@ -1603,7 +1596,7 @@ mod tests {
     fn displaced_flush_and_rewrite_do_not_execute() {
         let (send, mut pending) = fifo::channel_with_capacity(Default::default(), JOURNAL_CAPACITY);
         let submit = |entry| send.send(QueuedEntry { entry });
-        submit(Entry::Flush(Flush::Os, at(1), Vec::new()));
+        submit(Entry::Flush(Flush::Os, at(1), Vec::new(), None));
         submit(Entry::CorrectStills(Box::new(|_| panic!("displaced rewrite ran"))));
         for _ in 0..JOURNAL_CAPACITY { submit(Entry::Gaps(at(2), Vec::new())); }
         for _ in 0..JOURNAL_CAPACITY {
@@ -1642,7 +1635,7 @@ mod tests {
             ingress.append_still(writer, at(7), serde_json::json!({"kind":"still_dropped"})).unwrap();
             assert_eq!(writer.written_rows(), 1);
             writer.flush(Flush::Os).unwrap();
-            None
+            false
         });
         let _ = group.service();
         assert_eq!(fs::read_to_string(path)?.lines().count(), 1);
@@ -1856,6 +1849,59 @@ mod tests {
         health.finish(&mut writer)?;
         assert!(matches!(send.try_send((report(4, 12), None)), Err(mpsc::TrySendError::Disconnected(_))));
         assert_eq!(writer.finish()?.health_rows, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn r17_context_pause_finishes_after_flush_once() -> TestResult {
+        let scratch = Scratch::new("context-pause-flush")?;
+        let path = scratch.0.join("context.jsonl");
+        let mut group = JournalGroup::default();
+        let (observed, flushes) = mpsc::channel();
+        let (mut ingress, mut owner) = group.add_with_health(StreamId::Context, path.clone(),
+            |e| panic!("{e}"), move |journal| { observed.send(journal.summary.os_flushes).unwrap(); }, None);
+        let (done, events) = mpsc::channel();
+        ingress.submit_boundary(at(10), [serde_json::json!({"kind":"pause","cutoff_t_us":10,"reasons":["user"]})])?;
+        ingress.pause();
+        ingress.request_pause_flush(at(10), move || {
+            let row: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            done.send(row["cutoff_t_us"].as_i64().unwrap()).unwrap();
+        })?;
+        ingress.request_flush(Flush::Os, at(11))?;
+        assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let _ = group.service(); // Pause row only.
+        let prior = flushes.try_recv()?;
+        assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let _ = group.service();
+        assert_eq!(events.try_recv()?, 10);
+        assert!(flushes.try_recv()? > prior);
+        drop(ingress);
+        drop(owner.final_rows.take());
+        group.finish();
+        assert!(owner.finish()?.os_flushes >= 2);
+        assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        Ok(())
+    }
+
+    #[test]
+    fn r17_context_pause_failed_flush_does_not_finish() -> TestResult {
+        let scratch = Scratch::new("context-pause-error")?;
+        let mut group = JournalGroup::default();
+        let (mut ingress, owner) = group.add_with_health(StreamId::Context, scratch.0.join("context.jsonl"),
+            |_| {}, |journal| {
+                if journal.summary.rows == 0 {
+                    journal.file = BufWriter::new(File::open(&journal.path).unwrap());
+                }
+            }, None);
+        let _ = group.service();
+        ingress.submit_boundary(at(10), [serde_json::json!({"kind":"pause","cutoff_t_us":10,"reasons":["user"]})])?;
+        ingress.pause();
+        ingress.request_pause_flush(at(10), || panic!("failed flush completed Pause"))?;
+        drop(ingress);
+        let _ = group.service();
+        let _ = group.service();
+        assert!(group.streams.is_empty());
+        assert_eq!(owner.finish().unwrap_err().step, JournalStep::BufferedFlush);
         Ok(())
     }
 

@@ -1,28 +1,27 @@
 //! Receipt-ordered staging for the attempt's still journal. Producers hand off
-//! reservations and progress on the same local timeline; job results fill slots.
+//! reservations on the same local timeline; job results fill slots.
 
 use std::{
     collections::BTreeMap,
     sync::Arc,
-    time::{Duration, Instant},
 };
 
 use crate::{
     package::{
-        diagnostics::{Failure, FailureComponent},
-        journal::{Flush, HealthRecord, JournalFile, JournalIngress, EventKey, EventRefs},
-        outcome::{HealthKind, LossEvidence, LossReason},
+        diagnostics::FailureComponent,
+        journal::{Flush, JournalFile, JournalIngress, EventKey, EventRefs},
+        outcome::{LossEvidence, LossReason},
     },
-    protocol::{QpcFrequency, QpcTick, SessionTimeUs},
-    platform::windows::controller::{AwakeElapsed, PauseProducer, SuspendMarks, WorkerSession},
+    protocol::SessionTimeUs,
+    platform::windows::controller::{PauseProducer, WorkerSession},
     session::AdmissionBoundary,
 };
 
-use super::{ProbeError, clock, live_repair::ImageProgress, pipeline::{Wake, channel}, stills::StillRow};
+use super::{ProbeError, live_repair::ImageProgress, pipeline::{Wake, channel}, stills::StillRow};
 #[cfg(test)]
 use super::unavailable;
 
-const WAIT: Duration = Duration::from_secs(15);
+const MINUTE: i64 = super::live_repair::CLEANUP_PERIOD.as_micros() as i64;
 
 #[derive(Clone, Copy)]
 struct Omitted {
@@ -92,7 +91,6 @@ impl Reservation {
 // the journal owns a Slot. No lifetime observation participates in delivery.
 struct Registration {
     at: SessionTimeUs,
-    producer: usize,
     operation: EventKey,
     paired: bool,
 }
@@ -103,28 +101,30 @@ struct Slot {
 }
 
 impl Slot {
-    fn row(self, expired: bool) -> Option<StillRow> {
+    fn complete(&self) -> bool {
+        self.halves[0].as_ref().is_some_and(|first|
+            !self.registration.paired || first.includes_seen() || self.halves[1].is_some())
+    }
+
+    fn row(self) -> Option<StillRow> {
         let [before, seen] = self.halves;
         match (before, seen) {
             (Some(before), Some(seen)) => Some(before.join_seen(seen)),
-            (Some(before), None) if self.registration.paired && !before.includes_seen() => Some(before.incomplete_pair(false, expired)),
-            (None, Some(seen)) => Some(seen.incomplete_pair(true, expired)),
+            (Some(before), None) if self.registration.paired && !before.includes_seen() => Some(before.incomplete_pair(false)),
+            (None, Some(seen)) => Some(seen.incomplete_pair(true)),
             (before, None) => before,
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Progress {
+struct Lane {
+    progress: channel::Receiver<SessionTimeUs>,
     before: SessionTimeUs,
-    // Existing readback/PNG watch. A repeated deadline is not progress.
-    work_until: Option<Instant>,
 }
 
 struct Producer {
-    index: usize,
+    progress: channel::Sender<SessionTimeUs>,
     losses: channel::Sender<Omissions>,
-    progress: channel::Sender<Progress>,
     send: channel::Sender<Registration>,
     halves: channel::Sender<Update>,
 }
@@ -152,47 +152,20 @@ impl Rows {
     fn reserve_halves(&self, at: SessionTimeUs, halves: u8, link: Option<EventKey>) -> Result<Reservation, LossReason> {
         let producer = &self.0;
         let operation = link.unwrap_or_else(|| Arc::new(at));
-        let registration = Registration { at, producer: producer.index, operation: operation.clone(), paired: halves == 2 };
+        let registration = Registration { at, operation: operation.clone(), paired: halves == 2 };
         producer.send.send_or_return(registration, |_| ()).map_err(|_| LossReason::ProducerStall)?;
         Ok(Reservation { result: producer.halves.clone(), operation, at, half: 0 })
     }
 
-    pub fn advance(&self, before: SessionTimeUs) { self.advance_work(before, None); }
-
-    pub fn advance_work(&self, before: SessionTimeUs, work_until: Option<Instant>) {
-        self.0.progress.send(Progress { before, work_until });
-    }
+    pub fn advance(&self, before: SessionTimeUs) { self.0.progress.send(before); }
 
     pub fn note_loss(&self, at: SessionTimeUs, reason: LossReason) {
         self.0.losses.send(BTreeMap::from([(reason, Omitted::one(at))]));
     }
 }
 
-struct Lane {
-    progress: channel::Receiver<Progress>,
-    current: Progress,
-    /// The QPC time and suspend sequence of the latest real progress.
-    changed: Option<(QpcTick, u64)>,
-    excluded: bool,
-}
-
-/// QPC time for the lane-stall watch, which excludes sleep (S0).
-struct Awake {
-    now: QpcTick,
-    marks: SuspendMarks,
-    frequency: QpcFrequency,
-}
-
-impl Awake {
-    fn mark(&self) -> (QpcTick, u64) {
-        (self.now, self.marks.sequence)
-    }
-}
-
-/// The still journal's writer: the receipt-ordered merge of the producer
-/// lanes, and the pause cutoff it last flushed for.
+/// One ordered buffer. Pause syncs the published prefix without draining it.
 pub(super) struct StillJournal {
-    power: super::controller::PowerState,
     merge: Merge,
     flushed: Option<AdmissionBoundary>,
 }
@@ -200,43 +173,38 @@ pub(super) struct StillJournal {
 impl StillJournal {
     pub fn new(count: usize, wake: Arc<Wake>) -> (Vec<Rows>, Self) {
         let (rows, merge) = Merge::new(count, wake);
-        (rows, Self { power: Default::default(), merge, flushed: None })
+        (rows, Self { merge, flushed: None })
     }
 
     #[cfg(test)]
     pub(super) fn take_test_rows(&mut self) -> Vec<serde_json::Value> {
         self.merge.receive_inputs();
         std::mem::take(&mut self.merge.ordered).into_values()
-            .filter_map(|slot| slot.row(false)).map(|row| row.value().unwrap()).collect()
+            .filter_map(|slot| slot.row()).map(|row| row.value().unwrap()).collect()
     }
 
-    /// Publish the certified prefix and finish a pause after its journal flush.
+    /// A pause syncs the published prefix. The in-memory tail survives Resume.
     pub fn install(mut self, group: &mut crate::package::journal::JournalGroup, mut journal: JournalIngress,
-        session: WorkerSession, frequency: QpcFrequency, mut live: ImageProgress) {
+        session: WorkerSession, mut live: ImageProgress) {
         group.add_still_rows(move |file, events| {
             let finishing = self.merge.receive.is_closed() && self.merge.halves.is_closed();
-            let mut deadline = None;
             let step = (|| -> Result<bool, ProbeError> {
-                let awake = Awake { now: clock::qpc()?, marks: session.power().stills.receive(&mut self.power), frequency };
-                let now = Instant::now();
-                self.merge.publish_prefix(&mut journal, Some(&mut *file), (!finishing).then_some(&awake), Some(&mut live), events)?;
-                if let Some(pause) = self.merge.pause.filter(|pause| self.flushed != Some(*pause))
-                    && self.merge.includes(pause.time) {
+                self.merge.publish_prefix(&mut journal, Some(&mut *file), finishing, Some(&mut live), events)?;
+                if let Some(pause) = self.merge.pause.filter(|pause| self.flushed != Some(*pause)) {
                     file.flush(Flush::Os)?;
                     session.finish_pause(pause, PauseProducer::Stills);
                     self.flushed = Some(pause);
                 }
-                deadline = self.merge.next_deadline(&awake, now);
                 Ok(finishing && self.merge.ordered.is_empty() && self.merge.omitted.is_empty()
                     && self.merge.losses.is_drained() && self.merge.receive.is_drained() && self.merge.halves.is_drained())
             })();
             match step {
-                Ok(false) => Some(deadline),
+                Ok(false) => true,
                 outcome => {
                     #[cfg(feature = "dev-log")]
                     self.report_transport();
                     if let Err(error) = outcome { super::report_attempt(&session, &error.to_error(FailureComponent::Stills)); }
-                    None
+                    false
                 }
             }
         });
@@ -269,7 +237,7 @@ struct Merge {
     applied_bans: Option<Arc<super::context::BanSnapshot>>,
     ordinal: u64,
     last: SessionTimeUs,
-    certified_before: SessionTimeUs,
+    defer_to_stop: bool,
     pause: Option<AdmissionBoundary>,
 }
 
@@ -280,45 +248,34 @@ impl Merge {
         let (losses, loss_batches) = channel::channel(wake.clone());
         let mut rows = Vec::with_capacity(count);
         let mut lanes = Vec::with_capacity(count);
-        for index in 0..count {
+        for _ in 0..count {
             let (send_mark, progress) = channel::channel_with_capacity(wake.clone(), 1);
-            rows.push(Rows(Arc::new(Producer { index, losses: losses.clone(), progress: send_mark,
+            rows.push(Rows(Arc::new(Producer { losses: losses.clone(), progress: send_mark,
                 send: send.clone(), halves: complete.clone() })));
-            lanes.push(Lane { progress, current: Progress { before: SessionTimeUs(0), work_until: None }, changed: None, excluded: false });
+            lanes.push(Lane { progress, before: SessionTimeUs(0) });
         }
         (rows, Self {
             applied_revision: 0, applied_bans: None, receive, halves, lanes, losses: loss_batches, omitted: BTreeMap::new(), ordered: BTreeMap::new(), ordinal: 0, last: SessionTimeUs(0),
-            certified_before: SessionTimeUs(0), pause: None,
+            defer_to_stop: false, pause: None,
         })
     }
 
     #[cfg(test)]
     fn finish(&mut self, journal: &mut JournalIngress, live: Option<&mut ImageProgress>) -> Result<(), ProbeError> {
-        if self.lanes.iter().any(|lane| !lane.progress.is_closed()) {
+        if !self.receive.is_closed() {
             return Err(unavailable("A still producer did not close before journal finalization"));
         }
-        // A closed lane no longer holds a cutoff-equal receipt. A disconnected
-        // reservation is silently retired.
-        self.publish_prefix(journal, None, None, live, &mut EventRefs::default())?;
+        // Final closure retires reservations even at equal receipts.
+        self.publish_prefix(journal, None, true, live, &mut EventRefs::default())?;
         if !self.ordered.is_empty() || !self.omitted.is_empty() || !self.losses.is_empty() {
             return Err(unavailable("The closed still journal prefix did not drain"));
         }
         Ok(())
     }
 
-    fn includes(&self, cutoff: SessionTimeUs) -> bool {
-        self.certified_before > cutoff
-            && self.ordered.first_key_value().is_none_or(|(key, _)| key.0 > cutoff)
-            && self.losses.is_empty()
-    }
-
     fn receive_registrations(&mut self, events: &mut EventRefs) {
         for _ in 0..channel::CAPACITY {
             let Ok(registration) = self.receive.try_recv() else { break; };
-            if self.lanes[registration.producer].excluded {
-                Omitted::one(registration.at).add_to(&mut self.omitted, LossReason::ProducerStall);
-                continue;
-            }
             events.registered(&registration.operation, registration.at);
             self.ordinal = self.ordinal.wrapping_add(1);
             self.ordered.insert((registration.at, self.ordinal), Slot {
@@ -328,10 +285,10 @@ impl Merge {
     }
 
     #[cfg(test)]
-    fn receive_inputs(&mut self) { self.receive_inputs_with(None, &mut EventRefs::default()); }
+    fn receive_inputs(&mut self) { let _ = self.receive_inputs_with(None, &mut EventRefs::default()); }
 
-    fn receive_inputs_with(&mut self, mut live: Option<&mut ImageProgress>, events: &mut EventRefs) -> bool {
-        let mut sweep = false;
+    fn receive_inputs_with(&mut self, mut live: Option<&mut ImageProgress>, events: &mut EventRefs) -> Option<SessionTimeUs> {
+        let mut sweep = None;
         self.receive_registrations(events);
         for _ in 0..channel::CAPACITY {
             let Ok(update) = self.halves.try_recv() else { break };
@@ -345,7 +302,7 @@ impl Merge {
                     continue;
                 }
                 Update::Sweep(now) => {
-                    sweep = true;
+                    sweep = Some(now);
                     if let Some(progress) = live.as_deref_mut() {
                         progress.expire(now);
                     }
@@ -379,26 +336,37 @@ impl Merge {
         self.applied_bans = bans.cloned();
     }
 
-    /// Publish the certified prefix. Without `awake` the merge is finishing:
-    /// every lane is closed, and every slot resolves now.
-    fn publish_prefix(&mut self, journal: &mut JournalIngress, mut file: Option<&mut JournalFile>, awake: Option<&Awake>, mut live: Option<&mut ImageProgress>, events: &mut EventRefs)
+    /// Service the FIFO continuously. Only a sweep or final closure writes rows.
+    fn publish_prefix(&mut self, journal: &mut JournalIngress, mut file: Option<&mut JournalFile>,
+        finishing: bool, mut live: Option<&mut ImageProgress>, events: &mut EventRefs)
         -> Result<(), ProbeError>
     {
-        let finishing = awake.is_none();
-        let (before, stalled) = self.watch_lanes(awake);
-        self.certified_before = before;
         for _ in 0..channel::CAPACITY {
             let Ok(batch) = self.losses.try_recv() else { break };
             merge_omissions(&mut self.omitted, batch);
         }
         if let Some(progress) = live.as_deref_mut() { progress.receive_events(); }
         if let Some(progress) = live.as_deref() { self.apply_pending(progress); }
-        let sweep = self.receive_inputs_with(live, events);
+        // Observe completion before consuming the results it covers. Input
+        // can transfer a reservation to any monitor. Only an incomplete slot
+        // needs proof that no further result is due.
+        let mut resolved = SessionTimeUs(i64::MAX);
+        for lane in &mut self.lanes {
+            if lane.progress.is_closed() { continue; }
+            if let Ok(mark) = lane.progress.try_recv() { lane.before = mark; }
+            resolved = resolved.min(lane.before);
+        }
+        let sweep = self.receive_inputs_with(live.as_deref_mut(), events);
+        if !finishing && sweep.is_none() { return Ok(()); }
+        let before = if finishing { None } else { sweep.map(|now| SessionTimeUs(now.0.saturating_sub(MINUTE))) };
+        let bans = live.as_deref().and_then(|progress| progress.bans.as_ref()).map(|b| b.current());
+        #[cfg(feature = "dev-log")]
+        let (initial, started) = (self.ordered.len(), std::time::Instant::now());
 
         loop {
             let entry = self.ordered.first_entry();
             let first_row = entry.as_ref().map_or(SessionTimeUs(i64::MAX), |row| row.key().0);
-            for (reason, gap) in Self::take_gaps(&mut self.omitted, awake.map(|_| before), first_row) {
+            for (reason, gap) in Self::take_gaps(&mut self.omitted, before, first_row) {
                 let at = self.last.max(gap.last);
                 // A coalesced public loss occupies its terminal receipt.
                 // Earlier valid rows keep their own receipt order.
@@ -408,18 +376,29 @@ impl Merge {
             }
             let Some(entry) = entry else { break; };
             let key = *entry.key();
-            if !finishing && key.0 >= before { break; }
-            // A certified producer has already sent or resolved every
-            // earlier operation. Consume only what this journal received.
+            if let Some(limit) = before {
+                if key.0 >= limit { break; }
+                let pending = entry.get();
+                if key.0 >= resolved && !pending.complete() { break; }
+                if let Some(row) = pending.halves[0].as_ref()
+                    && let Some(bounds) = row.settled_bounds()
+                {
+                    // The last instant of quiet may be newer than the trigger.
+                    if bounds.latest.0.saturating_add(1) >= limit.0 { break; }
+                    if bans.is_none_or(|b| b.settled_trimmed.is_some_and(|t| t > bounds.earliest)) {
+                        self.defer_to_stop = true;
+                    }
+                }
+            }
             let slot = entry.remove();
             let event = events.take(&slot.registration.operation);
-            let excluded = self.lanes[slot.registration.producer].excluded;
-            let row = slot.row(excluded);
+            let row = slot.row();
             if let Some(mut row) = row {
                 if let Some(event) = event { row.link_input(event); }
                 if key.0 < self.last {
                     Omitted::one(key.0).add_to(&mut self.omitted, LossReason::LateRow);
                 } else {
+                    if !finishing && let Some(snapshot) = bans { row.correct_settled(snapshot); }
                     let value = row.value().map_err(|error| super::io_error("Encode a still row", error.into()))?;
                     if let Some(writer) = file.as_deref_mut() {
                         #[cfg(feature = "dev-log")]
@@ -441,73 +420,23 @@ impl Merge {
                 }
             }
         }
-        if sweep { events.sweep(before); }
-        if stalled != 0 {
-            let record = HealthRecord {
-                kind: HealthKind::StillProgressStall,
-                failure: Failure::new(FailureComponent::Stills, "Advance the still producer progress", None),
-                detected: self.last, first_affected: None, ongoing: true, monitor: None, count: Some(stalled),
-            };
-            if let Some(writer) = file.as_deref_mut() {
-                journal.append_stall(writer, record)?;
-            } else {
-                journal.submit_health(record)?;
-            }
+        if let Some(limit) = before {
+            let released = self.ordered.first_key_value().map_or(limit, |(key, _)| limit.min(key.0));
+            events.sweep(released);
         }
         if let Some(writer) = file {
             journal.append_pending(writer, self.last)?;
+            if !finishing {
+                if !self.defer_to_stop { writer.commit_settled(); }
+                writer.flush(Flush::Buffered)?;
+            }
         } else {
             journal.offer_gap(self.last)?;
         }
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stills", "phase=stills_minute finishing={} retired={} pending={} elapsed_us={}",
+            finishing, initial - self.ordered.len(), self.ordered.len(), started.elapsed().as_micros());
         Ok(())
-    }
-
-    fn next_deadline(&self, awake: &Awake, now: Instant) -> Option<Instant> {
-        if self.ordered.is_empty() && self.omitted.is_empty() && self.losses.is_empty() { return None; }
-        let mut next = None;
-        let mut offer = |at: Instant| { if at > now { next = Some(next.map_or(at, |old: Instant| old.min(at))); } };
-        for lane in &self.lanes {
-            if lane.excluded || lane.progress.is_closed() { continue; }
-            if let Some((since, sequence)) = lane.changed {
-                if let AwakeElapsed::Known(elapsed) = awake.marks.awake_elapsed(since, awake.now, sequence, awake.frequency)
-                    && elapsed < WAIT { offer(now + (WAIT - elapsed)); }
-            }
-        }
-        next
-    }
-
-    /// The certified receipt bound over the open lanes, and the number of
-    /// lanes newly excluded because their progress stalled for `WAIT` of
-    /// awake time. A sleep does not count; an interval that cannot be
-    /// measured restarts the watch.
-    fn watch_lanes(&mut self, awake: Option<&Awake>) -> (SessionTimeUs, u64) {
-        // Sample progress before draining registrations sent before each marker.
-        let mut before = SessionTimeUs(i64::MAX);
-        let mut stalled = 0;
-        let earliest = self.ordered.first_key_value().map(|(key, _)| key.0).into_iter()
-            .chain(self.omitted.values().map(|loss| loss.last)).min();
-        for lane in &mut self.lanes {
-            if lane.excluded || lane.progress.is_closed() { continue; }
-            let stamp = lane.progress.try_recv().unwrap_or(lane.current);
-            // A monitor already past the head cannot stall its publication,
-            // even while another monitor is still writing during Pause.
-            if stamp != lane.current || earliest.is_none_or(|at| stamp.before > at) || lane.changed.is_none() {
-                lane.current = stamp;
-                lane.changed = awake.map(Awake::mark);
-            } else if let (Some(awake), Some((since, sequence))) = (awake, lane.changed) {
-                match awake.marks.awake_elapsed(since, awake.now, sequence, awake.frequency) {
-                    AwakeElapsed::Known(elapsed) if elapsed >= WAIT => {
-                        lane.excluded = true;
-                        stalled += 1;
-                        continue;
-                    }
-                    AwakeElapsed::Known(_) => {}
-                    AwakeElapsed::Unknown => lane.changed = Some(awake.mark()),
-                }
-            }
-            before = before.min(stamp.before);
-        }
-        (before, stalled)
     }
 }
 
@@ -517,9 +446,233 @@ mod tests {
 
     use super::*;
     use crate::{platform::windows::stills::saved_row, protocol::{
-        EventRef, AdmissionEpoch, ClockOrigin, FocusGeneration, WindowId,
+        EventRef, QpcTick, QpcFrequency, AdmissionEpoch, ClockOrigin, FocusGeneration, WindowId,
         ipc::{ProcessInstance, elevated::{VisitBinding, WindowInstance}},
     }};
+
+    struct Minute {
+        group: crate::package::journal::JournalGroup,
+        owner: crate::package::journal::JournalOwner,
+        rows: Vec<Rows>,
+        path: std::path::PathBuf,
+        policy: super::super::context::FramePolicy,
+    }
+
+    impl Minute {
+        fn new() -> Self { Self::with_policy(Default::default()) }
+
+        fn with_policy(policy: super::super::context::FramePolicy) -> Self {
+            use crate::package::journal::JournalGroup;
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!("stills-minute-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let path = root.join("stills.jsonl");
+            let mut group = JournalGroup::default();
+            let (ingress, owner) = group.add(crate::protocol::StreamId::Stills, path.clone(), |e| panic!("{e}"));
+            let (rows, journal) = StillJournal::new(2, group.wake.clone());
+            let mut progress = ImageProgress::default();
+            progress.bans = Some(policy.connect_bans(group.wake.clone()));
+            journal.install(&mut group, ingress, WorkerSession::still_fixture(root), progress);
+            Self { group, owner, rows, path, policy }
+        }
+
+        fn update(&mut self, update: Update) {
+            self.rows[0].updates().send(update);
+            let _ = self.group.service();
+        }
+
+        fn sweep(&mut self, cutoff: i64) {
+            self.update(Update::Sweep(SessionTimeUs(MINUTE + cutoff)));
+        }
+
+        fn read(&self) -> Vec<serde_json::Value> {
+            std::fs::read_to_string(&self.path).unwrap().lines()
+                .map(|s| serde_json::from_str(s).unwrap()).collect()
+        }
+
+        fn stop(mut self) -> (Vec<serde_json::Value>, crate::package::journal::StreamSummary) {
+            self.rows.clear();
+            let group = std::mem::take(&mut self.group);
+            let thread = std::thread::spawn(move || group.finish());
+            let summary = self.owner.finish().unwrap();
+            thread.join().unwrap();
+            let result = std::fs::read_to_string(&self.path).unwrap().lines()
+                .map(|s| serde_json::from_str(s).unwrap()).collect();
+            std::fs::remove_dir_all(self.path.parent().unwrap()).unwrap();
+            (result, summary)
+        }
+    }
+
+    #[test]
+    fn r17_stills_minute_order_equal_times_and_exact_age() {
+        let mut f = Minute::new();
+        let later = f.rows[1].reserve(SessionTimeUs(1001)).unwrap();
+        let first = f.rows[0].reserve(SessionTimeUs(1000)).unwrap();
+        let equal = f.rows[1].reserve(SessionTimeUs(1000)).unwrap();
+        later.finish(saved_row());
+        equal.finish(super::super::stills::elevated_row(7));
+        first.finish(saved_row());
+        f.sweep(1000);
+        assert!(f.read().is_empty());
+        f.sweep(1001);
+        let prefix = f.read();
+        assert_eq!(prefix.len(), 2);
+        assert_eq!(prefix[0]["frame_obs_id"], 4);
+        assert_eq!(prefix[1]["frame_obs_id"], 7);
+        let (all, summary) = f.stop();
+        assert_eq!(summary.settled_through, 2);
+        assert_eq!(all.len(), 3);
+        for (i, row) in all.iter().enumerate() {
+            assert_eq!(row["seq"], i as u64 + 1);
+            assert_eq!(row["recv_t_us"], if i == 2 { 1001 } else { 1000 });
+        }
+    }
+
+    #[test]
+    fn r17_stills_minute_inflight_pair_across_sweep() {
+        let mut f = Minute::new();
+        let [before, seen] = f.rows[0].reserve_pair(SessionTimeUs(10)).unwrap();
+        before.finish(saved_row());
+        f.rows[1].reserve(SessionTimeUs(11)).unwrap().finish(saved_row());
+        f.rows[0].advance(SessionTimeUs(12));
+        f.rows[1].advance(SessionTimeUs(10));
+        f.sweep(12);
+        assert!(f.read().is_empty());
+        seen.finish(saved_row());
+        f.sweep(12 + MINUTE);
+        let prefix = f.read();
+        assert_eq!(prefix.len(), 2);
+        assert_eq!(prefix[0]["seen_obs_id"], 4);
+        let (rows, _) = f.stop();
+        assert_eq!(prefix, rows);
+    }
+
+    #[test]
+    fn r17_stills_minute_pause_resume_stop() {
+        let mut f = Minute::new();
+        let rotation = f.group.connect_rotation();
+        f.rows[0].reserve(SessionTimeUs(1)).unwrap().finish(saved_row());
+        f.sweep(2);
+        let [before, seen] = f.rows[1].reserve_pair(SessionTimeUs(10)).unwrap();
+        seen.finish(saved_row());
+        let cut = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(20), time: SessionTimeUs(20) };
+        f.update(Update::Pause(Some(cut)));
+        assert_eq!(f.read().len(), 1);
+        f.update(Update::Pause(None));
+        f.rows[0].reserve(SessionTimeUs(30)).unwrap().finish(saved_row());
+        before.finish(saved_row());
+        rotation.send(());
+        let _ = f.group.service();
+        assert_eq!(f.read().len(), 1);
+        f.sweep(30);
+        assert_eq!(f.read().len(), 2);
+        let (rows, summary) = f.stop();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["recv_t_us"], 10);
+        assert_eq!(rows[1]["seen_obs_id"], 4);
+        assert_eq!(rows[2]["seq"], 3);
+        assert_eq!(rows[2]["recv_t_us"], 30);
+        assert!(summary.os_flushes >= 3);
+    }
+
+    #[test]
+    fn r17_stills_minute_settled_late_ban_and_interval_edges() {
+        use super::super::context::identity::WindowProcess;
+        for (start, interrupted) in [(901, true), (250000, true), (500899, true), (500900, false)] {
+            let mut f = Minute::new();
+            let window = WindowProcess { window: WindowId(1), thread: NonZeroU32::MIN,
+                process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 5 } };
+            let open = AdmissionBoundary { epoch: AdmissionEpoch(3), qpc: QpcTick(0), time: SessionTimeUs(0) };
+            let _ = f.policy.publish(Some(window), SessionTimeUs(0), open, false);
+            for final_save in [false, true] {
+                f.rows[0].reserve(SessionTimeUs(1000)).unwrap().finish(super::super::stills::settled_fixture(final_save));
+            }
+            f.rows[1].reserve(SessionTimeUs(1001)).unwrap().finish(saved_row());
+            let _ = f.group.service();
+            f.policy.fixture_foreground_change(SessionTimeUs(start));
+            let _ = f.policy.publish(Some(window), SessionTimeUs(start + 1), open, false);
+            f.sweep(500900);
+            assert!(f.read().is_empty());
+            f.sweep(500901);
+            let prefix = f.read();
+            assert_eq!(prefix.len(), 3);
+            for row in &prefix[..2] {
+                assert_eq!(row["file"].is_null(), interrupted);
+                if interrupted {
+                    assert_eq!(row["reason"], "capture_interval_changed");
+                    assert!(row["settled_confirmed_t_us"].is_null());
+                }
+            }
+            assert_eq!(prefix[2]["file"], "images/a.png");
+            let (rows, summary) = f.stop();
+            assert_eq!(summary.settled_through, 3);
+            assert_eq!(prefix, rows);
+        }
+    }
+
+    #[test]
+    fn r17_stills_minute_trimmed_history_leaves_tail_for_stop() {
+        use super::super::{context::{FramePolicy, identity::WindowProcess}, pipeline::Pipeline};
+        use crate::protocol::MonitorId;
+        let id = MonitorId(1);
+        let pipeline = Arc::new(Pipeline::new([id].into_iter()));
+        let policy = FramePolicy::with_notifications(pipeline.notifier());
+        let (_capture, video) = policy.connect_monitor(id).unwrap();
+        let mut f = Minute::with_policy(policy);
+        let window = WindowProcess { window: WindowId(1), thread: NonZeroU32::MIN,
+            process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 5 } };
+        let open = AdmissionBoundary { epoch: AdmissionEpoch(3), qpc: QpcTick(0), time: SessionTimeUs(0) };
+        let _ = f.policy.publish(Some(window), SessionTimeUs(0), open, false);
+        f.policy.fixture_foreground_change(SessionTimeUs(250000));
+        let _ = f.policy.publish(Some(window), SessionTimeUs(250001), open, false);
+        let now = SessionTimeUs(200_000_000);
+        video.media_progress(open.epoch, now, vec![]);
+        f.policy.still_progress(id, open.epoch, now, |_| {});
+        assert!(f.policy.fixture_bans().settled_trimmed.is_some());
+        f.rows[0].reserve(SessionTimeUs(1000)).unwrap().finish(super::super::stills::settled_fixture(false));
+        f.sweep(now.0 - MINUTE);
+        assert_eq!(f.read().len(), 1);
+        let (_, summary) = f.stop();
+        assert_eq!(summary.settled_through, 0);
+    }
+
+    #[test]
+    fn r17_stills_minute_stop_before_first_sweep() {
+        let mut f = Minute::new();
+        f.rows[0].reserve(SessionTimeUs(1000)).unwrap().finish(super::super::stills::settled_fixture(false));
+        let [before, seen] = f.rows[1].reserve_pair(SessionTimeUs(2000)).unwrap();
+        drop(before);
+        seen.finish(saved_row());
+        let (rows, summary) = f.stop();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(summary.settled_through, 0);
+        assert_eq!(rows[1]["seen_obs_id"], 4);
+        assert!(rows[1]["file"].is_null());
+    }
+
+    #[test]
+    fn r17_stills_minute_long_history() {
+        let mut f = Minute::new();
+        let mut elapsed = std::time::Duration::ZERO;
+        for batch in 0..24_i64 {
+            for i in (0..512).rev() {
+                let t = batch * MINUTE + i;
+                f.rows[0].reserve(SessionTimeUs(t)).unwrap().finish(saved_row());
+                if i % 4 == 0 { let _ = f.group.service(); }
+            }
+            let start = std::time::Instant::now();
+            f.sweep(batch * MINUTE + 512);
+            elapsed += start.elapsed();
+        }
+        let (rows, summary) = f.stop();
+        assert_eq!(summary.settled_through, 12288);
+        assert_eq!(rows.len(), 12288);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["recv_t_us"], i as i64 / 512 * MINUTE + i as i64 % 512);
+            assert_eq!(row["seq"], i as u64 + 1);
+        }
+        eprintln!("PERF_LAST phase=stills_minute batches=24 rows=12288 sweep_us={}", elapsed.as_micros());
+    }
 
     fn restricted_policy(before: QpcTick) -> super::super::context::FramePolicy {
         let visit = VisitBinding {
@@ -541,38 +694,6 @@ mod tests {
     }
 
     #[test]
-    fn transfer_holds_the_row_across_real_work_progress_until_the_lane_stalls() {
-        let (rows, mut merge) = Merge::new(2, Arc::default());
-        let at = SessionTimeUs(100);
-        let [before, seen] = rows[1].reserve_pair(at).unwrap();
-        before.finish(saved_row());
-        merge.receive_inputs();
-        let now = Instant::now();
-        let tick = WAIT.as_micros() as i64;
-        let awake = |at| Awake {
-            now: QpcTick(at), frequency: QpcFrequency(NonZeroU64::new(1_000_000).unwrap()),
-            marks: SuspendMarks { sequence: 0, suspend: None, resume: None },
-        };
-        // Input advances after handing off to the monitor. The monitor
-        // protects the original receipt as long as work is outstanding.
-        for n in 0..=4 {
-            if n == 0 { rows[1].advance(SessionTimeUs(101)); }
-            rows[0].advance_work(at, Some(now + Duration::from_secs(n as u64)));
-            let sample = awake(n * (tick / 2));
-            assert_eq!(merge.watch_lanes(Some(&sample)), (at, 0));
-            assert_eq!(merge.next_deadline(&sample, now), Some(now + WAIT));
-        }
-        let last = 4 * (tick / 2);
-        rows[0].advance_work(at, Some(now + Duration::from_secs(4)));
-        let almost = awake(last + tick - 1);
-        assert_eq!(merge.watch_lanes(Some(&almost)), (at, 0));
-        assert_eq!(merge.next_deadline(&almost, now), Some(now + Duration::from_micros(1)));
-        assert_eq!(merge.watch_lanes(Some(&awake(last + tick))), (SessionTimeUs(101), 1));
-        assert!(merge.lanes[0].excluded);
-        drop(seen);
-    }
-
-    #[test]
     fn visit_cut_reaches_a_completed_half_behind_an_earlier_row() {
         let (rows, mut merge) = Merge::new(1, Arc::default());
         let head = rows[0].reserve(SessionTimeUs(1)).unwrap();
@@ -590,7 +711,7 @@ mod tests {
         drop(progress);
         drop(head);
         merge.receive_inputs();
-        let row = merge.ordered.remove(&key).unwrap().row(false).unwrap().value().unwrap();
+        let row = merge.ordered.remove(&key).unwrap().row().unwrap().value().unwrap();
         println!("PERF_PAUSE visit_row before_removed={} seen_retained={}", row["file"].is_null(),
             row["seen_file"] == "images/a.png");
         assert_eq!(row["reason"], "elevated_frame_uncertified");
@@ -608,7 +729,7 @@ mod tests {
             else { before.finish(saved_row()); drop(seen); }
             drop(rows);
             merge.receive_inputs();
-            let row = merge.ordered.pop_first().unwrap().1.row(false).unwrap().value().unwrap();
+            let row = merge.ordered.pop_first().unwrap().1.row().unwrap().value().unwrap();
             assert_eq!(row["role"], "before");
             assert_eq!(row[if seen_only { "seen_file" } else { "file" }], "images/a.png");
             assert!(row[if seen_only { "file" } else { "seen_file" }].is_null());
@@ -685,18 +806,14 @@ mod tests {
         }
         merge.receive_inputs();
         assert!(merge.ordered[&key].halves[0].is_none());
-        let awake = Awake { now: QpcTick(0), frequency: QpcFrequency(NonZeroU64::MIN),
-            marks: SuspendMarks { sequence: 0, suspend: None, resume: None } };
-        rows[0].advance(SessionTimeUs(1000));
-        assert_eq!(merge.watch_lanes(Some(&awake)), (SessionTimeUs(1000), 0));
         rows[0].advance(SessionTimeUs(1000 + channel::CAPACITY as i64));
+        rows[0].updates().send(Update::Sweep(SessionTimeUs(MINUTE + 1000 + channel::CAPACITY as i64)));
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("screen-fix-selected-done-{}-{nonce}.jsonl", std::process::id()));
         let (mut ingress, writer) = JournalOwner::spawn(StreamId::Stills, path.clone(),
             |_| {}).unwrap();
-        merge.publish_prefix(&mut ingress, None, Some(&awake), None,
+        merge.publish_prefix(&mut ingress, None, false, None,
             &mut EventRefs::default()).unwrap_or_else(|e| panic!("{e}"));
-        assert!(!merge.lanes[0].excluded);
         assert!(merge.ordered.is_empty());
         drop(ingress);
         let summary = writer.finish().unwrap();
@@ -749,7 +866,7 @@ mod tests {
         // In the first case service the matching Input before ordinary
         // publication. In the second only unrelated earlier rows are written.
         for _ in 0..earlier.max(1) { let _ = group.service(); }
-        merge.publish_prefix(&mut stills, None, None, None, &mut group.events).unwrap_or_else(|e| panic!("{e}"));
+        merge.publish_prefix(&mut stills, None, true, None, &mut group.events).unwrap_or_else(|e| panic!("{e}"));
         assert!(merge.ordered.is_empty());
         drop(stills);
         let worker = std::thread::spawn(move || group.finish());
@@ -880,26 +997,8 @@ mod tests {
         assert!(journal.merge.halves.is_empty());
         drop(rows);
         assert!(wake.take());
-        assert!(journal.merge.lanes[0].progress.is_closed());
+        assert!(journal.merge.halves.is_closed());
         assert_eq!(journal.merge.receive.try_recv().err(), Some(concurrent_queue::PopError::Closed));
-    }
-
-    #[test]
-    fn late_result_earlier_than_the_certified_prefix_is_consumed_before_release() {
-        let (rows, mut merge) = Merge::new(2, Arc::default());
-        let at = SessionTimeUs(10);
-        let row = rows[1].reserve(at).unwrap();
-        merge.receive_registrations(&mut EventRefs::default());
-        let awake = Awake { now: QpcTick(0), frequency: QpcFrequency(NonZeroU64::MIN),
-            marks: SuspendMarks { sequence: 0, suspend: None, resume: None } };
-        rows[0].advance_work(at, Some(Instant::now() + WAIT));
-        rows[1].advance(SessionTimeUs(12));
-        assert_eq!(merge.watch_lanes(Some(&awake)), (at, 0));
-        row.finish(saved_row());
-        rows[0].advance(SessionTimeUs(11));
-        assert_eq!(merge.watch_lanes(Some(&awake)), (SessionTimeUs(11), 0));
-        merge.receive_inputs();
-        assert!(merge.ordered[&(at, 1)].halves[0].is_some());
     }
 
     #[test]
@@ -948,20 +1047,6 @@ mod tests {
     }
 
     #[test]
-    fn pause_does_not_wait_for_retired_slots() {
-        let (rows, mut merge) = Merge::new(1, Arc::default());
-        let cutoff = SessionTimeUs(25);
-        let row = rows[0].reserve(cutoff).unwrap();
-        merge.receive_registrations(&mut EventRefs::default());
-        merge.certified_before = SessionTimeUs(26);
-        drop(merge.ordered.pop_first());
-        row.finish(saved_row());
-        merge.receive_inputs();
-        assert!(merge.losses.is_empty());
-        assert!(merge.includes(cutoff));
-    }
-
-    #[test]
     fn omission_at_row_receipt_needs_a_strictly_later_prefix() {
         let mut pending = Omissions::new();
         let at = SessionTimeUs(100);
@@ -974,25 +1059,6 @@ mod tests {
         assert_eq!(ready[0].1.last, at);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[&LossReason::ProducerStall].last, SessionTimeUs(101));
-    }
-
-    #[test]
-    fn e4_omission_only_lane_stall_expires_without_new_input() {
-        let (_rows, mut merge) = Merge::new(1, Arc::default()); // keep the stalled producer open
-        Omitted::one(SessionTimeUs(100)).add_to(&mut merge.omitted, LossReason::LateRow);
-        let marks = SuspendMarks { sequence: 0, suspend: None, resume: None };
-        let frequency = QpcFrequency(NonZeroU64::new(1_000_000).unwrap());
-        let first = Awake { now: QpcTick(0), marks, frequency };
-        assert_eq!(merge.watch_lanes(Some(&first)).1, 0);
-        let now = Instant::now();
-        assert_eq!(merge.next_deadline(&first, now), Some(now + WAIT));
-        let expired = Awake { now: QpcTick(WAIT.as_micros() as i64 + 1), marks, frequency };
-        let (before, stalled) = merge.watch_lanes(Some(&expired));
-        assert_eq!(stalled, 1, "an omission is pending work, not an idle lane");
-        assert!(merge.lanes[0].excluded);
-        let gaps = Merge::take_gaps(&mut merge.omitted, Some(before), SessionTimeUs(i64::MAX));
-        assert_eq!(gaps.len(), 1, "the omission must pass the certified prefix");
-        assert_eq!(gaps[0].1.last, SessionTimeUs(100));
     }
 
     /// A still past its elevated visit's certified bound becomes a dropped row.

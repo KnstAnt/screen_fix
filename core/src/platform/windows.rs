@@ -354,7 +354,7 @@ fn record_package(worker: &WorkerSession, disk: disk::Sampler, metadata: Metadat
         let mut progress = live_repair::ImageProgress::default();
         progress.bans = Some(frame_policy.connect_bans(journals.wake.clone()));
         let corrections = stills.corrections();
-        rows.install(&mut journals, stills, worker.clone(), frequency, progress);
+        rows.install(&mut journals, stills, worker.clone(), progress);
         let frames = video::Frames::spawn(worker, layout.path(ArtifactKind::Journal(StreamId::Frames)), journals, &frame_policy)
             .map_err(|error| error.to_error(FailureComponent::Journal))?;
         let recorder = evidence.recorder();

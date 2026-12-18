@@ -148,6 +148,12 @@ impl ContextWriter {
         Ok(())
     }
 
+    pub(super) fn flush_pause(&mut self, at: SessionTimeUs, finished: impl FnOnce() + Send + 'static)
+        -> Result<(), ProbeError> {
+        self.journal.request_pause_flush(at, finished)?;
+        Ok(())
+    }
+
     /// Queue an OS flush through `at` when one is due or `requested`.
     pub(super) fn flush(&mut self, at: SessionTimeUs, requested: bool) -> Result<(), ProbeError> {
         if requested { self.journal.request_flush(Flush::Os, at)?; }

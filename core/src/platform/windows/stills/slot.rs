@@ -458,6 +458,19 @@ impl StillRow {
         self
     }
 
+    pub(in crate::platform::windows) fn settled_bounds(&self) -> Option<crate::package::revocation::timeline::Bounds> {
+        if self.file.is_none() || !matches!((self.trigger, self.role),
+            (Trigger::Settled, _) | (Trigger::Final, Role::FinalSaveSettled)) { return None; }
+        let start = self.slot.as_ref()?.frame.as_ref()?.source_t_us;
+        super::super::repair::settled_bounds(start)
+    }
+
+    pub(in crate::platform::windows) fn correct_settled(&mut self, bans: &super::super::context::BanSnapshot) {
+        if self.settled_bounds().is_some_and(|bounds| bans.prohibited(self.admission_epoch, bounds)) {
+            self.drop_saved(DropReason::CaptureIntervalChanged);
+        }
+    }
+
     /// Check only a saved reference. Preserve independent failure reasons.
     pub(in crate::platform::windows) fn apply_bans(&mut self, bans: &super::super::context::BanSnapshot) {
         self.reject_saved(false, |frame, epoch| {
@@ -480,6 +493,10 @@ impl StillRow {
         let reason = if withdrawn { DropReason::ApprovalRevoked } else if frame.capture_source == SelectedSourceKind::Elevated {
             DropReason::ElevatedFrameUncertified
         } else { DropReason::FrameNotApproved };
+        self.drop_saved(reason);
+    }
+
+    fn drop_saved(&mut self, reason: DropReason) {
         self.kind = RowKind::StillDropped;
         self.source_t_us = None;
         self.frame_obs_id = None;
@@ -506,8 +523,8 @@ impl StillRow {
     pub(in crate::platform::windows) fn includes_seen(&self) -> bool { self.seen.is_some() }
 
     /// Exactly one actual result survived. Keep its file in its own role.
-    pub(in crate::platform::windows) fn incomplete_pair(mut self, seen_only: bool, expired: bool) -> Self {
-        let reason = if expired { DropReason::StillOrderedDeadline } else { DropReason::StillOwnerClosed };
+    pub(in crate::platform::windows) fn incomplete_pair(mut self, seen_only: bool) -> Self {
+        let reason = DropReason::StillOwnerClosed;
         let missing = SlotOutcome::dropped(reason);
         let half = if seen_only {
             self.kind = RowKind::StillDropped;
@@ -597,6 +614,14 @@ pub(super) mod tests {
     pub(in crate::platform::windows) fn saved_row() -> StillRow {
         let slot = Public { frame: Some(frame(4)), settled_confirmed_t_us: Some(SessionTimeUs(980)), ..slot() };
         slot.row_value(&saved("images/a.png", false))
+    }
+
+    pub(in crate::platform::windows) fn settled_fixture(final_save: bool) -> StillRow {
+        let mut row = saved_row();
+        (row.trigger, row.role) = if final_save { (Trigger::Final, Role::FinalSaveSettled) }
+            else { (Trigger::Settled, Role::Image) };
+        row.slot.as_mut().unwrap().settled_confirmed_t_us = Some(SessionTimeUs(500_900));
+        row
     }
 
     pub(in crate::platform::windows) fn elevated_row(sequence: u64) -> StillRow {

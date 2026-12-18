@@ -263,7 +263,6 @@ pub(in crate::platform::windows) struct PowerChannels {
     pub(in crate::platform::windows) input: PowerQueue,
     pub(in crate::platform::windows) selector: PowerQueue,
     pub(in crate::platform::windows) frames: PowerQueue,
-    pub(in crate::platform::windows) stills: PowerQueue,
     monitors: Vec<(MonitorId, Arc<PowerQueue>, Arc<PowerQueue>)>,
 }
 
@@ -341,7 +340,6 @@ impl PowerChannels {
         deliver(&self.input, #[cfg(feature = "dev-log")] "input", #[cfg(feature = "dev-log")] None);
         deliver(&self.selector, #[cfg(feature = "dev-log")] "selector", #[cfg(feature = "dev-log")] None);
         deliver(&self.frames, #[cfg(feature = "dev-log")] "frames", #[cfg(feature = "dev-log")] None);
-        deliver(&self.stills, #[cfg(feature = "dev-log")] "stills", #[cfg(feature = "dev-log")] None);
         for (_id, capture, video) in &self.monitors {
             deliver(capture, #[cfg(feature = "dev-log")] "capture", #[cfg(feature = "dev-log")] Some(*_id));
             deliver(video, #[cfg(feature = "dev-log")] "video", #[cfg(feature = "dev-log")] Some(*_id));
@@ -1214,11 +1212,11 @@ fn power_loss_keeps_first_deadline_and_only_survivors() {
     #[cfg(feature = "dev-log")]
     {
         let lines: Vec<_> = std::iter::from_fn(|| log.fixture_line()).collect();
-        for name in ["history", "video_repair", "png_repair", "final", "input", "selector", "frames", "stills"] {
+        for name in ["history", "video_repair", "png_repair", "final", "input", "selector", "frames"] {
             let prefix = format!("channel=power receiver={name} monitor=None event=drop kind=suspend sequence=1 original_qpc=None detected_qpc=Some(");
             assert_eq!(lines.iter().filter(|line| line.contains(&prefix) && line.ends_with("lost=1")).count(), 1);
         }
-        assert_eq!(lines.len(), 8);
+        assert_eq!(lines.len(), 7);
     }
     println!("PERF_PAUSE power_loss capacity={CAPACITY} sequence={} missing_first=true first_preserved=true", delayed.marks.sequence);
 }

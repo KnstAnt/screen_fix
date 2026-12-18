@@ -922,8 +922,8 @@ impl Pump<'_> {
         self.context.pause();
         self.context.record_suppressed(SuppressionClass::Pause, discarded_context);
         publish_controls(controls, receipt, closed.qpc, &mut self.context, |_, _| None)?;
-        self.context.flush(closed.time, true)?;
-        session.finish_pause(closed, PauseProducer::Input);
+        let worker = session.clone();
+        self.context.flush_pause(closed.time, move || worker.finish_pause(closed, PauseProducer::Input))?;
         Ok(InputPhase::Paused(PausedInput { poll, ranges, resume_chord,
             discarded_context }))
     }

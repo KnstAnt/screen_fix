@@ -352,7 +352,7 @@ impl History {
                 }
                 offer(until);
             }
-            if let Some(before) = row_prefix { stills.advance_rows(before, deadline); }
+            if let Some(before) = row_prefix { stills.advance_rows(before); }
             if closed && drain.is_none() {
                 stills.flush_diagnostics();
                 #[cfg(feature = "dev-log")]

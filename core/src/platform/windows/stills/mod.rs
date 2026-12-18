@@ -42,7 +42,7 @@ pub(super) use work::FrameWork;
 pub(super) use private::{EarlyRows, trigger_rows};
 pub(super) use slot::{DropReason, Role, StillRow, Trigger, save_slot};
 #[cfg(test)]
-pub(super) use slot::tests::{elevated_row, elevated_row_at, saved_row};
+pub(super) use slot::tests::{elevated_row, elevated_row_at, saved_row, settled_fixture};
 
 use private::Opening;
 pub(super) use scroll::SCROLL_US;
@@ -587,8 +587,8 @@ impl Stills {
         self.close_selection(cutoff, DropReason::AdmissionClosedBeforeSelection);
     }
 
-    pub fn advance_rows(&self, before: SessionTimeUs, work_until: Option<std::time::Instant>) {
-        self.rows.advance_work(before, work_until);
+    pub fn advance_rows(&self, before: SessionTimeUs) {
+        self.rows.advance(before);
     }
 
     pub fn advance_boundary(&self, at: SessionTimeUs) {

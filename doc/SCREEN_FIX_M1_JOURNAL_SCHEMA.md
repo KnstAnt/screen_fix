@@ -390,7 +390,7 @@ One row per decided, non-paused slot per selected monitor, without `kind`. The s
 | `pts_100ns`, `duration_100ns` | ext | Segment-local sample time and duration written to the MP4 (decoded timing after media correction); absent with `media_fragments`. |
 | `media_fragments` | ext | V7 only: nonempty ordered physical mappings `{segment, frame_in_segment, pts_100ns, duration_100ns}` for one logical encoded row. Mutually exclusive with scalar mapping. |
 | `capture_source` | ext | Original `ordinary` or `elevated` source, including repeated frames and both still-frame occurrences. Legacy v6 may omit it. |
-| `decision_grace_us` | ext | Original slot decision grace, retained for exact monitor-interval reconstruction after repair. |
+| `decision_grace_us` | ext | Zero for new recordings. Use the stored value for interval reconstruction after repair of older recordings. |
 | `frame_id`, `capture_recv_t_us`, `geometry` | ext | Frame identity, its capture receipt (max of the dequeue and the present time) and monitor geometry; absent without a frame. |
 | `approval_generation`, `source_uncertainty_us` | ext | Original capture approval generation and optional source-time uncertainty, copied from `FrameMetadata`. Generation is positive when present. Optional additions to v6; legacy rows may omit them. No timestamp or precision is invented when a field is absent. |
 | `late` | ext | Repeat rows with a frame: whether a changed frame of this slot arrived after the decision. |
@@ -525,3 +525,8 @@ A failed/interrupted repair must not become Complete or exportable.
 ### Temporary evidence lifetime (2026-12-08)
 
 The native foreground evidence and image provenance journals belong to one recording attempt. After final readers and handlers finish and manifest finalization returns, the worker removes each journal if present. Closed-package readers use the manifest, published streams and referenced media. Fallback validation consumes the sealed native evidence directly. Abrupt process termination can leave temporary files in the attempt directory.
+
+
+### R17 Stills publication
+
+Only the published prefix has Stills sequence numbers. The journal owner holds the remaining metadata in receipt order between cleanup passes. Pause and rotation synchronize the published prefix. Stop appends the remaining results. The in-memory Settled boundary is never serialized. The legacy still_progress_stall health value remains readable. The Stills journal no longer emits it.
