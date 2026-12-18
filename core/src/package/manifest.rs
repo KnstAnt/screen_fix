@@ -20,7 +20,6 @@ use super::{
 /// Version 7 adds explicit repaired media fragments per logical video slot.
 /// Readers also accept the unchanged scalar mapping of version 6.
 pub const MANIFEST_VERSION: u16 = 7;
-pub(super) const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -52,10 +52,10 @@ fn large_frame_stress_matrix() {
     for (width, height) in [(1920, 1080), (3000, 2000), (3840, 2160)] {
         for base_fps in [6u32, 20, 60] {
           for peak in [true, false] {
-            // A fresh pipeline for each run: no queue or pacing state leaks from
+            // A fresh pipeline for each run: no queue state leaks from
             // the preceding sustained-load case into the isolated burst.
             let (fps, run_seconds, mode) = if peak { (20, 1, "peak") } else { (base_fps, seconds, "sustained") };
-            eprintln!("Starting {mode} (base {base_fps} FPS): {width}x{height} @ {fps} FPS, {run_seconds}s; noisy unique images, normal PNG pacing");
+            eprintln!("Starting {mode} (base {base_fps} FPS): {width}x{height} @ {fps} FPS, {run_seconds}s; noisy unique images, production PNG writer");
             let mut f = Fixture::sized("stress", width, height, true);
             let (_, _, dummy) = still_png::Worker::new(1);
             let mut worker = std::mem::replace(&mut f.worker, dummy);
@@ -108,9 +108,6 @@ fn large_frame_stress_matrix() {
                             assert_eq!(count(phase), saved, "{case} incomplete {phase}");
                         }
                         assert!(count("png_hash") >= saved);
-                        for phase in ["png_rate_wait", "png_rate_late"] {
-                            assert_eq!(count(phase), count("png_pending_rate"), "{case} incomplete {phase}");
-                        }
                     }
                     (counters, steps, total, max, samples)
                 });

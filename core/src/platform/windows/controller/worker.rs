@@ -145,10 +145,17 @@ pub(in crate::platform::windows) struct FixtureNotice {
     pub signal: FixtureSave,
     pub id: SaveId,
     pub receipt: Receipt,
-    pub(super) reply: Option<SyncSender<FixtureSaveResult>>,
+    reply: Option<SyncSender<FixtureSaveResult>>,
 }
 
 impl FixtureNotice {
+    pub(in crate::platform::windows) fn new(
+        signal: FixtureSave, id: SaveId, receipt: Receipt,
+    ) -> (Self, std::sync::mpsc::Receiver<FixtureSaveResult>) {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        (Self { signal, id, receipt, reply: Some(reply) }, result)
+    }
+
     pub(in crate::platform::windows) fn finish(mut self, result: FixtureSaveResult) {
         if let Some(reply) = self.reply.take() { let _ = reply.try_send(result); }
     }

@@ -3,7 +3,7 @@
 #[cfg(any(test, feature = "dev-log"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use crate::protocol::MonitorId;
 use crate::{
     config::PngCompression,
     capture::frame::CaptureColor,
@@ -25,7 +27,6 @@ use crate::{
         metadata::{AttemptLayout, ImageFile, LostActivity, PngCounters},
         outcome::HealthKind,
     },
-    protocol::MonitorId,
     platform::windows::controller::WorkerSession,
     session::fault::FaultReport,
 };
@@ -38,12 +39,10 @@ use crate::package::raw_relative;
 use super::{ProbeError, clock, pipeline::channel, readback::Pixels, still_rows::{Rows, StillJournal, Update}};
 
 
-const MAX_NEW_IMAGES: usize = 6;
 // One active still encoder. Coalesce PNG headers, payloads and CRCs before
 // reporting file progress. This does not change the PNG chunk size.
 pub(super) const PNG_WRITE_BUFFER: usize = 256 * 1024;
 pub(super) const PROGRESS_WAIT: Duration = Duration::from_secs(15);
-const WINDOW: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Priority {
@@ -74,39 +73,15 @@ pub(super) enum Outcome {
     Failed { operation: &'static str, native_code: Option<i32> },
 }
 
-#[cfg(feature = "dev-log")]
-#[derive(Default)]
-struct JobTrace {
-    attempts: u64, rate_pending: u64, processing_us: u128,
-    #[cfg(test)] deferred_at: Option<Instant>,
-}
-
 enum Command {
     Job(Job),
-    Promote { id: Weak<Ready>, policy: Policy },
+    Promote { id: Weak<Ready>, priority: Priority },
 }
 
 pub(super) struct Job {
-    #[cfg(feature = "dev-log")]
-    trace: JobTrace,
     offered_at: Instant,
     ready: Arc<Ready>,
-    policy: Policy,
-    not_before: Instant,
-    digest: Option<ImageDigest>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Policy {
-    pub priority: Priority,
-    pub exempt: bool,
-}
-
-impl Policy {
-    pub fn include(&mut self, role: Self) {
-        self.priority = self.priority.max(role.priority);
-        self.exempt |= role.exempt;
-    }
+    priority: Priority,
 }
 
 #[cfg(any(test, feature = "dev-log"))]
@@ -128,21 +103,18 @@ pub(super) struct Inbox {
 
 impl Inbox {
     #[cfg(test)]
-    pub fn request(&self, pixels: Pixels, priority: Priority, exempt: bool) -> Result<Ticket, Dropped> {
+    pub fn request(&self, pixels: Pixels, priority: Priority) -> Result<Ticket, Dropped> {
         let (ready, result) = Ready::new(pixels);
         let ticket = ready.ticket(self, result);
-        self.submit(ready, priority, exempt)?;
+        self.submit(ready, priority)?;
         Ok(ticket)
     }
 
-    pub fn submit(&self, ready: Arc<Ready>, priority: Priority, exempt: bool) -> Result<(), Dropped> {
+    pub fn submit(&self, ready: Arc<Ready>, priority: Priority) -> Result<(), Dropped> {
         let offered_at = Instant::now();
         #[cfg(any(test, feature = "dev-log"))]
         self.input.offered.fetch_add(1, Ordering::Relaxed);
-        self.enqueue(Job {
-            #[cfg(feature = "dev-log")] trace: JobTrace::default(),
-            offered_at, ready, policy: Policy { priority, exempt }, not_before: offered_at,
-            digest: None })
+        self.enqueue(Job { offered_at, ready, priority })
     }
     fn enqueue(&self, job: Job) -> Result<(), Dropped> {
         match self.commands.send_counted(Command::Job(job), |_| ()) {
@@ -184,9 +156,9 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
-    pub fn promote(&self, priority: Priority, exempt: bool) {
+    pub fn promote(&self, priority: Priority) {
         if let Some(ingress) = self.ingress.upgrade() {
-            ingress.send(Command::Promote { id: self.id.clone(), policy: Policy { priority, exempt } });
+            ingress.send(Command::Promote { id: self.id.clone(), priority });
         }
     }
 
@@ -199,30 +171,6 @@ impl Ticket {
             }
             Err(TryRecvError::Empty) => None,
         }
-    }
-}
-
-/// Admission instants of successfully published, non-exempt images per monitor.
-#[derive(Default)]
-struct RateWindow(HashMap<MonitorId, VecDeque<Instant>>);
-
-impl RateWindow {
-    /// The left edge is open. Checking the window never reserves a slot.
-    fn admits(&mut self, monitor: MonitorId, now: Instant) -> bool {
-        let rate = self.0.entry(monitor).or_default();
-        while rate.front().is_some_and(|old| now.duration_since(*old) >= WINDOW) {
-            rate.pop_front();
-        }
-        rate.len() < MAX_NEW_IMAGES
-    }
-
-    fn next_admission(&self, monitor: MonitorId) -> Option<Instant> {
-        self.0.get(&monitor).and_then(|rate| rate.front()).map(|at| *at + WINDOW)
-    }
-
-    /// Only the serial PNG owner calls this after successful publication.
-    fn record(&mut self, monitor: MonitorId, admitted_at: Instant) {
-        self.0.entry(monitor).or_default().push_back(admitted_at);
     }
 }
 
@@ -250,7 +198,6 @@ pub(super) struct Worker {
     #[cfg(test)]
     fixture_rows: Option<(StillJournal, Arc<channel::Wake>, super::live_repair::ImageProgress)>,
     boundaries: Option<super::pipeline::InputPrefix>,
-    rate: RateWindow,
     /// The operation of the current PNG write failure episode, reported once.
     failing: Option<&'static str>,
     /// The encoder stopped after an unexpected exit; jobs are dropped (§6.2 row 16).
@@ -291,7 +238,7 @@ impl Worker {
             ingress, jobs: VecDeque::new(), capacity: lanes.saturating_mul(super::readback::BURST_IMAGES),
             peak: 0,
             wake: png_wake, #[cfg(any(test, feature = "dev-log"))] input,
-            boundaries: None, #[cfg(test)] fixture_rows: None, rate: RateWindow::default(), failing: None, encoder_lost: false, images: Vec::new(), provenance: None, provenance_prefix: ReadablePrefix { rows: 0, bytes: 0 },
+            boundaries: None, #[cfg(test)] fixture_rows: None, failing: None, encoder_lost: false, images: Vec::new(), provenance: None, provenance_prefix: ReadablePrefix { rows: 0, bytes: 0 },
             live: None, live_checked: None, image_progress, live_wait: super::live_repair::WaitFor::default(), withdrawal_cleanup: Instant::now() + super::live_repair::CLEANUP_INTERVAL,
             #[cfg(test)] fixture_gate: None,
             #[cfg(test)] fixture_iteration: None,
@@ -319,17 +266,14 @@ impl Worker {
     pub(super) fn fixture_incoming(&self) -> usize { self.ingress.depth() }
 
     #[cfg(test)]
-    pub(super) fn fixture_head(&self) -> (Priority, bool) {
-        let policy = self.jobs.front().unwrap().policy;
-        (policy.priority, policy.exempt)
+    pub(super) fn fixture_head(&self) -> Priority {
+        self.jobs.front().unwrap().priority
     }
 
     #[cfg(test)]
     pub(super) fn fixture_take_before(&mut self) -> crate::protocol::FrameId {
-        self.jobs.front_mut().unwrap().not_before = Instant::now() + WINDOW;
-        let job = self.take_job(|| panic!("Before must bypass pacing")).expect("Before is runnable");
-        assert_eq!(job.policy.priority, Priority::BeforeSeen);
-        assert!(job.policy.exempt);
+        let job = self.jobs.pop_front().unwrap();
+        assert_eq!(job.priority, Priority::BeforeSeen);
         job.ready.pixels.metadata.id
     }
 
@@ -338,9 +282,9 @@ impl Worker {
         for _ in 0..channel::CAPACITY {
             let job = match self.ingress.try_recv() {
                 Ok(Command::Job(job)) => job,
-                Ok(Command::Promote { id, policy }) => {
+                Ok(Command::Promote { id, priority }) => {
                     if let Some(job) = self.jobs.iter_mut().find(|job| id.as_ptr() == Arc::as_ptr(&job.ready)) {
-                        job.policy.include(policy);
+                        job.priority = job.priority.max(priority);
                     }
                     continue;
                 }
@@ -350,9 +294,9 @@ impl Worker {
                 // §37: prefer the oldest job among equal priorities. The
                 // transport has already applied its independent FIFO policy.
                 let victim = self.jobs.iter().enumerate().rev()
-                    .min_by_key(|(_, queued)| queued.policy.priority);
+                    .min_by_key(|(_, queued)| queued.priority);
                 let Some((index, old)) = victim else { continue };
-                if job.policy.priority <= old.policy.priority { continue; }
+                if job.priority <= old.priority { continue; }
                 self.jobs.remove(index);
             }
             self.jobs.push_back(job);
@@ -575,35 +519,17 @@ impl Worker {
     }
 
     /// One real queue/encode/publication step for capture integration fixtures.
-    /// No rate window, hashing or file operation is replaced.
     #[cfg(test)]
     pub(super) fn fixture_step(&mut self, layout: &AttemptLayout, session: &WorkerSession,
         counters: &mut PngCounters,
     ) {
         self.receive_jobs();
-        if let Some(mut job) = self.take_job(|| session.finalization_deadline()) {
-            #[cfg(feature = "dev-log")]
-            if let Some(start) = job.trace.deferred_at.take() {
-                use super::video_diagnostics::{fixture_sample, Stage};
-                let resumed = Instant::now();
-                // One interval per deferral, including an early promotion.
-                // Time after eligibility belongs to the harness, not the limit.
-                let allowed = job.not_before.clamp(start, resumed);
-                fixture_sample(Stage::PngRateWait, allowed.duration_since(start).as_micros());
-                fixture_sample(Stage::PngRateLate, resumed.duration_since(allowed).as_micros());
-            }
-            if let Some(outcome) = self.process(layout, &mut job, session, counters) {
-                let reply = job.ready.reply.clone();
-                drop(job);
-                if reply.try_send(outcome).is_ok() {
-                    session.pipeline_notify().publish(super::pipeline::Event::Png);
-                }
-            } else {
-                #[cfg(feature = "dev-log")]
-                if super::video_diagnostics::fixture_large_frames() {
-                    job.trace.deferred_at = Some(Instant::now());
-                }
-                self.jobs.push_front(job);
+        if let Some(job) = self.jobs.pop_front() {
+            let outcome = self.process(layout, &job, session, counters);
+            let reply = job.ready.reply.clone();
+            drop(job);
+            if reply.try_send(outcome).is_ok() {
+                session.pipeline_notify().publish(super::pipeline::Event::Png);
             }
         }
     }
@@ -668,32 +594,25 @@ impl Worker {
                 if let Some(rows) = &self.image_progress.rows { rows.send(Update::Pause(pause)); }
                 last_pause = pause;
             }
-            let finish = self.limits(session).finalization;
-            if let Some(mut job) = self.take_job(|| finish) {
+            if let Some(job) = self.jobs.pop_front() {
                 #[cfg(feature = "dev-log")]
                 let png_start = Instant::now();
-                let outcome = self.process(layout, &mut job, session, counters);
+                let outcome = self.process(layout, &job, session, counters);
                 #[cfg(feature = "dev-log")]
                 { last_png = Some((png_start, Instant::now())); }
                 // A slot that gave up the job after its image was published
                 // leaves the file without a row; it is kept and counted at the end.
-                if let Some(outcome) = outcome {
-                    let reply = job.ready.reply.clone();
-                    drop(job);
-                    if reply.try_send(outcome).is_ok() {
-                        notify.publish(super::pipeline::Event::Png);
-                    }
-                } else {
-                    self.jobs.push_front(job);
+                let reply = job.ready.reply.clone();
+                drop(job);
+                if reply.try_send(outcome).is_ok() {
+                    notify.publish(super::pipeline::Event::Png);
                 }
             } else if !segments.is_empty() || self.cursor.as_ref().is_some_and(|writer| writer.pending()) {
                 continue;
             } else if segments.is_drained() && self.ingress.is_drained()
-                && self.jobs.is_empty()
             {
                 break;
             } else {
-                let queued = !self.jobs.is_empty();
                 let live_deadline = match self.live.as_ref() {
                     Some(live) if self.live_wait.fence.is_some() => {
                         let clock = self.origin(session);
@@ -701,10 +620,8 @@ impl Worker {
                     }
                     _ => None,
                 };
-                let deadline = self.jobs.front().map(|job| job.not_before).into_iter()
-                    .chain(disk_due).chain(live_deadline).chain(self.live.as_ref().map(|_| self.withdrawal_cleanup))
-                    .chain(self.live_wait.pending().then(|| session.media_repair_wait_deadline()).flatten())
-                    .chain(finish.filter(|_| queued)).min();
+                let deadline = disk_due.into_iter().chain(live_deadline).chain(self.live.as_ref().map(|_| self.withdrawal_cleanup))
+                    .chain(self.live_wait.pending().then(|| session.media_repair_wait_deadline()).flatten()).min();
                 {
         #[cfg(feature = "dev-log")]
         let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::PngPark, [0; 3]);
@@ -717,8 +634,8 @@ impl Worker {
 
     /// Encode one job and count its wait, its processing time and its
     /// outcome. The first failure of each failure episode is reported once.
-    fn process(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession, counters: &mut PngCounters)
-        -> Option<Outcome>
+    fn process(&mut self, layout: &AttemptLayout, job: &Job, session: &WorkerSession, counters: &mut PngCounters)
+        -> Outcome
     {
         #[cfg(test)]
         if let Some((entered, release, notify)) = self.fixture_gate.take() {
@@ -736,7 +653,7 @@ impl Worker {
         let _timing = crate::platform::windows::video_diagnostics::owner_span(crate::platform::windows::video_diagnostics::Stage::PngAttempt, [job.ready.pixels.metadata.id.monitor.0 as u64, job.ready.pixels.metadata.id.epoch.0 as u64, job.ready.pixels.metadata.id.sequence.0]);
             self.encode(layout, job, session)
         };
-        let publication_delay = if matches!(&outcome, Some(Outcome::Saved { .. })) {
+        let publication_delay = if matches!(&outcome, Outcome::Saved { .. }) {
             self.session_time(session).and_then(|now| now.0.checked_sub(job.ready.pixels.metadata.source_t_us.0))
                 .and_then(|delay| u64::try_from(delay).ok())
         } else { None };
@@ -752,38 +669,27 @@ impl Worker {
             let id = [job.ready.pixels.metadata.id.monitor.0 as u64, job.ready.pixels.metadata.id.epoch.0 as u64, job.ready.pixels.metadata.id.sequence.0];
             owner_record(Stage::PngQueueAge, started.duration_since(job.offered_at), id);
             let stage = match &outcome {
-                None => Stage::PngPendingRate,
-                Some(Outcome::Saved { reused: true, .. }) => Stage::PngReused,
-                Some(Outcome::Saved { .. }) => Stage::PngSaved,
-                Some(Outcome::Dropped(_)) => Stage::PngDropped,
-                Some(Outcome::Failed { .. }) => Stage::PngFailed,
+                Outcome::Saved { reused: true, .. } => Stage::PngReused,
+                Outcome::Saved { .. } => Stage::PngSaved,
+                Outcome::Dropped(_) => Stage::PngDropped,
+                Outcome::Failed { .. } => Stage::PngFailed,
             };
             owner_record(stage, started.elapsed(), id);
-            job.trace.attempts += 1;
-            job.trace.processing_us += started.elapsed().as_micros();
-            if outcome.is_none() {
-                job.trace.rate_pending += 1;
-            } else {
-                let (status, reason) = match &outcome {
-                    Some(Outcome::Saved { reused: true, .. }) => ("reused", String::new()),
-                    Some(Outcome::Saved { .. }) => ("saved", String::new()),
-                    Some(Outcome::Dropped(reason)) => ("dropped", format!("{reason:?}")),
-                    Some(Outcome::Failed { operation, native_code }) => ("failed", format!("{operation}:{native_code:?}")),
-                    None => unreachable!(),
-                };
-                // One terminal line per processed job, never one line per retry.
-                crate::devlog::devlog!("png_job", "job={} frame={},{},{} status={status} reason={reason} age_us={} attempts={} rate_pending={} processing_us={} source_us={} receipt_us={}",
-                    job.ready.pixels.metadata.id.sequence.0, job.ready.pixels.metadata.id.monitor.0, job.ready.pixels.metadata.id.epoch.0, job.ready.pixels.metadata.id.sequence.0,
-                    job.offered_at.elapsed().as_micros(), job.trace.attempts, job.trace.rate_pending,
-                    job.trace.processing_us, job.ready.pixels.metadata.source_t_us.0, job.ready.pixels.metadata.recv_t_us.0);
-            }
-            if matches!(&outcome, Some(Outcome::Saved { .. })) {
+            let (status, reason) = match &outcome {
+                Outcome::Saved { reused: true, .. } => ("reused", String::new()),
+                Outcome::Saved { .. } => ("saved", String::new()),
+                Outcome::Dropped(reason) => ("dropped", format!("{reason:?}")),
+                Outcome::Failed { operation, native_code } => ("failed", format!("{operation}:{native_code:?}")),
+            };
+            crate::devlog::devlog!("png_job", "job={} frame={},{},{} status={status} reason={reason} age_us={} processing_us={} source_us={} receipt_us={}",
+                job.ready.pixels.metadata.id.sequence.0, id[0], id[1], id[2],
+                job.offered_at.elapsed().as_micros(), elapsed, job.ready.pixels.metadata.source_t_us.0, job.ready.pixels.metadata.recv_t_us.0);
+            if matches!(&outcome, Outcome::Saved { .. }) {
                 if let Some(age) = publication_delay {
                     owner_record(Stage::PngSourceAge, Duration::from_micros(age), id);
                 }
             }
         }
-        let outcome = outcome?;
         if let Outcome::Saved { reused, .. } = &outcome
             && let Some(delay) = publication_delay
         {
@@ -814,32 +720,14 @@ impl Worker {
             }
             _ => {}
         }
-        Some(outcome)
-    }
-
-    fn take_job(&mut self, finish: impl FnOnce() -> Option<Instant>) -> Option<Job> {
-        let now = Instant::now();
-        let job = self.jobs.front()?;
-        let policy = &job.policy;
-        let runnable = policy.exempt || now >= job.not_before
-            || finish().is_some_and(|at| Instant::now() >= at);
-        #[cfg(feature = "dev-log")]
-        {
-            use super::video_diagnostics::{owner_record, Stage};
-            let id = [job.ready.pixels.metadata.id.monitor.0 as u64, job.ready.pixels.metadata.id.epoch.0 as u64, job.ready.pixels.metadata.id.sequence.0];
-            owner_record(Stage::PngQueued, now.duration_since(job.offered_at), id);
-            let reason = if runnable { Stage::PngReady }
-                else if !policy.exempt && now < job.not_before { Stage::PngBlockedRate } else { Stage::PngReady };
-            owner_record(reason, now.duration_since(job.offered_at), id);
-        }
-        if runnable { self.jobs.pop_front() } else { None }
+        outcome
     }
 
     /// Encode one job. An unexpected exit of the encoder is an auxiliary
     /// activity loss (§6.2 row 16): it is reported once, this and every later
     /// job resolves as `png_worker_unavailable`, and the still journal and the
     /// recording continue. Journal failures stay attempt failures (row 1).
-    fn encode(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession) -> Option<Outcome> {
+    fn encode(&mut self, layout: &AttemptLayout, job: &Job, session: &WorkerSession) -> Outcome {
         if !self.encoder_lost {
             match catch_unwind(AssertUnwindSafe(|| self.save(layout, job, session))) {
                 Ok(outcome) => return outcome,
@@ -851,7 +739,7 @@ impl Worker {
                 }
             }
         }
-        Some(Outcome::Dropped(Dropped::PngWorkerUnavailable))
+        Outcome::Dropped(Dropped::PngWorkerUnavailable)
     }
 
     fn prove_publication(&mut self, layout: &AttemptLayout, reference: &ArtifactRef,
@@ -886,11 +774,10 @@ impl Worker {
         })
     }
 
-    fn save(&mut self, layout: &AttemptLayout, job: &mut Job, session: &WorkerSession) -> Option<Outcome> {
+    fn save(&mut self, layout: &AttemptLayout, job: &Job, session: &WorkerSession) -> Outcome {
         let expired = |worker: &mut Self| worker.limits(session).finalization.is_some_and(|deadline| Instant::now() >= deadline);
-        if expired(self) { return Some(Outcome::Dropped(Dropped::Deadline)); }
+        if expired(self) { return Outcome::Dropped(Dropped::Deadline); }
         let metadata = &job.ready.pixels.metadata;
-        let policy = &job.policy;
         // R12 §2 checks intervals once. ALG §13.12 also requires a late
         // individual withdrawal to reach publication, including reuse.
         let check_withdrawals = |progress: &mut super::live_repair::ImageProgress| -> Result<(), Outcome> {
@@ -898,25 +785,20 @@ impl Worker {
             if progress.withdrawn(metadata.id) { return Err(Outcome::Dropped(Dropped::ApprovalSuppressed)); }
             Ok(())
         };
-        if let Err(outcome) = check_withdrawals(&mut self.image_progress) { return Some(outcome); }
-        let digest = match job.digest {
-            Some(digest) => digest,
-            None => {
-                let bounds = match super::repair::capture_bounds(metadata.source_t_us, metadata.source_uncertainty_us) {
-                    Ok(bounds) => bounds,
-                    Err(error) => return Some(failed("capture_bounds", error)),
-                };
-                if self.image_progress.bans.as_mut().is_some_and(|bans| bans.latest().prohibited(metadata.admission, bounds)) {
-                    return Some(Outcome::Dropped(Dropped::ApprovalSuppressed));
-                }
-                #[cfg(feature = "dev-log")]
-                let _timing = crate::platform::windows::video_diagnostics::owner_span(
-                    crate::platform::windows::video_diagnostics::Stage::PngHash,
-                    [metadata.id.monitor.0 as u64, metadata.id.epoch.0 as u64, metadata.id.sequence.0]);
-                let value = digest(&job.ready.pixels);
-                job.digest = Some(value);
-                value
+        if let Err(outcome) = check_withdrawals(&mut self.image_progress) { return outcome; }
+        let digest = {
+            let bounds = match super::repair::capture_bounds(metadata.source_t_us, metadata.source_uncertainty_us) {
+                Ok(bounds) => bounds,
+                Err(error) => return failed("capture_bounds", error),
+            };
+            if self.image_progress.bans.as_mut().is_some_and(|bans| bans.latest().prohibited(metadata.admission, bounds)) {
+                return Outcome::Dropped(Dropped::ApprovalSuppressed);
             }
+            #[cfg(feature = "dev-log")]
+            let _timing = crate::platform::windows::video_diagnostics::owner_span(
+                crate::platform::windows::video_diagnostics::Stage::PngHash,
+                [metadata.id.monitor.0 as u64, metadata.id.epoch.0 as u64, metadata.id.sequence.0]);
+            digest(&job.ready.pixels)
         };
         let kind = ArtifactKind::StillImage(digest);
         let image = layout.path(kind);
@@ -925,35 +807,28 @@ impl Worker {
         // Temporary images have a disjoint name and cannot produce a hit.
         match image.metadata() {
             Ok(meta) if !meta.is_file() || meta.len() == 0 => {
-                return Some(failed("check_image_path", io::Error::from(io::ErrorKind::InvalidData)));
+                return failed("check_image_path", io::Error::from(io::ErrorKind::InvalidData));
             }
             Ok(_) => {
-                if expired(self) { return Some(Outcome::Dropped(Dropped::Deadline)); }
+                if expired(self) { return Outcome::Dropped(Dropped::Deadline); }
                 if let Err(error) = self.prove_publication(layout, &reference, metadata, session, true) {
-                    return Some(failed("persist_image_provenance", error));
+                    return failed("persist_image_provenance", error);
                 }
-                if let Err(outcome) = check_withdrawals(&mut self.image_progress) { return Some(outcome); }
-                return Some(Outcome::Saved { reference, reused: true });
+                if let Err(outcome) = check_withdrawals(&mut self.image_progress) { return outcome; }
+                return Outcome::Saved { reference, reused: true };
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Some(failed("check_image_path", error)),
+            Err(error) => return failed("check_image_path", error),
         }
-        // Each retry gets a fresh instant after deduplication. No other PNG
-        // job can enter the encoder while this owner finishes the image.
+        #[cfg(all(test, feature = "dev-log"))]
         let admitted_at = Instant::now();
-        if !policy.exempt && !self.rate.admits(metadata.id.monitor, admitted_at) {
-            // The same head waits for its monitor’s window or a Before promotion.
-            job.not_before = self.rate.next_admission(metadata.id.monitor).expect("a full rate window owns timestamps");
-            return None;
-        }
-
         if let Err(error) = self.prove_publication(layout, &reference, metadata, session, false) {
-            return Some(failed("persist_image_provenance", error));
+            return failed("persist_image_provenance", error);
         }
         let temporary = image.with_extension("png.pending");
         let file = match OpenOptions::new().create_new(true).write(true).open(&temporary) {
             Ok(file) => file,
-            Err(error) => return Some(failed("create_temporary_image", error)),
+            Err(error) => return failed("create_temporary_image", error),
         };
         let compression = session.config().profile().png_compression();
         let result = write_png(file, &job.ready.pixels, compression, self.writes.as_ref()).and_then(|bytes| {
@@ -969,26 +844,23 @@ impl Worker {
             Ok(bytes) => bytes,
             Err(outcome) => {
                 let _ = fs::remove_file(&temporary);
-                return Some(outcome);
+                return outcome;
             }
         };
         self.images.push(ImageFile { file: reference.relative_uri(), bytes,
             width: metadata.extent.width.get(), height: metadata.extent.height.get() });
         if metadata.capture_source == crate::package::metadata::SelectedSourceKind::Elevated {
             if let Err(error) = self.prove_publication(layout, &reference, metadata, session, true) {
-                return Some(failed("persist_image_provenance", error));
+                return failed("persist_image_provenance", error);
             }
         }
-        if let Err(outcome) = check_withdrawals(&mut self.image_progress) { return Some(outcome); }
-        if !policy.exempt {
-            self.rate.record(metadata.id.monitor, admitted_at);
-        }
+        if let Err(outcome) = check_withdrawals(&mut self.image_progress) { return outcome; }
         #[cfg(all(test, feature = "dev-log"))]
         if super::video_diagnostics::fixture_large_frames() {
             use super::video_diagnostics::{fixture_sample, Stage};
             fixture_sample(Stage::PngAfterAdmit, admitted_at.elapsed().as_micros());
         }
-        Some(Outcome::Saved { reference, reused: false })
+        Outcome::Saved { reference, reused: false }
     }
 }
 
@@ -1250,7 +1122,7 @@ mod burst_tests {
                 let mut pixels = fixture_pixels_in(sequence as u64, &pool, &budget);
                 pixels.metadata.id.monitor = monitor;
                 pixels.metadata.geometry.id.monitor = monitor;
-                tickets.push(inbox.request(pixels, Priority::Next, false).unwrap());
+                tickets.push(inbox.request(pixels, Priority::Next).unwrap());
             }
             assert_eq!(pool.used(), BURST_IMAGES.min(channel::CAPACITY));
             pools.push(pool);
@@ -1272,10 +1144,10 @@ mod burst_tests {
         use super::super::readback::{Budget, CpuBuffers, fixture_pixels_in};
         let pool = CpuBuffers::new(8 * 6 * 4).unwrap_or_else(|e| panic!("{e}"));
         let pixels = fixture_pixels_in(1, &pool, &std::rc::Rc::new(Budget::default()));
-        let first = inbox.request(pixels, Priority::Next, false).unwrap();
+        let first = inbox.request(pixels, Priority::Next).unwrap();
         worker.receive_jobs();
-        let job = worker.take_job(|| None).unwrap();
-        first.promote(Priority::BeforeSeen, true);
+        let job = worker.jobs.pop_front().unwrap();
+        first.promote(Priority::BeforeSeen);
         drop(first);
         worker.receive_jobs();
         assert!(worker.jobs.is_empty());
@@ -1285,10 +1157,10 @@ mod burst_tests {
         drop(job);
         assert_eq!(pool.used(), 0);
 
-        let pending = inbox.request(fixture_pixels(2), Priority::Next, false).unwrap();
+        let pending = inbox.request(fixture_pixels(2), Priority::Next).unwrap();
         drop(worker);
         let lost = matches!(pending.poll(), Some(Outcome::Dropped(Dropped::WorkerClosed)));
-        let rejected = matches!(inbox.request(fixture_pixels(3), Priority::Next, false), Err(Dropped::WorkerClosed));
+        let rejected = matches!(inbox.request(fixture_pixels(3), Priority::Next), Err(Dropped::WorkerClosed));
         println!("PERF_PAUSE png_detach released={} closed_pending={lost} closed_new={rejected}", pool.used() == 0);
         assert!(lost && rejected);
         assert_eq!(inbox.input.offered.load(Ordering::Relaxed), 3);
@@ -1299,9 +1171,9 @@ mod burst_tests {
     fn detached_handoff_uses_the_same_fifo_as_other_png_jobs() {
         let (inbox, _rows, mut worker) = Worker::new(1);
         let live: Vec<_> = (0..channel::CAPACITY).map(|_| {
-            inbox.request(fixture_pixels(0), Priority::Next, false).unwrap()
+            inbox.request(fixture_pixels(0), Priority::Next).unwrap()
         }).collect();
-        drop(inbox.request(fixture_pixels(0), Priority::BeforeSeen, false).unwrap());
+        drop(inbox.request(fixture_pixels(0), Priority::BeforeSeen).unwrap());
         assert!(matches!(live[0].poll(), Some(Outcome::Dropped(Dropped::Capacity))));
         assert_eq!(worker.ingress.depth(), live.len());
         #[cfg(feature = "dev-log")]
@@ -1320,15 +1192,14 @@ mod burst_tests {
         let (inbox, _rows, mut worker) = Worker::new(1);
         let pixels = fixture_pixels(1);
         let bytes = pixels.bgra().as_ptr();
-        let current = inbox.request(pixels, Priority::Next, false).unwrap();
-        current.promote(Priority::BeforeSeen, true);
+        let current = inbox.request(pixels, Priority::Next).unwrap();
+        current.promote(Priority::BeforeSeen);
         worker.receive_jobs();
-        let job = worker.take_job(|| None).unwrap();
-        assert_eq!(job.policy.priority, Priority::BeforeSeen);
-        assert!(job.policy.exempt);
+        let job = worker.jobs.pop_front().unwrap();
+        assert_eq!(job.priority, Priority::BeforeSeen);
         drop(current);
         assert_eq!(bytes, job.ready.pixels.bgra().as_ptr());
-        let closing = inbox.request(fixture_pixels(2), Priority::Next, false).unwrap();
+        let closing = inbox.request(fixture_pixels(2), Priority::Next).unwrap();
         drop(worker);
         assert!(matches!(closing.poll(), Some(Outcome::Dropped(Dropped::WorkerClosed))));
     }
@@ -1336,18 +1207,17 @@ mod burst_tests {
     #[test]
     fn promotion_can_displace_its_own_job_but_cannot_restore_it() {
         let (inbox, _rows, mut worker) = Worker::new(1);
-        let displaced = inbox.request(fixture_pixels(1), Priority::Next, false).unwrap();
+        let displaced = inbox.request(fixture_pixels(1), Priority::Next).unwrap();
         let survivors: Vec<_> = (1..channel::CAPACITY).map(|_|
-            inbox.request(fixture_pixels(1), Priority::Idle, false).unwrap()).collect();
-        displaced.promote(Priority::BeforeSeen, true);
+            inbox.request(fixture_pixels(1), Priority::Idle).unwrap()).collect();
+        displaced.promote(Priority::BeforeSeen);
         assert!(matches!(displaced.poll(), Some(Outcome::Dropped(Dropped::Capacity))));
         worker.receive_jobs();
         let kept = survivors.len().min(worker.capacity);
         assert_eq!(worker.jobs.len(), kept);
         for (job, ticket) in worker.jobs.iter().zip(&survivors[..kept]) {
             assert!(ticket.id.ptr_eq(&Arc::downgrade(&job.ready)));
-            assert_eq!(job.policy.priority, Priority::Idle);
-            assert!(!job.policy.exempt);
+            assert_eq!(job.priority, Priority::Idle);
             assert!(ticket.poll().is_none());
         }
     }
@@ -1355,11 +1225,11 @@ mod burst_tests {
     #[test]
     fn displaced_promotion_leaves_the_original_job_unchanged() {
         let (inbox, _rows, mut worker) = Worker::new(1);
-        let original = inbox.request(fixture_pixels(0), Priority::Idle, false).unwrap();
+        let original = inbox.request(fixture_pixels(0), Priority::Idle).unwrap();
         worker.receive_jobs();
-        original.promote(Priority::BeforeSeen, true);
+        original.promote(Priority::BeforeSeen);
         let waiting: Vec<_> = (1..=channel::CAPACITY)
-            .map(|id| inbox.request(fixture_pixels(id as u64), Priority::Idle, false).unwrap()).collect();
+            .map(|id| inbox.request(fixture_pixels(id as u64), Priority::Idle).unwrap()).collect();
         drop(inbox);
         worker.receive_jobs();
         assert!(worker.ingress.is_drained());
@@ -1371,8 +1241,7 @@ mod burst_tests {
         assert_eq!(worker.jobs.len(), kept);
         for (job, ticket) in worker.jobs.iter().zip(&all[..kept]) {
             assert!(ticket.id.ptr_eq(&Arc::downgrade(&job.ready)));
-            assert_eq!(job.policy.priority, Priority::Idle);
-            assert!(!job.policy.exempt);
+            assert_eq!(job.priority, Priority::Idle);
             assert!(ticket.poll().is_none());
         }
     }
@@ -1380,38 +1249,37 @@ mod burst_tests {
     #[test]
     fn transport_drops_oldest_and_png_protects_promoted_head_without_reordering() {
         let (inbox, _rows, mut worker) = Worker::new(1);
-        let oldest = inbox.request(fixture_pixels(0), Priority::BeforeSeen, true).unwrap();
+        let oldest = inbox.request(fixture_pixels(0), Priority::BeforeSeen).unwrap();
         let waiting: Vec<_> = (1..=channel::CAPACITY)
-            .map(|index| inbox.request(fixture_pixels(index as u64), Priority::Idle, false).unwrap()).collect();
+            .map(|index| inbox.request(fixture_pixels(index as u64), Priority::Idle).unwrap()).collect();
         assert!(matches!(oldest.poll(), Some(Outcome::Dropped(Dropped::Capacity))));
         worker.receive_jobs();
         #[cfg(feature = "dev-log")]
         assert_eq!(worker.ingress.counts().evicted, 1);
         let mut kept: Vec<_> = waiting.into_iter().take(worker.capacity).collect();
         while kept.len() < worker.capacity {
-            kept.push(inbox.request(fixture_pixels(1), Priority::Idle, false).unwrap());
+            kept.push(inbox.request(fixture_pixels(1), Priority::Idle).unwrap());
             worker.receive_jobs();
         }
-        kept[0].promote(Priority::BeforeSeen, true);
+        kept[0].promote(Priority::BeforeSeen);
         worker.receive_jobs();
-        let newest = inbox.request(fixture_pixels(99), Priority::Idle, false).unwrap();
+        let newest = inbox.request(fixture_pixels(99), Priority::Idle).unwrap();
         worker.receive_jobs();
         assert!(matches!(newest.poll(), Some(Outcome::Dropped(Dropped::Capacity))));
-        let next = inbox.request(fixture_pixels(100), Priority::Next, false).unwrap();
+        let next = inbox.request(fixture_pixels(100), Priority::Next).unwrap();
         worker.receive_jobs();
         assert_eq!(worker.jobs.len(), worker.capacity);
         assert!(matches!(kept.last().unwrap().poll(), Some(Outcome::Dropped(Dropped::Capacity))));
         assert!(next.id.ptr_eq(&Arc::downgrade(&worker.jobs.back().unwrap().ready)));
-        assert!(kept[0].id.ptr_eq(&Arc::downgrade(&worker.take_job(|| None).unwrap().ready)));
+        assert!(kept[0].id.ptr_eq(&Arc::downgrade(&worker.jobs.pop_front().unwrap().ready)));
         drop(inbox);
         assert!(worker.ingress.is_drained());
     }
 
-    /// Production queue, pacing, hashing, PNG encoding, sync and publication.
     /// GPU capture and real event admission are covered by the Windows T22 run.
     #[cfg(feature = "dev-log")]
     #[test]
-    fn pending_rate_attempt_is_measured_without_publishing_or_dropping() {
+    fn png_job_is_measured_once_on_publication() {
         let root = std::env::temp_dir().join(format!("screen-fix-png-trace-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(root.join("raw/images")).unwrap();
@@ -1420,19 +1288,14 @@ mod burst_tests {
         let log = crate::devlog::capture_fixture(|| {
             let _diagnostics = super::super::video_diagnostics::OwnerSession::start();
             let (inbox, _rows, mut worker) = Worker::new(1);
-            let _ticket = inbox.request(fixture_pixels(100), Priority::Next, false).unwrap();
+            let _ticket = inbox.request(fixture_pixels(100), Priority::Next).unwrap();
             worker.receive_jobs();
-            let mut job = worker.take_job(|| None).unwrap();
-            for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1), Instant::now()); }
             let mut counters = PngCounters::default();
-            assert!(worker.process(&layout, &mut job, &session, &mut counters).is_none());
-            assert!(job.not_before > job.offered_at);
-            assert_eq!(job.trace.attempts, 1);
-            assert_eq!(job.trace.rate_pending, 1);
-            assert_eq!(counters.new_images + counters.failed_jobs + counters.dropped_at_processing, 0);
-            assert_eq!(fs::read_dir(root.join("raw/images")).unwrap().count(), 0);
+            worker.fixture_step(&layout, &session, &mut counters);
+            assert_eq!(counters.new_images, 1);
+            assert_eq!(fs::read_dir(root.join("raw/images")).unwrap().count(), 1);
         });
-        assert!(log.contains("png_pending_rate=1/"));
+        assert!(log.contains("png_saved=1/"));
         assert!(log.contains("png_attempt=1/"));
         fs::remove_dir_all(root).unwrap();
     }
@@ -1452,7 +1315,7 @@ mod burst_tests {
     }
 
     #[test]
-    fn accepted_withdrawal_must_survive_sweep_before_a_paced_retry() {
+    fn accepted_withdrawal_must_survive_sweep_before_png_processing() {
         use crate::protocol::SessionTimeUs;
         let root = std::env::temp_dir().join(format!("screen-fix-sweep-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -1463,20 +1326,15 @@ mod burst_tests {
         let frame = fixture_pixels(1);
         let id = frame.metadata.id;
         let captured = frame.metadata.source_t_us;
-        let ticket = inbox.request(frame, Priority::Next, false).unwrap();
+        let ticket = inbox.request(frame, Priority::Next).unwrap();
         let mut counters = PngCounters::default();
-        for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1), Instant::now()); }
-        worker.fixture_step(&layout, &session, &mut counters);
-        assert!(ticket.poll().is_none());
-        assert!(worker.jobs[0].digest.is_some());
+        worker.receive_jobs();
 
         // The individual withdrawal has reached this owner before periodic
         // cleanup. The same head must not publish after the active mark expires.
         worker.image_progress.mark_active(id, captured);
         worker.image_progress.expire(SessionTimeUs(captured.0 + 60_000_001));
         assert!(worker.image_progress.withdrawn(id));
-        worker.rate = RateWindow::default();
-        worker.jobs.front_mut().unwrap().not_before = Instant::now();
         worker.fixture_step(&layout, &session, &mut counters);
         let outcome = ticket.poll();
         drop(worker);
@@ -1498,9 +1356,9 @@ mod burst_tests {
         let first = fixture_pixels(1);
         let id = first.metadata.id;
         let captured = first.metadata.source_t_us;
-        let saved = inbox.request(first, Priority::Next, false).unwrap();
+        let saved = inbox.request(first, Priority::Next).unwrap();
         worker.fixture_step(&layout, &session, &mut counters);
-        let queued = inbox.request(fixture_pixels(1), Priority::BeforeSeen, true).unwrap();
+        let queued = inbox.request(fixture_pixels(1), Priority::BeforeSeen).unwrap();
         worker.image_progress.mark_active(id, captured);
         worker.image_progress.expire(SessionTimeUs(captured.0 + 60_000_001));
         // A completed result is already queued. Its late row is corrected by identity.
@@ -1509,7 +1367,7 @@ mod burst_tests {
         assert!(matches!(queued.poll(), Some(Outcome::Dropped(Dropped::ApprovalSuppressed))));
         let mut same_bytes = fixture_pixels(1);
         same_bytes.metadata.id.sequence = crate::protocol::FrameSequence(2);
-        let independent = inbox.request(same_bytes, Priority::Next, false).unwrap();
+        let independent = inbox.request(same_bytes, Priority::Next).unwrap();
         worker.fixture_step(&layout, &session, &mut counters);
         assert!(matches!(independent.poll(), Some(Outcome::Saved { reused: true, .. })));
         assert_eq!(worker.images.len(), 1);
@@ -1518,7 +1376,7 @@ mod burst_tests {
     }
 
     #[test]
-    fn paced_retry_keeps_the_original_intake_and_new_jobs_see_the_ban() {
+    fn queued_and_new_jobs_observe_withdrawals_before_hashing() {
         let root = std::env::temp_dir().join(format!("screen-fix-late-ban-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(root.join("raw/images")).unwrap();
@@ -1529,30 +1387,26 @@ mod burst_tests {
         worker.attach_live(&policy).unwrap_or_else(|e| panic!("{e}"));
         let pixels = fixture_pixels(1);
         let at = pixels.metadata.source_t_us;
-        let _first = inbox.request(pixels, Priority::Next, false).unwrap();
+        let _first = inbox.request(pixels, Priority::Next).unwrap();
         worker.receive_jobs();
-        let mut job = worker.take_job(|| None).unwrap();
+        let job = worker.jobs.pop_front().unwrap();
         let mut counters = PngCounters::default();
-        for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1), Instant::now()); }
-        assert!(worker.process(&layout, &mut job, &session, &mut counters).is_none());
-        let _other = inbox.request(fixture_pixels(2), Priority::Next, false).unwrap();
+        let _other = inbox.request(fixture_pixels(2), Priority::Next).unwrap();
         worker.receive_jobs();
-        let mut revoked = worker.take_job(|| None).unwrap();
-        assert!(worker.process(&layout, &mut revoked, &session, &mut counters).is_none());
+        let revoked = worker.jobs.pop_front().unwrap();
         let other = &revoked.ready.pixels.metadata;
         worker.image_progress.mark_active(other.id, other.source_t_us);
         policy.foreground_unavailable_at(Some(at));
         worker.image_progress.receive_events();
         assert!(worker.image_progress.bans.as_ref().unwrap().current().rejects(&job.ready.pixels.metadata));
-        worker.rate = RateWindow::default();
-        assert!(matches!(worker.process(&layout, &mut revoked, &session, &mut counters),
-            Some(Outcome::Dropped(Dropped::ApprovalSuppressed))));
-        assert!(matches!(worker.process(&layout, &mut job, &session, &mut counters),
-            Some(Outcome::Saved { reused: false, .. })));
-        let next = inbox.request(fixture_pixels(1), Priority::BeforeSeen, true).unwrap();
+        assert!(matches!(worker.process(&layout, &revoked, &session, &mut counters),
+            Outcome::Dropped(Dropped::ApprovalSuppressed)));
+        assert!(matches!(worker.process(&layout, &job, &session, &mut counters),
+            Outcome::Dropped(Dropped::ApprovalSuppressed)));
+        let next = inbox.request(fixture_pixels(1), Priority::BeforeSeen).unwrap();
         worker.fixture_step(&layout, &session, &mut counters);
         assert!(matches!(next.poll(), Some(Outcome::Dropped(Dropped::ApprovalSuppressed))));
-        assert_eq!(worker.images.len(), 1);
+        assert!(worker.images.is_empty());
         drop(worker);
         fs::remove_dir_all(root).unwrap();
     }
@@ -1568,32 +1422,22 @@ mod burst_tests {
         let mut counters = PngCounters::default();
         let tickets: Vec<_> = (0..BURST_IMAGES).map(|index| {
             let pixels = fixture_pixels(index as u64);
-            let ticket = inbox.request(pixels, Priority::Next, false).unwrap();
+            let ticket = inbox.request(pixels, Priority::Next).unwrap();
             worker.receive_jobs();
             ticket
         }).collect();
         assert_eq!(worker.jobs.len(), BURST_IMAGES);
-        let limit = Instant::now() + Duration::from_secs(30);
-        let mut completed = 0;
-        while completed < BURST_IMAGES {
-            assert!(Instant::now() < limit, "burst did not drain");
-            if let Some(mut job) = worker.take_job(|| None) {
-                let original = job.ready.pixels.metadata.clone();
-                let original_digest = digest(&job.ready.pixels);
-                if let Some(outcome) = worker.process(&layout, &mut job, &session, &mut counters) {
-                    assert!(matches!(outcome, Outcome::Saved { reused: false, .. }));
-                    assert_eq!(job.ready.pixels.metadata.id, original.id);
-                    assert_eq!(job.ready.pixels.metadata.source_t_us, original.source_t_us);
-                    assert_eq!(digest(&job.ready.pixels), original_digest, "PNG encoding changed the BGRA source");
-                    job.ready.reply.try_send(outcome).unwrap();
-                    completed += 1;
-                } else {
-                    worker.jobs.push_front(job);
-                }
-            } else {
-                let due = worker.jobs.iter().map(|job| job.not_before).min().unwrap();
-                std::thread::park_timeout(due.saturating_duration_since(Instant::now()));
-            }
+        for index in 0..BURST_IMAGES {
+            let job = worker.jobs.pop_front().unwrap();
+            let original = job.ready.pixels.metadata.clone();
+            assert_eq!(original.id.sequence.0, index as u64);
+            let original_digest = digest(&job.ready.pixels);
+            let outcome = worker.process(&layout, &job, &session, &mut counters);
+            assert!(matches!(outcome, Outcome::Saved { reused: false, .. }));
+            assert_eq!(job.ready.pixels.metadata.id, original.id);
+            assert_eq!(job.ready.pixels.metadata.source_t_us, original.source_t_us);
+            assert_eq!(digest(&job.ready.pixels), original_digest, "PNG encoding changed the BGRA source");
+            job.ready.reply.try_send(outcome).unwrap();
         }
         for ticket in tickets { assert!(matches!(ticket.poll(), Some(Outcome::Saved { reused: false, .. }))); }
         assert_eq!(counters.new_images, BURST_IMAGES as u64);
@@ -1608,22 +1452,19 @@ mod burst_tests {
             assert_eq!((info.width, info.height), (8, 6));
             assert_eq!(&decoded[..2], &[93, 17]);
         }
-        for _ in 0..MAX_NEW_IMAGES { worker.rate.record(MonitorId(1), Instant::now()); }
-        let before_reuse = worker.rate.0.clone();
-        let reuse = inbox.request(fixture_pixels(0), Priority::Next, false).unwrap();
+        let reuse = inbox.request(fixture_pixels(0), Priority::Next).unwrap();
         worker.receive_jobs();
-        let mut job = worker.take_job(|| None).unwrap();
-        let outcome = worker.process(&layout, &mut job, &session, &mut counters).unwrap();
+        let job = worker.jobs.pop_front().unwrap();
+        let outcome = worker.process(&layout, &job, &session, &mut counters);
         assert!(matches!(outcome, Outcome::Saved { reused: true, .. }));
         job.ready.reply.try_send(outcome).unwrap();
         assert!(matches!(reuse.poll(), Some(Outcome::Saved { reused: true, .. })));
-        assert_eq!(worker.rate.0, before_reuse);
         assert_eq!(counters.deduplicated_jobs, 1);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn late_before_promotes_waiting_shared_job_and_bypasses_pacing() {
+    fn late_before_promotes_waiting_shared_job() {
         let root = std::env::temp_dir().join(format!("screen-fix-promote-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(root.join("raw/images")).unwrap();
@@ -1631,77 +1472,31 @@ mod burst_tests {
         let session = WorkerSession::still_fixture(root.clone());
         let mut counters = PngCounters::default();
         let (inbox, _rows, mut worker) = Worker::new(1);
-        let ticket = inbox.request(fixture_pixels(1), Priority::Next, false).unwrap();
+        let ticket = inbox.request(fixture_pixels(1), Priority::Next).unwrap();
         worker.receive_jobs();
-        worker.jobs.front_mut().unwrap().not_before = Instant::now() + WINDOW;
-        ticket.promote(Priority::BeforeSeen, false);
+        ticket.promote(Priority::BeforeSeen);
         worker.receive_jobs();
-        assert_eq!(worker.fixture_head(), (Priority::BeforeSeen, false));
-        assert!(worker.take_job(|| None).is_none());
-        ticket.promote(Priority::BeforeSeen, true);
+        assert_eq!(worker.fixture_head(), Priority::BeforeSeen);
         worker.fixture_step(&layout, &session, &mut counters);
         assert!(matches!(ticket.poll(), Some(Outcome::Saved { reused: false, .. })));
         assert_eq!(worker.fixture_jobs(), (1, 0));
         assert_eq!((counters.new_images, counters.deduplicated_jobs), (1, 0));
-        assert_eq!(worker.rate.next_admission(MonitorId(1)), None);
         drop(worker);
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn e4_png_events_and_finalization_override_rate_wait() {
+    fn later_higher_priority_job_cannot_pass_the_head() {
         let (inbox, _rows, mut worker) = Worker::new(1);
-        let ticket = inbox.request(fixture_pixels(7), Priority::Next, false).unwrap();
-        assert!(worker.wake.take());
-        assert!(ticket.poll().is_none());
+        let _first = inbox.request(fixture_pixels(1), Priority::Next).unwrap();
+        let _later = inbox.request(fixture_pixels(2), Priority::BeforeSeen).unwrap();
         worker.receive_jobs();
-        worker.jobs.front_mut().unwrap().not_before = Instant::now() + WINDOW;
-        assert!(worker.take_job(|| None).is_none());
-        ticket.promote(Priority::Next, false);
-        assert!(worker.wake.take());
-        assert!(worker.take_job(|| None).is_none());
-        let job = worker.take_job(|| Some(Instant::now())).expect("finalization cannot wait for the rate window");
-        assert_eq!(job.ready.pixels.metadata.id.sequence.0, 7);
-        drop(job);
-        assert!(matches!(ticket.poll(), Some(Outcome::Dropped(Dropped::Capacity))));
-    }
-
-
-    #[test]
-    fn later_job_cannot_pass_a_blocked_head() {
-        let (inbox, _rows, mut worker) = Worker::new(1);
-        let _first = inbox.request(fixture_pixels(1), Priority::Next, false).unwrap();
-        let _later = inbox.request(fixture_pixels(2), Priority::BeforeSeen, true).unwrap();
-        worker.receive_jobs();
-        worker.jobs.front_mut().unwrap().not_before = Instant::now() + WINDOW;
-        assert!(worker.take_job(|| None).is_none());
-        worker.jobs.front_mut().unwrap().not_before = Instant::now();
-        assert_eq!(worker.take_job(|| None).unwrap().ready.pixels.metadata.id.sequence.0, 1);
-        assert_eq!(worker.take_job(|| None).unwrap().ready.pixels.metadata.id.sequence.0, 2);
+        assert_eq!(worker.jobs.pop_front().unwrap().ready.pixels.metadata.id.sequence.0, 1);
+        assert_eq!(worker.jobs.pop_front().unwrap().ready.pixels.metadata.id.sequence.0, 2);
     }
 
     #[test]
-    fn e4_png_rate_deadline_is_oldest_successful_admission() {
-        let mut rate = RateWindow::default();
-        let monitor = MonitorId(1);
-        let at = Instant::now();
-        for index in 0..6 {
-            let admitted_at = at + Duration::from_millis(index * 100);
-            assert!(rate.admits(monitor, admitted_at));
-            rate.record(monitor, admitted_at);
-        }
-        let due = at + Duration::from_secs(1);
-        assert_eq!(rate.next_admission(monitor), Some(due));
-        assert_eq!(rate.next_admission(MonitorId(2)), None);
-        assert!(!rate.admits(monitor, due - Duration::from_micros(1)));
-        assert!(rate.admits(monitor, due));
-        rate.record(monitor, due);
-        assert!(!rate.admits(monitor, due));
-        assert_eq!(rate.next_admission(monitor), Some(due + Duration::from_millis(100)));
-    }
-
-    #[test]
-    fn png_success_charges_admission_before_file_progress_and_failure_costs_no_slot() {
+    fn png_file_progress_only_on_successful_write() {
         let root = std::env::temp_dir().join(format!("screen-fix-admit-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(root.join("raw")).unwrap();
@@ -1713,34 +1508,22 @@ mod burst_tests {
         let mut counters = PngCounters::default();
         // Keep the journal directory, but omit raw/images. A new image gets
         // admitted and then fails to create its temporary file.
-        let first = inbox.request(fixture_pixels(42), Priority::Next, false).unwrap();
+        let first = inbox.request(fixture_pixels(42), Priority::Next).unwrap();
         worker.fixture_step(&layout, &session, &mut counters);
         assert!(matches!(first.poll(), Some(Outcome::Failed { operation: "create_temporary_image", .. })));
-        assert_eq!(worker.rate.next_admission(MonitorId(1)), None);
         assert!(writes.try_recv().is_err());
         fs::create_dir(root.join("raw/images")).unwrap();
-        let second = inbox.request(fixture_pixels(43), Priority::Next, false).unwrap();
+        let second = inbox.request(fixture_pixels(43), Priority::Next).unwrap();
         let start = Instant::now();
         worker.fixture_step(&layout, &session, &mut counters);
         assert!(matches!(second.poll(), Some(Outcome::Saved { reused: false, .. })));
         assert_eq!((counters.failed_jobs, counters.new_images), (1, 1));
         let written = writes.try_recv().unwrap();
-        let admissions = &worker.rate.0[&MonitorId(1)];
-        assert_eq!(admissions.len(), 1);
-        assert!((start..=written).contains(&admissions[0]));
+        assert!(written >= start);
         drop(worker);
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn monitor_rate_windows_are_independent() {
-        let mut rate = RateWindow::default();
-        for _ in 0..MAX_NEW_IMAGES { rate.record(MonitorId(1), Instant::now()); }
-        let now = Instant::now();
-        assert!(!rate.admits(MonitorId(1), now));
-        assert!(rate.admits(MonitorId(2), now));
-        assert_eq!(rate.0[&MonitorId(1)].len(), MAX_NEW_IMAGES);
-    }
 }
 
 #[cfg(test)]

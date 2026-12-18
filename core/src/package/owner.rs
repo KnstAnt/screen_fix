@@ -21,7 +21,7 @@ use super::{
     journal::StreamSummary,
     manifest::{
         ActivityLoss, AttemptClock, AttemptManifest, CaptureDisposition, HealthSummary, ImageFile, InputCapture,
-        MANIFEST_VERSION, MAX_MANIFEST_BYTES, MonitorCapture, MonitorVideo, PackageState, PngCounters, SourceEvidence,
+        MANIFEST_VERSION, MonitorCapture, MonitorVideo, PackageState, PngCounters, SourceEvidence,
         UndeliveredFrames,
     },
 };
@@ -434,10 +434,6 @@ impl MetadataOwner {
         let encoded = serde_json::to_writer_pretty(&mut file, &self.manifest);
         encoded.map_err(|e| PackageError::io(PackageOperation::EncodeManifest, e.into()))?;
         file.write_all(b"\n").map_err(|e| PackageError::io(PackageOperation::EncodeManifest, e))?;
-        if file.metadata().map_err(|e| PackageError::io(PackageOperation::EncodeManifest, e))?.len() > MAX_MANIFEST_BYTES {
-            return Err(PackageError::io(PackageOperation::EncodeManifest,
-                technical_error(io::ErrorKind::InvalidData, "The recording inventory exceeds the manifest size limit")));
-        }
         file.sync_all().map_err(|e| PackageError::io(PackageOperation::FlushManifest, e))
     }
 
@@ -459,6 +455,17 @@ mod final_cleanup_tests {
     }
     fn faults(failed_step: Option<&'static str>) -> AttemptFaults {
         AttemptFaults { failed_step, activity_losses: Vec::new(), omitted_health: 0, undelivered_frames: Vec::new() }
+    }
+
+    #[test]
+    fn r17_large_manifest_round_trip() -> TestResult {
+        let (scratch, mut owner) = fixture("large-manifest")?;
+        owner.manifest.capture = CaptureDisposition::Failed;
+        owner.manifest.failed_step = Some("x".repeat(16 * 1024 * 1024 + 1));
+        owner.publish(|| Ok(()))?;
+        let reader = PackageReader::open(&scratch.0)?;
+        assert_eq!(reader.manifest().failed_step.as_ref().map(String::len), Some(16 * 1024 * 1024 + 1));
+        Ok(())
     }
 
     #[test]

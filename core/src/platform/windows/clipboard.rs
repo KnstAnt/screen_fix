@@ -6,7 +6,6 @@ use std::{
     ops::ControlFlow::{self, Break, Continue},
     sync::Arc,
     thread,
-    time::{Duration, Instant},
 };
 
 use windows::{
@@ -37,7 +36,6 @@ use super::{
 };
 
 const MAX_BYTES: usize = 64 * 1024;
-pub(super) const MAX_AGE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Notice {
@@ -46,7 +44,6 @@ pub(super) struct Notice {
     pub received: QpcTick,
     pub foreground: WindowProcess,
     pub owner: Option<WindowProcess>,
-    pub observed: Instant,
 }
 
 struct Grant {
@@ -189,7 +186,7 @@ fn observe(sequence: u32, source_tick: MessageTickMs) -> Option<Notice> {
     {
         return None;
     }
-    Some(Notice { sequence, source_tick, received, foreground, owner, observed: Instant::now() })
+    Some(Notice { sequence, source_tick, received, foreground, owner })
 }
 
 fn clipboard_owner() -> Option<Option<WindowProcess>> {
@@ -340,8 +337,7 @@ fn read_global<T>(memory: HGLOBAL, max: usize, oversized: Option<T>, read: impl 
 }
 
 pub(super) fn notice_current(notice: Notice, visit: Visit) -> bool {
-    notice.observed.elapsed() < MAX_AGE
-        && unsafe { GetClipboardSequenceNumber() } == notice.sequence
+    (unsafe { GetClipboardSequenceNumber() }) == notice.sequence
         && clipboard_owner() == Some(notice.owner)
         && WindowProcess::foreground() == Some(visit.foreground)
         && visit.foreground == notice.foreground
@@ -386,7 +382,7 @@ mod tests {
     fn ordinary(sequence: u32) -> ClipboardCommand {
         let visit = visit(3, 42, 7, 0);
         let notice = Notice { sequence, source_tick: MessageTickMs(0), received: QpcTick(1),
-            foreground: visit.foreground, owner: None, observed: Instant::now() };
+            foreground: visit.foreground, owner: None };
         ClipboardCommand::Read(Grant { notice, visit, focus: Authorization::Ordinary(FocusGuard::fixture(visit.generation)) })
     }
 

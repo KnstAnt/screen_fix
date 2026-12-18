@@ -22,8 +22,6 @@ pub(super) const MAX_INPUTS: usize = 3;
 /// The encoder must make progress within this interval, sleep excluded.
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
 const PROGRESS_TIMEOUT_MESSAGE: &str = "The H.264 encoder failed to make progress within 5 seconds";
-/// Outstanding input requests an asynchronous encoder can issue.
-const MAX_INPUT_REQUESTS: u32 = 64;
 /// The largest output buffer the caller allocates for a synchronous encoder.
 const MAX_OUTPUT_BUFFER_BYTES: u32 = 32 * 1024 * 1024;
 #[derive(Clone)]
@@ -319,8 +317,7 @@ pub(super) fn record(
                             #[cfg(test)]
                             { accepted_requests += 1; }
                             stream.requested = stream.requested.checked_add(1)
-                                .filter(|value| *value <= MAX_INPUT_REQUESTS)
-                                .ok_or_else(|| unavailable("The encoder issued too many outstanding input requests"))?;
+                                .ok_or_else(|| unavailable("The encoder input request counter overflowed"))?;
                         } else if kind == METransformHaveOutput.0 as u32 {
                             if let Output::Sample(sample) = read_output(encoder, &mut output_buffer, &mut peaks)? {
                                 stream.retire(owner, encoder, &sample)?;

@@ -8,7 +8,7 @@ use std::{
     cell::{Cell, RefCell},
     sync::{
         Arc, OnceLock,
-        mpsc::{self, Receiver},
+        mpsc::Receiver,
     },
     time::{Duration, Instant},
 };
@@ -201,9 +201,8 @@ impl Control {
         let origin = self.lifecycle.origin.get().copied().ok_or(FixtureSaveError::ClockUnavailable)?;
         if qpc < boundary.qpc { return Err(FixtureSaveError::ClockUnavailable); }
         let next = self.next_save.get().checked_add(1).ok_or(FixtureSaveError::ControllerUnavailable)?;
-        let (reply, result) = mpsc::sync_channel(1);
         let receipt = Receipt { qpc, clock: origin, boundary, tick_anchor: None };
-        let notice = FixtureNotice { signal, id: SaveId(next), receipt, reply: Some(reply) };
+        let (notice, result) = FixtureNotice::new(signal, SaveId(next), receipt);
         self.lifecycle.fixture_saves.0.push(notice).map_err(|error| match error {
             concurrent_queue::PushError::Full(_) => FixtureSaveError::Busy,
             concurrent_queue::PushError::Closed(_) => FixtureSaveError::AdmissionClosed,

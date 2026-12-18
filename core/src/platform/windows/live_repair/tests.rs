@@ -839,7 +839,7 @@ fn queued_png_applies_delivered_ban_without_waiting_for_history() {
         pixels.metadata.source_t_us = SessionTimeUs(150);
         pixels.metadata.recv_t_us = SessionTimeUs(151);
         let id = pixels.metadata.id;
-        let ticket = inbox.request(pixels, Priority::BeforeSeen, true).unwrap();
+        let ticket = inbox.request(pixels, Priority::BeforeSeen).unwrap();
         if prohibited { f.policy.foreground_unavailable_at(Some(SessionTimeUs(150))); }
         let snapshots = f.handle.0.snapshot_number.load(Ordering::Acquire);
         let mut counters = PngCounters::default();
@@ -933,7 +933,7 @@ fn png_saves_before_epoch_registration_without_waiting_for_history() {
         pixels.metadata.recv_t_us = SessionTimeUs(151);
         pixels.metadata.source_uncertainty_us = Some(UncertaintyUs(0));
         f.read(0, 0, true); // one read cannot establish the settled tail
-        let ticket = inbox.request(pixels, Priority::BeforeSeen, true).unwrap();
+        let ticket = inbox.request(pixels, Priority::BeforeSeen).unwrap();
         let mut counters = PngCounters::default();
         let snapshots = f.handle.0.snapshot_number.load(Ordering::Acquire);
         let revision = f.policy.event_revision();
@@ -1656,7 +1656,7 @@ fn real_png_worker_consumes_fast_and_dedup_provenance_without_revision_change() 
         pixels.metadata.source_t_us = SessionTimeUs(50);
         pixels.metadata.recv_t_us = SessionTimeUs(51);
         pixels.metadata.source_uncertainty_us = Some(UncertaintyUs(0));
-        let ticket = inbox.request(pixels,Priority::BeforeSeen,true).unwrap();
+        let ticket = inbox.request(pixels,Priority::BeforeSeen).unwrap();
         worker.fixture_step(&layout,&f.handle.0.worker,&mut counters);
         assert!(matches!(ticket.poll(),Some(Outcome::Saved { reused, .. }) if reused == (sequence == 2)));
         assert_eq!(before,f.policy.event_revision());
@@ -1675,7 +1675,7 @@ fn real_png_worker_consumes_fast_and_dedup_provenance_without_revision_change() 
     pixels.metadata.recv_t_us = SessionTimeUs(330);
     let provenance = f.root.join("raw/image_provenance.jsonl");
     let before = fs::read(&provenance).unwrap();
-    let ticket = inbox.request(pixels, Priority::BeforeSeen, true).unwrap();
+    let ticket = inbox.request(pixels, Priority::BeforeSeen).unwrap();
     worker.fixture_step(&layout, &f.handle.0.worker, &mut counters);
     assert!(matches!(ticket.poll(), Some(Outcome::Dropped(super::super::still_png::Dropped::ApprovalSuppressed))));
     assert_eq!(fs::read(provenance).unwrap(), before);

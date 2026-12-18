@@ -2,7 +2,7 @@
 //! still endpoints, and the elevated Saves deferred until their receipt is
 //! certified.
 
-use std::{collections::VecDeque, time::Duration};
+use std::collections::VecDeque;
 
 use crate::{
     capture::save::{
@@ -10,20 +10,11 @@ use crate::{
         SaveWindowContext,
     },
     platform::windows::controller::{FixtureNotice, MAX_FIXTURE_SAVES, Receipt},
-    protocol::{QpcFrequency, QpcTick, RecordTime, RequestId, SessionTimeUs, ipc::elevated::VisitBinding},
+    protocol::{QpcTick, RecordTime, RequestId, SessionTimeUs, ipc::elevated::VisitBinding},
 };
 
-use super::{ContextWriter, ProbeError, PumpEnv, unavailable};
+use super::{ContextWriter, ProbeError, PumpEnv, WorkerSession, unavailable};
 use super::super::{context::Context, stills};
-
-/// A deferred elevated Save not certified within this time is answered
-/// without a selected context.
-const DEFERRED_SAVE_TIMEOUT: Duration = Duration::from_millis(250);
-
-fn save_expired(frequency: QpcFrequency, at: QpcTick, observed: QpcTick) -> bool {
-    u64::try_from(observed.ticks_since(at))
-        .is_ok_and(|ticks| frequency.duration(ticks) >= DEFERRED_SAVE_TIMEOUT)
-}
 
 /// The Saves of an elevated visit, answered once the certified prefix
 /// covers their receipts.
@@ -31,8 +22,6 @@ fn save_expired(frequency: QpcFrequency, at: QpcTick, observed: QpcTick) -> bool
 pub(super) struct ElevatedSaves {
     fixtures: VecDeque<FixtureNotice>,
     checkpoints: VecDeque<(RequestId, QpcTick)>,
-    /// Checkpoints refused by the full queue; each still gets its row (E4).
-    refused: Vec<(RequestId, QpcTick)>,
 }
 
 impl ElevatedSaves {
@@ -45,11 +34,7 @@ impl ElevatedSaves {
     }
 
     pub(super) fn checkpoint(&mut self, id: RequestId, at: QpcTick) {
-        if self.checkpoints.len() < MAX_FIXTURE_SAVES {
-            self.checkpoints.push_back((id, at));
-        } else {
-            self.refused.push((id, at));
-        }
+        self.checkpoints.push_back((id, at));
     }
 
     /// Include accepted checkpoints first seen in the closing control batch in the final poll.
@@ -61,24 +46,17 @@ impl ElevatedSaves {
         }
     }
 
-    /// Resolve deferred Saves against the certified prefix. When `closing`
-    /// (Pause or Stop, E4), this is the final poll: every remaining item gets
-    /// its terminal outcome, `admission_closed`.
-    pub(super) fn poll(
-        &mut self, certified: Option<(VisitBinding, QpcTick)>, receipt: Receipt, observed: QpcTick, env: PumpEnv<'_>,
-        native: &mut Context<'_>, context: &mut ContextWriter, closing: bool,
-    ) -> Result<(), ProbeError> {
-        receipt.clock.time(observed)?;
-        let expired = |at| save_expired(receipt.clock.qpc_frequency, at, observed);
+    fn poll_fixtures(
+        &mut self, certified: Option<(VisitBinding, QpcTick)>, receipt: Receipt, session: &WorkerSession,
+        closing: bool, mut route: impl FnMut(&FixtureNotice, VisitBinding) -> FixtureSaveResult,
+    ) {
         for _ in 0..self.fixtures.len() {
             let Some(notice) = self.fixtures.pop_front() else { break; };
             let received = notice.receipt.qpc;
-            let result = if receipt.boundary != notice.receipt.boundary || env.session.stop_requested() {
+            let result = if receipt.boundary != notice.receipt.boundary || session.stop_requested() {
                 Err(FixtureSaveError::AdmissionClosed)
-            } else if expired(received) {
-                Err(FixtureSaveError::UnapprovedContext)
             } else if let Some((binding, _)) = certified.filter(|(_, before)| received < *before) {
-                route_fixture(&notice, env, native, receipt, Some(binding))
+                route(&notice, binding)
             } else if closing {
                 Err(FixtureSaveError::AdmissionClosed)
             } else {
@@ -87,25 +65,34 @@ impl ElevatedSaves {
             };
             notice.finish(result);
         }
+    }
+
+    /// Resolve deferred Saves against the certified prefix. When `closing`
+    /// (Pause or Stop, E4), this is the final poll: uncertified checkpoints
+    /// receive `admission_closed`.
+    pub(super) fn poll(
+        &mut self, certified: Option<(VisitBinding, QpcTick)>, receipt: Receipt, observed: QpcTick, env: PumpEnv<'_>,
+        native: &mut Context<'_>, context: &mut ContextWriter, closing: bool,
+    ) -> Result<(), ProbeError> {
+        receipt.clock.time(observed)?;
+        self.poll_fixtures(certified, receipt, env.session, closing, |notice, binding| {
+            route_fixture(notice, env, native, receipt, Some(binding))
+        });
         let Some(timing) = ContextWriter::timing(receipt, observed)? else { return Ok(()) };
         let mut row = |id: RequestId, at: QpcTick, selected: Result<SaveWindowContext, CheckpointUnavailable>| {
             let row = checkpoint_context_row(id, receipt.clock.time(at).ok(), selected)
                 .map_err(|_| unavailable("Encode a checkpoint context row"))?;
             context.event(row, timing)
         };
-        for (id, at) in std::mem::take(&mut self.refused) {
-            row(id, at, Err(CheckpointUnavailable::QueueFull))?;
-        }
         for _ in 0..self.checkpoints.len() {
             let Some((id, at)) = self.checkpoints.pop_front() else { break; };
-            let timed_out = expired(at);
-            let available = certified.filter(|(_, before)| at < *before && !timed_out);
-            if available.is_none() && !timed_out && !closing {
+            let available = certified.filter(|(_, before)| at < *before);
+            if available.is_none() && !closing {
                 self.checkpoints.push_back((id, at));
                 continue;
             }
             let selected = available.and_then(|(binding, _)| native.checkpoint_context(at, Some(binding)))
-                .ok_or_else(|| if timed_out { CheckpointUnavailable::TimedOut } else { CheckpointUnavailable::AdmissionClosed });
+                .ok_or(CheckpointUnavailable::AdmissionClosed);
             row(id, at, selected)?;
         }
         Ok(())
@@ -118,7 +105,6 @@ impl ElevatedSaves {
             notice.finish(Err(FixtureSaveError::AdmissionClosed));
         }
         self.checkpoints.clear();
-        self.refused.clear();
     }
 }
 
@@ -174,9 +160,6 @@ pub(super) fn route_fixture(
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum CheckpointUnavailable {
-    /// The checkpoint queue was full when it was requested.
-    QueueFull,
-    TimedOut,
     AdmissionClosed,
 }
 
@@ -217,12 +200,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deferred_save_timeout_preserves_submicrosecond_receipt() {
-        let frequency = QpcFrequency(std::num::NonZeroU64::new(10_000_000).unwrap());
-        let received = QpcTick(9);
-        assert!(!save_expired(frequency, received, QpcTick(8)));
-        assert!(!save_expired(frequency, received, QpcTick(2_500_008)));
-        assert!(save_expired(frequency, received, QpcTick(2_500_009)));
+    fn r17_fixture_save_accepts_late_certification_once() {
+        use crate::{
+            capture::save::{FixtureSave, SaveKind}, config::ExecutableIdentity,
+            protocol::{ClockOrigin, QpcFrequency, SaveId}, session::AdmissionBoundary,
+        };
+        use std::sync::mpsc::TryRecvError;
+        let session = WorkerSession::still_fixture(std::env::temp_dir());
+        let visit = super::super::rows::tests::visit();
+        let receipt = Receipt {
+            clock: ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(std::num::NonZeroU64::new(10_000_000).unwrap()) },
+            boundary: AdmissionBoundary { epoch: visit.epoch, qpc: QpcTick(0), time: SessionTimeUs(0) },
+            qpc: QpcTick(9), tick_anchor: None,
+        };
+        let late = Receipt { qpc: QpcTick(3_000_009), ..receipt };
+        let submit = |id| FixtureNotice::new(FixtureSave {
+            kind: SaveKind::Final, executable: ExecutableIdentity::new("fixture.exe").unwrap(), affected_monitors: None,
+        }, id, receipt);
+        let mut saves = ElevatedSaves::default();
+        let (notice, reply) = submit(SaveId(1));
+        saves.fixture(notice);
+        saves.poll_fixtures(Some((visit, receipt.qpc)), receipt, &session, false, |_, _| panic!("exclusive prefix"));
+        assert_eq!(reply.try_recv(), Err(TryRecvError::Empty));
+        // At 10 MHz the next poll is 300 ms later. The source has caught up.
+        saves.poll_fixtures(Some((visit, late.qpc)), late, &session, false, |notice, binding| {
+            assert_eq!(binding, visit);
+            assert_eq!(notice.receipt.qpc, receipt.qpc);
+            Ok(notice.id)
+        });
+        assert_eq!(reply.try_recv(), Ok(Ok(SaveId(1))));
+        assert_eq!(reply.try_recv(), Err(TryRecvError::Disconnected));
+
+        let (notice, reply) = submit(SaveId(2));
+        saves.fixture(notice);
+        saves.poll_fixtures(None, late, &session, false, |_, _| panic!("uncertified"));
+        assert_eq!(reply.try_recv(), Err(TryRecvError::Empty));
+        saves.poll_fixtures(None, late, &session, true, |_, _| panic!("uncertified at close"));
+        assert_eq!(reply.try_recv(), Ok(Err(FixtureSaveError::AdmissionClosed)));
+        assert!(saves.fixtures.is_empty());
     }
 
     #[test]
@@ -240,10 +255,22 @@ mod tests {
     }
 
     #[test]
+    fn r17_elevated_checkpoints_keep_order_beyond_fixture_capacity() {
+        let mut saves = ElevatedSaves::default();
+        for n in 1..=12 {
+            saves.checkpoint(RequestId(n), QpcTick(n as i64));
+        }
+        for n in 1..=12 {
+            assert_eq!(saves.checkpoints.pop_front(), Some((RequestId(n), QpcTick(n as i64))));
+        }
+        assert!(saves.checkpoints.is_empty());
+    }
+
+    #[test]
     fn checkpoint_context_bytes() -> serde_json::Result<()> {
-        let row = checkpoint_context_row(RequestId(5), Some(SessionTimeUs(300)), Err::<Value, _>(CheckpointUnavailable::QueueFull))?;
+        let row = checkpoint_context_row(RequestId(5), Some(SessionTimeUs(300)), Err::<Value, _>(CheckpointUnavailable::AdmissionClosed))?;
         assert_eq!(serde_json::to_string(&row)?,
-            r#"{"control_receipt_t_us":300,"kind":"checkpoint_context","reason":"queue_full","request_id":5,"save_context":null,"status":"unavailable"}"#);
+            r#"{"control_receipt_t_us":300,"kind":"checkpoint_context","reason":"admission_closed","request_id":5,"save_context":null,"status":"unavailable"}"#);
         let row = checkpoint_context_row(RequestId(6), None, Ok(json!({ "id": 1 })))?;
         assert_eq!(serde_json::to_string(&row)?,
             r#"{"control_receipt_t_us":null,"kind":"checkpoint_context","reason":null,"request_id":6,"save_context":{"id":1},"status":"observed"}"#);

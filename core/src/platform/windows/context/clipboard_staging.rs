@@ -118,7 +118,7 @@ impl ClipboardStaging {
         let Some(worker) = &self.worker else { return Vec::new() };
         if let Some(visit) = safe {
             self.notices.retain(|&notice| {
-                if notice.observed.elapsed() >= clipboard::MAX_AGE || notice.foreground != visit.foreground
+                if notice.foreground != visit.foreground
                     || notice.received < visit.started_at || notice.received < receipt.boundary.qpc
                 {
                     return false;
@@ -138,9 +138,8 @@ impl ClipboardStaging {
                 false
             });
         } else {
-            self.notices.retain(|notice| notice.observed.elapsed() < clipboard::MAX_AGE
-                && current.is_some_and(|visit| visit.foreground == notice.foreground
-                    && notice.received >= visit.started_at));
+            self.notices.retain(|notice| current.is_some_and(|visit| visit.foreground == notice.foreground
+                && notice.received >= visit.started_at));
         }
         let mut output = Vec::new();
         for read in self.due_reads(now) {
@@ -228,12 +227,29 @@ fn staging_retains_fifo_survivors_without_creating_losses() {
 }
 
 #[test]
+fn r17_ownerless_clipboard_uses_input_to_notice_interval() {
+    let visit = super::tests::visit(1, 42, 7, 0);
+    let clock = ClockOrigin {
+        origin_qpc: QpcTick(0),
+        qpc_frequency: crate::protocol::QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap()),
+    };
+    let activity = VecDeque::from([(visit.generation, QpcTick(10))]);
+    let eligible = |tick| recent_activity(&activity, clipboard::Notice {
+        sequence: 1, source_tick: crate::protocol::MessageTickMs(0),
+        received: QpcTick(tick), foreground: visit.foreground, owner: None,
+    }, visit, clock);
+    assert!(!eligible(9));
+    assert!(eligible(500_011));
+    assert!(eligible(1_000_010));
+    assert!(!eligible(1_000_011));
+}
+
+#[test]
 fn paused_clipboard_notices_survive_until_their_receipt_can_be_classified() {
     let visit = super::tests::visit(1, 42, 7, 0);
     let notice = |tick| clipboard::Notice {
         sequence: tick as u32, source_tick: crate::protocol::MessageTickMs(0),
         received: QpcTick(tick), foreground: visit.foreground, owner: None,
-        observed: std::time::Instant::now(),
     };
     let mut staged = ClipboardStaging {
         worker: None,

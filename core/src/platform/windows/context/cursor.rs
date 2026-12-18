@@ -28,7 +28,7 @@ use super::super::{clock, pipeline::{channel, Wake}};
 use concurrent_queue::PopError;
 
 const POLL: Duration = Duration::from_millis(50);
-const MAX_EDGE: usize = 256;
+const MAX_EDGE: usize = 2048;
 const QUEUE: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

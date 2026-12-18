@@ -7,10 +7,10 @@ use crate::protocol::{CaptureEpoch, FrameId, SessionTimeUs};
 
 use super::super::{readback, still_png, still_time::Missing};
 #[cfg(test)]
-use super::super::native::NativeImages;
+use super::{Role, super::native::NativeImages};
 use super::{
     NEXT_US, Stills,
-    slot::{DropReason, Role, Selected, SlotOutcome, State, Trigger},
+    slot::{DropReason, Selected, SlotOutcome, State, Trigger},
 };
 
 #[cfg(feature = "dev-log")]
@@ -31,8 +31,8 @@ struct CapacityTrace {
 /// the PNG owner has released the pixels.
 pub(in crate::platform::windows) struct FrameWork {
     metadata: std::sync::Arc<crate::capture::frame::FrameMetadata>,
-    /// Policy of the current public uses. Private candidates affect RAM only.
-    publication: Option<still_png::Policy>,
+    /// Priority of the current public uses. Private candidates affect RAM only.
+    publication: Option<still_png::Priority>,
     selected: bool,
     consumer_at: SessionTimeUs,
     /// Retention rank of the live consumers.
@@ -46,7 +46,7 @@ enum WorkStage {
     Ready(readback::Pixels),
     Readback,
     /// Highest policy already offered for this ticket. It never follows RAM demotion.
-    Encoding(still_png::Ticket, still_png::Policy),
+    Encoding(still_png::Ticket, still_png::Priority),
     /// The slot outcome; `withdrawn` clears each slot's frame evidence.
     Done { outcome: SlotOutcome, withdrawn: bool },
 }
@@ -87,10 +87,9 @@ impl FrameWork {
         match &mut self.stage {
             WorkStage::Readback | WorkStage::Done { .. } => return,
             WorkStage::Encoding(ticket, sent) => {
-                let mut effective = *sent;
-                effective.include(policy);
+                let effective = (*sent).max(policy);
                 if effective != *sent {
-                    ticket.promote(effective.priority, effective.exempt);
+                    ticket.promote(effective);
                     *sent = effective;
                 }
                 return;
@@ -101,7 +100,7 @@ impl FrameWork {
             else { unreachable!() };
         let (ready, result) = still_png::Ready::new(pixels);
         self.stage = WorkStage::Encoding(ready.ticket(png, result), policy);
-        let _ = png.submit(ready, policy.priority, policy.exempt);
+        let _ = png.submit(ready, policy);
     }
 
     // The monitor replaces its stock on a capture epoch change. Old PNG
@@ -313,7 +312,7 @@ impl Stills {
     pub(super) fn refresh_confirmation(&mut self) {
         for (id, work) in &mut self.copies {
             let mut selected = false;
-            let mut publication: Option<still_png::Policy> = None;
+            let mut publication: Option<still_png::Priority> = None;
             let mut priority = still_png::Priority::Idle;
             let mut consumer_at: Option<SessionTimeUs> = None;
             let mut rank = |p: still_png::Priority, at: SessionTimeUs| {
@@ -330,11 +329,9 @@ impl Stills {
                 };
                 if same {
                     selected = true;
-                    let role = still_png::Policy { priority: slot.priority(),
-                        exempt: slot.trigger.paired() && matches!(slot.role, Role::Before) };
-                    if let Some(policy) = &mut publication { policy.include(role); }
-                    else { publication = Some(role); }
-                    rank(role.priority, slot.at);
+                    let role = slot.priority();
+                    publication = Some(publication.map_or(role, |current| current.max(role)));
+                    rank(role, slot.at);
                 }
             }
             for scroll in &self.scrolls {
@@ -488,14 +485,14 @@ impl Stills {
 mod tests {
     use super::*;
     use super::super::super::readback::fixture_pixels;
-    use super::super::slot::{Public, Trigger};
+    use super::super::slot::{Public, Role, Trigger};
 
     fn add(stills: &mut Stills, pixels: readback::Pixels, selected: bool, priority: still_png::Priority) -> FrameId {
         let id = pixels.metadata.id;
         stills.remember(pixels.metadata.clone().into());
         let work = stills.copies.get_mut(&id).unwrap();
         work.selected = selected;
-        work.publication = selected.then_some(still_png::Policy { priority, exempt: false });
+        work.publication = selected.then_some(priority);
         work.priority = priority;
         stills.receive_copy(id, Ok(pixels));
         id

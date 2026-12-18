@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read},
+    io::{self, BufRead, BufReader, Read, Seek},
     path::{Path, PathBuf},
 };
 
@@ -19,7 +19,7 @@ use super::{
     error::{PackageError, PackageOperation, PackageResult},
     journal::{MAX_ROW_BYTES, StreamSummary},
     manifest::{
-        AttemptManifest, CaptureDisposition, HealthSummary, ImageFile, LostActivity, MANIFEST_VERSION, MAX_MANIFEST_BYTES,
+        AttemptManifest, CaptureDisposition, HealthSummary, ImageFile, LostActivity, MANIFEST_VERSION,
         MissingVideoSlot, PackageState, SegmentSummary, SelectedSourceKind, SourceEvidence,
     },
     outcome::{GapRecord, HealthKind},
@@ -178,20 +178,25 @@ impl PackageReader {
     pub fn open(root: &Path) -> PackageResult<Self> {
         let file = File::open(root.join("manifest.json"))
             .map_err(|e| PackageError::io(PackageOperation::OpenManifest, e))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes)
-            .map_err(|e| PackageError::io(PackageOperation::ReadManifest, e))?;
-        if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-            return Err(PackageError::InvalidManifest);
-        }
-        #[derive(Deserialize)]
-        struct Version { version: u16 }
+        let mut input = BufReader::new(file);
         let decode_error = |error: serde_json::Error| PackageError::io(PackageOperation::ReadManifest, error.into());
-        let version = serde_json::from_slice::<Version>(&bytes).map_err(decode_error)?.version;
-        if version != 6 && version != MANIFEST_VERSION {
-            return Err(PackageError::UnsupportedVersion(version));
+        let manifest: AttemptManifest = match serde_json::from_reader(&mut input) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                // Older or newer schemas may fail to decode before their version is known.
+                #[derive(Deserialize)]
+                struct Version { version: u16 }
+                input.rewind().map_err(|e| PackageError::io(PackageOperation::ReadManifest, e))?;
+                let version = serde_json::from_reader::<_, Version>(input).map_err(decode_error)?.version;
+                if version != 6 && version != MANIFEST_VERSION {
+                    return Err(PackageError::UnsupportedVersion(version));
+                }
+                return Err(decode_error(error));
+            }
+        };
+        if manifest.version != 6 && manifest.version != MANIFEST_VERSION {
+            return Err(PackageError::UnsupportedVersion(manifest.version));
         }
-        let manifest: AttemptManifest = serde_json::from_slice(&bytes).map_err(decode_error)?;
         if manifest.version == 6 && manifest.monitor_video.iter().any(|video| video.repaired_samples.is_some()) {
             return Err(PackageError::InvalidManifest);
         }

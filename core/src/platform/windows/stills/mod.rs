@@ -46,7 +46,7 @@ pub(super) use slot::tests::{elevated_row, elevated_row_at, saved_row, settled_f
 
 use private::Opening;
 pub(super) use scroll::SCROLL_US;
-use scroll::{MAX_SCROLLS, Scroll};
+use scroll::Scroll;
 pub(in crate::platform::windows) const SETTLED_QUIET_US: i64 = settle::QUIET_US;
 use slot::{DropLog, Public, Selected, SlotOutcome, State};
 
@@ -235,7 +235,7 @@ impl Stills {
         let Inputs { input, saves, marks, rows } = inputs;
         let observer = Observer { activity: SessionTimeUs(0), at: SessionTimeUs(OBSERVE_US), frame: None, change: None };
         Self { again: false, input, rows, receipt: SessionTimeUs(0), saves, deferred_save: None, signals: Signals::default(), marks,
-             observer, scrolls: Vec::with_capacity(MAX_SCROLLS), copies: Default::default(),
+             observer, scrolls: Vec::new(), copies: Default::default(),
              public: VecDeque::with_capacity(PUBLIC_SLOTS), start: None,
              drop_log: DropLog::default(), diagnostics: Default::default(), #[cfg(any(test, feature = "dev-log"))] counters: Default::default() }
     }

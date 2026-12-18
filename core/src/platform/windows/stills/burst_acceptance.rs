@@ -293,7 +293,7 @@ fn delayed_next_poll_uses_the_first_arrival_before_expiring_an_empty_wait() {
 }
 
 #[test]
-#[ignore = "Windows D3D hardware; real PNG publication and pacing, up to 30 seconds"]
+#[ignore = "Windows D3D hardware; real PNG publication, up to 30 seconds"]
 fn burst_twenty_frames_are_saved_with_original_times_and_pixels() {
     let _apartment = com_apartment().unwrap_or_else(|e| panic!("{e}"));
     let mut fixture = Fixture::new("burst-twenty");

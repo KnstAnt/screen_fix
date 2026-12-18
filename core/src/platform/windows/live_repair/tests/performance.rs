@@ -155,7 +155,7 @@ fn png_case(size: usize, case: &str, repeat: usize) {
         pixels
     }).collect();
     let tickets: Vec<_> = prepared.into_iter().enumerate().map(|(index, pixels)| {
-        let ticket = png.request(pixels, still_png::Priority::BeforeSeen, true).unwrap_or_else(|error| {
+        let ticket = png.request(pixels, still_png::Priority::BeforeSeen).unwrap_or_else(|error| {
             eprintln!("PERF_LAST phase=png_offer case={case} size={size} repeat={repeat} index={index} expected=accepted actual=rejected");
             panic!("{error:?}")
         });

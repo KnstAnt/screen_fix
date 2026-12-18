@@ -15,7 +15,7 @@ pub(super) enum Stage {
     CapturePark, CaptureCopy, CapturePublicationApproval, CapturePublish, NoOutputResource, 
     VideoNext, VideoPermission, VideoClose,
     #[cfg(test)] VideoRegister,
-    MftOutput, MftInput, CodecPark, PngCorrection, PngAttempt, PngHash, PngWrite, PngSync, PngProvenance, PngPark, HistoryIngest, VideoLate, VideoConversionEvidence, PngPendingRate, PngSaved, PngReused, PngDropped, PngFailed, PngQueueAge, PngSourceAge, PngQueued, PngBlockedRate, PngReady, WaitEpoch, WaitTime, BundleCorrection, RepairPark, HistoryChange, HistorySnapshot,
+    MftOutput, MftInput, CodecPark, PngCorrection, PngAttempt, PngHash, PngWrite, PngSync, PngProvenance, PngPark, HistoryIngest, VideoLate, VideoConversionEvidence, PngSaved, PngReused, PngDropped, PngFailed, PngQueueAge, PngSourceAge, WaitEpoch, WaitTime, BundleCorrection, RepairPark, HistoryChange, HistorySnapshot,
     CorrectionEvaluate, PngCorrectionQueueAge, PngCorrectionActive, PngEncode, PngFileIo, PngPublish,
     #[cfg(test)] GpuSignal,
     #[cfg(test)] GpuRegister,
@@ -31,8 +31,6 @@ pub(super) enum Stage {
     #[cfg(test)] PngAfterAdmit,
     #[cfg(test)] PngConvert,
     #[cfg(test)] PngCodec,
-    #[cfg(test)] PngRateWait,
-    #[cfg(test)] PngRateLate,
     OrderSort, OrderResolve,
 }
 const N: usize = Stage::OrderResolve as usize + 1;
@@ -46,7 +44,7 @@ const NAMES: [&str; N] = [
     "capture_park", "capture_copy", "capture_publication_approval", "capture_publish", "no_output_resource", 
     "video_next", "video_permission", "video_close",
     #[cfg(test)] "video_register",
-    "mft_output", "mft_input", "codec_park", "png_correction", "png_attempt", "png_hash", "png_write", "png_sync", "png_provenance", "png_park", "history_ingest", "video_late", "video_conversion_evidence", "png_pending_rate", "png_saved", "png_reused", "png_dropped", "png_failed", "png_queue_age", "png_source_age", "png_queued", "png_blocked_rate", "png_ready", "wait_epoch", "wait_time", "bundle_correction", "repair_park", "history_change", "history_snapshot",
+    "mft_output", "mft_input", "codec_park", "png_correction", "png_attempt", "png_hash", "png_write", "png_sync", "png_provenance", "png_park", "history_ingest", "video_late", "video_conversion_evidence", "png_saved", "png_reused", "png_dropped", "png_failed", "png_queue_age", "png_source_age", "wait_epoch", "wait_time", "bundle_correction", "repair_park", "history_change", "history_snapshot",
     "correction_evaluate", "png_correction_queue_age", "png_correction_active", "png_encode", "png_file_io", "png_publish",
     #[cfg(test)] "gpu_signal",
     #[cfg(test)] "gpu_register",
@@ -62,8 +60,6 @@ const NAMES: [&str; N] = [
     #[cfg(test)] "png_after_admit",
     #[cfg(test)] "png_convert",
     #[cfg(test)] "png_codec",
-    #[cfg(test)] "png_rate_wait",
-    #[cfg(test)] "png_rate_late",
     "order_sort", "order_resolve",
 ];
 #[derive(Clone, Copy, Default)]
@@ -305,12 +301,10 @@ pub(super) fn fixture_sample(stage: Stage, us: u128) {
 fn fixture_sample_at(stage: Stage, us: u128, end: Instant) {
     FIXTURE_SAMPLES.with(|slot| {
         if let Some(samples) = slot.borrow_mut().as_mut() {
-            // Sampling each blocked poll would count the same queue age repeatedly
-            // and could exhaust the fixture bound on a 120-second run.
             if samples.large_frames && !matches!(stage,
                 Stage::PngAfterAdmit | Stage::PngHash | Stage::PngEncode | Stage::PngConvert | Stage::PngCodec |
                 Stage::PngFileIo | Stage::PngSync | Stage::PngPublish | Stage::PngWrite |
-                Stage::PngAttempt | Stage::PngPendingRate | Stage::PngRateWait | Stage::PngRateLate
+                Stage::PngAttempt
             ) { return; }
             assert!(samples.values.len() < 262_144, "performance fixture sample bound exceeded; do not silently truncate");
             samples.values.push((samples.phase, stage as usize, us, end));

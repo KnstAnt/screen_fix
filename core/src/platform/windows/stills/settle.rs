@@ -174,7 +174,7 @@ mod tests {
     use super::super::super::{native::NativeFrame, readback::fixture_pixels, still_png};
 
     #[test]
-    fn private_quiet_rank_does_not_promote_public_observe_or_exempt_seen() {
+    fn private_quiet_rank_does_not_promote_observe_and_equal_roles_share_priority() {
         use super::super::slot::{Public, Role, Trigger};
         use still_png::Priority;
         let (png, mut rows, mut worker) = still_png::Worker::new(1);
@@ -192,15 +192,15 @@ mod tests {
         slot.interval = Some(scope);
         owner.public.push_back(slot);
         owner.track_quiet(&history, scope, None, meta.source_t_us, None);
-        for (trigger, role, expected) in [
-            (Trigger::Observe, Role::Image, (Priority::Idle, false)),
-            (Trigger::PreAction, Role::Seen, (Priority::BeforeSeen, false)),
-            (Trigger::PreMotion, Role::Before, (Priority::BeforeSeen, true)),
+        for (trigger, role, expected, messages) in [
+            (Trigger::Observe, Role::Image, Priority::Idle, 1),
+            (Trigger::PreAction, Role::Seen, Priority::BeforeSeen, 1),
+            (Trigger::PreMotion, Role::Before, Priority::BeforeSeen, 0),
         ] {
             owner.public.push_back(Public::new(trigger, role, meta.source_t_us, meta.geometry.id,
                 meta.admission, State::Selected(Selected::Retained(meta.id))));
             owner.work(&history, &Default::default(), &png, meta.source_t_us);
-            assert_eq!(worker.fixture_incoming(), 1);
+            assert_eq!(worker.fixture_incoming(), messages);
             worker.receive_jobs();
             assert_eq!(worker.fixture_jobs(), (1, 1));
             assert_eq!(worker.fixture_head(), expected);

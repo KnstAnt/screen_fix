@@ -159,7 +159,6 @@ pub(in crate::platform::windows) enum DropReason {
     RetentionCapacity,
     RetentionLowerPriority,
     SaveIntervalChanged,
-    ScrollBurstCapacity,
     ScrollEndUncertified,
     SettledDeadline,
     /// The slot did not finish by the ordered still deadline.

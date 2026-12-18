@@ -11,14 +11,13 @@ use super::super::{native::FrameHistory, still_time::Interval};
 use super::{
     Stills,
     private::Opening,
-    slot::{DropReason, Public, Role, Selected, SlotOutcome, State, Trigger},
+    slot::{DropReason, Public, Role, Selected, State, Trigger},
 };
 
 /// The quiet time after a scroll tick that ends its burst.
 pub(in crate::platform::windows) const SCROLL_US: i64 = 300_000;
 /// Time allowed to certify the input prefix after the burst ends.
 pub(super) const PREFIX_US: i64 = 1_000_000;
-pub(super) const MAX_SCROLLS: usize = 32;
 
 pub(super) struct Scroll {
     device: Option<DeviceId>,
@@ -133,18 +132,8 @@ impl Stills {
                 return false;
             }
             self.finish_scroll(old, history);
-        } else if self.scrolls.len() < MAX_SCROLLS {
-            self.scrolls.push(burst);
         } else {
-            // Terminal rows need journal reservations, but no still job slots.
-            let reason = DropReason::ScrollBurstCapacity;
-            let mut ready = Vec::with_capacity(2);
-            for mut slot in burst.dropped_observations(reason) {
-                if let Some(reservation) = self.rows.reserve_public(self.receipt, slot.link.take()) {
-                    ready.push(reservation.complete(slot.row(&SlotOutcome::dropped(reason), &mut self.drop_log)));
-                }
-            }
-            self.rows.finish_batch(ready);
+            self.scrolls.push(burst);
         }
         true
     }

@@ -411,8 +411,8 @@ existing C6.4 whole-frame rejection rule still applies.
 PNG and live-video correction owners sleep until relevant state changes or a concrete
 proof/lifecycle deadline. Periodic 5 ms correction retries are removed. A new PNG request
 starts its normal queue work; an accepted authorization change can also require correction
-of an already published PNG. Pending proof is distinct from rejection and from PNG pacing:
-rate exemptions never bypass proof readiness. A newly sufficient fast source proof may
+of an already published PNG. Pending proof is distinct from rejection. Priority
+never bypasses proof readiness. A newly sufficient fast source proof may
 release pending work without rebuilding history. Cancellation and Stop release blocked
 jobs for the existing terminal/permission checks, never grant permission themselves.
 Preserve the sole PNG writer, one serial live video repair chain, all existing resource
@@ -551,7 +551,7 @@ The following is an implementation checklist, not a list of completed work.
 - Before/seen selection with calibration evidence or uncertainty.
 - Exact pixel-content deduplication including image dimensions/format/color contract, excluding timestamp and cursor metadata.
 - Preserve trigger/event references even when several observations reuse one stored image.
-- Bound retained images/readbacks/PNG jobs; apply PDF priorities, rate policy and explicit dropped-job records.
+- Bound retained images/readbacks/PNG jobs. Apply IMG-7 priorities and explicit dropped-job records under the 18 December amendment.
 - M1 uses one PNG worker. Keep the existing priority of runnable image jobs over MP4 finish jobs.
 - Link Action, Rest and Save requests from a collector-backed visit to the original certified evidence, visit and geometry. Expired or excluded evidence has an explicit unavailable disposition; durable input references are allocated by the owning journal.
 
@@ -630,3 +630,17 @@ Keep deleted and redacted distinct internally. On disk both retain only seq, as 
 ## R17 input clarification · 16 December 2026
 
 D-7 B supersedes D-7 A for motion. Apply [§13.5](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md#135-motion-and-wheel-association-d-7-b-16-december-2026) and §§6.1–6.3 for reporting receipts, stable WinEvent projections, independent motion evidence and unique physical pairing. Preserve the original CLK-2, INP-5/6 and Gate 3 privacy and lifecycle requirements. The existing thread owners, queues and attempt clock remain unchanged.
+
+## R17 · 18 December 2026 · PNG throughput and limits
+
+This decision supersedes the six-image target in PDF IMG-7 and earlier pacing rules in M1. Process selected stills in FIFO order as fast as the existing PNG owner can publish them. Never discard, delay, sample or substitute an image solely because of the number already encoded. Keep selection, shared physical work, BLAKE3 reuse, privacy, withdrawal, priority on actual overflow, resource limits and lifecycle rules. Measure the T22 latency distribution alongside losses.
+
+REL-7 inventory size follows the actual attempt. The writer and reader have no fixed 16 MiB manifest cutoff. Retain the existing v6/v7 schema and validation, atomic replacement and the separate JSONL row limit.
+
+A deferred elevated Checkpoint retains its ID and original receipt in the existing FIFO. The fixture limit does not apply to user requests. Checkpoint has no individual timeout. Preserve source health checks and resolve pending requests against the certified prefix, including the final poll at Pause or Stop. Deferred test Saves also have no individual timeout. Route using the original receipt and current authorized visit. Close unresolved requests at Pause or Stop.
+
+Clipboard eligibility depends on the current visit, focus, sequence, owner and existing withdrawal rules. Notification age alone never disqualifies a change. For an ownerless change retain the CTX-8 one-second input window ending at notification receipt. Preserve individual native operation deadlines.
+
+Track each active scroll burst by interval, device and axis until completion or closure. There is no 32-burst cutoff. CTX-3 accepts custom cursor images up to 2048 × 2048 pixels, inclusive. For monochrome cursors the stacked AND/XOR mask can have twice the image height.
+
+Count asynchronous MF input requests with checked arithmetic. The outstanding picture bound and no-progress handling remain in effect. Keep the 64-type negotiation bound because failed configurations may never reach the cancellable self-check.

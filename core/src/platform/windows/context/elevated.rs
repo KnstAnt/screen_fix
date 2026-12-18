@@ -440,8 +440,7 @@ impl Context<'_> {
     ) -> Result<()> {
         let Some((binding, _)) = visit.elevated else { return Ok(()); };
         if !self.clipboard.stage_notices() { return Ok(()); }
-        self.clipboard.retain_notices(|notice| notice.observed.elapsed() < clipboard::MAX_AGE
-            && notice.foreground == visit.foreground && notice.received >= visit.started_at
+        self.clipboard.retain_notices(|notice| notice.foreground == visit.foreground && notice.received >= visit.started_at
             && notice.received >= receipt.boundary.qpc);
         let safe = self.queries.elevated_clipboard_safe(binding) && visit.elevated_clipboard_focus_is_current();
         for read in self.clipboard.due_reads(at) {
@@ -450,11 +449,10 @@ impl Context<'_> {
             let qualified = safe && read.started >= *pre && read.started <= read.completed
                 && read.completed < *until && clipboard::notice_current(read.notice, visit);
             self.elevated.clipboard = None;
-            if qualified {
-                let until = source.read_deadline(read.notice.received, clipboard::MAX_AGE)?;
-                if let Some(fence) = clipboard_request(source, binding, at, until)? {
-                    self.elevated.clipboard = Some(ClipboardStage::Post { read, fence });
-                }
+            if qualified
+                && let Some(fence) = request(source, binding, binding.foreground, at, Query::ClipboardFence, None)?
+            {
+                self.elevated.clipboard = Some(ClipboardStage::Post { read, fence });
             }
         }
         if let Some(ClipboardStage::Read { notice, until, .. }) = &self.elevated.clipboard {
@@ -486,8 +484,8 @@ impl Context<'_> {
         };
         if !safe || self.elevated.clipboard.is_some() { return Ok(()); }
         if let Some(notice) = self.clipboard.take_eligible(at, visit, receipt) {
-            let until = source.read_deadline(notice.received, clipboard::MAX_AGE)?;
-            let Some(fence) = clipboard_request(source, binding, at, until)? else { return Ok(()); };
+            let Some(fence) = request(source, binding, binding.foreground, at, Query::ClipboardFence, None)?
+                else { return Ok(()); };
             self.elevated.clipboard = Some(ClipboardStage::Pre { notice, fence });
         }
         Ok(())
@@ -744,15 +742,6 @@ fn valid_point(query: uia::Query, routes: &[MonitorGeometry]) -> bool {
     matching.next().is_some_and(|route| route.id == geometry)
         && matching.next().is_none() && uia::window_at(point) == Some(window)
         && uia::window_root(window) == Some(root)
-}
-
-fn clipboard_request(source: &mut Selector<'_>, visit: VisitBinding, at: QpcTick, expires: QpcTick)
-    -> Result<Option<ReadBinding>>
-{
-    let deadline_qpc = source.read_deadline(at, NATIVE_BUDGET)?.min(expires);
-    if deadline_qpc <= at { return Ok(None); }
-    source.query(ReadBinding { visit, request: RequestId(0), target: visit.foreground,
-        requested_qpc: at, deadline_qpc }, Query::ClipboardFence, None)
 }
 
 fn request(

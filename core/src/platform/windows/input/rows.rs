@@ -176,7 +176,7 @@ pub(super) fn staging_loss_row(loss: &InputStagingLoss) -> serde_json::Result<Va
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::num::{NonZeroU32, NonZeroU64};
 
     use super::*;
@@ -189,7 +189,7 @@ mod tests {
     const VISIT: &str = r#"{"epoch":1,"focus_generation":0,"focus_revision":0,"foreground":{"process":{"creation_filetime":0,"pid":1},"thread":1,"window":1},"grant":1,"resync_revision":1,"source_generation":1,"witness_revision":0}"#;
     const GAP: &str = r#"{"cause":"overflow","first_qpc":400,"first_sequence":3,"last_qpc":450,"last_sequence":5,"producer":"raw_input"}"#;
 
-    fn visit() -> VisitBinding {
+    pub(in crate::platform::windows::input) fn visit() -> VisitBinding {
         VisitBinding {
             epoch: AdmissionEpoch(1), source_generation: NonZeroU64::MIN, grant: NonZeroU64::MIN, witness_revision: 0,
             foreground: WindowInstance {
