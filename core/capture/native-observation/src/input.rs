@@ -39,6 +39,7 @@ use self::{hooks::Hooks, raw_loop::RawOwner};
 
 const HOOK_PRODUCERS: [Producer; 2] = [Producer::KeyboardHook, Producer::PointerHook];
 const MAX_BATCH: usize = 512;
+pub(crate) const MAX_POLL_RECORDS: usize = MAX_BATCH * (1 + HOOK_PRODUCERS.len());
 const HOOK_POLL_MS: u32 = 4;
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +92,18 @@ pub trait InputScope: Send + Sync {
     fn raw_open(&self) -> bool;
     /// The current scope serial.
     fn serial(&self) -> u64;
+}
+
+/// The hook callback reads only the fixed foreground and the current serial.
+pub struct HookScope {
+    pub foreground: WindowInstance,
+    pub open: Box<dyn Fn() -> Option<u64> + Send + Sync>,
+}
+
+/// Owned by the Raw Input thread, including any binding updates it receives.
+pub struct RawScope {
+    pub serial: Box<dyn Fn() -> u64 + Send>,
+    pub allowed: Box<dyn FnMut(u64) -> bool + Send>,
 }
 
 pub struct CaptureScope {
@@ -146,6 +159,26 @@ pub fn run_scoped(
     output: &mut impl Collector,
     scope: Option<Arc<dyn InputScope>>,
 ) -> Result<(), NativeError> {
+    let scopes = scope.map(|scope| {
+        let hooks = scope.clone();
+        let serial = scope.clone();
+        let hook = HookScope { foreground: scope.foreground(), open: Box::new(move || hooks.hook_open()) };
+        let raw = RawScope {
+            serial: Box::new(move || serial.serial()),
+            allowed: Box::new(move |serial| scope.serial() == serial && scope.raw_open()),
+        };
+        (hook, raw)
+    });
+    run_with_scopes(settings, owner, control_wake, output, scopes)
+}
+
+pub fn run_with_scopes(
+    settings: Settings,
+    owner: BorrowedHandle<'_>,
+    control_wake: BorrowedHandle<'_>,
+    output: &mut impl Collector,
+    scopes: Option<(HookScope, RawScope)>,
+) -> Result<(), NativeError> {
     let mut frequency = 0;
     if unsafe { QueryPerformanceFrequency(&mut frequency) } == 0 {
         return Err(last_error(HelperFailureStage::ClockMismatch));
@@ -173,8 +206,10 @@ pub fn run_scoped(
     // CreateEventW returned a new unnamed auto-reset event.
     let data_wake = unsafe { OwnedHandle::from_raw_handle(data_wake) };
     let raw_wake = data_wake.try_clone().map_err(|error| NativeError::io(HelperFailureStage::Startup, &error))?;
-    let mut hooks = Hooks::start(scope.clone())?;
-    let mut raw = match RawOwner::start(raw_wake, frequency, settings.pen_hid, scope) {
+    let (hook, raw_scope) = scopes.unzip();
+    let progress_wake = data_wake.try_clone().map_err(|error| NativeError::io(HelperFailureStage::Startup, &error))?;
+    let mut hooks = Hooks::start(hook, progress_wake)?;
+    let mut raw = match RawOwner::start(raw_wake, frequency, settings.pen_hid, raw_scope) {
         Ok(raw) => raw,
         Err(error) => { let _ = hooks.stop(); return Err(error); }
     };
@@ -190,10 +225,9 @@ pub fn run_scoped(
     let stopped_raw = raw.finish(output.take_environment());
     if owner_exited(owner)? { return result; }
     // Stop both native owners first, then flush the records already collected.
-    // The caller retains records already accepted before a producer failure.
-    let raw_result = stopped_raw.and_then(|raw| {
-        for record in raw.records.try_iter() { output.offer(record)?; }
-        for record in raw.backlog.finish() { output.offer(record)?; }
+    let raw_result = stopped_raw.and_then(|mut raw| {
+        while let Ok(record) = raw.records.try_recv() { output.offer(record)?; }
+        for gap in raw.losses.finish() { output.offer(HelperToCore::Gap(gap))?; }
         raw.result
     });
     let hooks_result = stopped_hooks.and_then(|mut hooks| {
@@ -206,12 +240,30 @@ pub fn run_scoped(
     result.and(raw_result).and(hooks_result).and(final_flush)
 }
 
+// Only the comparison helper may reproduce the old periodic feed.
+fn periodic_probe() -> bool {
+    cfg!(feature="joint-input-probe") && std::env::var_os("SCREEN_FIX_R17_PROBE_ROOT").is_some()
+}
+
+fn transition(record: &HelperToCore) -> bool {
+    use screen_fix_protocol::ipc::InputSample;
+    let HelperToCore::Input(packet) = record else {return false};
+    match &packet.sample {
+        InputSample::RawKey(_) | InputSample::HookKey(_) => true,
+        InputSample::RawPointer(p) => p.button_flags != 0,
+        InputSample::HookPointer(p) => p.message != 0x200,
+        _ => false,
+    }
+}
+
 fn collect(
     output: &mut impl Collector, handles: &[HANDLE; 3], raw: &mut RawOwner, hooks: &mut Hooks,
 ) -> Result<(), NativeError> {
+    let periodic_only = periodic_probe();
     let mut next_progress = Instant::now();
     loop {
-        let wait = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, HOOK_POLL_MS) };
+        let timeout = if raw.records.is_empty() { hooks::poll_timeout(HOOK_POLL_MS) } else { 0 };
+        let wait = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout) };
         if wait == WAIT_OBJECT_0 { return Ok(()); }
         if wait != WAIT_TIMEOUT && wait != WAIT_OBJECT_0 + 1 && wait != WAIT_OBJECT_0 + 2 {
             return Err(last_error(HelperFailureStage::Transport));
@@ -221,15 +273,26 @@ fn collect(
         if output.stop_requested() { return Ok(()); }
         let settings = output.take_environment();
         if settings != 0 { raw.notify(settings)?; }
-        for record in raw.records.try_iter().take(MAX_BATCH) { output.offer(record)?; }
+        let mut urgent = false;
+        // Keep both hooks eligible on every pass, including during a raw burst.
+        for _ in 0..MAX_BATCH {
+            let Ok(record) = raw.records.try_recv() else { break; };
+            urgent |= transition(&record);
+            output.offer(record)?;
+        }
         for producer in HOOK_PRODUCERS {
             for _ in 0..MAX_BATCH {
                 let Some((record, proof)) = hooks.read(producer) else { break };
+                urgent |= transition(&record);
                 output.offer_hook(record, proof)?;
             }
         }
         output.flush()?;
         if let Some(failure) = hooks.failure() { return Err(failure); }
+        if urgent && !periodic_only {
+            raw.request_progress()?;
+            hooks.request_progress()?;
+        }
         if Instant::now() >= next_progress {
             hooks.request_progress()?;
             next_progress = Instant::now() + Duration::from_millis(12);

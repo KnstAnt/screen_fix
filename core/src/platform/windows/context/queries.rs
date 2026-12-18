@@ -1,20 +1,16 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 use screen_fix_protocol::ipc::elevated::{
     CommitEvidence, PointBinding, Query as RemoteQuery, ReadBinding, ReadEvidence, ReadOutcome, ReadUnavailable, UiaEvidence,
     runtime::{IdentityClaim, Observation}, ContextEvidence,
 };
-use windows::Win32::{
-    Foundation::POINT,
-    UI::{HiDpi::{GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetWindowDpiAwarenessContext},
-        WindowsAndMessaging::GetPhysicalCursorPos},
-};
+use windows::Win32::UI::HiDpi::{GetAwarenessFromDpiAwarenessContext, GetDpiForWindow, GetWindowDpiAwarenessContext};
 
 use crate::{
     capture::context::TextTarget,
     package::outcome::UiaOutcome,
-    protocol::{FocusGeneration, GeometryId, PhysicalPoint, QpcTick, RequestId, ClockOrigin, ipc::ProcessInstance},
+    protocol::{FocusGeneration, GeometryId, PhysicalPoint, QpcTick, RequestId, ClockOrigin},
 };
 
 use super::{ImeState, Visit, hung::Hung,
@@ -23,8 +19,6 @@ use super::{ImeState, Visit, hung::Hung,
 };
 use super::super::{ProbeError, elevated::{ContextDelivery, Selector}, unavailable};
 
-const POINTER_REST: Duration = Duration::from_millis(500);
-const POINTER_POLL: Duration = Duration::from_millis(50);
 /// A collector commit is accepted at most this long after its receipt.
 const REMOTE_COMMIT_AGE_US: i64 = 500_000;
 /// A completed pointer read serves a later action or rest at most this long after it.
@@ -91,28 +85,25 @@ pub(super) struct Queries {
     remote_edit: Option<(ReadBinding, QpcTick)>,
     remote: bool,
     classification: Classification,
+    scope: Option<Visit>,
     pointer: Option<Request>,
     pointer_sent: bool,
+    pointer_blocked: Option<ReadUnavailable>,
     pointer_backend: PointerBackend,
     remote_pointer: Option<ReadBinding>,
-    last_point: Option<PhysicalPoint>,
-    moved_at: Instant,
-    pointer_rest_emitted: bool,
-    next_pointer_poll: Instant,
     cached_pointer: Option<CachedPointer>,
-    deferred_reads: Vec<Read>,
+    deferred_reads: std::collections::VecDeque<Read>,
     denied_target: bool,
 }
 
 impl Queries {
     pub fn start(scrubber: MetadataScrubber) -> Result<Self, ProbeError> {
-        let now = Instant::now();
         Ok(Self {
             worker: Worker::start(scrubber)?,
             generation: FocusGeneration(0), revision: 0, next_id: 0, focus: None, focus_sent: false, focus_retried: false, remote_focus: None, remote_edit: None, remote: false,
             classification: Classification::Resolved(TextTarget::PossiblySensitive, None),
-            pointer: None, pointer_sent: false, pointer_backend: PointerBackend::Unavailable, remote_pointer: None, last_point: None, moved_at: now,
-            pointer_rest_emitted: true, next_pointer_poll: now, cached_pointer: None, deferred_reads: Vec::new(), denied_target: false,
+            scope: None, pointer: None, pointer_sent: false, pointer_blocked: None, pointer_backend: PointerBackend::Unavailable, remote_pointer: None,
+            cached_pointer: None, deferred_reads: Default::default(), denied_target: false,
         })
     }
 
@@ -121,14 +112,23 @@ impl Queries {
     }
 
     pub fn update_hung(&mut self, hung: &Hung) {
-        self.worker.update_hung(hung);
-        if self.cached_pointer.is_some_and(|cached| self.blocked(cached.window.process).is_some()) {
+        if let Some(request) = self.pointer
+            && matches!(self.pointer_backend, PointerBackend::Ordinary)
+            && let Some(status) = hung.blocked(request.query.process())
+        {
+            // The owner handles both pending submission and any late response.
+            self.pointer_blocked.get_or_insert(status);
+        }
+        if self.cached_pointer.is_some_and(|cached| hung.blocked(cached.window.process).is_some()) {
             self.cached_pointer = None;
         }
     }
 
-    pub fn blocked(&self, process: ProcessInstance) -> Option<ReadUnavailable> {
-        self.worker.blocked(process)
+    fn request_blocked(&self, query: Query) -> Option<ReadUnavailable> {
+        match query {
+            Query::Focus(visit) => visit.uia_blocked,
+            Query::Pointer { .. } => self.pointer_blocked,
+        }
     }
 
     pub fn changed(&self) -> bool {
@@ -182,62 +182,51 @@ impl Queries {
     }
 
     pub fn focus(&mut self, generation: FocusGeneration, visit: Option<Visit>, now: Instant) -> Result<(), ProbeError> {
+        self.set_focus(generation, visit, now, false)
+    }
+
+    pub(super) fn set_focus(&mut self, generation: FocusGeneration, visit: Option<Visit>, now: Instant,
+        suspended: bool) -> Result<(), ProbeError> {
         self.generation = generation;
         self.revision = self.worker.focus_revision();
-        self.worker.retain_generation(generation);
+        self.worker.retain_generation(if suspended || visit.is_some() { generation } else { FocusGeneration(0) });
         self.focus_sent = false;
         self.focus_retried = false;
         self.remote_focus = None;
         self.remote_edit = None;
         self.remote = visit.is_some_and(|visit| visit.elevated.is_some());
-        self.cached_pointer = None;
-        self.pointer = None;
-        self.remote_pointer = None;
-        self.pointer_rest_emitted = true;
+        let same_target = Visit::same_pointer_target(self.scope, visit);
+        if !suspended { self.scope = visit; }
+        if !suspended && !same_target {
+            self.cached_pointer = None;
+            self.pointer = None;
+            self.remote_pointer = None;
+        }
         self.classification = if visit.is_some() {
             Classification::Pending
         } else {
             Classification::Resolved(TextTarget::PossiblySensitive, None)
         };
-        self.focus = visit.map(|visit| self.request(Query::Focus(visit), visit.started_at, now)).transpose()?;
+        self.focus = visit.map(|visit| self.request(Query::Focus(visit), visit.started_at, now + uia::DEADLINE)).transpose()?;
         Ok(())
     }
 
-    fn request(&mut self, query: Query, requested: QpcTick, now: Instant) -> Result<Request, ProbeError> {
+    fn request(&mut self, query: Query, requested: QpcTick, expires: Instant) -> Result<Request, ProbeError> {
         self.next_id = self.next_id.checked_add(1)
             .ok_or_else(|| unavailable("The UI Automation request ID counter overflowed"))?;
         Ok(Request {
             id: RequestId(self.next_id), generation: self.generation, focus_revision: self.revision,
-            requested, expires: now + uia::DEADLINE, query,
+            requested, expires, query,
         })
-    }
-
-    pub fn pointer_rest(&mut self, now: Instant) -> Option<PhysicalPoint> {
-        if now < self.next_pointer_poll {
-            return None;
-        }
-        self.next_pointer_poll = now + POINTER_POLL;
-        let mut point = POINT::default();
-        let point = unsafe { GetPhysicalCursorPos(&mut point) }.is_ok().then_some(PhysicalPoint { x: point.x, y: point.y });
-        if point != self.last_point {
-            self.last_point = point;
-            self.moved_at = now;
-            self.pointer_rest_emitted = false;
-        }
-        if self.pointer_rest_emitted || now.saturating_duration_since(self.moved_at) < POINTER_REST {
-            return None;
-        }
-        self.pointer_rest_emitted = true;
-        point
     }
 
     pub fn deny_pointer(&mut self) { self.denied_target = true; }
 
     pub fn pointer(
         &mut self, point: PhysicalPoint, geometry: GeometryId, visit: Visit, window: WindowProcess, root: WindowProcess,
-        backend: PointerBackend, clock: ClockOrigin, at: QpcTick, action_at: Option<QpcTick>,
+        backend: PointerBackend, blocked: Option<ReadUnavailable>, clock: ClockOrigin, at: QpcTick, action_at: Option<QpcTick>,
     ) -> Result<Option<PointerLink>, ProbeError> {
-        if self.changed() || self.generation != visit.generation {
+        if self.generation != visit.generation {
             return Ok(None);
         }
         if !matches!(backend, PointerBackend::Unavailable)
@@ -255,23 +244,22 @@ impl Queries {
             }
         }
         if let Some(pending) = self.pointer {
-            // C4: an action at the pending read's point links that read, which
-            // completes within its own deadline, before the action's. An action
-            // elsewhere cannot be read now.
-            let same = matches!(pending.query, Query::Pointer { point: pending_point, geometry: pending_geometry, .. }
-                if pending_point == point && pending_geometry == geometry);
-            return Ok(action_at.map(|_| PointerLink {
-                request_id: same.then_some(pending.id), age_us: None, basis: PointerBasis::PreAction,
+            // Input owns the rest deadline. Reuse an in-flight read only
+            // for the same target, within the same visit.
+            let same = matches!(pending.query, Query::Pointer {
+                point: p, geometry: g, window: w, root: r, ..
+            } if p == point && g == geometry && w == window && r == root);
+            return Ok(Some(PointerLink {
+                request_id: same.then_some(pending.id), age_us: None,
+                basis: if action_at.is_some() { PointerBasis::PreAction } else { PointerBasis::PointerRest },
                 reason: (!same).then_some("pointer_query_busy"),
             }));
         }
-        let mut request = self.request(Query::Pointer { point, window, root, geometry, action_at }, at, Instant::now())?;
-        if self.remote && matches!(backend, PointerBackend::Ordinary) {
-            request.focus_revision = self.worker.focus_revision();
-        }
+        let request = self.request(Query::Pointer { point, window, root, geometry, action_at },
+            at, Instant::now() + uia::DEADLINE)?;
+        self.pointer_blocked = blocked;
         self.pointer_backend = backend;
         self.pointer = Some(request);
-        self.worker.retain_pointer(Some(request.id));
         self.pointer_sent = false;
         Ok(Some(PointerLink { request_id: Some(request.id), age_us: None,
             basis: if action_at.is_some() { PointerBasis::PostAction } else { PointerBasis::PointerRest }, reason: None }))
@@ -298,15 +286,19 @@ impl Queries {
         }
         // The caller samples the pass watermark before polling. Keep any
         // just-completed result until its actual completion is in the pass.
-        let mut readable = std::mem::take(&mut self.deferred_reads);
-        readable.extend(self.worker.results());
-        for mut read in readable {
+        let deferred = self.deferred_reads.len();
+        for index in 0..deferred + super::super::pipeline::channel::CAPACITY {
+            let Some(mut read) = (if index < deferred {
+                self.deferred_reads.pop_front()
+            } else {
+                self.worker.try_result()
+            }) else { break };
             if !valid(read.request.query) {
                 read.status = Err(ReadUnavailable::Stale);
                 read.element = None;
             }
             if read.completed.is_some_and(|completed| completed > at) {
-                self.deferred_reads.push(read);
+                self.deferred_reads.push_back(read);
             } else {
                 self.finish(read, clock, extras, rows);
             }
@@ -455,7 +447,7 @@ impl Queries {
     }
 
     fn unfinished_status(&self, request: Request, now: Instant) -> Option<ReadUnavailable> {
-        if let Some(status) = self.blocked(request.query.process()) {
+        if let Some(status) = self.request_blocked(request.query) {
             Some(status)
         } else if matches!(request.query, Query::Focus(visit) if visit.native.is_some_and(|native| native.hung)) {
             Some(ReadUnavailable::Hung)
@@ -469,16 +461,12 @@ impl Queries {
     fn finish(&mut self, mut read: Read, clock: ClockOrigin, extras: Option<&FocusExtras>, rows: &mut Vec<Value>) {
         let local_pointer = matches!(read.request.query, Query::Pointer { .. })
             && matches!(self.pointer_backend, PointerBackend::Ordinary);
-        if read.request.generation != self.generation || self.changed()
-            || (!self.remote && read.request.focus_revision != self.revision)
+        if matches!(read.request.query, Query::Focus(_)) && (read.request.generation != self.generation
+            || self.changed() || (!self.remote && read.request.focus_revision != self.revision))
         {
             return;
         }
-        if self.remote && local_pointer && read.request.focus_revision != self.worker.focus_revision() {
-            read.status = Err(ReadUnavailable::Stale);
-            read.element = None;
-        }
-        if (!self.remote || local_pointer) && let Some(status) = self.blocked(read.request.query.process()) {
+        if (!self.remote || local_pointer) && let Some(status) = self.request_blocked(read.request.query) {
             read.status = Err(status);
             read.element = None;
         }
@@ -489,9 +477,8 @@ impl Queries {
                 // A stale read, such as an element without keyboard focus, is
                 // re-issued once within the same classification wait (D-4d).
                 if read.status == Err(ReadUnavailable::Stale) && !self.focus_retried && Instant::now() < read.request.expires
-                    && let Ok(mut retry) = self.request(read.request.query, read.request.requested, Instant::now())
+                    && let Ok(retry) = self.request(read.request.query, read.request.requested, read.request.expires)
                 {
-                    retry.expires = read.request.expires;
                     self.focus = Some(retry);
                     self.focus_sent = false;
                     self.focus_retried = true;
@@ -516,7 +503,6 @@ impl Queries {
             {
                 self.pointer = None;
                 self.remote_pointer = None;
-                self.worker.retain_pointer(None);
                 if read.status == Err(ReadUnavailable::OutsideApproval) {
                     rows.push(json!({ "kind": "element", "approved": false }));
                     return;
@@ -629,3 +615,7 @@ fn remote_read(request: Request, read: &ReadEvidence<UiaEvidence>, at: QpcTick) 
     };
     Some(Read { request, started, completed, status, target, element, scoped_dpi })
 }
+
+#[cfg(test)]
+#[path = "pointer_split_tests.rs"]
+mod pointer_split_tests;

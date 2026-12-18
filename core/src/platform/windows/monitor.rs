@@ -1,6 +1,8 @@
+use super::readback_selection::{Command as StillCommand, Message as StillMessage};
+#[cfg(test)]
+use std::thread;
 use std::{
-    sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}, mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel}},
-    thread,
+    sync::{Arc, mpsc::{Receiver, SyncSender, TryRecvError, sync_channel}},
     time::{Duration, Instant},
 };
 
@@ -16,46 +18,42 @@ use windows::{
     core,
 };
 
+#[cfg(feature = "dev-log")]
+use crate::devlog::{RunLog, devlog};
 use crate::{
-    devlog::devlog,
     capture::frame::{CaptureColor, FrameExtent, FrameMetadata, MonitorGeometry},
     package::{diagnostics::{Failure, FailureComponent}, metadata::{CaptureCounters, MonitorCapture}, outcome::HealthKind},
     protocol::{AdmissionEpoch, CaptureEpoch, FrameId, FrameSequence, GeometryEpoch, GeometryId, MonitorId, QpcTick, SessionTimeUs},
     config::SelectedMonitor,
-    platform::windows::controller::{Admission, Budget, PauseProducer, Receipt, SuspendWatch, WorkerSession},
+    platform::windows::controller::{PauseProducer, Receipt, RecordingStart, SuspendMarks, SuspendWatch, WorkerSession},
     session::{AdmissionBoundary, fault::FaultReport},
-    util::widen,
 };
 
 use super::{
-    context::{ELEVATED_FRAME_WAIT_US, FrameApproval, FramePolicy}, ProbeError, capture_device, clock, com_apartment,
+    context::FrameApproval, ProbeError, capture_device, clock, com_apartment,
     display::{self, topology::{Output, Snapshot}}, encoder, gpu, hdr, native, pixels, readback, slots, stage, still_png,
     still_rows, stills, unavailable, video, wgc,
 };
 
+// The span owns only feature-gated diagnostic state; the expression and all
+// its early returns retain the original behavior with either build option.
+macro_rules! timed_video {
+    ($stats:expr, $stage:ident, $body:expr) => {{
+        #[cfg(feature = "dev-log")]
+        let _span = $stats.span(super::video_diagnostics::Stage::$stage);
+        $body
+    }};
+}
+
 /// The bound on one GPU video conversion.
 pub(super) const CONVERSION_DEADLINE: Duration = Duration::from_secs(3);
 const CONVERSION_TIMED_OUT: &str = "GPU video conversion did not complete within 3 seconds";
-/// The wait of an elevated frame's finished conversion for its approval.
-const APPROVAL_POLL: Duration = Duration::from_millis(1);
-/// The capture loop's wait while GPU work or readbacks are pending.
-const BUSY_POLL: Duration = Duration::from_millis(1);
-/// The capture loop's longest wait for a frame while idle.
-const IDLE_POLL: Duration = Duration::from_millis(10);
-/// The capture loop's wait while the monitor is missing or reconfiguring.
-const RECONFIGURE_POLL: Duration = Duration::from_millis(5);
-/// The bound on draining the stills of a pause or Stop boundary.
-const STILL_DRAIN_WAIT: Duration = Duration::from_secs(3);
 /// The interval between device-removal checks of the capture GPU.
 const DEVICE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// The largest lead of a WGC present timestamp over its dequeue that is
 /// accepted as a present time: two refresh intervals at 48 Hz.
 const MAX_PRESENT_LEAD_US: i64 = 42_000;
-/// How long after a frame's content time an ordinary approval may still be
-/// observed through it: several context polls (2-5 ms each).
-const MAX_APPROVAL_CATCH_UP_US: i64 = 20_000;
-
 /// The capture pacing interval: one frame period at the configured pace.
 pub(super) fn capture_interval(worker: &WorkerSession) -> Duration {
     Duration::from_nanos(NANOS_PER_SECOND / u64::from(worker.config().profile().capture_pace().frames_per_second()))
@@ -64,6 +62,7 @@ pub(super) fn capture_interval(worker: &WorkerSession) -> Duration {
 /// A frame in video conversion, with its conversion deadline.
 struct PendingConversion {
     sample: gpu::PendingSample,
+    change: Option<f64>,
     metadata: FrameMetadata,
     deadline: Instant,
 }
@@ -99,37 +98,163 @@ pub(super) struct Completion {
 }
 
 pub(super) struct VideoTarget {
-    pub send: SyncSender<video::Observation>,
+    pub geometry_updates: super::pipeline::channel::Sender<Option<crate::capture::frame::MonitorGeometry>>,
+    pub send: super::pipeline::channel::Sender<video::Observation>,
     pub device: ID3D11Device,
     pub adapter: display::AdapterId,
     pub source_bounds: crate::protocol::PhysicalRect,
     pub encoding: gpu::Encoding,
-    pub unavailable: Arc<AtomicBool>,
-    pub evidence: Arc<slots::Evidence>,
-    pub reconfigure: SyncSender<FormatRequest>,
+    /// Hardware encoder candidates rejected before `encoding` qualified.
+    pub rejected: usize,
+    pub evidence: super::pipeline::channel::Sender<slots::TimedMark>,
+    pub reconfigure: super::pipeline::channel::Sender<FormatRequest>,
     /// Encoder self-check pictures requested while a format request is pending.
-    pub probes: Receiver<encoder::Probe>,
-    pub pacing: Arc<RwLock<Option<(AdmissionEpoch, slots::Timeline)>>>,
+    pub probes: super::pipeline::channel::Receiver<encoder::Probe>,
 }
 
-pub(super) fn run(
-    selected: &SelectedMonitor, worker: &WorkerSession,
-    frame_policy: &FramePolicy, topology: &display::topology::Topology, borderless: bool, ready: SyncSender<Ready>, video: VideoTarget,
-    png: still_png::Inbox, rows: still_rows::Rows,
-) -> Completion {
+#[cfg(test)]
+use super::context::FramePolicy;
+
+pub(super) struct Setup {
+    pub media: super::context::MediaPolicy,
+    pub selected: SelectedMonitor,
+    pub video: VideoTarget,
+    pub png: still_png::Inbox,
+    pub rows: still_rows::Rows,
+    pub ready: SyncSender<Ready>,
+    pub finished: SyncSender<Completion>,
+}
+
+pub(super) fn run_group(worker: &WorkerSession, #[cfg(test)] policy: &FramePolicy, topology: &display::topology::Topology,
+    borderless: bool, setups: Receiver<Setup>, buffer: readback::BufferInputs) {
     let mut stop = StopOnError(Some(worker));
-    let mut counters = CaptureCounters::default();
-    let mut epochs = Vec::new();
-    let result = capture(selected, worker, frame_policy, topology, borderless, ready, video, png, rows, &mut counters, &mut epochs)
-        .map_err(|error| error.owned_by(FailureComponent::Capture));
-    // A capture-thread failure fails the attempt (§6.2 row 4).
-    if let Err(error) = &result {
+    let Some(capture_wake) = worker.pipeline_notify().bind_capture() else {
+        let error = unavailable("Capture notifications were not initialized");
         worker.report_fault(FaultReport::attempt(&error.to_error(FailureComponent::Capture)));
+        return;
+    };
+    let _apartment = match com_apartment() {
+        Ok(apartment) => apartment,
+        Err(error) => {
+            worker.report_fault(FaultReport::attempt(&error.to_error(FailureComponent::Capture)));
+            return;
+        }
+    };
+    #[cfg(feature = "dev-log")]
+    let _diagnostics = super::gpu_diagnostics::Owner;
+    let mut inputs = Vec::new();
+    let mut signals = Vec::new();
+    for Setup { media, selected, video, png, rows, ready, finished } in setups {
+        inputs.push((selected, video, png, CaptureCounters::default(), Vec::new()));
+        signals.push((media, rows, ready, finished));
     }
-    if result.is_ok() {
-        stop.0 = None;
+    if inputs.is_empty() { return; }
+    let readback::BufferInputs { downloads, selection, wake, png_writes: _ } = buffer;
+    let mut retirements = Vec::new();
+    let mut owners = Vec::new();
+    let mut results = Vec::new();
+    for ((selected, video, png, counters, epochs), (media, rows, ready, finished)) in inputs.iter_mut().zip(signals) {
+        let opened = open_monitor(selected, worker, #[cfg(test)] policy, media, topology, borderless, ready, video, png, rows, wake.clone(), &selection, counters, epochs)
+            .and_then(|mut owner| {
+                owner.readbacks.output = Some(selection.clone());
+                owner.readbacks.downloads = Some((downloads.clone(), worker.pipeline_notify()));
+                if let Some(converter) = &mut owner.video.converter {
+                    converter.downloads = owner.readbacks.downloads.clone();
+                }
+                Ok(owner)
+            });
+        match opened {
+            Ok(owner) => {
+                retirements.push(CompletionGuard { owner: owner.completion.clone(), worker });
+                owners.push(Some(owner));
+                results.push((finished, None));
+            }
+            Err(error) => {
+                worker.report_fault(FaultReport::attempt(&error.to_error(FailureComponent::Capture)));
+                worker.request_stop();
+                owners.push(None);
+                results.push((finished, Some(Err(error))));
+            }
+        }
     }
-    Completion { outcome: result, counters, epochs }
+    let start = if let Some(owner) = owners.iter_mut().flatten().next() {
+        match owner.input_prefix.wait_for_start() {
+            Ok(start) => start,
+            Err(error) => {
+                worker.report_fault(FaultReport::attempt(&error.to_error(FailureComponent::Capture)));
+                worker.request_stop();
+                if let Some(index) = owners.iter().position(Option::is_some) { results[index].1 = Some(Err(error)); }
+                None
+            }
+        }
+    } else { None };
+    let mut states: Vec<_> = owners.iter_mut().zip(&mut results).map(|(owner, (_, result))| {
+        let owner = owner.as_mut()?;
+        let Some(start) = start else {
+            result.get_or_insert(Ok(None));
+            return None;
+        };
+        selection.commands.send(StillCommand::Start(owner.selected.id, start.boundary));
+        Some(MonitorPass::Capturing(CaptureState { start, intake: Intake::new(worker), pause: None }))
+    }).collect();
+    loop {
+        capture_wake.take();
+        let mut active = false;
+        let mut immediate = false;
+        let mut earliest = None;
+        for ((owner, state), (_, result)) in owners.iter_mut().zip(&mut states).zip(&mut results) {
+            let (Some(owner), Some(current)) = (owner.as_mut(), state.as_mut()) else { continue };
+            let poll = match current {
+                MonitorPass::Capturing(capture) => owner.poll_capture(capture),
+                MonitorPass::Stopping(drain) => owner.poll_stop(drain),
+            };
+            match poll {
+                Ok(CapturePoll::Ready) => { immediate = true; active = true; }
+                Ok(CapturePoll::Wait(deadline)) => {
+                    active = true;
+                    if let Some(at) = deadline { earliest = Some(earliest.map_or(at, |old: Instant| old.min(at))); }
+                }
+                Ok(CapturePoll::Closed(Some(prefix))) if matches!(current, MonitorPass::Capturing(_)) => {
+                    // Release any outstanding admission lease before draining this monitor.
+                    *state = None;
+                    *state = Some(MonitorPass::Stopping(owner.begin_stop(prefix)));
+                    immediate = true;
+                    active = true;
+                }
+                Ok(CapturePoll::Closed(cutoff)) => { *state = None; *result = Some(Ok(cutoff)); }
+                Err(error) => {
+                    worker.report_fault(FaultReport::attempt(&error.to_error(FailureComponent::Capture)));
+                    worker.request_stop();
+                    *state = None;
+                    *result = Some(Err(error));
+                }
+            }
+        }
+        if !active { break; }
+        if !immediate {
+            #[cfg(feature = "dev-log")]
+            let _park = owners.iter().flatten().next().map(|owner|
+                owner.video.diagnostics.span(super::video_diagnostics::Stage::CapturePark));
+            capture_wake.wait(earliest);
+        }
+    }
+    drop(states);
+    for (owner, (_, result)) in owners.into_iter().zip(&mut results) {
+        if let Some(owner) = owner {
+            let closing = owner.close_capture(result.take().expect("capture has a terminal outcome"));
+            if closing.is_err() { worker.request_stop(); }
+            *result = Some(closing);
+        }
+    }
+    drop(retirements);
+    drop(downloads);
+    drop(selection);
+    // All still mappings ended in poll before publication.
+    for ((_, _, _, counters, epochs), (finished, result)) in inputs.into_iter().zip(results) {
+        let outcome = result.expect("capture finished").map_err(|error| error.owned_by(FailureComponent::Capture));
+        let _ = finished.send(Completion { outcome, counters, epochs });
+    }
+    stop.0 = None;
 }
 
 /// The admission check that rejected a dequeued frame (`dev-log` only).
@@ -145,6 +270,7 @@ enum Reject {
 
 /// Development log of frame admission: the first rejections in full, then
 /// one line of per-condition counts per second. Inert without `dev-log`.
+#[cfg(feature = "dev-log")]
 #[derive(Default)]
 struct AdmissionLog {
     detailed: u32,
@@ -153,10 +279,26 @@ struct AdmissionLog {
     /// per-second count.
     approval_run: bool,
     approval: u64,
+    before_copy: u64,
+    closed_before: u64,
+    open_rejected: u64,
+    open_monitor: Option<MonitorId>,
+    open_foreground_only: u64,
+    open_admission_only: u64,
+    open_both: u64,
+    open_rejected_copy_us: u128,
+    open_rejected_copy_max_us: u128,
+    open_cleared: u64,
+    new_ban: u64,
+    source_or_stop: u64,
+    elevated_changed: u64,
+    final_ban: u64,
     window_start: Option<Instant>,
-    accepted: bool,
+    /// The capture epoch whose first accepted frame was logged.
+    accepted: Option<AdmissionEpoch>,
 }
 
+#[cfg(feature = "dev-log")]
 impl AdmissionLog {
     const DETAILED: u32 = 20;
     const WINDOW: Duration = Duration::from_secs(1);
@@ -187,8 +329,9 @@ impl AdmissionLog {
         if !crate::devlog::ENABLED {
             return;
         }
-        self.approval += 1;
-        if !std::mem::replace(&mut self.approval_run, true) {
+        if std::mem::replace(&mut self.approval_run, true) {
+            self.approval += 1;
+        } else {
             devlog!("monitor", "frames rejected by approval from: {}", detail());
         }
         self.tick();
@@ -199,16 +342,19 @@ impl AdmissionLog {
         self.approval_run = false;
     }
 
-    fn accept(&mut self, detail: impl FnOnce() -> String) {
-        if crate::devlog::ENABLED && !std::mem::replace(&mut self.accepted, true) {
-            devlog!("monitor", "first frame accepted by time admission: {}", detail());
+    /// The first accepted frame of each capture epoch, after the summary of
+    /// the rejections before it.
+    fn accept(&mut self, epoch: AdmissionEpoch, detail: impl FnOnce() -> String) {
+        if crate::devlog::ENABLED && self.accepted.replace(epoch) != Some(epoch) {
+            self.summarize();
+            devlog!("monitor", "first frame accepted by time admission epoch={}: {}", epoch.0, detail());
         }
     }
 
     fn summarize(&mut self) {
         let approval = std::mem::take(&mut self.approval);
         if approval != 0 {
-            devlog!("monitor", "frames rejected by approval since last summary: {approval}");
+            devlog!("monitor", "further frames rejected by approval since last summary: {approval}");
         }
         if self.counts.iter().any(|&count| count != 0) {
             let [closed, boundary, negative, geometry, monotonic, after] = std::mem::take(&mut self.counts);
@@ -218,10 +364,34 @@ impl AdmissionLog {
     }
 }
 
+#[cfg(feature = "dev-log")]
 impl Drop for AdmissionLog {
     fn drop(&mut self) {
         if crate::devlog::ENABLED {
+            devlog!("wgc_approval", "before_copy={} closed_before={} open_rejected={} open_cleared={} new_ban={} source_or_stop={} elevated_changed={} final_ban={}",
+                self.before_copy, self.closed_before, self.open_rejected, self.open_cleared, self.new_ban,
+                self.source_or_stop, self.elevated_changed, self.final_ban);
+            devlog!("wgc_open", "monitor={:?} foreground_only={} admission_only={} both={} rejected={} copy_total_us={} copy_max_us={}",
+                self.open_monitor.map(|id| id.0), self.open_foreground_only, self.open_admission_only, self.open_both, self.open_rejected,
+                self.open_rejected_copy_us, self.open_rejected_copy_max_us);
             self.summarize();
+        }
+    }
+}
+
+/// The three video pressure conditions of a capture owner (`dev-log` only).
+#[cfg(feature = "dev-log")]
+struct PressureLog {
+    no_input: RunLog,
+    busy: RunLog,
+}
+
+#[cfg(feature = "dev-log")]
+impl Default for PressureLog {
+    fn default() -> Self {
+        Self {
+            no_input: RunLog::new("monitor", "video pressure: no encoder input for converted frame"),
+            busy: RunLog::new("monitor", "video pressure: conversion busy"),
         }
     }
 }
@@ -236,19 +406,22 @@ impl Drop for StopOnError<'_> {
     }
 }
 
-pub(super) fn report_video_ready(worker: &WorkerSession, monitor: MonitorId, encoding: gpu::Encoding) {
+pub(super) fn report_video_ready(worker: &WorkerSession, monitor: MonitorId, encoding: gpu::Encoding, _rejected: usize) {
     let format = encoding.format;
+    #[cfg(feature = "dev-log")]
+    devlog!("video", "encoder ready m{} source={:?} encoded={:?} fps={} software={} rejected_candidates={_rejected}",
+        monitor.0, format.source, format.encoded, format.fps, encoding.software);
     worker.video_ready(crate::session::ReadyVideo {
         monitor, physical_size: format.source, encoded_size: format.encoded, fps: format.fps, software: encoding.software,
     });
 }
 
-fn capture(
-    selected: &SelectedMonitor, worker: &WorkerSession,
-    frame_policy: &FramePolicy, topology: &display::topology::Topology, borderless: bool, ready: SyncSender<Ready>, video: VideoTarget,
-    png: still_png::Inbox, rows: still_rows::Rows, counters: &mut CaptureCounters, epochs: &mut Vec<MonitorCapture>,
-) -> Result<Option<AdmissionBoundary>, ProbeError> {
-    let _apartment = com_apartment()?;
+fn open_monitor<'a>(
+    selected: &'a SelectedMonitor, worker: &'a WorkerSession, #[cfg(test)] frame_policy: &'a FramePolicy, media: super::context::MediaPolicy,
+    topology: &'a display::topology::Topology, borderless: bool, ready: SyncSender<Ready>,
+    video: &'a mut VideoTarget, png: &'a still_png::Inbox, rows: still_rows::Rows, wake: Arc<super::pipeline::Wake>, selection: &super::readback_selection::Input,
+    counters: &'a mut CaptureCounters, epochs: &'a mut Vec<MonitorCapture>,
+) -> Result<CaptureOwner<'a>, ProbeError> {
     if !stage(GraphicsCaptureSession::IsSupported(), "Check screen capture support")? {
         return Err(unavailable("Windows screen capture is unavailable"));
     }
@@ -265,34 +438,64 @@ fn capture(
         return Err(unavailable("The primary display geometry or adapter changed during startup"));
     }
     let device = video.device.clone();
-    let (capture, color, fallback) = wgc::start_monitor(item, &device, size, display.hdr, display.sdr_white.is_some(), borderless)?;
-    report_conversion(worker, selected.id, color, display.sdr_white);
+    let (capture, color, fallback) = wgc::start_monitor(item, &device, size, display.hdr, display.sdr_white.is_some(), borderless, selected.id, 1, worker.pipeline_notify(), Some(worker))?;
+    report_conversion(worker, selected.id, color, display.sdr_white, None);
+    let completion = super::gpu_completion::Owner::new(worker.pipeline_notify());
     let painter = pixels::Painter::new(&device)?;
-    let images = Resources::new(&device, &painter, size, color, display.sdr_white)?;
+    let still_budget = std::rc::Rc::new(readback::Budget::default());
+    let mut images = Resources::new(&device, &painter, size, color, display.sdr_white, &still_budget)?;
+    images.thumbnails.completion = Some(completion.clone());
     counters.native_texture_bytes_peak = images.native.allocation_bytes();
+    #[cfg(any(test, feature = "dev-log"))]
+    { counters.still_cpu_bytes_reserved_peak = images.native.cpu_allocation_bytes(); }
     let mode = metadata(&display, selected, GeometryEpoch(1), CaptureEpoch(1), &capture, color, fallback, true);
     let output = Output::from_native(&display)?;
     epochs.push(mode.clone());
+    video.geometry_updates.send(Some(mode.geometry));
     topology.capture(mode.clone());
-    let converter = gpu::Converter::new(&device, video.encoding)?;
-    let still_budget = Arc::new(readback::Budget::default());
-    let readbacks = readback::Readbacks::new(Arc::clone(&still_budget));
-    let (stills, observations) = stills::Stills::new(rows, still_budget);
-    report_video_ready(worker, selected.id, video.encoding);
+    let mut converter = gpu::Converter::new(&device, video.encoding)?;
+    converter.completion = Some(completion.clone());
+    let mut readbacks = readback::Readbacks::new(std::rc::Rc::clone(&still_budget));
+    readbacks.completion = Some(completion.clone());
+    let (stills, inputs) = stills::Stills::inputs(rows, wake);
+    selection.commands.send(StillCommand::Open(mode.clone(), inputs, png.clone(), clock::qpc()?));
+    report_video_ready(worker, selected.id, video.encoding, video.rejected);
+    let input_prefix = worker.pipeline_notify().connect_capture_prefix(selected.id)
+        .ok_or_else(|| unavailable("Connect the capture admission input"))?;
     ready.try_send(Ready { capture: mode.clone(), stills })
         .map_err(|_| unavailable("The capture coordinator is unavailable"))?;
-    let mut owner = CaptureOwner {
+    let mut power = worker.power().monitor(selected.id, false)
+        .ok_or_else(|| unavailable("Connect capture suspend events"))?;
+    let initial = power.receive();
+    Ok(CaptureOwner {
+        input_prefix, media,
+        completion, #[cfg(test)] pipeline: None, retirement: None, retirement_suspends: SuspendWatch::new(initial),
         format: FormatState::default(),
-        native_capture: Some(capture),
-        observations,
+        native_capture: Some(capture), retiring_capture: None,
         readbacks,
-        video: VideoFeed { target: &video, converter: Some(converter), pending: None, waiting: TimelineWait::default() },
-        output, mode, images, painter, device, interop,
-        selected, worker, frame_policy, topology, borderless, png: &png, counters, epochs,
+        video: VideoFeed {
+            #[cfg(feature = "dev-log")]
+            diagnostics: super::video_diagnostics::Timings::new("video_capture_timing"),
+            target: video, power, suspends: SuspendWatch::new(initial),
+            converter: Some(converter), pending: Default::default(),
+            #[cfg(feature = "dev-log")]
+            pressure: PressureLog::default() },
+        output, mode, images: ResourceSlot(Some(images)), painter, device, interop,
+        selected, worker, #[cfg(test)] frame_policy, topology, borderless, counters, epochs,
         reopen_after: None, reconfiguring: false, frozen_final: None,
-    };
-    let result = owner.run();
-    owner.finish(result)
+        #[cfg(test)] replacement_hook: None,
+    })
+}
+
+struct CompletionGuard<'a> { owner: std::rc::Rc<super::gpu_completion::Owner>, worker: &'a WorkerSession }
+impl Drop for CompletionGuard<'_> {
+    fn drop(&mut self) {
+        if self.owner.has_pending() {
+            // Normal Stop already closed admission; panic/error must do so too.
+            self.worker.request_stop();
+            self.owner.drain();
+        }
+    }
 }
 
 /// The capture owner of one monitor: its WGC capture, its images and stills,
@@ -302,24 +505,30 @@ fn capture(
 /// released when they were locals of `capture`: the format request first, the
 /// device and the capture interop last.
 struct CaptureOwner<'a> {
+    input_prefix: super::pipeline::InputPrefix,
+    retirement: Option<Instant>,
+    retirement_suspends: SuspendWatch,
+    #[cfg(test)]
+    pipeline: Option<super::pipeline::Owner>,
+    completion: std::rc::Rc<super::gpu_completion::Owner>,
     format: FormatState,
     native_capture: Option<wgc::Capture>,
-    observations: stills::Stills,
+    retiring_capture: Option<wgc::Capture>,
     readbacks: readback::Readbacks,
     video: VideoFeed<'a>,
     /// The topology output the capture follows.
     output: Output,
     mode: MonitorCapture,
-    images: Resources,
+    images: ResourceSlot,
     painter: pixels::Painter,
     device: ID3D11Device,
     interop: IGraphicsCaptureItemInterop,
     selected: &'a SelectedMonitor,
     worker: &'a WorkerSession,
-    frame_policy: &'a FramePolicy,
+    #[cfg(test)] frame_policy: &'a FramePolicy,
+    media: super::context::MediaPolicy,
     topology: &'a display::topology::Topology,
     borderless: bool,
-    png: &'a still_png::Inbox,
     counters: &'a mut CaptureCounters,
     epochs: &'a mut Vec<MonitorCapture>,
     /// The QPC at which the capture item closed, until capture resumes.
@@ -328,16 +537,35 @@ struct CaptureOwner<'a> {
     reconfiguring: bool,
     /// At a pause: its boundary, and whether capture was available then.
     frozen_final: Option<(AdmissionBoundary, bool)>,
+    #[cfg(test)] replacement_hook: Option<Box<dyn FnOnce()>>,
 }
 
 /// The capture owner's format request to the video owner (VID-9).
 #[derive(Default)]
 struct FormatState {
+    probe: Option<ProbeState>,
     pending: Option<PendingFormat>,
     /// The last reply found the monitor missing.
     requested_missing: bool,
     /// The topology snapshot a reply rejected: it is not requested again.
     rejected_snapshot: Option<QpcTick>,
+}
+
+enum ProbeState {
+    Checking { reply: encoder::ProbeReply, input: encoder::ProbeInput, recovery: bool },
+    Software(gpu::Converter),
+    // The reply was sent. Capture still owns the map until the CPU finishes.
+    Retiring(encoder::ProbeInput),
+}
+
+impl FormatState {
+    fn release_probe(&mut self) -> Result<bool, ProbeError> {
+        if let Some(ProbeState::Checking { input, .. } | ProbeState::Retiring(input)) = &mut self.probe {
+            if !input.release_discarded_copy()? { return Ok(false); }
+            self.probe = None;
+        }
+        Ok(true)
+    }
 }
 
 /// A request awaiting the video owner's reply.
@@ -354,13 +582,12 @@ struct Intake {
     /// The earliest next dequeue.
     scheduled: Instant,
     sequence: u64,
-    /// The suspends seen by the conversion deadline.
-    suspends: SuspendWatch,
     /// The WGC time of the last frame taken.
     last_source: Option<i64>,
     /// The QPC of the latest geometry change: earlier content is rejected.
     geometry_after: Option<QpcTick>,
     next_device_check: Instant,
+    #[cfg(feature = "dev-log")]
     log: AdmissionLog,
 }
 
@@ -368,8 +595,8 @@ impl Intake {
     fn new(worker: &WorkerSession) -> Self {
         Self {
             interval: capture_interval(worker), scheduled: Instant::now(), sequence: 0,
-            suspends: SuspendWatch::new(worker.suspend_marks()), last_source: None, geometry_after: None,
-            next_device_check: Instant::now(), log: AdmissionLog::default(),
+            last_source: None, geometry_after: None,
+            next_device_check: Instant::now(), #[cfg(feature = "dev-log")] log: AdmissionLog::default(),
         }
     }
 }
@@ -380,160 +607,304 @@ struct Admitted {
     receipt: Receipt,
     wgc_time_100ns: i64,
     source_time: SessionTimeUs,
-    dequeued_time: SessionTimeUs,
     /// The frame's receipt: max(dequeue, source).
     recv_time: SessionTimeUs,
 }
 
+enum PauseStage {
+    Draining,
+    Retiring { until: Instant, suspends: SuspendWatch },
+    AwaitReopen,
+}
+
+enum PausePoll { Wait(Option<Instant>), Resumed(RecordingStart), Stopped }
+
+enum MonitorPass { Capturing(CaptureState), Stopping(StopDrain) }
+
+struct StopDrain {
+    prefix: AdmissionBoundary,
+}
+
+struct CaptureState {
+    start: RecordingStart,
+    intake: Intake,
+    pause: Option<(AdmissionBoundary, PauseStage)>,
+}
+
+enum CapturePoll {
+    Closed(Option<AdmissionBoundary>),
+    Ready,
+    Wait(Option<Instant>),
+}
+
 impl CaptureOwner<'_> {
-    fn run(&mut self) -> Result<Option<AdmissionBoundary>, ProbeError> {
-        let Some(start) = self.worker.wait_for_start()? else { return Ok(None) };
-        self.observations.arm_start(start.boundary, self.mode.geometry.id);
-        let mut intake = Intake::new(self.worker);
-        loop {
-            let open = match self.worker.admit()? {
-                Admission::Closed(Some(cutoff)) if self.worker.pause_pending(cutoff) => {
-                    if !self.on_pause(cutoff)? {
-                        return Ok(Some(cutoff));
-                    }
-                    intake.scheduled = Instant::now();
-                    continue;
+    fn poll_capture(&mut self, state: &mut CaptureState) -> Result<CapturePoll, ProbeError> {
+        #[cfg(test)]
+        if let Some(pipeline) = &self.pipeline { pipeline.service(); }
+        if let Some((cutoff, stage)) = &mut state.pause {
+            return match self.poll_pause(*cutoff, stage, state.start.clock)? {
+                PausePoll::Stopped => Ok(CapturePoll::Closed(Some(*cutoff))),
+                PausePoll::Resumed(start) => {
+                    state.start = start;
+                    state.pause = None;
+                    state.intake.scheduled = Instant::now();
+                    Ok(CapturePoll::Ready)
                 }
-                Admission::Closed(cutoff) => return Ok(cutoff),
-                Admission::Open(receipt) => receipt,
-                Admission::Starting => return Err(unavailable("Capture admission reopened without a boundary")),
+                PausePoll::Wait(deadline) => Ok(CapturePoll::Wait(deadline)),
             };
-            let now = Instant::now();
-            self.check_device(&mut intake, now)?;
-            let now_session = open.clock.time(open.qpc)?;
-            let snapshot = self.topology.snapshot();
-            let latest = snapshot.as_ref().and_then(|snapshot| snapshot.output(&self.selected.key).map(|output| output.cloned()));
-            let item_closed = self.native_capture.as_ref().is_some_and(wgc::Capture::item_closed);
-            if item_closed || matches!(latest, Some(None)) && self.native_capture.is_some() {
-                self.on_capture_lost(item_closed)?;
-            }
-            let active_geometry = self.on_format_reply(snapshot.as_deref(), latest.as_ref(), &mut intake)?;
-            let latest = if self.format.requested_missing && self.reopen_after.zip(snapshot.as_ref())
-                .is_some_and(|(closed, snapshot)| snapshot.received <= closed)
-            {
-                Some(None)
-            } else { latest };
-            let present = latest.as_ref().and_then(Option::as_ref);
-            let format_changed = present.is_some_and(|target| {
-                self.native_capture.is_none() || self.reconfiguring || !same_format(&self.output, target)
-            });
-            let missing = self.native_capture.is_none();
-            self.request_format(snapshot.as_deref(), present, format_changed, now_session)?;
-            if missing || format_changed || self.format.pending.is_some() {
-                self.serve_reconfiguring(now, now_session)?;
-                thread::park_timeout(RECONFIGURE_POLL);
-                continue;
-            }
-            let Some(size) = self.native_capture.as_ref().map(|capture| capture.size) else { continue };
-            if active_geometry.is_none() && let Some(current) = present && self.output != *current {
-                self.on_geometry_change(current, &mut intake)?;
-            }
-            let epoch = open.boundary.epoch;
-            let timeline = self.video.timeline(epoch);
-            if let Some(timeline) = timeline {
-                self.video.release_waiting(timeline, epoch, size, now, self.counters)?;
-            }
-            let elevated = self.worker.elevated_epoch(epoch);
-            if !elevated {
-                self.step_stills(epoch, now_session);
-            }
-            self.readbacks.poll(&self.images.native, now)?;
-            self.observations.work(&self.device, &self.images.native, &mut self.readbacks, self.png, now_session, now)?;
-            self.poll_thumbnails(timeline, epoch)?;
-            if self.video.target.unavailable.load(Ordering::Acquire) {
-                self.video.discard(self.counters);
-                self.video.converter = None;
-            }
-            // Time asleep does not count against the conversion bound (D-5 A).
-            if intake.suspends.slept(self.worker.suspend_marks()) {
-                self.video.restart_deadline();
-            }
-            if self.video.deliver(&open, self.frame_policy, &self.images.native, timeline, now, self.counters)? {
-                thread::park_timeout(APPROVAL_POLL);
-                continue;
-            }
-            if let Ok(approval) = self.frame_policy.try_current(epoch, now_session) {
-                self.images.release_staged(approval.as_ref(), now_session, &self.painter, &mut self.video, timeline,
-                    size, now, self.counters)?;
-            }
-            if elevated {
-                self.step_stills(epoch, now_session);
-            }
-            let sleep = if self.video.pending.is_some() || self.images.thumbnails.has_pending() || self.readbacks.has_pending() {
-                BUSY_POLL
-            } else {
-                IDLE_POLL
-            };
-            if now < intake.scheduled {
-                thread::park_timeout(intake.scheduled.duration_since(now).min(sleep));
-                continue;
-            }
-            let Some(capture) = &self.native_capture else { continue };
-            let Some(borrowed) = capture.newest()? else {
-                thread::park_timeout(sleep);
-                continue;
-            };
-            // Receipt is sampled by WGC at dequeue, before this admission check.
-            self.counters.frames_dequeued = self.counters.frames_dequeued.saturating_add(1);
-            let Ok(frame) = self.admit_frame(&borrowed, &open, &mut intake)? else {
-                self.counters.rejected_time_or_epoch = self.counters.rejected_time_or_epoch.saturating_add(1);
-                borrowed.close()?;
-                continue;
-            };
-            let Some(approval) = self.await_approval(&frame, &mut intake.log)? else {
-                self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
-                borrowed.close()?;
-                intake.scheduled = now + intake.interval;
-                continue;
-            };
-            intake.log.approved();
-            self.take_frame(borrowed, frame, approval, timeline, size, now, &mut intake)?;
         }
+        self.completion.service()?;
+        self.update_retirement()?;
+        let start = state.start;
+        if let Some(cutoff) = self.input_prefix.epoch_cutoff(start.boundary, "Capture admission changed without closure")? {
+            if self.input_prefix.pending(cutoff) {
+                state.pause = Some((cutoff, self.begin_pause(cutoff)));
+                return Ok(CapturePoll::Ready);
+            }
+            return Ok(CapturePoll::Closed(Some(cutoff)));
+        }
+        let qpc = clock::qpc()?;
+        if qpc < start.boundary.qpc { return Err(unavailable("QPC moved backward before the opening boundary")); }
+        let open = Receipt { clock: start.clock, qpc, boundary: start.boundary, tick_anchor: None };
+        self.poll_open(open, &mut state.intake)
     }
 
-    /// Close capture after the loop: Stop drains its boundary's stills, then
-    /// the readbacks and the WGC capture close.
-    fn finish(mut self, result: Result<Option<AdmissionBoundary>, ProbeError>) -> Result<Option<AdmissionBoundary>, ProbeError> {
-        self.video.end_loop();
-        let result = result.and_then(|exit| {
-            if let Some(cutoff) = exit {
-                let capture_available = self.frozen_final.filter(|(boundary, _)| *boundary == cutoff).map_or_else(
-                    || self.native_capture.as_ref().is_some_and(|capture| !capture.item_closed()) && !self.reconfiguring,
-                    |(_, available)| available,
-                );
-                finish_stills(self.worker, cutoff, self.worker.stop_boundary().unwrap_or(cutoff), true, capture_available,
-                    &self.mode, &self.device, &self.images.native, &mut self.observations, &mut self.readbacks, self.png)?;
-            }
-            Ok(exit)
+    /// Service this monitor once. The caller owns the wait between passes.
+    fn poll_open(&mut self, open: Receipt, intake: &mut Intake) -> Result<CapturePoll, ProbeError> {
+        #[cfg(feature = "dev-log")]
+        let _iteration = self.video.diagnostics.span(super::video_diagnostics::Stage::CaptureIteration);
+        #[cfg(feature = "dev-log")]
+        super::gpu_diagnostics::poll();
+        let now = Instant::now();
+        self.check_device(intake, now)?;
+        let now_session = open.clock.time(open.qpc)?;
+        let snapshot = self.topology.snapshot();
+        let latest = snapshot.as_ref().and_then(|snapshot| snapshot.output(&self.selected.key));
+        let item_closed = self.native_capture.as_ref().is_some_and(wgc::Capture::item_closed);
+        if item_closed || matches!(latest, Some(None)) && self.native_capture.is_some() {
+            self.on_capture_lost(item_closed)?;
+        }
+        if self.retiring_capture.as_ref().is_some_and(wgc::Capture::frames_returned) {
+            if let Some(old) = self.retiring_capture.take() { old.close()?; }
+        }
+        let active_geometry = self.on_format_reply(snapshot.as_deref(), latest, intake)?;
+        let latest = if self.format.requested_missing && self.reopen_after.zip(snapshot.as_ref())
+            .is_some_and(|(closed, snapshot)| snapshot.received <= closed)
+        {
+            Some(None)
+        } else { latest };
+        let present = latest.flatten();
+        let format_changed = present.is_some_and(|target| {
+            self.native_capture.is_none() || self.reconfiguring || !same_format(&self.output, target)
         });
+        let missing = self.native_capture.is_none();
+        self.request_format(snapshot.as_deref(), present, format_changed, now_session)?;
+        if missing || format_changed || self.format.pending.is_some() {
+            self.serve_reconfiguring(now)?;
+            return self.next_capture_wait(intake, false);
+        }
+        let Some(size) = self.native_capture.as_ref().map(|capture| capture.size) else { return Ok(CapturePoll::Ready) };
+        if active_geometry.is_none() && let Some(current) = present && self.output != *current {
+            self.on_geometry_change(current, intake)?;
+        }
+        self.service_ready(open, now)?;
+        // Drain admitted native frames even while the next WGC dequeue is paced.
+        timed_video!(self.video.diagnostics, CapturePrepare,
+            self.readbacks.queue_oldest(&self.device, &mut self.images.native))?;
+        if self.images.native.free_destinations() == 0 {
+            return self.next_capture_wait(intake, false);
+        }
+        if Instant::now() < intake.scheduled {
+            return self.next_capture_wait(intake, true);
+        }
+        let Some(capture) = &mut self.native_capture else { return Ok(CapturePoll::Ready) };
+        let Some(borrowed) = timed_video!(self.video.diagnostics, CaptureDequeue, capture.newest())? else {
+            return self.next_capture_wait(intake, false);
+        };
+        // Receipt is sampled by WGC at dequeue, before this admission check.
+        self.counters.frames_dequeued = self.counters.frames_dequeued.saturating_add(1);
+        let Ok(frame) = self.admit_frame(&borrowed, &open, intake)? else {
+            self.counters.rejected_time_or_epoch = self.counters.rejected_time_or_epoch.saturating_add(1);
+            borrowed.return_ready()?;
+            return Ok(CapturePoll::Ready);
+        };
+        let Some(source) = self.input_prefix.capture_source(open.boundary.epoch).filter(|_| !self.worker.closing()) else {
+            borrowed.return_ready()?;
+            self.counters.rejected_time_or_epoch = self.counters.rejected_time_or_epoch.saturating_add(1);
+            intake.scheduled = Instant::now() + intake.interval;
+            return Ok(CapturePoll::Ready);
+        };
+        let binding = if source == crate::package::metadata::SelectedSourceKind::Elevated {
+            let at = open.clock.time(clock::qpc()?)?;
+            let Some(binding) = self.media.latest().elevated().filter(|v| v.capture_visit_at(open.boundary.epoch, frame.source_time, at)) else {
+                self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
+                #[cfg(feature = "dev-log")]
+                intake.log.reject_approval(|| "elevated visit unavailable".to_owned());
+                borrowed.return_ready()?;
+                intake.scheduled = Instant::now() + intake.interval;
+                return Ok(CapturePoll::Ready);
+            };
+            Some(binding.clone())
+        } else { None };
+        timed_video!(self.video.diagnostics, CaptureTake,
+            self.take_frame(borrowed, frame, source, binding, size, Instant::now(), intake))?;
+        Ok(CapturePoll::Ready)
+    }
+
+    /// One service pass shared by the capture loop and integration probes.
+    fn service_ready(&mut self, open: Receipt, now: Instant) -> Result<(), ProbeError> {
+        let epoch = open.boundary.epoch;
+        self.service_probe(false)?;
+        self.readbacks.bans = self.media.latest().bans.clone();
+        if self.video.target.probes.is_closed() {
+            if matches!(self.format.probe, Some(ProbeState::Software(_))) { self.format.probe = None; }
+            self.video.discard(self.counters);
+            if self.video.discarded_copy_released()? { self.video.converter = None; }
+        }
+        timed_video!(self.video.diagnostics, CaptureReadbacks, {
+            self.readbacks.poll(&self.images.native, now)?;
+        });
+        timed_video!(self.video.diagnostics, CaptureThumbnails, self.poll_thumbnails(epoch))?;
+        timed_video!(self.video.diagnostics, CaptureDeliver,
+            self.video.deliver(&open, Instant::now(), self.counters, &self.media.latest().bans))?;
+        Ok(())
+    }
+
+    fn update_retirement(&mut self) -> Result<(), ProbeError> {
+        let slept = self.retirement_suspends.slept(self.video.power.receive());
+        if self.completion.retiring() {
+            let until = self.retirement.get_or_insert_with(|| Instant::now() + CONVERSION_DEADLINE);
+            if slept { *until = Instant::now() + CONVERSION_DEADLINE; }
+            if Instant::now() >= *until { return Err(unavailable("The retired GPU generation did not complete")); }
+        } else { self.retirement = None; }
+        Ok(())
+    }
+
+    fn next_capture_wait(&mut self, intake: &Intake, pacing: bool) -> Result<CapturePoll, ProbeError> {
+        self.update_retirement()?;
+        let mut deadline: Option<Instant> = None;
+        let mut offer = |at: Instant| { deadline = Some(deadline.map_or(at, |old| old.min(at))); };
+        if pacing { offer(intake.scheduled); }
+        if let Some(at) = self.retirement { offer(at); }
+        if self.native_capture.is_some() { offer(intake.next_device_check); }
+        for pending in self.video.pending.iter().flatten() { offer(pending.deadline); }
+        if let Some(at) = self.readbacks.deadline() { offer(at); }
+        if let Some(ProbeState::Checking { input, .. }) = &self.format.probe { offer(input.deadline); }
+        drop(offer);
+        Ok(CapturePoll::Wait(deadline))
+    }
+
+    fn begin_stop(&mut self, prefix: AdmissionBoundary) -> StopDrain {
+        self.video.end_loop();
+        let cutoff = self.input_prefix.stop_receipt().unwrap_or(prefix);
+        let available = self.frozen_final.filter(|(boundary, _)| *boundary == prefix).map_or_else(
+            || self.native_capture.as_ref().is_some_and(|capture| !capture.item_closed()) && !self.reconfiguring,
+            |(_, available)| available,
+        );
+        let limits = self.input_prefix.latest_limits();
+        self.still_command(StillCommand::Boundary { monitor: self.selected.id, prefix, cutoff, available, stop: Some(limits) });
+        StopDrain { prefix }
+    }
+
+    fn poll_stop(&mut self, drain: &StopDrain) -> Result<CapturePoll, ProbeError> {
+        #[cfg(test)]
+        if let Some(pipeline) = &self.pipeline { pipeline.service(); }
+        if self.drain_native()? { return Ok(CapturePoll::Wait(self.readbacks.deadline())); }
+        Ok(CapturePoll::Closed(Some(drain.prefix)))
+    }
+
+    fn drain_native(&mut self) -> Result<bool, ProbeError> {
+        self.readbacks.bans = self.media.latest().bans.clone();
+        self.readbacks.poll(&self.images.native, Instant::now())?;
+        self.readbacks.queue_oldest(&self.device, &mut self.images.native)?;
+        Ok(self.readbacks.has_pending() || self.images.native.oldest_native().is_some())
+    }
+
+    #[cfg(test)]
+    fn finish(mut self, result: Result<Option<AdmissionBoundary>, ProbeError>) -> Result<Option<AdmissionBoundary>, ProbeError> {
+        let result = result.and_then(|boundary| {
+            if let Some(prefix) = boundary {
+                let drain = self.begin_stop(prefix);
+                while let CapturePoll::Wait(next) = self.poll_stop(&drain)? {
+                    wait_pipeline(self.pipeline.as_ref(), next);
+                }
+            }
+            Ok(boundary)
+        });
+        self.close_capture(result)
+    }
+
+    fn close_capture(mut self, result: Result<Option<AdmissionBoundary>, ProbeError>) -> Result<Option<AdmissionBoundary>, ProbeError> {
+        // The video owner may still drain these channels after capture stops.
+        #[cfg(feature = "dev-log")]
+        devlog!("capture", "capture_exit monitor={} observations={:?} evidence={:?}",
+            self.selected.id.0, self.video.target.send.counts(), self.video.target.evidence.counts());
+        #[cfg(feature = "dev-log")]
+        devlog!("capture", "capture_exit monitor={} geometry={:?} reconfigure={:?} probes={:?}",
+            self.selected.id.0, self.video.target.geometry_updates.counts(),
+            self.video.target.reconfigure.counts(), self.video.target.probes.counts());
+        self.video.end_loop();
+        if self.images.0.is_none() {
+            // A replacement allocation failed after releasing the old pool.
+            // There are no native resources on which to perform a final drain.
+            self.readbacks.close(readback::Rejected::CaptureFailed);
+            let error = result.err().unwrap_or_else(|| unavailable("Capture resources are unavailable during finalization"));
+            self.worker.report_fault(FaultReport::attempt(&error.to_error(FailureComponent::Capture)));
+            if let Some(capture) = self.native_capture.take() { let _ = capture.close(); }
+            return Err(error);
+        }
+        #[cfg(any(test, feature = "dev-log"))]
+        {
+            (self.counters.still_readbacks_completed, self.counters.still_readback_max_us, self.counters.still_map_copy_max_us) = self.readbacks.budget().statistics();
+        }
         self.readbacks.close(if result.is_ok() { readback::Rejected::Closed } else { readback::Rejected::CaptureFailed });
-        let close = self.native_capture.take().map_or(Ok(()), wgc::Capture::close);
+        // Report before terminal retirement, so the controller can finish with
+        // failure while a hung driver remains owned by this recording worker.
+        if let Err(error) = &result {
+            self.worker.report_fault(FaultReport::attempt(&error.to_error(FailureComponent::Capture)));
+        }
+        let close = self.native_capture.take().or_else(|| self.retiring_capture.take()).map_or(Ok(()), wgc::Capture::close);
         result.and_then(|result| close.map(|()| result))
     }
 
-    /// A pause boundary: drop the video work, drain the boundary's stills and
-    /// wait for the reopening. Returns false when the recording stopped instead.
-    fn on_pause(&mut self, cutoff: AdmissionBoundary) -> Result<bool, ProbeError> {
+    fn begin_pause(&mut self, cutoff: AdmissionBoundary) -> PauseStage {
         self.frozen_final = Some((cutoff, self.native_capture.as_ref().is_some_and(|capture| !capture.item_closed())
             && !self.reconfiguring));
         self.video.discard(self.counters);
-        self.images.native.clear_staged();
-        finish_stills(self.worker, cutoff, cutoff, false, false, &self.mode, &self.device, &self.images.native,
-            &mut self.observations, &mut self.readbacks, self.png)?;
-        self.worker.finish_pause(cutoff, PauseProducer::Capture(self.selected.id));
-        let Some(opened) = self.worker.wait_for_reopen(cutoff)? else {
-            return Ok(false);
-        };
+        self.images.thumbnails.cancel();
+        self.still_command(StillCommand::Boundary { monitor: self.selected.id, prefix: cutoff, cutoff,
+            available: false, stop: None });
+        PauseStage::Draining
+    }
+
+    fn poll_pause(&mut self, cutoff: AdmissionBoundary, stage: &mut PauseStage, clock: crate::protocol::ClockOrigin) -> Result<PausePoll, ProbeError> {
+        if let PauseStage::Draining = stage {
+            if self.drain_native()? { return Ok(PausePoll::Wait(self.readbacks.deadline())); }
+            self.readbacks.flush_diagnostics();
+            *stage = PauseStage::Retiring { until: Instant::now() + CONVERSION_DEADLINE,
+                suspends: SuspendWatch::new(self.video.power.receive()) };
+        }
+        if let PauseStage::Retiring { until, suspends } = stage {
+            self.completion.service()?;
+            let probe_busy = !self.format.release_probe()?;
+            if self.completion.has_pending() || probe_busy || !self.video.discarded_copy_released()? {
+                if suspends.slept(self.video.power.receive()) { *until = Instant::now() + CONVERSION_DEADLINE; }
+                if Instant::now() >= *until { return Err(unavailable("The destination GPU retirement timed out")); }
+                return Ok(PausePoll::Wait(Some(*until)));
+            }
+            self.worker.finish_pause(cutoff, PauseProducer::Capture(self.selected.id));
+            *stage = PauseStage::AwaitReopen;
+        }
+        #[cfg(test)]
+        if let Some(pipeline) = &self.pipeline { pipeline.service(); }
+        let Some(reopened) = self.input_prefix.try_reopen(cutoff, clock)? else { return Ok(PausePoll::Wait(None)) };
+        let Some(opened) = reopened else { return Ok(PausePoll::Stopped) };
         self.frozen_final = None;
         self.images.native.clear_history();
         self.images.thumbnails = pixels::Thumbnails::new(&self.device, &self.painter)?;
-        self.observations.arm_start(opened.boundary, self.mode.geometry.id);
-        Ok(true)
+        self.images.thumbnails.completion = Some(self.completion.clone());
+        self.still_command(StillCommand::Resume(self.selected.id, opened.boundary));
+        Ok(PausePoll::Resumed(opened))
     }
 
     fn check_device(&mut self, intake: &mut Intake, now: Instant) -> Result<(), ProbeError> {
@@ -549,14 +920,16 @@ impl CaptureOwner<'_> {
     /// The capture item closed or the monitor left the topology: capture
     /// stops under a new geometry epoch until the monitor is requested again.
     fn on_capture_lost(&mut self, item_closed: bool) -> Result<(), ProbeError> {
-        if item_closed { self.reopen_after = Some(clock::qpc()?); }
+        let changed = clock::qpc()?;
+        if item_closed { self.reopen_after = Some(changed); }
         self.mode.geometry.id.epoch = next_geometry(self.mode.geometry.id.epoch)?;
+        self.video.target.geometry_updates.send(None);
         self.topology.missing(self.mode.geometry.id);
-        if let Some(capture) = self.native_capture.take() { capture.close()?; }
-        self.observations.geometry_changed(self.mode.geometry.id);
+        self.retiring_capture = self.native_capture.take();
+        self.still_command(StillCommand::Mode(self.mode.clone(), changed));
         self.video.discard(self.counters);
-        self.images.native.clear_staged();
-        self.video.converter = None;
+        self.images.thumbnails.cancel();
+        if self.video.discarded_copy_released()? { self.video.converter = None; }
         self.reconfiguring = false;
         Ok(())
     }
@@ -564,14 +937,24 @@ impl CaptureOwner<'_> {
     /// Take the video owner's reply to a pending format request. Returns the
     /// QPC of the geometry change once the new output is captured.
     fn on_format_reply(
-        &mut self, snapshot: Option<&Snapshot>, latest: Option<&Option<Output>>, intake: &mut Intake,
+        &mut self, snapshot: Option<&Snapshot>, latest: Option<Option<&Output>>, intake: &mut Intake,
     ) -> Result<Option<QpcTick>, ProbeError> {
-        let Some(pending) = &self.format.pending else { return Ok(None) };
+        let Some(pending) = &mut self.format.pending else { return Ok(None) };
+        // Retire native GPU work before replacing the device and textures.
+        if self.images.native.oldest_native().is_some() || self.readbacks.has_pending() || self.completion.has_pending()
+            || !self.video.discarded_copy_released()? { return Ok(None); }
+        // Old unconfirmed history is no longer selectable in the new epoch.
+        self.images.native.clear_history();
+        // The capture owner alone dequeues. While a format request is pending
+        // no new lease can appear after this check. Final release wakes WGC.
+        if self.retiring_capture.is_some() || self.native_capture.as_ref().is_some_and(|capture| !capture.frames_returned()) {
+            return Ok(None);
+        }
         let reply = match pending.reply.try_recv() {
             Ok(reply) => reply,
             Err(TryRecvError::Empty) => return Ok(None),
             Err(TryRecvError::Disconnected) => {
-                if !self.video.target.unavailable.load(Ordering::Acquire) {
+                if !self.video.target.probes.is_closed() {
                     return Err(unavailable("The monitor's video format owner is unavailable"));
                 }
                 self.format.pending = None;
@@ -583,7 +966,7 @@ impl CaptureOwner<'_> {
         match reply {
             FormatReply::Ready { device, encoding, output } => {
                 self.format.requested_missing = false;
-                let active = if latest.is_some_and(|current| current.as_ref() == Some(&output))
+                let active = if latest == Some(Some(&output))
                     && !self.native_capture.as_ref().is_some_and(wgc::Capture::item_closed)
                 {
                     self.activate(device, encoding, output, intake)?
@@ -596,10 +979,14 @@ impl CaptureOwner<'_> {
                 Ok(active)
             }
             FormatReply::Missing => {
+                #[cfg(feature = "dev-log")]
+                devlog!("video", "format reply m{} Missing: the monitor has no output or device", self.mode.geometry.id.monitor.0);
                 self.format.requested_missing = true;
                 Ok(None)
             }
             FormatReply::ChangedAgain => {
+                #[cfg(feature = "dev-log")]
+                devlog!("video", "format reply m{} ChangedAgain", self.mode.geometry.id.monitor.0);
                 self.format.rejected_snapshot = received;
                 Ok(None)
             }
@@ -620,7 +1007,6 @@ impl CaptureOwner<'_> {
         let same_item = self.native_capture.is_some() && self.output.same_item(&target);
         if !same_item {
             if let Some(old) = self.native_capture.take() { old.close()?; }
-            self.observations.expire_native_epoch();
             self.readbacks.cancel_epoch(readback::Rejected::EpochMismatch);
             self.device = configured;
             self.painter = pixels::Painter::new(&self.device)?;
@@ -633,29 +1019,53 @@ impl CaptureOwner<'_> {
         } else {
             let item: GraphicsCaptureItem = stage(unsafe { self.interop.CreateForMonitor(actual.handle) },
                 "Create the returned monitor capture item")?;
-            wgc::start_monitor(item, &self.device, size, actual.hdr, actual.sdr_white.is_some(), self.borderless)?
+            wgc::start_monitor(item, &self.device, size, actual.hdr, actual.sdr_white.is_some(), self.borderless, self.selected.id, u64::from(epoch.0), self.worker.pipeline_notify(), Some(self.worker))?
         };
         self.mode = metadata(&actual, self.selected, next, epoch, &capture, color, fallback, encoding.is_some());
-        report_conversion(self.worker, self.selected.id, color, actual.sdr_white);
+        report_conversion(self.worker, self.selected.id, color, actual.sdr_white, Some(&mut self.input_prefix));
         if same_item {
-            self.observations.expire_native_epoch();
             self.readbacks.cancel_epoch(readback::Rejected::EpochMismatch);
         }
-        self.images = Resources::new(&self.device, &self.painter, size, color, actual.sdr_white)?;
-        self.video.converter = encoding.map(|encoding| gpu::Converter::new(&self.device, encoding)).transpose()?;
+        self.replace_resources(size, color, actual.sdr_white, encoding)?;
         self.native_capture = Some(capture);
         self.output = target;
         self.video.discard(self.counters);
         intake.last_source = None;
         let changed = clock::qpc()?;
         intake.geometry_after = Some(changed);
-        self.observations.geometry_changed(self.mode.geometry.id);
+        self.still_command(StillCommand::Mode(self.mode.clone(), changed));
         self.epochs.push(self.mode.clone());
+        self.video.target.geometry_updates.send(Some(self.mode.geometry));
         self.topology.capture(self.mode.clone());
         self.counters.native_texture_bytes_peak = self.counters.native_texture_bytes_peak.max(self.images.native.allocation_bytes());
+        #[cfg(any(test, feature = "dev-log"))]
+        { self.counters.still_cpu_bytes_reserved_peak = self.counters.still_cpu_bytes_reserved_peak.max(self.images.native.cpu_allocation_bytes()); }
         self.reconfiguring = false;
         self.reopen_after = None;
         Ok(Some(changed))
+    }
+
+    /// Replace the retired resource pool before activating the next format.
+    fn replace_resources(&mut self, size: SizeInt32, color: CaptureColor,
+        white: Option<std::num::NonZeroU32>, encoding: Option<gpu::Encoding>) -> Result<(), ProbeError> {
+        // Release idle storage first. Old PNG jobs own their checked-out
+        // buffers independently of the 22 destinations in the new stock.
+        drop(self.images.0.take());
+        #[cfg(test)]
+        if let Some(hook) = self.replacement_hook.take() { hook(); }
+        let mut images = Resources::new(&self.device, &self.painter, size, color, white, self.readbacks.budget())?;
+        images.thumbnails.completion = Some(self.completion.clone());
+        self.images = ResourceSlot(Some(images));
+        self.replace_converter(encoding)
+    }
+
+    fn replace_converter(&mut self, encoding: Option<gpu::Encoding>) -> Result<(), ProbeError> {
+        self.video.converter = encoding.map(|encoding| gpu::Converter::new(&self.device, encoding)).transpose()?;
+        if let Some(converter) = &mut self.video.converter {
+            converter.completion = Some(self.completion.clone());
+            converter.downloads = self.readbacks.downloads.clone();
+        }
+        Ok(())
     }
 
     /// Ask the video owner for the missing monitor or a changed output,
@@ -681,37 +1091,89 @@ impl CaptureOwner<'_> {
         };
         let (reply, result) = sync_channel(1);
         let sent = request_device.clone()
-            .map(|device| self.video.target.reconfigure.try_send(FormatRequest { at: now_session, output: target, device, reply }));
+            .map(|device| self.video.target.reconfigure.send_counted(FormatRequest { at: now_session, output: target, device, reply }, |_| ()));
         match sent {
             None => self.format.rejected_snapshot = received,
-            Some(Ok(())) => {
+            Some(super::pipeline::channel::Delivery::Queued | super::pipeline::channel::Delivery::Evicted(())) => {
+                self.still_command(StillCommand::Retire(self.mode.geometry.id, now_session));
                 self.format.pending = Some(PendingFormat { reply: result, probe_device: request_device.flatten() });
                 if !needs_missing && !self.reconfiguring {
+                    self.video.target.geometry_updates.send(None);
                     self.topology.reconfiguring(self.mode.geometry.id);
                     self.reconfiguring = true;
                 }
                 self.video.discard(self.counters);
-                self.images.native.clear_staged();
+                self.images.thumbnails.cancel();
             }
-            Some(Err(TrySendError::Full(_))) => {}
-            Some(Err(TrySendError::Disconnected(_))) => return Err(unavailable("The video format owner closed unexpectedly")),
+            Some(super::pipeline::channel::Delivery::Closed) => return Err(unavailable("The video format owner closed unexpectedly")),
         }
         Ok(())
     }
 
-    /// While the monitor is missing or reconfiguring, the stills keep working
-    /// and the video owner's self-check pictures are converted here (VID-12).
-    fn serve_reconfiguring(&mut self, now: Instant, now_session: SessionTimeUs) -> Result<(), ProbeError> {
-        if let Some(PendingFormat { probe_device: Some(probe_device), .. }) = &self.format.pending {
-            // The video owner qualifies the new format's encoder with
-            // pictures converted on this thread (VID-12).
-            while let Ok(probe) = self.video.target.probes.try_recv() {
-                let _ = probe.reply.try_send(encoder::probe_input(probe_device, probe.encoding));
+    /// One conversion slot for both topology selection and live fallback.
+    fn service_probe(&mut self, changing: bool) -> Result<(), ProbeError> {
+        use encoder::Probe;
+        let available = match self.format.probe {
+            Some(ProbeState::Checking { .. }) => false,
+            Some(ProbeState::Retiring(_)) => self.format.release_probe()?,
+            _ => true,
+        };
+        if available && !self.video.target.probes.is_empty()
+            && self.completion.available(super::gpu_completion::Kind::Conversion)
+            && let Ok(request) = self.video.target.probes.try_recv()
+        {
+            match request {
+                Probe::InstallSoftware(encoding) => {
+                    let Some(ProbeState::Software(converter)) = self.format.probe.take() else {
+                        return Err(unavailable("The qualified software converter is missing"));
+                    };
+                    if !changing {
+                        // Only the hardware converter is replaced. It has no CPU mapping.
+                        self.video.discard(self.counters);
+                        self.video.converter = Some(converter);
+                        self.video.target.encoding = encoding;
+                    }
+                }
+                Probe::Picture { encoding, reply, recovery } => {
+                    let device = if recovery && !changing { Some(&self.device) }
+                        else if !recovery && changing { self.format.pending.as_ref().and_then(|p| p.probe_device.as_ref()) }
+                        else { None };
+                    self.format.probe = None;
+                    if let Some(device) = device {
+                        match encoder::ProbeInput::start(device, encoding, Some(self.completion.clone()), self.readbacks.downloads.clone()) {
+                            Ok(input) => self.format.probe = Some(ProbeState::Checking { reply, input, recovery }),
+                            Err(error) => reply.send(Err(error)),
+                        }
+                    } else {
+                        reply.send(Err(encoder::interruption()));
+                    }
+                }
             }
         }
+        if let Some(ProbeState::Checking { input, .. }) = &mut self.format.probe
+            && let Some(result) = input.poll().transpose() {
+            let Some(ProbeState::Checking { reply, input, recovery }) = self.format.probe.take() else { unreachable!() };
+            let result = if recovery == changing { Err(encoder::interruption()) } else { result };
+            match result {
+                Ok(picture) => {
+                    if recovery { self.format.probe = Some(ProbeState::Software(input.into_converter())); }
+                    reply.send(Ok(picture));
+                }
+                Err(error) => {
+                    reply.send(Err(error));
+                    self.format.probe = Some(ProbeState::Retiring(input));
+                    self.format.release_probe()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn serve_reconfiguring(&mut self, now: Instant) -> Result<(), ProbeError> {
+        self.service_probe(true)?;
+        self.readbacks.bans = self.media.latest().bans.clone();
         self.readbacks.poll(&self.images.native, now)?;
-        self.observations.work(&self.device, &self.images.native, &mut self.readbacks, self.png, now_session, now)?;
-        self.observations.advance_idle(now_session);
+        self.readbacks.queue_oldest(&self.device, &mut self.images.native)?;
         Ok(())
     }
 
@@ -728,36 +1190,37 @@ impl CaptureOwner<'_> {
         self.mode.primary = current.primary;
         self.mode.unavailable = current.unavailable.clone();
         self.epochs.push(self.mode.clone());
+        self.video.target.geometry_updates.send(Some(self.mode.geometry));
         self.topology.capture(self.mode.clone());
         self.output = current.clone();
         intake.geometry_after = Some(changed);
-        // A conversion of the old geometry is dropped and counted; a frame
-        // held for the timeline stays and is judged when the timeline arrives.
-        self.video.discard_conversion(self.counters);
-        self.images.native.clear_staged();
-        self.observations.geometry_changed(self.mode.geometry.id);
+        // Discard the pending conversions of the old geometry.
+        self.video.discard(self.counters);
+        self.still_command(StillCommand::Mode(self.mode.clone(), changed));
         Ok(())
     }
 
-    fn step_stills(&mut self, epoch: AdmissionEpoch, now_session: SessionTimeUs) {
-        self.observations.step(&self.images.native, &self.mode, self.frame_policy, self.worker.config(), epoch, now_session);
+    fn still_command(&self, command: StillCommand) {
+        if let Some(output) = &self.readbacks.output { output.commands.send(command); }
+    }
+
+    fn still_event(&self, message: StillMessage) {
+        if let Some(output) = &self.readbacks.output { output.frames.send(message); }
     }
 
     /// Record finished thumbnails. A changed frame of this geometry and epoch
     /// is a still candidate, and a clear change marks its slot as changed late.
-    fn poll_thumbnails(&mut self, timeline: Option<slots::Timeline>, epoch: AdmissionEpoch) -> Result<(), ProbeError> {
-        while let Some((frame, change)) = self.images.thumbnails.poll(self.images.native.context())? {
-            self.images.native.record_change(frame, change);
-            if change.is_some_and(|score| score > 0.0) && let Some(lease) = self.images.native.lease(frame)
-                && lease.metadata.covered() && lease.metadata.geometry.id == self.mode.geometry.id && lease.metadata.admission == epoch
-            {
-                self.observations.changed(lease.metadata);
+    fn poll_thumbnails(&mut self, epoch: AdmissionEpoch) -> Result<(), ProbeError> {
+        let images: &mut Resources = &mut self.images;
+        while let Some((frame, change)) = images.thumbnails.poll(images.native.context())? {
+            if let Some(pending) = self.video.pending.iter_mut().flatten().find(|p| p.metadata.id == frame.id) {
+                pending.change = change;
             }
-            if let (Some(timeline), Some(frame)) = (timeline, self.images.native.lease(frame))
-                && change.is_some_and(|change| change > 0.002) && frame.metadata.geometry.id == self.mode.geometry.id
-                && frame.metadata.covered() && frame.metadata.admission == epoch
+            if let Some(output) = &self.readbacks.output { output.frames.send(StillMessage::Change(frame.as_ref().into(), change)); }
+            if change.is_some_and(|change| change > 0.002) && frame.geometry.id == self.mode.geometry.id
+                && !self.media.latest().bans.rejects(&frame) && frame.admission == epoch
             {
-                self.video.target.evidence.changed_late(timeline.containing(frame.metadata.source_t_us)?);
+                slots::CaptureMark::Changed.send(&self.video.target.evidence, epoch, frame.source_t_us);
             }
         }
         Ok(())
@@ -766,22 +1229,21 @@ impl CaptureOwner<'_> {
     /// Time admission of a dequeued frame. A rejection is logged here; the
     /// caller counts it and returns the frame to WGC.
     fn admit_frame(
-        &self, borrowed: &wgc::BorrowedFrame, open: &Receipt, intake: &mut Intake,
+        &mut self, borrowed: &wgc::BorrowedFrame, open: &Receipt, intake: &mut Intake,
     ) -> Result<Result<Admitted, Reject>, ProbeError> {
-        let received = borrowed.received;
-        let receipt = match self.worker.admit()? {
-            Admission::Open(receipt) if receipt.boundary == open.boundary => receipt,
-            Admission::Closed(_) => {
-                intake.log.reject(Reject::AdmissionClosed, || format!("received_qpc={}", received.0));
-                return Ok(Err(Reject::AdmissionClosed));
-            }
-            _ => return Err(unavailable("Monitor capture changed admission during dequeue")),
-        };
-        let wgc_time_100ns = borrowed.source_100ns()?;
+        let received = borrowed.received();
+        if self.input_prefix.epoch_cutoff(open.boundary, "Monitor capture changed admission during dequeue")?.is_some() {
+            #[cfg(feature = "dev-log")]
+            intake.log.reject(Reject::AdmissionClosed, || format!("received_qpc={}", received.0));
+            return Ok(Err(Reject::AdmissionClosed));
+        }
+        let receipt = Receipt { qpc: received, ..*open };
+        let wgc_time_100ns = borrowed.source_100ns();
         let clock = receipt.clock;
         let source_offset = clock.wgc_offset_100ns(wgc_time_100ns)?;
         let geometry_offset = intake.geometry_after.map(|at| clock.offset_100ns(at)).transpose()?;
         let last_source = intake.last_source;
+        #[cfg(feature = "dev-log")]
         let detail = |source_time: Option<SessionTimeUs>, recv_time: Option<SessionTimeUs>| format!(
             "wgc_time_100ns={wgc_time_100ns} received_qpc={} boundary_qpc={} qpc_frequency={} source_offset_100ns={source_offset} \
              geometry_offset_100ns={geometry_offset:?} source_time_us={:?} recv_time_us={:?} source_minus_recv_us={:?} \
@@ -800,6 +1262,7 @@ impl CaptureOwner<'_> {
             None
         };
         if let Some(reason) = reason {
+            #[cfg(feature = "dev-log")]
             intake.log.reject(reason, || detail(clock.wgc_time(wgc_time_100ns).ok(), clock.time(received).ok()));
             return Ok(Err(reason));
         }
@@ -811,62 +1274,72 @@ impl CaptureOwner<'_> {
         // A lead beyond `MAX_PRESENT_LEAD_US` is not a present time and is rejected.
         let recv_time = dequeued_time.max(source_time);
         if source_time.0 - dequeued_time.0 > MAX_PRESENT_LEAD_US {
+            #[cfg(feature = "dev-log")]
             intake.log.reject(Reject::SourceAfterReceipt, || detail(Some(source_time), Some(dequeued_time)));
             return Ok(Err(Reject::SourceAfterReceipt));
         }
-        intake.log.accept(|| detail(Some(source_time), Some(dequeued_time)));
-        Ok(Ok(Admitted { receipt, wgc_time_100ns, source_time, dequeued_time, recv_time }))
+        #[cfg(feature = "dev-log")]
+        intake.log.accept(receipt.boundary.epoch, || detail(Some(source_time), Some(dequeued_time)));
+        Ok(Ok(Admitted { receipt, wgc_time_100ns, source_time, recv_time }))
     }
 
-    /// The approval of an admitted frame's content, or none.
-    fn await_approval(&self, frame: &Admitted, log: &mut AdmissionLog) -> Result<Option<FrameApproval>, ProbeError> {
-        let clock = frame.receipt.clock;
-        // The content was composed no later than the dequeue or the present
-        // time, so the approval must cover that point. It usually leads the
-        // latest foreground observation by less than one context poll; an
-        // ordinary approval not yet observed through it is awaited briefly.
-        let content_time = frame.source_time.min(frame.dequeued_time);
-        let mut approval_at = clock.time(frame.receipt.qpc)?;
-        let approval = loop {
-            let waiting = approval_at.0 - content_time.0 < MAX_APPROVAL_CATCH_UP_US;
-            match self.frame_policy.try_current(frame.receipt.boundary.epoch, approval_at) {
-                Ok(Some(approval)) if approval.contains_source(content_time) || approval.can_stage(content_time, approval_at) =>
-                    break Some(approval),
-                // A contended or newer-than-`approval_at` read is transient.
-                Ok(Some(approval)) if approval.awaits_source(content_time) && waiting => {}
-                Err(_) if waiting => {}
-                _ => break None,
-            }
-            thread::park_timeout(APPROVAL_POLL);
-            approval_at = clock.time(super::clock::qpc()?)?;
-        };
-        if approval.is_none() {
-            log.reject_approval(|| format!("content_time_us={} approval_at_us={}", content_time.0, approval_at.0));
-        }
-        Ok(approval)
-    }
-
-    /// Copy an approved frame out of WGC, then publish it, or stage it while
-    /// its elevated receipt awaits certification.
+    /// Copy out of WGC and publish within the original active source binding.
     fn take_frame(
-        &mut self, borrowed: wgc::BorrowedFrame, frame: Admitted, approval: FrameApproval,
-        timeline: Option<slots::Timeline>, size: SizeInt32, now: Instant, intake: &mut Intake,
+        &mut self, borrowed: wgc::BorrowedFrame, frame: Admitted, capture_source: crate::package::metadata::SelectedSourceKind, approval: Option<FrameApproval>,
+        size: SizeInt32, now: Instant, intake: &mut Intake,
     ) -> Result<(), ProbeError> {
-        if approval.elevated_visit().is_some() && self.images.native.staging_full() {
-            borrowed.close()?;
-            intake.scheduled = now + intake.interval;
-            self.counters.native_pressure = self.counters.native_pressure.saturating_add(1);
-            if let Some(timeline) = timeline {
-                self.video.target.evidence.capture_pressure(timeline.containing(frame.source_time)?);
+        let sequence = intake.sequence.checked_add(1).ok_or_else(|| unavailable("The monitor frame sequence overflowed"))?;
+        let receipt = frame.receipt;
+        let metadata = FrameMetadata {
+            capture_source,
+            id: FrameId { monitor: self.selected.id, epoch: self.mode.capture_epoch, sequence: FrameSequence(sequence) },
+            geometry: self.mode.geometry, admission: receipt.boundary.epoch,
+            approval_generation: approval.as_ref().map(|grant| grant.generation), source_t_us: frame.source_time,
+            recv_t_us: frame.recv_time,
+            source_uncertainty_us: None, color: self.mode.conversion, extent: self.images.extent,
+        };
+        let (epoch, bounds) = metadata.retained_source();
+        #[cfg(feature = "dev-log")]
+        let mut open_before = false;
+        #[cfg(feature = "dev-log")]
+        let mut open_sources = (false, false);
+        let reject_before_copy = if borrowed.content_size() != size {
+            false // Preserve the existing size-mismatch outcome.
+        } else if !permit_m1_publication(&metadata, self.selected, receipt.boundary) {
+            true
+        } else {
+            let bans = &self.media.latest().bans;
+            let closed = bans.closed_prohibition(epoch, bounds);
+            #[cfg(feature = "dev-log")]
+            {
+                intake.log.closed_before += u64::from(closed);
+                open_before = !closed && bans.prohibited(epoch, bounds);
+                if open_before { open_sources = bans.open_sources(epoch, bounds); }
             }
+            closed || self.worker.closing()
+        };
+        if reject_before_copy {
+            #[cfg(feature = "dev-log")]
+            { intake.log.before_copy += 1; }
+            borrowed.return_ready()?;
+            intake.scheduled = now + intake.interval;
+            intake.last_source = Some(frame.wgc_time_100ns);
+            intake.sequence = sequence;
+            self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
+            #[cfg(feature = "dev-log")]
+            intake.log.reject_approval(|| "before copy: boundary, closed prohibition or stop".to_owned());
             return Ok(());
         }
         let images = &mut self.images;
-        let copied = borrowed.with_texture(size, images.format,
-            |source| images.native.copy(source, images.tone_map.as_ref()));
-        let closed = borrowed.close();
+        #[cfg(feature = "dev-log")]
+        let copy_start = open_before.then(Instant::now);
+        let copied = timed_video!(self.video.diagnostics, CaptureCopy,
+            borrowed.with_texture(size, images.format,
+                |source| images.native.copy(source, images.tone_map.as_ref())));
+        let copied = copied?;
+        borrowed.return_ready()?;
         intake.scheduled = now + intake.interval;
-        let owned = match copied.and_then(|copied| closed.map(|()| copied))? {
+        let owned = match copied {
             Some(Some(owned)) => owned,
             Some(None) => {
                 self.counters.native_pressure = self.counters.native_pressure.saturating_add(1);
@@ -878,72 +1351,71 @@ impl CaptureOwner<'_> {
             }
         };
         self.images.native.finish_copy(&owned, &self.painter, self.images.tone_map.as_ref())?;
+        #[cfg(feature = "dev-log")]
+        let copy_us = copy_start.map(|start| start.elapsed().as_micros()).unwrap_or_default();
         intake.last_source = Some(frame.wgc_time_100ns);
-        intake.sequence = intake.sequence.checked_add(1).ok_or_else(|| unavailable("The monitor frame sequence overflowed"))?;
-        let receipt = frame.receipt;
-        let metadata = FrameMetadata {
-            id: FrameId { monitor: self.selected.id, epoch: self.mode.capture_epoch, sequence: FrameSequence(intake.sequence) },
-            geometry: self.mode.geometry, admission: receipt.boundary.epoch,
-            approval_generation: approval.generation, source_t_us: frame.source_time,
-            coverage: approval.coverage.clone(),
-            recv_t_us: frame.recv_time,
-            source_uncertainty_us: None, color: self.mode.conversion, extent: self.images.extent,
-        };
-        let publish_at = receipt.clock.time(clock::qpc()?)?;
-        let current = self.frame_policy.current(receipt.boundary.epoch, publish_at);
-        if !permit_m1_publication(&metadata, self.selected, receipt.boundary)
-            || current.is_none_or(|approval| !approval.owns(&metadata)) || !metadata.covered()
-        {
+        intake.sequence = sequence;
+        let banned = self.media.latest().bans.rejects(&metadata);
+        #[cfg(feature = "dev-log")]
+        match (open_before, banned) {
+            (true, true) => {
+                let log = &mut intake.log;
+                log.open_monitor = Some(metadata.id.monitor);
+                log.open_rejected += 1;
+                log.open_rejected_copy_us += copy_us;
+                log.open_rejected_copy_max_us = log.open_rejected_copy_max_us.max(copy_us);
+                match open_sources {
+                    (true, false) => log.open_foreground_only += 1,
+                    (false, true) => log.open_admission_only += 1,
+                    (true, true) => log.open_both += 1,
+                    (false, false) => {}
+                }
+            }
+            (true, false) => intake.log.open_cleared += 1,
+            (false, true) => intake.log.new_ban += 1,
+            (false, false) => {}
+        }
+        if banned || self.input_prefix.capture_source(metadata.admission) != Some(metadata.capture_source) || self.worker.closing() {
+            #[cfg(feature = "dev-log")]
+            if !banned { intake.log.source_or_stop += 1; }
             self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
+            #[cfg(feature = "dev-log")]
+            intake.log.reject_approval(|| "publication boundary or coverage".to_owned());
             return Ok(());
         }
-        if metadata.elevated_visit().is_some() {
-            // The existing GPU copy enters private staging. History, thumbnails
-            // and conversion see the texture only after its receipt is certified.
-            self.images.native.stage(owned, metadata);
-            return Ok(());
+        if let Some(original) = approval {
+            // Certificate freshness only. Capture and receipt keep their original timestamps.
+            let publish_at = receipt.clock.time(clock::qpc()?)?;
+            let current = timed_video!(self.video.diagnostics, CapturePublicationApproval,
+                self.media.latest().elevated());
+            if !current.is_some_and(|visit| visit.generation == original.generation && visit.elevated_visit() == original.elevated_visit()
+                && visit.capture_visit_at(metadata.admission, metadata.source_t_us, publish_at)) {
+                self.counters.rejected_approval = self.counters.rejected_approval.saturating_add(1);
+                #[cfg(feature = "dev-log")]
+                {
+                    intake.log.elevated_changed += 1;
+                    intake.log.reject_approval(|| "elevated visit changed".to_owned());
+                }
+                return Ok(());
+            }
         }
-        self.images.publish(owned, metadata, &self.painter, &mut self.video, timeline, size, now, self.counters)?;
-        let now_session = receipt.clock.time(receipt.qpc)?;
-        self.step_stills(receipt.boundary.epoch, now_session);
+        #[cfg(feature = "dev-log")]
+        intake.log.approved();
+        let frame = timed_video!(self.video.diagnostics, CapturePublish,
+            self.images.publish(owned, metadata, &self.painter, &mut self.video, size, now, self.counters, &receipt, &self.media.latest().bans))?;
+        #[cfg(feature = "dev-log")]
+        if frame.is_none() { intake.log.final_ban += 1; }
+        if let Some(frame) = frame { self.still_event(frame); }
+        self.readbacks.queue_oldest(&self.device, &mut self.images.native)?;
         Ok(())
     }
 }
 
-fn finish_stills(
-    worker: &WorkerSession, prefix: AdmissionBoundary, cutoff: AdmissionBoundary, stopping: bool,
-    capture_available: bool, mode: &MonitorCapture,
-    device: &ID3D11Device, images: &native::NativeImages,
-    observations: &mut stills::Stills, readbacks: &mut readback::Readbacks, png: &still_png::Inbox,
-) -> Result<(), ProbeError> {
-    observations.finish_boundary(prefix, cutoff, images, mode, stopping, capture_available);
-    let deadline = Instant::now() + STILL_DRAIN_WAIT;
-    let budget = if stopping { Budget::Stop } else { Budget::Segment };
-    loop {
-        let now = Instant::now();
-        let expired = now >= worker.bounded(deadline, budget);
-        let certified = worker.input_prefix_closed(prefix);
-        observations.finish_private_prefix(prefix, images, worker.config(), certified || expired);
-        if certified && observations.drained() { break; }
-        if expired {
-            observations.expire_drain(stopping);
-            observations.work(device, images, readbacks, png, cutoff.time, now)?;
-            break;
-        }
-        readbacks.poll(images, now)?;
-        observations.work(device, images, readbacks, png, cutoff.time, now)?;
-        // Readbacks and encodes are polled every BUSY_POLL; the certificate
-        // also ends the wait as soon as the input prefix closes.
-        if certified {
-            thread::park_timeout(BUSY_POLL);
-        } else {
-            worker.wait_input_prefix(prefix, deadline, budget, BUSY_POLL);
-        }
-    }
-    if !stopping && worker.pause_pending(cutoff) {
-        observations.advance_boundary(cutoff.time);
-    }
-    Ok(())
+#[cfg(test)]
+fn wait_pipeline(pipeline: Option<&super::pipeline::Owner>, deadline: Option<Instant>) {
+    if let Some(pipeline) = pipeline { pipeline.wait(deadline); }
+    else if let Some(at) = deadline { thread::park_timeout(at.saturating_duration_since(Instant::now())); }
+    else { thread::park(); }
 }
 
 fn permit_m1_publication(frame: &FrameMetadata, selected: &SelectedMonitor, admission: AdmissionBoundary) -> bool {
@@ -951,6 +1423,17 @@ fn permit_m1_publication(frame: &FrameMetadata, selected: &SelectedMonitor, admi
         && frame.source_t_us >= admission.time
 }
 
+
+/// Empty only during a terminal-on-error resource replacement. This keeps
+/// existing resource consumers unchanged while releasing the old pool first.
+struct ResourceSlot(Option<Resources>);
+impl std::ops::Deref for ResourceSlot {
+    type Target = Resources;
+    fn deref(&self) -> &Resources { self.0.as_ref().expect("active capture resources") }
+}
+impl std::ops::DerefMut for ResourceSlot {
+    fn deref_mut(&mut self) -> &mut Resources { self.0.as_mut().expect("active capture resources") }
+}
 
 struct Resources {
     native: native::NativeImages,
@@ -963,54 +1446,30 @@ struct Resources {
 impl Resources {
     fn publish(
         &mut self, owned: Texture, metadata: FrameMetadata, painter: &pixels::Painter, video: &mut VideoFeed<'_>,
-        timeline: Option<slots::Timeline>, size: SizeInt32, now: Instant, counters: &mut CaptureCounters,
-    ) -> Result<(), ProbeError> {
-        if !metadata.covered() {
+        size: SizeInt32, now: Instant, counters: &mut CaptureCounters,
+        open: &Receipt, bans: &super::context::BanSnapshot,
+    ) -> Result<Option<StillMessage>, ProbeError> {
+        if bans.rejects(&metadata) {
             counters.rejected_approval = counters.rejected_approval.saturating_add(1);
-            return Ok(());
+            return Ok(None);
         }
         counters.captured = counters.captured.saturating_add(1);
-        let sampled = self.thumbnails.submit(painter, self.native.context(), &owned, metadata.id)?;
+        // Video has its own eligibility/slot gate. Queue its conversion before
+        // the independent thumbnail analysis of this immutable native image.
+        video.deliver(open, Instant::now(), counters, bans)?;
+        video.submit(&owned, &metadata, size, now, counters)?;
+        let metadata = Arc::new(metadata);
+        let sampled = self.thumbnails.submit(painter, self.native.context(), &owned, metadata.clone())?;
         if !sampled {
             counters.thumbnail_pressure = counters.thumbnail_pressure.saturating_add(1);
         }
-        video.submit(&owned, &metadata, timeline, size, now, counters)?;
-        let id = metadata.id;
-        self.native.remember(owned, metadata);
-        if !sampled {
-            self.native.record_change(id, None);
-        }
-        Ok(())
-    }
-
-    /// Publish the staged elevated frames whose receipts the approval now
-    /// certifies, in order. A frame the approval no longer owns, or one that
-    /// waited past the elevated frame wait, is rejected.
-    fn release_staged(
-        &mut self, approval: Option<&FrameApproval>, now_session: SessionTimeUs, painter: &pixels::Painter,
-        video: &mut VideoFeed<'_>, timeline: Option<slots::Timeline>, size: SizeInt32, now: Instant,
-        counters: &mut CaptureCounters,
-    ) -> Result<(), ProbeError> {
-        while let Some(metadata) = self.native.staged() {
-            if !metadata.covered()
-                || approval.is_none_or(|approval| !approval.owns(&metadata))
-                || now_session.0.saturating_sub(metadata.recv_t_us.0) >= ELEVATED_FRAME_WAIT_US
-            {
-                self.native.take_staged();
-                counters.rejected_approval = counters.rejected_approval.saturating_add(1);
-            } else if approval.is_some_and(|approval| approval.matches(&metadata)) {
-                let Some((owned, metadata)) = self.native.take_staged() else { break };
-                self.publish(owned, metadata, painter, video, timeline, size, now, counters)?;
-            } else {
-                break;
-            }
-        }
-        Ok(())
+        self.native.remember(owned, metadata.clone());
+        Ok(Some(StillMessage::Frame { metadata, score: (!sampled).then_some(None) }))
     }
 
     fn new(
         device: &ID3D11Device, painter: &pixels::Painter, size: SizeInt32,
-        color: CaptureColor, white: Option<std::num::NonZeroU32>,
+        color: CaptureColor, white: Option<std::num::NonZeroU32>, budget: &std::rc::Rc<readback::Budget>,
     ) -> Result<Self, ProbeError> {
         let extent = FrameExtent::new(size.Width as u32, size.Height as u32)
             .ok_or_else(|| unavailable("The WGC source size is invalid"))?;
@@ -1022,7 +1481,7 @@ impl Resources {
         };
         let format = if tone_map.is_some() { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
         Ok(Self {
-            native: native::NativeImages::new(device, extent)?,
+            native: native::NativeImages::new(device, extent, budget)?,
             thumbnails: pixels::Thumbnails::new(device, painter)?,
             tone_map, extent, format,
         })
@@ -1030,213 +1489,184 @@ impl Resources {
 }
 
 /// The capture owner's side of the video pipeline: the video owner's
-/// target, this owner's converter, the frame in conversion and a frame held
-/// for the slot timeline.
+/// target, converter and frames in submission order.
 struct VideoFeed<'a> {
-    target: &'a VideoTarget,
+    power: super::controller::MonitorPower,
+    #[cfg(feature = "dev-log")]
+    diagnostics: std::rc::Rc<super::video_diagnostics::Timings>,
+    target: &'a mut VideoTarget,
+    suspends: SuspendWatch,
     converter: Option<gpu::Converter>,
-    pending: Option<PendingConversion>,
-    waiting: TimelineWait,
+    pending: [Option<PendingConversion>; gpu::HARDWARE_CONVERSIONS],
+    #[cfg(feature = "dev-log")]
+    pressure: PressureLog,
 }
 
 impl VideoFeed<'_> {
-    /// The video owner's slot timeline of `epoch`, once published.
-    fn timeline(&self, epoch: AdmissionEpoch) -> Option<slots::Timeline> {
-        self.target.pacing.try_read().ok()
-            .and_then(|pacing| *pacing).filter(|(published, _)| *published == epoch).map(|(_, timeline)| timeline)
-    }
-
-    /// Submit a published frame for conversion, or hold it until the slot
-    /// timeline arrives. Without a converter the video takes no frames.
     fn submit(
-        &mut self, owned: &Texture, metadata: &FrameMetadata, timeline: Option<slots::Timeline>, size: SizeInt32,
+        &mut self, owned: &Texture, metadata: &FrameMetadata, size: SizeInt32,
         now: Instant, counters: &mut CaptureCounters,
     ) -> Result<(), ProbeError> {
+        if self.target.probes.is_closed() { return Ok(()); }
         let Some(converter) = &mut self.converter else { return Ok(()) };
-        match timeline {
-            Some(timeline) => convert(self.target, converter, &mut self.pending, &mut self.waiting.converted_slot,
-                owned, metadata, timeline, size, now, counters),
-            None => {
-                self.waiting.hold(Arc::clone(owned), metadata.clone(), counters);
-                Ok(())
-            }
-        }
-    }
-
-    /// The timeline arrived: mark the slots of replaced held frames, and
-    /// submit the held frame if it is still eligible.
-    fn release_waiting(
-        &mut self, timeline: slots::Timeline, epoch: AdmissionEpoch, size: SizeInt32, now: Instant,
-        counters: &mut CaptureCounters,
-    ) -> Result<(), ProbeError> {
-        let evidence = &self.target.evidence;
-        if let Some((first, last)) = self.waiting.replaced.take() {
-            let first = timeline.containing(first)?;
-            let last = timeline.containing(last)?;
-            // The evidence ring holds at most its own length of slots.
-            for slot in (first..=last).take(usize::try_from(evidence.slots()).unwrap_or(usize::MAX)) {
-                evidence.timeline_pending(slot);
-            }
-        }
-        let Some((owned, metadata)) = self.waiting.frame.take() else { return Ok(()) };
-        match &mut self.converter {
-            Some(converter) if metadata.admission == epoch => convert(self.target, converter, &mut self.pending,
-                &mut self.waiting.converted_slot, &owned, &metadata, timeline, size, now, counters),
-            _ => {
-                counters.timeline_pending = counters.timeline_pending.saturating_add(1);
-                if metadata.admission == epoch {
-                    evidence.timeline_pending(timeline.containing(metadata.source_t_us)?);
-                }
-                Ok(())
-            }
-        }
+        convert(self.target, converter, &mut self.pending,
+            owned, metadata, size, now, counters, #[cfg(feature = "dev-log")] &mut self.pressure.busy)
     }
 
     /// Hand a finished conversion to the video worker; a frame not delivered
-    /// is counted. Returns true while an elevated frame's finished conversion
-    /// awaits its approval within the conversion deadline.
+    /// is counted. Source time and the admission survive conversion.
     fn deliver(
-        &mut self, open: &Receipt, frame_policy: &FramePolicy, native: &native::NativeImages,
-        timeline: Option<slots::Timeline>, now: Instant, counters: &mut CaptureCounters,
-    ) -> Result<bool, ProbeError> {
-        let Some(converter) = &mut self.converter else { return Ok(false) };
-        let Some(PendingConversion { sample, metadata, deadline }) = &self.pending else { return Ok(false) };
-        if !converter.ready(sample)? {
-            if now >= *deadline {
-                return Err(unavailable(CONVERSION_TIMED_OUT));
+        &mut self, open: &Receipt,
+        now: Instant, counters: &mut CaptureCounters, bans: &super::context::BanSnapshot,
+    ) -> Result<(), ProbeError> {
+        // Every delivery route adjusts sleep BEFORE any timeout decision.
+        adjust_conversion_deadlines(self.pending.iter_mut().flatten().map(|p| &mut p.deadline),
+            &mut self.suspends, self.power.receive(), now);
+        let Some(converter) = &mut self.converter else { return Ok(()) };
+        while let Some(PendingConversion { sample, metadata, change, deadline }) = &self.pending[0] {
+            let expired = now >= *deadline;
+            if !converter.ready(sample)? {
+                if expired {
+                    return Err(unavailable(CONVERSION_TIMED_OUT));
+                }
+                return Ok(());
             }
-            return Ok(false);
-        }
-        let available = open.clock.time(clock::qpc()?)?;
-        let approval = frame_policy.try_current(open.boundary.epoch, available);
-        if metadata.elevated_visit().is_some() && approval.is_err() && now < *deadline {
-            return Ok(true);
-        }
-        let approved = approval.ok().flatten().is_some_and(|approval| approval.matches(metadata));
-        let input = if approved { converter.input(sample)? } else { None };
-        if let Some(input) = input {
-            let frame = video::Observation { input, metadata: metadata.clone(), available, change: native.change(metadata.id) };
-            match self.target.send.try_send(frame) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    devlog!("monitor", "video pressure: video queue full source_t_us={}", metadata.source_t_us.0);
-                    counters.video_pressure = counters.video_pressure.saturating_add(1);
-                    if let Some(timeline) = timeline {
-                        self.target.evidence.queue_pressure(timeline.containing(metadata.source_t_us)?);
+            let available = open.clock.time(clock::qpc()?)?;
+            let eligible = metadata.admission == open.boundary.epoch && !bans.rejects(metadata);
+            let input = if eligible {
+                match timed_video!(self.diagnostics, EncoderInput, converter.input(sample))? {
+                    std::task::Poll::Ready(input) => input,
+                    std::task::Poll::Pending => {
+                        if expired { return Err(unavailable(CONVERSION_TIMED_OUT)); }
+                        return Ok(());
                     }
                 }
-                Err(TrySendError::Disconnected(_)) => {
-                    counters.video_discarded = counters.video_discarded.saturating_add(1);
+            } else { None };
+            if let Some(input) = input {
+                let frame = video::Observation { withdrawn: false, input, metadata: metadata.clone(), available, change: *change };
+                let delivery = timed_video!(self.diagnostics, SendInput, self.target.send.send_counted(frame, |_| ()));
+                #[cfg(feature = "dev-log")]
+                if !matches!(&delivery, super::pipeline::channel::Delivery::Closed) {
+                    self.diagnostics.record(super::video_diagnostics::Stage::ReadyToDeliver, sample.timing.ready_age());
                 }
+                match delivery {
+                    super::pipeline::channel::Delivery::Queued => {
+                        #[cfg(all(test, feature = "dev-log"))]
+                        integration_tests::joint::send_outcome(0);
+                    }
+                    super::pipeline::channel::Delivery::Evicted(()) => {
+                        #[cfg(all(test, feature = "dev-log"))]
+                        integration_tests::joint::send_outcome(1);
+                    }
+                    super::pipeline::channel::Delivery::Closed => {
+                        #[cfg(all(test, feature = "dev-log"))]
+                        integration_tests::joint::send_outcome(2);
+                        counters.video_discarded = counters.video_discarded.saturating_add(1);
+                    }
+                }
+            } else if eligible {
+                #[cfg(feature = "dev-log")]
+                self.pressure.no_input.note(|| format!("source_t_us={}", metadata.source_t_us.0));
+                counters.video_pressure = counters.video_pressure.saturating_add(1);
+                slots::CaptureMark::Conversion.send(&self.target.evidence, metadata.admission, metadata.source_t_us);
+            } else {
+                counters.video_discarded = counters.video_discarded.saturating_add(1);
             }
-        } else if approved {
-            // The converted picture could not be read back as encoder input.
-            devlog!("monitor", "video pressure: no encoder input for converted frame source_t_us={}", metadata.source_t_us.0);
-            counters.video_pressure = counters.video_pressure.saturating_add(1);
-            if let Some(timeline) = timeline {
-                self.target.evidence.capture_pressure(timeline.containing(metadata.source_t_us)?);
-            }
-        } else {
-            counters.video_discarded = counters.video_discarded.saturating_add(1);
+            self.pending[0] = self.pending[1].take();
         }
-        self.pending = None;
-        Ok(false)
+        // Admission can change while the CPU owns the mapped rows. Retire
+        // its reply on the next service pass even if no new frame arrives.
+        converter.release_discarded_copy()?;
+        Ok(())
     }
 
-    /// Drop the conversion in progress, counted.
-    fn discard_conversion(&mut self, counters: &mut CaptureCounters) {
-        if self.pending.take().is_some() {
-            counters.video_discarded = counters.video_discarded.saturating_add(1);
+    fn discarded_copy_released(&mut self) -> Result<bool, ProbeError> {
+        match &mut self.converter {
+            Some(converter) => converter.release_discarded_copy(),
+            None => Ok(true),
         }
     }
 
     /// Drop the video work in progress at a pause or a topology change; each
     /// dropped frame is counted.
     fn discard(&mut self, counters: &mut CaptureCounters) {
-        self.discard_conversion(counters);
-        self.waiting.discard(counters);
-    }
-
-    /// Time asleep does not count against the conversion deadline.
-    fn restart_deadline(&mut self) {
-        if let Some(pending) = &mut self.pending {
-            pending.deadline = Instant::now() + CONVERSION_DEADLINE;
+        for slot in &mut self.pending {
+            if slot.take().is_some() {
+                counters.video_discarded = counters.video_discarded.saturating_add(1);
+            }
         }
     }
 
-    /// The capture loop ended: its conversion and held frame are dropped
-    /// uncounted, releasing their textures before the boundary's stills drain.
+    /// Release pending conversions before draining stills at the boundary.
     fn end_loop(&mut self) {
-        self.pending = None;
-        self.waiting = TimelineWait::default();
+        self.pending = Default::default();
+    }
+}
+
+/// Consume the suspend marks once for all occupied slots.
+fn adjust_conversion_deadlines<'a>(deadlines: impl Iterator<Item = &'a mut Instant>, watch: &mut SuspendWatch,
+    marks: SuspendMarks, now: Instant,
+) {
+    if watch.slept(marks) {
+        for deadline in deadlines { *deadline = now + CONVERSION_DEADLINE; }
     }
 }
 
 /// Submit one approved frame for video conversion. A busy or failed
 /// conversion is counted as pressure on the frame's slot.
 fn convert(
-    target: &VideoTarget, converter: &mut gpu::Converter, pending: &mut Option<PendingConversion>,
-    converted_slot: &mut Option<u64>, owned: &Texture, metadata: &FrameMetadata,
-    timeline: slots::Timeline, size: SizeInt32, now: Instant, counters: &mut CaptureCounters,
+    target: &VideoTarget, converter: &mut gpu::Converter, pending: &mut [Option<PendingConversion>],
+    owned: &Texture, metadata: &FrameMetadata,
+    size: SizeInt32, now: Instant, counters: &mut CaptureCounters, #[cfg(feature = "dev-log")] busy: &mut RunLog,
 ) -> Result<(), ProbeError> {
-    let slot = timeline.containing(metadata.source_t_us)?;
-    // The software path converts and reads back one frame per video slot,
-    // at the encoding rate; thumbnails and stills keep the capture pace.
-    if converter.software() && *converted_slot == Some(slot) {
-        counters.video_software_paced = counters.video_software_paced.saturating_add(1);
-        return Ok(());
-    }
-    if pending.is_none()
+    let limit = converter.conversion_limit();
+    let free = pending[..limit].iter().position(Option::is_none);
+    if let Some(index) = free
         && let Some(sample) = converter.submit(owned, size.Width, size.Height)?
     {
-        *pending = Some(PendingConversion { sample, metadata: metadata.clone(), deadline: now + CONVERSION_DEADLINE });
-        *converted_slot = Some(slot);
+        pending[index] = Some(PendingConversion { sample, change: None, metadata: metadata.clone(), deadline: now + CONVERSION_DEADLINE });
     } else {
-        devlog!("monitor", "video pressure: conversion busy source_t_us={} pending_age_ms={:?}", metadata.source_t_us.0,
-            pending.as_ref().map(|pending| (now + CONVERSION_DEADLINE).saturating_duration_since(pending.deadline).as_millis()));
+        #[cfg(feature = "dev-log")]
+        {
+            use super::video_diagnostics::Stage;
+            let (reason, detail) = if let (None, Some(pending)) = (free, &pending[0]) {
+                // Keep the pre-probe timing: this measures how long the owner
+                // went without checking, rather than reporting zero after it.
+                let detail = pending.sample.timing.detail();
+                let (reason, stage) = match converter.fence_ready(&pending.sample) {
+                    Ok(true) => ("ready_uncollected", Stage::BusyReadyUncollected),
+                    Ok(false) => ("gpu_pending", Stage::BusyGpuPending),
+                    Err(_) => ("probe_error", Stage::BusyProbeError),
+                };
+                converter.diagnostics.record(stage, Duration::ZERO);
+                (reason, detail)
+            } else {
+                converter.diagnostics.record(Stage::NoOutputResource, Duration::ZERO);
+                ("no_output_resource", String::new())
+            };
+            busy.note(|| {
+                let head_ticket = pending[0].as_ref().and_then(|p| p.sample.ticket_ready());
+                let second = pending.get(1).and_then(Option::as_ref);
+                let second_age = second.map(|p| p.sample.timing.submitted.elapsed().as_micros());
+                let second_ticket = second.and_then(|p| p.sample.ticket_ready());
+                format!("reason={reason} {detail} occupied={} limit={limit} iteration_age_us={} head_ticket={head_ticket:?} second_age_us={second_age:?} second_ticket={second_ticket:?}",
+                    pending.iter().flatten().count(), now.elapsed().as_micros())
+            });
+            converter.diagnostics.maybe_flush();
+        }
         counters.video_pressure = counters.video_pressure.saturating_add(1);
-        target.evidence.capture_pressure(slot);
+        slots::CaptureMark::Conversion.send(&target.evidence, metadata.admission, metadata.source_t_us);
     }
     Ok(())
 }
 
-/// A frame published before the video owner published this epoch's slot
-/// timeline, as after Resume. One frame is held and submitted when the
-/// timeline arrives, if it is still eligible; every other is counted as
-/// `timeline_pending`, and its slot carries that reason.
-#[derive(Default)]
-struct TimelineWait {
-    frame: Option<(Texture, FrameMetadata)>,
-    /// Source times of held frames replaced before the timeline arrived.
-    replaced: Option<(SessionTimeUs, SessionTimeUs)>,
-    /// The latest slot with a frame submitted for conversion.
-    converted_slot: Option<u64>,
-}
-
-impl TimelineWait {
-    fn hold(&mut self, owned: Texture, metadata: FrameMetadata, counters: &mut CaptureCounters) {
-        if let Some((_, old)) = self.frame.replace((owned, metadata)) {
-            counters.timeline_pending = counters.timeline_pending.saturating_add(1);
-            let at = old.source_t_us;
-            widen(&mut self.replaced, at);
-        }
-    }
-
-    fn discard(&mut self, counters: &mut CaptureCounters) {
-        if self.frame.take().is_some() {
-            counters.timeline_pending = counters.timeline_pending.saturating_add(1);
-        }
-        self.replaced = None;
-        self.converted_slot = None;
-    }
-}
-
 /// An HDR monitor without an SDR white level is captured through the system
 /// BGRA8 conversion; the condition is a health row (VID-8).
-fn report_conversion(worker: &WorkerSession, monitor: MonitorId, color: CaptureColor, white: Option<std::num::NonZeroU32>) {
+fn report_conversion(worker: &WorkerSession, monitor: MonitorId, color: CaptureColor, white: Option<std::num::NonZeroU32>,
+    prefix: Option<&mut super::pipeline::InputPrefix>) {
     if color == CaptureColor::HdrSystemBgra8 && white.is_none() {
         worker.report_health(HealthKind::HdrWhiteLevelUnavailable,
-            Failure::new(FailureComponent::Capture, "Read the HDR display SDR white level", None), Some(monitor), true);
+            Failure::new(FailureComponent::Capture, "Read the HDR display SDR white level", None), Some(monitor), true, prefix);
     }
 }
 
@@ -1278,3 +1708,11 @@ fn metadata(
         unavailable: display.unavailable.clone(),
     }
 }
+
+#[cfg(test)]
+#[path = "monitor/scheduling_tests.rs"]
+mod scheduling_tests;
+
+#[cfg(test)]
+#[path = "monitor/integration_tests.rs"]
+pub(super) mod integration_tests;

@@ -23,7 +23,7 @@ use crate::{
 };
 
 use super::{
-    ConfirmedText, Context, ImeState, Visit, WINDOW_REFRESH, WindowRowKind, add_win_event_timing, caret_row,
+    ConfirmedText, Context, ImeState, Invalidation, Visit, WINDOW_REFRESH, WindowRowKind, add_win_event_timing, caret_row,
     clipboard_staging::clipboard_row, cursor_notified, events::Notice, hung,
     identity::{ProcessHandle, WindowProcess}, notice_interval, read_window, uia, window_event_kind,
     windows::{FocusSnapshot, WindowMetadata},
@@ -88,7 +88,7 @@ enum WindowCause {
 
 enum ClipboardStage {
     Pre { notice: clipboard::Notice, fence: ReadBinding },
-    Read { notice: clipboard::Notice, pre: QpcTick, permit: clipboard::Permit },
+    Read { notice: clipboard::Notice, pre: QpcTick, until: QpcTick },
     Post { read: clipboard::Read, fence: ReadBinding },
     Publish { read: clipboard::Read, fence_completed: QpcTick, deadline: QpcTick },
 }
@@ -111,8 +111,16 @@ impl Context<'_> {
             .is_some_and(|(certified, before)| certified == binding && at < before))
     }
 
-    pub fn discard_elevated_clipboard(&mut self) {
-        self.elevated.clipboard = None;
+    pub fn discard_elevated_clipboard(&mut self, change: Option<Invalidation>) {
+        // Only a Read has left Context for the clipboard thread. Retire it
+        // before replacing the visit, while its original binding is available.
+        if let Some(ClipboardStage::Read { until, .. }) = self.elevated.clipboard.take()
+            && let Some(binding) = self.timeline.current().and_then(Visit::elevated_binding)
+            && let Some(worker) = self.clipboard.worker()
+            && !super::super::clock::qpc().is_ok_and(|now| now >= until)
+        {
+            worker.invalidate(binding, change);
+        }
     }
 
     pub fn poll_elevated_queries(
@@ -151,10 +159,6 @@ impl Context<'_> {
         self.poll_elevated_key(source, binding, focus, at)?;
         self.poll_elevated_clipboard(source, visit, at, receipt, &mut rows)?;
         self.queries.poll_remote_focus(source, at, receipt.clock, &mut rows)?;
-        if let Some(point) = self.queries.pointer_rest(now) && let Some(geometry) = self.routes.point_geometry(point) {
-            // The query's only failure is its request counter overflowing.
-            self.pointer_query(point, geometry, receipt.clock, at, None).map_err(|_| Failure::Protocol)?;
-        }
         let routes = self.routes.routable();
         self.queries.poll_elevated_pointer(source, visit, at, receipt.clock,
             |query| valid_point(query, routes), &mut rows)?;
@@ -184,6 +188,7 @@ impl Context<'_> {
     ) {
         let context_before = source.context_before();
         for notice in std::mem::take(&mut self.future_notices) {
+            let notice = super::pin_notice(notice, receipt);
             if notice.receipt <= at && !recent(receipt.clock, notice.receipt, at, NATIVE_BUDGET) {
                 if authorized_notice(notice, visit, receipt, at) && let Some(kind) = window_notice_kind(notice) {
                     rows.push(native_status_row(kind, None, NativeStatus::TimedOut));
@@ -191,7 +196,7 @@ impl Context<'_> {
                 continue;
             }
             if notice.receipt > at || context_before.is_none_or(|before| notice.receipt >= before) {
-                self.future_notices.push(notice);
+                self.future_notices.push_back(notice);
             } else if authorized_notice(notice, visit, receipt, at) {
                 self.elevated.forget_window(notice);
                 if window_notice_kind(notice).is_some() { self.queue_window_notice(notice); }
@@ -289,10 +294,10 @@ impl Context<'_> {
             _ => return Ok(()),
         };
         match evidence {
-            ContextEvidence::Notice(item) if item.visit == binding && item.observed_qpc == item.value.receipt
-                && authorized_notice(item.value, visit, receipt, at) =>
+            ContextEvidence::Notice(item) if item.visit == binding && item.observed_qpc == item.value.receipt =>
             {
-                let notice = item.value;
+                let notice = super::pin_notice(item.value, receipt);
+                if !authorized_notice(notice, visit, receipt, at) { return Ok(()); }
                 self.elevated.forget_window(notice);
                 if notice.window == visit.foreground.window && notice.object == OBJID_WINDOW
                     && notice.event == EVENT_OBJECT_LOCATIONCHANGE
@@ -412,7 +417,7 @@ impl Context<'_> {
                         let until = add_time(pre, clock.qpc_frequency, CLIPBOARD_READ_BUDGET).ok()?.min(expected.deadline_qpc);
                         if at >= until { return None; }
                         worker.grant_elevated(notice, visit, until, admission.clone())
-                            .map(|permit| ClipboardStage::Read { notice, pre, permit })
+                            .then_some(ClipboardStage::Read { notice, pre, until })
                     })
             }
             ClipboardStage::Post { read, fence: expected } if fence.binding == expected => {
@@ -434,22 +439,29 @@ impl Context<'_> {
         &mut self, source: &mut Selector<'_>, visit: Visit, at: QpcTick, receipt: Receipt, rows: &mut Vec<Value>,
     ) -> Result<()> {
         let Some((binding, _)) = visit.elevated else { return Ok(()); };
-        if !self.clipboard.stage_notices(&mut self.losses) { return Ok(()); }
-        self.clipboard.retain_notices(|notice| notice.observed.elapsed() < clipboard::MAX_AGE
-            && notice.foreground == visit.foreground && notice.received >= visit.started_at
+        if !self.clipboard.stage_notices() { return Ok(()); }
+        self.clipboard.retain_notices(|notice| notice.foreground == visit.foreground && notice.received >= visit.started_at
             && notice.received >= receipt.boundary.qpc);
         let safe = self.queries.elevated_clipboard_safe(binding) && visit.elevated_clipboard_focus_is_current();
-        for read in self.clipboard.due_reads(at, &mut self.losses) {
-            let Some(ClipboardStage::Read { notice, pre, permit }) = self.elevated.clipboard.as_ref() else { continue; };
+        for read in self.clipboard.due_reads(at) {
+            let Some(ClipboardStage::Read { notice, pre, until }) = self.elevated.clipboard.as_ref() else { continue; };
             if *notice != read.notice || read.visit.generation != visit.generation { continue; }
             let qualified = safe && read.started >= *pre && read.started <= read.completed
-                && read.completed < permit.until() && clipboard::notice_current(read.notice, visit);
+                && read.completed < *until && clipboard::notice_current(read.notice, visit);
             self.elevated.clipboard = None;
-            if qualified {
-                let until = source.read_deadline(read.notice.received, clipboard::MAX_AGE)?;
-                if let Some(fence) = clipboard_request(source, binding, at, until)? {
-                    self.elevated.clipboard = Some(ClipboardStage::Post { read, fence });
-                }
+            if qualified
+                && let Some(fence) = request(source, binding, binding.foreground, at, Query::ClipboardFence, None)?
+            {
+                self.elevated.clipboard = Some(ClipboardStage::Post { read, fence });
+            }
+        }
+        if let Some(ClipboardStage::Read { notice, until, .. }) = &self.elevated.clipboard {
+            if at >= *until {
+                self.elevated.clipboard = None;
+            } else if !safe || !clipboard::notice_current(*notice, visit) {
+                self.discard_elevated_clipboard(None);
+            } else {
+                return Ok(());
             }
         }
         let phase = self.elevated.clipboard.take();
@@ -466,16 +478,14 @@ impl Context<'_> {
             }
             Some(stage @ ClipboardStage::Pre { notice, fence }) if safe && (at < fence.deadline_qpc || source.deferred_read(fence))
                 && clipboard::notice_current(notice, visit) => Some(stage),
-            Some(ClipboardStage::Read { notice, pre, permit }) if safe && at < permit.until()
-                && clipboard::notice_current(notice, visit) => Some(ClipboardStage::Read { notice, pre, permit }),
             Some(ClipboardStage::Post { read, fence }) if safe && (at < fence.deadline_qpc || source.deferred_read(fence))
                 && clipboard::notice_current(read.notice, visit) => Some(ClipboardStage::Post { read, fence }),
             _ => None,
         };
         if !safe || self.elevated.clipboard.is_some() { return Ok(()); }
         if let Some(notice) = self.clipboard.take_eligible(at, visit, receipt) {
-            let until = source.read_deadline(notice.received, clipboard::MAX_AGE)?;
-            let Some(fence) = clipboard_request(source, binding, at, until)? else { return Ok(()); };
+            let Some(fence) = request(source, binding, binding.foreground, at, Query::ClipboardFence, None)?
+                else { return Ok(()); };
             self.elevated.clipboard = Some(ClipboardStage::Pre { notice, fence });
         }
         Ok(())
@@ -529,14 +539,11 @@ impl Context<'_> {
             self.text_losses.note(LossReason::LateCommit, LossSpan::at(commit.receipt_qpc));
             return;
         }
-        if self.elevated.commits.len() == COMMIT_CAPACITY {
-            self.text_losses.note(LossReason::CommitCapacity, LossSpan::at(commit.receipt_qpc));
-            return;
-        }
-        self.elevated.commits.push_back(ConfirmedText {
+        let confirmed = ConfirmedText {
             visit, revision: commit.binding.visit.focus_revision, source_read: Some(commit.binding),
             callback_at: commit.receipt_qpc, observed_at: arrived, text: commit.text.as_str().to_owned(), valid: commit.valid,
-        });
+        };
+        super::stage_latest(&mut self.elevated.commits, COMMIT_CAPACITY, confirmed);
     }
 
     pub(super) fn take_elevated_text(&mut self, now: QpcTick) -> Vec<ConfirmedText> {
@@ -590,11 +597,7 @@ impl Context<'_> {
     }
 
     fn queue_window_notice(&mut self, notice: Notice) {
-        if self.elevated.windows.len() == WINDOW_NOTICES {
-            self.losses.note(LossReason::NotificationOverflow, LossSpan::at(notice.receipt));
-        } else {
-            self.elevated.windows.push_back(notice);
-        }
+        super::stage_latest(&mut self.elevated.windows, WINDOW_NOTICES, notice);
     }
 
     fn elevated_window_notice(
@@ -741,15 +744,6 @@ fn valid_point(query: uia::Query, routes: &[MonitorGeometry]) -> bool {
         && uia::window_root(window) == Some(root)
 }
 
-fn clipboard_request(source: &mut Selector<'_>, visit: VisitBinding, at: QpcTick, expires: QpcTick)
-    -> Result<Option<ReadBinding>>
-{
-    let deadline_qpc = source.read_deadline(at, NATIVE_BUDGET)?.min(expires);
-    if deadline_qpc <= at { return Ok(None); }
-    source.query(ReadBinding { visit, request: RequestId(0), target: visit.foreground,
-        requested_qpc: at, deadline_qpc }, Query::ClipboardFence, None)
-}
-
 fn request(
     source: &mut Selector<'_>, visit: VisitBinding, target: WindowInstance, at: QpcTick,
     kind: impl FnOnce(ReadBinding) -> Query, secondary: Option<IdentityClaim>,
@@ -804,3 +798,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "winevent_tests.rs"]
+mod winevent_tests;

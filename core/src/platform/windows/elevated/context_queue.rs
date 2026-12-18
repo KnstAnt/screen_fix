@@ -1,9 +1,8 @@
 use std::collections::VecDeque;
 
-use screen_fix_native_observation::LossSpan;
 use screen_fix_protocol::{QpcTick, ipc::elevated::{
     ContextEvidence, NativeObservation, ReadBinding, ReadUnavailable, VisitBinding, WindowNotice,
-    runtime::{ContextGap, ContextGapCause, ContextProducer, Observation},
+    runtime::Observation,
 }};
 
 use crate::util::keep_earlier;
@@ -17,50 +16,17 @@ pub(in crate::platform::windows) enum ContextDelivery {
     Rejected(ReadBinding, ReadUnavailable),
 }
 
-/// Collector context deliveries of the open visit, staged until the
-/// collector's context progress covers them. What the staging cannot hold is
-/// counted: a native notice as notice pressure, which revokes the visit, and
-/// any other delivery as an optional loss.
+/// Stage deliveries until context progress covers them. On overflow only
+/// the oldest delivery is removed. Source gaps remain ordinary deliveries.
 #[derive(Default)]
 pub(super) struct ContextQueue {
     items: VecDeque<(QpcTick, ContextDelivery)>,
-    pressure: Option<ContextGap>,
-    optional_dropped: Option<LossSpan>,
 }
 
 impl ContextQueue {
-    /// Stage `delivery`, received at `arrived`. A notice the staging cannot
-    /// hold restricts its visit before its first possible receipt.
-    pub(super) fn push(&mut self, arrived: QpcTick, delivery: ContextDelivery, restrict: impl Fn(VisitBinding, QpcTick)) {
-        if self.items.len() < CONTEXT_CAPACITY {
-            self.items.push_back((arrived, delivery));
-            return;
-        }
-        match delivery {
-            ContextDelivery::Observation(Observation::Item {
-                producer: ContextProducer::Notices, position, evidence: ContextEvidence::Notice(notice),
-            }) => {
-                restrict(notice.visit, notice.first_qpc);
-                merge_context_gap(&mut self.pressure, ContextGap {
-                    visit: notice.visit, producer: ContextProducer::Notices, cause: ContextGapCause::Overflow,
-                    first_position: position, last_position: position,
-                    first_qpc: notice.first_qpc, last_qpc: notice.observed_qpc,
-                });
-            }
-            ContextDelivery::Observation(Observation::Gap(gap)) if gap.producer == ContextProducer::Notices =>
-                merge_context_gap(&mut self.pressure, gap),
-            ContextDelivery::Observation(Observation::Item { evidence, .. }) => self.drop_optional(evidence.source().1),
-            ContextDelivery::Observation(Observation::Gap(gap)) => self.drop_optional(gap.first_qpc),
-            ContextDelivery::Rejected(read, _) => self.drop_optional(read.requested_qpc),
-            ContextDelivery::Observation(_) => {}
-        }
-    }
-
-    fn drop_optional(&mut self, at: QpcTick) {
-        match &mut self.optional_dropped {
-            Some(span) => span.note(at),
-            None => self.optional_dropped = Some(LossSpan::at(at)),
-        }
+    pub(super) fn push(&mut self, arrived: QpcTick, delivery: ContextDelivery) {
+        if self.items.len() == CONTEXT_CAPACITY { self.items.pop_front(); }
+        self.items.push_back((arrived, delivery));
     }
 
     /// Up to `WORK_PER_POLL` deliveries received through `at`, in receipt
@@ -127,40 +93,53 @@ impl ContextQueue {
     /// Drop every staged delivery. An unmaterialized notice still ends its
     /// visit's coverage, and `cutoff`, before its first possible receipt.
     pub(super) fn retire(&mut self, cutoff: &mut Option<QpcTick>, restrict: impl Fn(VisitBinding, QpcTick)) {
+        self.close_scope(cutoff, restrict, None);
+    }
+
+    pub(super) fn close_scope(&mut self, cutoff: &mut Option<QpcTick>, restrict: impl Fn(VisitBinding, QpcTick),
+        keep: Option<VisitBinding>) {
         if let Some(notice) = self.notices().min_by_key(|notice| notice.first_qpc) {
             keep_earlier(cutoff, notice.first_qpc);
             restrict(notice.visit, notice.first_qpc);
         }
-        self.items.clear();
+        if let Some(binding) = keep { self.reopen(binding); } else { self.items.clear(); }
     }
 
-    /// Drop every staged delivery of a visit that opened anew.
-    pub(super) fn clear(&mut self) {
-        self.items.clear();
-    }
-
-    pub(super) fn pressure_first(&self) -> Option<QpcTick> {
-        self.pressure.map(|gap| gap.first_qpc)
-    }
-
-    pub(super) fn take_pressure(&mut self) -> Option<ContextGap> {
-        self.pressure.take()
-    }
-
-    pub(super) fn take_optional_loss(&mut self) -> Option<LossSpan> {
-        self.optional_dropped.take()
+    pub(super) fn reopen(&mut self, binding: VisitBinding) {
+        self.items.retain(|(_, delivery)| matches!(delivery,
+            ContextDelivery::Observation(Observation::Item { evidence: ContextEvidence::PointerUia { read, .. }, .. })
+                if crate::platform::windows::context::same_pointer_visit(read.binding.visit, binding)));
     }
 }
 
-/// Extend the pending notice pressure gap with a later one, or start it. The
-/// pending gap keeps its visit, cause and first position.
-fn merge_context_gap(pending: &mut Option<ContextGap>, gap: ContextGap) {
-    match pending {
-        Some(previous) => {
-            previous.last_position = gap.last_position;
-            previous.first_qpc = previous.first_qpc.min(gap.first_qpc);
-            previous.last_qpc = previous.last_qpc.max(gap.last_qpc);
-        }
-        None => *pending = Some(gap),
-    }
+#[test]
+fn displaced_context_does_not_create_pressure_or_reorder_survivors() {
+    use std::num::{NonZeroU32, NonZeroU64};
+    use screen_fix_protocol::ipc::elevated::runtime::{ContextGap, ContextGapCause, ContextProducer};
+    use screen_fix_protocol::{AdmissionEpoch, FocusGeneration, WindowId, ipc::{ProcessInstance, elevated::WindowInstance}};
+    let visit = VisitBinding {
+        epoch: AdmissionEpoch(1), source_generation: NonZeroU64::MIN, grant: NonZeroU64::MIN, witness_revision: 0,
+        foreground: WindowInstance { window: WindowId(1), thread: NonZeroU32::MIN,
+            process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 } },
+        focus_generation: FocusGeneration(1), focus_revision: 0, resync_revision: NonZeroU64::MIN,
+    };
+    let mut queue = ContextQueue::default();
+    let push = |queue: &mut ContextQueue, index: usize| {
+        let stamp = QpcTick(index as i64 * 10);
+        let position = NonZeroU64::new(index as u64 * 10).unwrap();
+        let gap = ContextGap {
+            visit, producer: if matches!(index, 2 | 3) { ContextProducer::Notices } else { ContextProducer::Automation },
+            cause: ContextGapCause::Overflow, first_position: position,
+            last_position: NonZeroU64::new(position.get() + 2).unwrap(),
+            first_qpc: stamp, last_qpc: QpcTick(stamp.0 + 5),
+        };
+        queue.push(stamp, ContextDelivery::Observation(Observation::Gap(gap)));
+    };
+    for index in 1..=CONTEXT_CAPACITY { push(&mut queue, index); }
+    push(&mut queue, CONTEXT_CAPACITY + 1);
+    push(&mut queue, CONTEXT_CAPACITY + 2);
+    assert!(queue.items.iter().map(|(at, _)| at.0).eq((3..=CONTEXT_CAPACITY as i64 + 2).map(|i| i * 10)));
+    let mut cutoff = None;
+    queue.retire(&mut cutoff, |_, _| panic!("eviction manufactured a restriction"));
+    assert_eq!(cutoff, None);
 }

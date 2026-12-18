@@ -1,13 +1,11 @@
-//! Callback slots contain only bounded, finalized TextEdit evidence. Scoped
-//! callbacks check the sender and current authorization. The slot queue uses
-//! fixed storage and atomics, and the context owner alone publishes rows.
+//! Finalized TextEdit evidence is copied before the callback returns.
 
 use std::{
     mem::size_of,
     panic::RefUnwindSafe,
     sync::{
         Arc,
-        atomic::{AtomicI64, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}},
+        atomic::{AtomicU64, Ordering::Acquire},
     },
 };
 
@@ -30,50 +28,6 @@ use screen_fix_protocol::{
 };
 
 pub const CAPACITY: usize = 4;
-const IDLE: u8 = 0;
-const WRITING: u8 = 1;
-const READY: u8 = 2;
-
-struct Slot {
-    state: AtomicU8,
-    generation: AtomicU64,
-    revision: AtomicU64,
-    receipt: AtomicI64,
-    used: AtomicUsize,
-    units: [AtomicU16; MAX_UTF16],
-}
-
-impl Slot {
-    fn new() -> Self {
-        Self {
-            state: AtomicU8::new(IDLE), generation: AtomicU64::new(0), revision: AtomicU64::new(0),
-            receipt: AtomicI64::new(0), used: AtomicUsize::new(0),
-            units: [const { AtomicU16::new(0) }; MAX_UTF16],
-        }
-    }
-
-    fn take(&self) -> Option<Commit> {
-        if self.state.load(Acquire) != READY {
-            return None;
-        }
-        // The context owner is the only reader. A writer can claim the slot
-        // again only after this reader restores the idle state.
-        let used = self.used.load(Relaxed);
-        let generation = self.generation.load(Relaxed);
-        let revision = self.revision.load(Relaxed);
-        let receipt = self.receipt.load(Relaxed);
-        let mut units = [0_u16; MAX_UTF16];
-        for (target, source) in units[..used].iter_mut().zip(&self.units) {
-            *target = source.swap(0, Relaxed);
-        }
-        self.state.store(IDLE, Release);
-        // Invalid UTF-16 keeps its replacement characters and is marked (I7).
-        let valid = String::from_utf16(&units[..used]).is_ok();
-        let text = String::from_utf16_lossy(&units[..used]);
-        (!text.is_empty()).then_some(Commit { generation: FocusGeneration(generation), revision, receipt: QpcTick(receipt), text, valid })
-    }
-}
-
 /// Why a finalized TextEdit commit never reached a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitLossReason {
@@ -113,25 +67,6 @@ pub struct CommitLoss {
     pub span: LossSpan,
 }
 
-struct WriteReservation<'a> {
-    slot: &'a Slot,
-    length: usize,
-    published: bool,
-}
-
-impl Drop for WriteReservation<'_> {
-    fn drop(&mut self) {
-        if !self.published {
-            // A rejected or unwinding writer still owns the slot. Scrub the
-            // whole possibly written prefix before making it reusable.
-            for target in &self.slot.units[..self.length] {
-                target.store(0, Relaxed);
-            }
-            self.slot.state.store(IDLE, Release);
-        }
-    }
-}
-
 pub struct Commit {
     pub generation: FocusGeneration,
     pub revision: u64,
@@ -141,14 +76,32 @@ pub struct Commit {
     pub valid: bool,
 }
 
+#[cfg(feature = "dev-log")]
+type Entry = (std::time::Instant, Commit);
+#[cfg(not(feature = "dev-log"))]
+type Entry = Commit;
+
 pub struct Queue {
-    slots: [Slot; CAPACITY],
+    wake: Option<Arc<crate::fifo::Wake>>,
+    pending: concurrent_queue::ConcurrentQueue<Entry>,
+    #[cfg(feature = "dev-log")]
+    traffic: crate::fifo::Operation,
+    #[cfg(feature = "dev-log")]
+    peak: std::sync::atomic::AtomicUsize,
     lost: [LossCounter; CommitLossReason::ALL.len()],
 }
 
 impl Queue {
-    pub fn new() -> Self {
-        Self { slots: std::array::from_fn(|_| Slot::new()), lost: std::array::from_fn(|_| LossCounter::default()) }
+    pub fn new() -> Self { Self::with_wake(None) }
+
+    pub fn with_wake(wake: Option<Arc<crate::fifo::Wake>>) -> Self {
+        Self {
+            wake,
+            #[cfg(feature = "dev-log")]
+            traffic: Default::default(),
+            #[cfg(feature = "dev-log")]
+            peak: Default::default(),
+            pending: concurrent_queue::ConcurrentQueue::bounded(CAPACITY), lost: std::array::from_fn(|_| LossCounter::default()) }
     }
 
     /// Drain on the single context owner, per reason.
@@ -162,9 +115,28 @@ impl Queue {
         self.lost[reason.index()].note(LossSpan::at(QpcTick(receipt)));
     }
 
-    /// Drain on the single context owner. Callback threads only write slots.
+    #[cfg(feature = "dev-log")]
+    pub fn counts(&self) -> crate::fifo::Counts {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::fifo::Counts {
+            submitted: self.traffic.attempts.load(Relaxed), received: self.traffic.received.load(Relaxed),
+            evicted: self.traffic.replaced.load(Relaxed), disconnected: self.traffic.rejected_closed.load(Relaxed),
+            capacity: CAPACITY, depth: self.pending.len(), observed_peak: self.peak.load(Relaxed),
+            first_overflow_us: None, last_overflow_us: None, traffic: self.traffic.traffic(),
+        }
+    }
+
+    /// Drain on the single context owner. Callback threads only publish.
     pub fn take(&self) -> Vec<Commit> {
-        let mut commits: Vec<_> = self.slots.iter().filter_map(Slot::take).collect();
+        let items = (0..CAPACITY).map_while(|_| self.pending.pop().ok());
+        #[cfg(feature = "dev-log")]
+        let items = items.map(|(at, commit)| {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.traffic.received.fetch_add(1, Relaxed);
+            self.traffic.received_max.fetch_max(at.elapsed().as_micros().min(u128::from(u64::MAX - 1)) as u64 + 1, Relaxed);
+            commit
+        });
+        let mut commits: Vec<_> = items.collect();
         commits.sort_by_key(|commit| commit.receipt);
         commits
     }
@@ -212,8 +184,22 @@ impl IUIAutomationTextEditTextChangedEventHandler_Impl for Handler_Impl {
                     }
                 }
             });
+            if let Some(wake) = &self.queue.wake { wake.publish(); }
         }
         Ok(())
+    }
+}
+
+// Own only the callback's copies. The SAFEARRAY belongs to UI Automation.
+struct PendingText {
+    units: Vec<u16>,
+    text: String,
+}
+
+impl Drop for PendingText {
+    fn drop(&mut self) {
+        crate::erase(&mut self.units);
+        crate::erase(&mut std::mem::take(&mut self.text).into_bytes());
     }
 }
 
@@ -231,29 +217,49 @@ impl Handler {
         if length == 0 {
             return;
         }
-        let Some(slot) = self.queue.slots.iter().find(|slot| {
-            slot.state.compare_exchange(IDLE, WRITING, Acquire, Relaxed).is_ok()
-        }) else {
-            self.queue.lose(CommitLossReason::Capacity, receipt);
-            return;
-        };
-        let mut reservation = WriteReservation { slot, length, published: false };
-        for (target, unit) in slot.units.iter().zip(parts.iter().flat_map(|part| {
-            let units: &[u16] = part;
-            units.iter()
-        })) {
-            target.store(*unit, Relaxed);
+        let mut pending = PendingText { units: Vec::with_capacity(length), text: String::new() };
+        for part in parts {
+            pending.units.extend_from_slice(part);
         }
+        let decoded = String::from_utf16(&pending.units);
+        let valid = decoded.is_ok();
+        pending.text = decoded.unwrap_or_else(|_| String::from_utf16_lossy(&pending.units));
         if self.scope.as_ref().is_some_and(|scope| !(scope.is_current)()) {
             self.queue.lose(CommitLossReason::Stale, receipt);
             return;
         }
-        slot.generation.store(self.generation.0, Relaxed);
-        slot.revision.store(self.focus_revision, Relaxed);
-        slot.receipt.store(receipt, Relaxed);
-        slot.used.store(length, Relaxed);
-        slot.state.store(READY, Release);
-        reservation.published = true;
+        if self.desired.load(Acquire) != self.generation.0 || self.revision.load(Acquire) != self.focus_revision {
+            self.queue.lose(CommitLossReason::Stale, receipt);
+            return;
+        }
+        let commit = Commit { generation: self.generation, revision: self.focus_revision,
+            receipt: QpcTick(receipt), text: std::mem::take(&mut pending.text), valid };
+        // This private queue is never closed during the subscription lifetime.
+        #[cfg(feature = "dev-log")]
+        let commit = {
+            self.queue.traffic.attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (std::time::Instant::now(), commit)
+        };
+        let delivery = self.queue.pending.force_push(commit);
+        #[cfg(feature = "dev-log")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let traffic = &self.queue.traffic;
+            if let Ok(replaced) = &delivery {
+                traffic.accepted.fetch_add(1, Relaxed);
+                self.queue.peak.fetch_max(if replaced.is_some() { CAPACITY } else { self.queue.pending.len() }, Relaxed);
+                if let Some((at, _)) = replaced {
+                    traffic.replaced.fetch_add(1, Relaxed);
+                    traffic.replaced_max.fetch_max(at.elapsed().as_micros().min(u128::from(u64::MAX - 1)) as u64 + 1, Relaxed);
+                }
+            } else { traffic.rejected_closed.fetch_add(1, Relaxed); }
+        }
+        // R12 §27: account the displaced commit at its own receipt, without forwarding text.
+        if let Ok(Some(displaced)) = delivery {
+            #[cfg(feature = "dev-log")]
+            let (_, displaced) = displaced;
+            self.queue.lose(CommitLossReason::Capacity, displaced.receipt.0);
+        }
     }
 }
 
@@ -279,4 +285,74 @@ unsafe fn array_parts(array: &SAFEARRAY) -> Option<&[BSTR]> {
     // SAFETY: the caller guarantees a live array; its one dimension holds
     // `count` BSTR elements at `pvData`.
     Some(unsafe { std::slice::from_raw_parts(array.pvData.cast::<BSTR>(), count) })
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    fn handler(queue: &Arc<Queue>) -> Handler {
+        Handler { generation: FocusGeneration(1), focus_revision: 1,
+            desired: Arc::new(AtomicU64::new(1)), revision: Arc::new(AtomicU64::new(1)),
+            queue: queue.clone(), scope: None }
+    }
+
+    #[test]
+    fn capacity_loss_uses_only_displaced_receipts_before_sorting_survivors() {
+        let queue = Arc::new(Queue::new());
+        let handler = handler(&queue);
+        for at in [13, 7, 90, 3] { handler.store(at, &[BSTR::from("a")]); }
+        assert!(queue.take_loss().is_empty());
+        for at in [200, 101] { handler.store(at, &[BSTR::from("b")]); }
+        let lost = queue.take_loss();
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].reason, CommitLossReason::Capacity);
+        assert_eq!(lost[0].span, LossSpan { count: 2, first: QpcTick(7), last: QpcTick(13) });
+        assert!(queue.take_loss().is_empty());
+        assert_eq!(queue.take().into_iter().map(|commit| commit.receipt.0).collect::<Vec<_>>(),
+            vec![3, 90, 101, 200]);
+    }
+
+    #[test]
+    fn deferred_batches_retain_latest_commits_and_each_cause_count_and_receipt_bounds() {
+        for offered in [10_i64, 100, 10_000] {
+            let queue = Arc::new(Queue::new());
+            let handler = handler(&queue);
+            // Exercise the real callback storage while the owner refrains
+            // from draining. Receipt order deliberately runs backwards.
+            for receipt in (1..=offered).rev() {
+                handler.store(receipt, &[BSTR::from("x")]);
+                for reason in CommitLossReason::ALL { queue.lose(reason, receipt); }
+            }
+            assert_eq!(queue.pending.len(), CAPACITY);
+            assert_eq!(queue.lost.len(), 5);
+            let losses = queue.take_loss();
+            assert_eq!(losses.len(), 5);
+            for loss in losses {
+                let expected = offered as u64 + if loss.reason == CommitLossReason::Capacity {
+                    offered as u64 - CAPACITY as u64
+                } else { 0 };
+                assert_eq!(loss.span.count, expected);
+                assert_eq!((loss.span.first.0, loss.span.last.0), (1, offered));
+            }
+            assert!(queue.take_loss().is_empty());
+            let commits = queue.take();
+            #[cfg(feature = "dev-log")]
+            {
+                let c = queue.counts();
+                println!("PERF_FIFO uia_commit capacity={} initial={} depth={} peak={} attempts={} accepted={} received={} replaced={} merged={} closed={} received_max_us={:?} replaced_max_us={:?}",
+                    c.capacity, c.traffic.initial_depth, c.depth, c.observed_peak, c.submitted, c.traffic.accepted,
+                    c.received, c.traffic.replaced, c.traffic.merged, c.traffic.rejected_closed, c.traffic.received_max_us, c.traffic.replaced_max_us);
+                assert_eq!(c.traffic.replaced, offered as u64 - CAPACITY as u64);
+            }
+            assert_eq!(commits.len(), CAPACITY);
+            assert_eq!(commits.iter().map(|commit| commit.receipt.0).collect::<Vec<_>>(),
+                (1..=CAPACITY as i64).collect::<Vec<_>>());
+            assert!(commits.iter().all(|commit| commit.text == "x" && commit.generation == FocusGeneration(1)));
+            handler.store(offered + 1, &[BSTR::from("y")]);
+            let next = queue.take();
+            assert_eq!(next.len(), 1);
+            assert_eq!((next[0].receipt.0, next[0].text.as_str()), (offered + 1, "y"));
+        }
+    }
 }

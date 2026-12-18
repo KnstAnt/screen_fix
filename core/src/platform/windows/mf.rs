@@ -21,6 +21,7 @@ type CreateDeviceManager = unsafe extern "system" fn(*mut u32, *mut Option<IMFDX
 type CreateSurface = unsafe extern "system" fn(*const GUID, *mut c_void, u32, i32, *mut Option<IMFMediaBuffer>) -> HRESULT;
 type CreateSample = unsafe extern "system" fn(*mut Option<IMFSample>) -> HRESULT;
 type CreateBuffer = unsafe extern "system" fn(u32, u32, *mut Option<IMFMediaBuffer>) -> HRESULT;
+type WrapBuffer = unsafe extern "system" fn(*mut c_void, u32, u32, *mut Option<IMFMediaBuffer>) -> HRESULT;
 type CreateTrackedSample = unsafe extern "system" fn(*mut Option<IMFTrackedSample>) -> HRESULT;
 type EnumOnAdapter = unsafe extern "system" fn(GUID, u32, *const MFT_REGISTER_TYPE_INFO, *const MFT_REGISTER_TYPE_INFO, *mut c_void, *mut *mut Option<IMFActivate>, *mut u32) -> HRESULT;
 type CreateFile = unsafe extern "system" fn(i32, i32, i32, PCWSTR, *mut Option<IMFByteStream>) -> HRESULT;
@@ -37,6 +38,7 @@ struct Functions {
     tracked_sample: CreateTrackedSample,
     sample: CreateSample,
     buffer: CreateBuffer,
+    wrap_buffer: Option<WrapBuffer>,
     enum_on_adapter: Option<EnumOnAdapter>,
     open_file: CreateFile,
     stream_reader: CreateStreamReader,
@@ -78,6 +80,7 @@ impl Functions {
             tracked_sample: required!(platform, MFCreateTrackedSample, CreateTrackedSample),
             sample: required!(platform, MFCreateSample, CreateSample),
             buffer: required!(platform, MFCreateAlignedMemoryBuffer, CreateBuffer),
+            wrap_buffer: optional!(platform, MFCreateMediaBufferWrapper, WrapBuffer),
             enum_on_adapter: optional!(platform, MFTEnum2, EnumOnAdapter),
             open_file: required!(platform, MFCreateFile, CreateFile),
             stream_reader: required!(read_write, MFCreateSourceReaderFromByteStream, CreateStreamReader),
@@ -174,6 +177,15 @@ pub(super) fn buffer(size: u32, alignment_mask: u32) -> Result<IMFMediaBuffer, P
     create("Allocate a Media Foundation sample buffer", |out| unsafe {
         (api.buffer)(size, alignment_mask, out)
     })
+}
+
+pub(super) fn buffer_view(source: &IMFMediaBuffer, length: u32) -> Result<IMFMediaBuffer, ProbeError> {
+    let wrap = functions()?.wrap_buffer.ok_or_else(|| unavailable("MFCreateMediaBufferWrapper is unavailable"))?;
+    let view = create("Wrap the retained NV12 payload", |out| unsafe {
+        wrap(source.as_raw(), 0, length, out)
+    })?;
+    stage(unsafe { view.SetCurrentLength(length) }, "Set the NV12 view length")?;
+    Ok(view)
 }
 
 pub(super) fn enum_on_adapter(

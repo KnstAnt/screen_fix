@@ -50,17 +50,17 @@ pub(crate) struct Blinds {
 impl Blinds {
     /// Open an interval of all input evidence, or move an open one's start earlier.
     pub fn open(&mut self, reason: InputBlindReason, start: SessionTimeUs) {
-        self.open_for(reason, start, &[]);
+        self.open_for(reason, start, []);
     }
 
     /// Open an interval of the given producers' evidence. Reopening adds producers.
-    pub fn open_for(&mut self, reason: InputBlindReason, start: SessionTimeUs, producers: &[Producer]) {
+    pub fn open_for(&mut self, reason: InputBlindReason, start: SessionTimeUs, producers: impl IntoIterator<Item = Producer>) {
         match self.open.iter_mut().find(|open| open.reason == reason) {
             Some(existing) => {
                 existing.start = existing.start.min(start);
-                add_producers(&mut existing.producers, producers.iter().copied());
+                add_producers(&mut existing.producers, producers);
             }
-            None => self.open.push(OpenBlind { reason, start, producers: producers.to_vec() }),
+            None => self.open.push(OpenBlind { reason, start, producers: producers.into_iter().collect() }),
         }
     }
 
@@ -122,11 +122,24 @@ impl Blinds {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reopening_merges_producers_without_losing_the_earliest_start() {
+        let mut blinds = Blinds::default();
+        let reason = InputBlindReason::ProducerStall;
+        blinds.open_for(reason, SessionTimeUs(150), [Producer::PointerHook]);
+        blinds.open_for(reason, SessionTimeUs(100), [Producer::PointerHook, Producer::KeyboardHook]);
+        blinds.close(reason, SessionTimeUs(300));
+        let rows = blinds.take_ready(Some(SessionTimeUs(300)), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].start, SessionTimeUs(100));
+        assert_eq!(rows[0].producers, [Producer::PointerHook, Producer::KeyboardHook]);
+    }
+
     /// The Receiver's blind rows: `producers` only for a partial interval.
     #[test]
     fn blind_row_bytes() -> serde_json::Result<()> {
         let mut blinds = Blinds::default();
-        blinds.open_for(InputBlindReason::ProducerStall, SessionTimeUs(100), &[Producer::PointerHook]);
+        blinds.open_for(InputBlindReason::ProducerStall, SessionTimeUs(100), [Producer::PointerHook]);
         blinds.open(InputBlindReason::DeviceRemoved, SessionTimeUs(150));
         blinds.close(InputBlindReason::ProducerStall, SessionTimeUs(300));
         blinds.close(InputBlindReason::DeviceRemoved, SessionTimeUs(200));

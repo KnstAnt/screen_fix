@@ -24,6 +24,7 @@ pub(crate) struct Lifetime {
     frequency: QpcFrequency,
     pub(super) witness: OnceLock<Arc<AtomicI64>>,
     cleanup: AtomicI64,
+    shutdown: AtomicI64,
     owner: AtomicI64,
     providers: [AtomicI64; ProviderKind::COUNT],
 }
@@ -33,7 +34,7 @@ impl Lifetime {
         let remaining = startup.saturating_duration_since(Instant::now());
         let expiry = qpc()?.checked_after(frequency, remaining).ok_or(Failure::Supervisor)?;
         Ok(Self {
-            expiry: AtomicI64::new(expiry.0), frequency, witness: OnceLock::new(), cleanup: AtomicI64::new(0), owner: AtomicI64::new(0),
+            expiry: AtomicI64::new(expiry.0), frequency, witness: OnceLock::new(), cleanup: AtomicI64::new(0), shutdown: AtomicI64::new(0), owner: AtomicI64::new(0),
             providers: [const { AtomicI64::new(0) }; ProviderKind::COUNT],
         })
     }
@@ -118,9 +119,17 @@ impl Lifetime {
     }
 
     pub(super) fn begin_cleanup(&self, now: QpcTick, limit: Option<QpcTick>) -> Result<()> {
+        self.limit_cleanup(&self.cleanup, now, limit)
+    }
+
+    pub(super) fn begin_shutdown(&self, now: QpcTick, limit: Option<QpcTick>) -> Result<()> {
+        self.limit_cleanup(&self.shutdown, now, limit)
+    }
+
+    fn limit_cleanup(&self, slot: &AtomicI64, now: QpcTick, limit: Option<QpcTick>) -> Result<()> {
         let deadline = self.after(now, crate::deadline::CLEANUP)?;
         let deadline = limit.map_or(deadline, |limit| limit.min(deadline)).0;
-        self.cleanup.fetch_update(AcqRel, Acquire, |active| Some(if active == 0 { deadline } else { active.min(deadline) }))
+        slot.try_update(AcqRel, Acquire, |active| Some(if active == 0 { deadline } else { active.min(deadline) }))
             .map_err(|_| Failure::Supervisor)?;
         Ok(())
     }
@@ -136,6 +145,16 @@ impl Lifetime {
         Some(Provider { slot })
     }
 
+    // Check the native return, not guard destruction after publication.
+    // The existing terminal lease survives release of the provider slot.
+    pub(super) fn provider_returned(&self, call: &Provider<'_>, at: QpcTick) -> Result<()> {
+        if at.0 >= call.slot.load(Acquire) {
+            self.stop();
+            return Err(Failure::Supervisor);
+        }
+        Ok(())
+    }
+
     pub(crate) fn provider_expired(&self, now: QpcTick) -> bool {
         self.providers.iter().any(|slot| {
             let until = slot.load(Acquire);
@@ -149,13 +168,13 @@ impl Lifetime {
 
     pub(crate) fn owner_healthy(&self, now: QpcTick) -> bool {
         let last = self.owner.load(Acquire);
-        last == 0 || self.cleanup.load(Acquire) != 0
+        last == 0 || self.cleanup.load(Acquire) != 0 || self.shutdown.load(Acquire) != 0
             || now.0.saturating_sub(last) <= self.ticks(crate::deadline::CLEANUP).unwrap_or(0)
     }
 
     pub(crate) fn cleanup_expired(&self, now: QpcTick) -> bool {
-        let deadline = self.cleanup.load(Acquire);
-        deadline != 0 && now.0 >= deadline
+        [self.cleanup.load(Acquire), self.shutdown.load(Acquire)].into_iter()
+            .any(|deadline| deadline != 0 && now.0 >= deadline)
     }
 
     pub(crate) fn stop(&self) {
@@ -181,4 +200,27 @@ pub(super) struct Provider<'a> {
 
 impl Drop for Provider<'_> {
     fn drop(&mut self) { self.slot.store(0, Release); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_return_survives_slot_release_between_supervisor_polls() {
+        for kind in [ProviderKind::Read, ProviderKind::Ime, ProviderKind::Egress, ProviderKind::Teardown] {
+            let index = kind as usize;
+            for at in [99, 100, 101] {
+                let lifetime = Lifetime::new(QpcFrequency(std::num::NonZeroU64::MIN),
+                    Instant::now() + Duration::from_secs(5)).unwrap();
+                let slot = &lifetime.providers[index];
+                slot.store(100, Release);
+                let call = Provider { slot };
+                assert_eq!(lifetime.provider_returned(&call, QpcTick(at)).is_err(), at >= 100);
+                drop(call);
+                assert!(!lifetime.provider_expired(QpcTick(101)));
+                assert_eq!(lifetime.check(QpcTick(1)).is_err(), at >= 100);
+            }
+        }
+    }
 }

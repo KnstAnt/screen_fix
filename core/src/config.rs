@@ -1,4 +1,4 @@
-use std::{fmt, num::NonZeroU16, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, fmt, num::NonZeroU16, path::{Path, PathBuf}};
 
 use crate::{
     protocol::{
@@ -32,6 +32,14 @@ impl DisplayKey {
 pub enum ClipboardMode {
     Disabled,
     OptIn,
+}
+
+/// Lossless compression for still screenshots in one recording attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PngCompression {
+    #[default]
+    Fast,
+    Fastest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -75,6 +83,7 @@ pub struct ResolvedProfile {
     approved: BoundedList<ExecutableIdentity, MAX_APPROVED_EXECUTABLES>,
     clipboard: ClipboardMode,
     capture_pace: CapturePace,
+    png_compression: PngCompression,
     pen_hid: bool,
 }
 
@@ -91,7 +100,16 @@ impl ResolvedProfile {
         if has_duplicate(approved.as_slice(), |previous, identity| previous == identity) {
             return Err(ConfigError::DuplicateApprovedIdentity);
         }
-        Ok(Self { revision, approved, clipboard, capture_pace, pen_hid: false })
+        Ok(Self { revision, approved, clipboard, capture_pace, png_compression: PngCompression::default(), pen_hid: false })
+    }
+
+    pub fn with_png_compression(mut self, compression: PngCompression) -> Self {
+        self.png_compression = compression;
+        self
+    }
+
+    pub fn png_compression(&self) -> PngCompression {
+        self.png_compression
     }
 
     pub fn with_pen_hid(mut self, enabled: bool) -> Self {
@@ -138,6 +156,7 @@ pub struct SelectedMonitor {
 pub struct ResolvedCaptureConfig {
     output_root: PathBuf,
     monitors: BoundedList<SelectedMonitor, MAX_SELECTED_MONITORS>,
+    pub(crate) display_ids: BTreeMap<DisplayKey, MonitorId>,
     profile: ResolvedProfile,
     calibrations: BoundedList<DeviceCalibration, MAX_CALIBRATED_DEVICES>,
 }
@@ -163,7 +182,24 @@ impl ResolvedCaptureConfig {
         if has_duplicate(calibrations.as_slice(), |previous, calibration| previous.device == calibration.device) {
             return Err(ConfigError::DuplicateCalibration);
         }
-        Ok(Self { output_root, monitors, profile, calibrations })
+        let display_ids = monitors.as_slice().iter().map(|m| (m.key.clone(), m.id)).collect();
+        Ok(Self { output_root, monitors, display_ids, profile, calibrations })
+    }
+
+    /// Seed display identity independently of the capture selection.
+    pub fn with_display_ids(mut self, ids: &BTreeMap<DisplayKey, MonitorId>) -> Result<Self, ConfigError> {
+        if self.monitors().iter().any(|m| ids.get(&m.key) != Some(&m.id))
+            || ids.values().collect::<std::collections::BTreeSet<_>>().len() != ids.len()
+        {
+            return Err(ConfigError::InvalidDisplayIds);
+        }
+        self.display_ids.clone_from(ids);
+        Ok(self)
+    }
+
+    pub(crate) fn with_clipboard(mut self, mode: ClipboardMode) -> Self {
+        self.profile.clipboard = mode;
+        self
     }
 
     pub fn output_root(&self) -> &Path {
@@ -193,6 +229,7 @@ impl ResolvedCaptureConfig {
 pub enum ConfigError {
     EmptyOutputRoot,
     InvalidDisplayKey,
+    InvalidDisplayIds,
     NoSelectedMonitors,
     TooManySelectedMonitors,
     DuplicateSelectedMonitor,
@@ -207,6 +244,7 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::EmptyOutputRoot => "Choose a recording output directory.",
+            Self::InvalidDisplayIds => "Display identifiers are inconsistent with the monitor selection.",
             Self::InvalidDisplayKey => "The display selection key is invalid.",
             Self::NoSelectedMonitors => "Select at least one display.",
             Self::TooManySelectedMonitors => "Too many displays are selected.",

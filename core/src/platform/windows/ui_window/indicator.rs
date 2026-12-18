@@ -16,7 +16,9 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{CaptureError, platform::windows::controller::Control, session::{RecordingSource, SessionHandle, SourceWait, StatusSummary}};
+use crate::{CaptureError, session::{RecordingSource, SessionHandle, SourceWait, StatusSummary}};
+
+use super::super::hotkeys::StartResult;
 
 const TIMER: usize = 1;
 
@@ -28,7 +30,8 @@ pub(super) struct Indicator {
 
 struct State {
     fallback: HWND,
-    control: Option<Control>,
+    starts: std::rc::Weak<StartResult>,
+    session: std::rc::Weak<SessionHandle>,
     error: Option<CaptureError>,
     failed: bool,
     label: Option<&'static str>,
@@ -38,7 +41,7 @@ struct State {
 impl Indicator {
     pub(super) fn new(fallback: HWND) -> Result<Self, CaptureError> {
         let state = Box::new(RefCell::new(State {
-            fallback, control: None, error: None, failed: false, label: None, last_area: None,
+            fallback, starts: std::rc::Weak::new(), session: std::rc::Weak::new(), error: None, failed: false, label: None, last_area: None,
         }));
         // No owner: minimizing the main window must not hide this indicator.
         // Layered + transparent passes mouse input to the application underneath.
@@ -64,13 +67,17 @@ impl Indicator {
         Ok(indicator)
     }
 
-    pub(super) fn observe(&mut self, session: &SessionHandle) -> Result<(), CaptureError> {
+    pub(super) fn watch_starts(&mut self, starts: &std::rc::Rc<StartResult>) {
+        self.state.borrow_mut().starts = std::rc::Rc::downgrade(starts);
+    }
+
+    pub(super) fn observe(&mut self, session: &std::rc::Rc<SessionHandle>) -> Result<(), CaptureError> {
         let mut state = self.state.borrow_mut();
         if state.failed {
             return Err(CaptureError::owned(crate::package::diagnostics::FailureComponent::Interface, "Show the recording indicator", None,
                 "The recording indicator failed. Restart Screen Fix before recording again.".into()));
         }
-        state.control = Some(session.indicator_control());
+        state.session = std::rc::Rc::downgrade(session);
         let result = state.refresh(self.window);
         if result.is_err() { state.stop_failed(self.window); }
         result
@@ -78,7 +85,7 @@ impl Indicator {
 
     pub(super) fn clear(&mut self) {
         let mut state = self.state.borrow_mut();
-        state.control = None;
+        state.session = std::rc::Weak::new();
         if let Err(error) = state.hide(self.window) { state.fail(self.window, error); }
     }
 
@@ -109,7 +116,7 @@ impl State {
         // Do not leave a stale RECORDING label after its status source failed.
         // Hiding is best effort if Windows has already destroyed the HWND.
         let _ = self.hide(window);
-        if let Some(control) = &self.control {
+        if let Some(control) = self.session.upgrade() {
             control.stop_for_indicator_failure();
         }
     }
@@ -127,7 +134,17 @@ impl State {
     }
 
     fn refresh(&mut self, window: HWND) -> Result<(), CaptureError> {
-        let Some(control) = &self.control else { return self.hide(window); };
+        let control = match self.session.upgrade() {
+            Some(control) => control,
+            None => {
+                let Some(control) = self.starts.upgrade().and_then(|starts| starts.observe()) else {
+                    return self.hide(window);
+                };
+                // Bind before any fallible window work so stop_failed sees this attempt.
+                self.session = std::rc::Rc::downgrade(&control);
+                control
+            }
+        };
         let Some(status) = control.status() else { return Ok(()); };
         let label = match status.summary() {
             StatusSummary::Starting(Some(SourceWait::Consent)) | StatusSummary::Paused(Some(SourceWait::Consent)) =>
@@ -143,6 +160,8 @@ impl State {
                 RecordingSource::Standard | RecordingSource::Other => "Screen Fix: RECORDING",
             },
             StatusSummary::Paused(None) => "Screen Fix: PAUSED",
+            StatusSummary::Stopping if status.final_publication_pending => "Screen Fix: final publication pending",
+            StatusSummary::Stopping if status.repairing => "Screen Fix: repairing recording",
             StatusSummary::Stopping => "Screen Fix: finishing recording",
             StatusSummary::Failed => "Screen Fix: FAILED - see recorder",
             StatusSummary::Finished { incomplete: true } => "Screen Fix: INCOMPLETE - see recorder",
@@ -160,7 +179,12 @@ impl State {
         self.last_area = Some(area);
         let width = 300.min((area.right - area.left).max(1));
         let height = 30.min((area.bottom - area.top).max(1));
-        let placement = [(area.right - width - 12).max(area.left), (area.top + 12).min(area.bottom - height), width, height];
+        // Reserve the top-right caption controls; scale the inset with the
+        // foreground window's DPI (the label still stays inside the work area).
+        let dpi_window = if foreground.is_null() { self.fallback } else { foreground };
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(windows::Win32::Foundation::HWND(dpi_window)) }.max(96);
+        let right_inset = (160 * dpi / 96) as i32;
+        let placement = [(area.right - width - right_inset).max(area.left), (area.top + 12).min(area.bottom - height), width, height];
         // Reassert topmost without activation even after another topmost window
         // was raised. No capture, file IO or waiting occurs in this callback.
         if unsafe { SetWindowPos(window, HWND_TOPMOST, placement[0], placement[1], width, height,

@@ -8,6 +8,7 @@ name = "screen-fix-input-helper"
 path = "src/main.rs"
 
 [features]
+joint-input-probe = ["screen-fix-native-observation/joint-input-probe"]
 elevated-release = []
 
 [dependencies]

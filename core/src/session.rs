@@ -77,7 +77,7 @@ impl DegradedActivity {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoReport {
     pub monitor: MonitorId,
     pub outcome: ReportOutcome,
@@ -143,16 +143,8 @@ pub enum SourceStatus {
     FailedPrefix(SourceFailure),
 }
 
-impl SourceStatus {
-    pub(crate) fn failure(self) -> Option<SourceFailure> {
-        match self {
-            Self::Unavailable(failure) | Self::FailedPrefix(failure) => Some(failure),
-            _ => None,
-        }
-    }
-}
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StartupStep {
     #[default]
     Windows,
@@ -163,15 +155,18 @@ pub enum StartupStep {
     InputHelper,
     Ready,
     VerifyingAdmission,
+    /// The countdown ended with another window in front; Start waits for the
+    /// approved application.
+    AwaitingApprovedApplication,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowCoverage {
     pub unselected: usize,
     pub incomplete: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadyVideo {
     pub monitor: MonitorId,
     pub physical_size: [u32; 2],
@@ -181,12 +176,14 @@ pub struct ReadyVideo {
 }
 
 /// A snapshot of the attempt for the Recorder UI.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionStatus {
     pub phase: SessionPhase,
     pub outcome: Option<SessionOutcome>,
-    /// Stop reached its deadline after the owner was authorized to publish Complete.
+    /// Authorized Complete publication is pending after repair or at the effective finalization deadline.
     pub final_publication_pending: bool,
+    /// Capture owners have ended; the same attempt is repairing its output.
+    pub repairing: bool,
     pub countdown_seconds: Option<u8>,
     pub startup: StartupStep,
     pub source: SourceStatus,
@@ -195,6 +192,9 @@ pub struct SessionStatus {
     pub input_ready: Option<crate::protocol::ipc::InputRegistration>,
     pub windows: Option<crate::platform::WindowsEvidence>,
     pub window_coverage: Option<WindowCoverage>,
+    /// While Start waits with an unapproved foreground: the foreground's
+    /// launcher child relation, for the Recorder only. Never logged (A7.5).
+    pub launcher_child: Option<crate::platform::LauncherChild>,
     pub disk_available_bytes: Option<u64>,
     /// The active pause reasons, in `PauseReason` order.
     pub pause_reasons: Vec<PauseReason>,
@@ -280,25 +280,44 @@ pub enum RecordingSource {
     Other,
 }
 
+/// A user pause applies only after Start and before Stop, so it never holds the countdown.
+pub(crate) fn user_pause_available(phase: SessionPhase) -> bool {
+    matches!(phase, SessionPhase::Recording | SessionPhase::Paused)
+}
+
 pub struct SessionHandle {
     result: mpsc::Receiver<Result<SessionResult, CaptureError>>,
     control: Control,
+    status: std::cell::RefCell<(screen_fix_native_observation::fifo::Receiver<SessionStatus>, Option<SessionStatus>)>,
 }
 
 impl SessionHandle {
-    pub(crate) fn new(result: mpsc::Receiver<Result<SessionResult, CaptureError>>, control: Control) -> Self {
-        Self { result, control }
+    pub(crate) fn new(result: mpsc::Receiver<Result<SessionResult, CaptureError>>, control: Control,
+        status: screen_fix_native_observation::fifo::Receiver<SessionStatus>,
+    ) -> Self {
+        Self { result, control, status: std::cell::RefCell::new((status, None)) }
     }
 
-    pub(crate) fn indicator_control(&self) -> Control {
-        self.control.clone()
+    pub(crate) fn stop_for_indicator_failure(&self) {
+        self.control.stop_for_indicator_failure()
     }
-    /// A short-lived status lock can be busy. Keep displaying the last snapshot.
+    /// Both UI surfaces observe the latest snapshot on their own thread.
     pub fn status(&self) -> Option<SessionStatus> {
-        self.control.status()
+        self.with_status(|status| status.cloned())
+    }
+
+    fn with_status<T>(&self, read: impl FnOnce(Option<&SessionStatus>) -> T) -> T {
+        let mut status = self.status.borrow_mut();
+        if let Ok(latest) = status.0.try_recv() { status.1 = Some(latest); }
+        read(status.1.as_ref())
     }
 
     pub fn submit(&self, command: SessionCommand) -> Result<(), CommandError> {
+        if command == SessionCommand::Pause(PauseReason::User)
+            && !self.with_status(|status| status.is_some_and(|s| user_pause_available(s.phase)))
+        {
+            return Err(CommandError::PauseUnavailable);
+        }
         self.control.submit(command)
     }
 

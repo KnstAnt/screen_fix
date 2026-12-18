@@ -89,6 +89,7 @@ enum Phase {
 #[derive(Clone, Copy)]
 pub(in crate::platform::windows) struct Recovered {
     pub(in crate::platform::windows) binding: VisitBinding,
+    pub(in crate::platform::windows) started: QpcTick,
     pub(in crate::platform::windows) completed: QpcTick,
     pub(in crate::platform::windows) snapshot: HeldSnapshot,
 }
@@ -124,12 +125,13 @@ impl Host {
         self.peer.send(Control::Stop { before_qpc, cleanup_deadline_qpc: Some(cleanup_deadline_qpc) })
     }
 
-    pub(super) fn next_status(&self) -> Result<Option<Status>> { self.peer.status() }
 
-    pub(super) fn next_observation(&self) -> Result<Option<(QpcTick, Observation)>> { self.peer.observation() }
+    pub(super) fn next_status(&mut self) -> Result<Option<Status>> { self.peer.status() }
+
+    pub(super) fn next_observation(&mut self) -> Result<Option<(QpcTick, Observation)>> { self.peer.observation() }
 
     /// The next input record; `Some(None)` is a record whose payload did not decode (E3).
-    pub(super) fn next_input(&self) -> Result<Option<Option<GrantedInput>>> { self.peer.input() }
+    pub(super) fn next_input(&mut self) -> Result<Option<Option<GrantedInput>>> { self.peer.input() }
 
     pub(super) fn binding(&self) -> Option<VisitBinding> {
         self.grant.as_ref().map(|grant| grant.binding)
@@ -198,7 +200,7 @@ impl Host {
         if Instant::now() >= deadline {
             return Err(Failure::ReadinessDeadline);
         }
-        if !matches_target(claim)? { return Ok(false); }
+        if !matches_target(claim)? { return Err(Failure::TargetChanged); }
         let sequence = next(self.sequence)?;
         let focus_generation = FocusGeneration(next(self.focus_generation.0)?.get());
         let binding = VisitBinding {
@@ -207,10 +209,11 @@ impl Host {
             focus_revision: witness.focus_revision, resync_revision: NonZeroU64::MIN,
         };
         let expires_qpc = add_time(progress.now, self.frequency, PREPARE_EXPIRY)?;
-        let sent = authorization.with_closed_phase(|| self.lease.renew(&self.peer, progress, None,
+        authorization.check()?;
+        let sent = self.lease.renew(&self.peer, progress, None,
             Some(|lease: Lease| {
                 Control::Prepare(GrantRequest { foreground: claim.clone(), visit: binding, geometry, lease: lease.sequence, expires_qpc })
-            })))?;
+            }))?;
         if sent {
             self.sequence = sequence.get();
             self.focus_generation = focus_generation;
@@ -306,6 +309,23 @@ impl Host {
         })
     }
 
+    // Restriction of the original interval has already run in the selector.
+    // Grant numbers increase within this connection. Focus and resync advance
+    // independently within a grant and neither can move backwards.
+    pub(super) fn historical(&self, visit: VisitBinding) -> bool {
+        if visit.grant != visit.source_generation || visit.grant.get() > self.sequence { return false; }
+        let Some(current) = self.binding().or(self.last_closed) else { return false };
+        if visit.grant < current.grant { return true; }
+        if self.grant.is_none() && visit == current { return true; }
+        (VisitBinding {
+            focus_generation: visit.focus_generation, focus_revision: visit.focus_revision,
+            resync_revision: visit.resync_revision, ..current
+        }) == visit && visit.resync_revision <= current.resync_revision
+            && ((visit.focus_generation.0 < current.focus_generation.0 && visit.focus_revision < current.focus_revision)
+                || (visit.focus_generation == current.focus_generation && visit.focus_revision == current.focus_revision
+                    && visit.resync_revision < current.resync_revision))
+    }
+
     pub(super) fn status(&mut self, status: Status, now: QpcTick) -> Result<Change> {
         match status {
             Status::Configured if !self.configured => {
@@ -325,6 +345,15 @@ impl Host {
                 self.optional_reads.retain(|pending| *pending != read);
                 return Ok(Change::ReadRejected { read, reason });
             }
+            Status::Invalidated { visit, before_qpc, reason }
+                if before_qpc <= now && self.historical(visit) =>
+            {
+                return match reason {
+                    Revocation::LateNotice => Ok(Change::None),
+                    Revocation::WitnessLost => Err(Failure::Witness),
+                    _ => Err(Failure::Protocol),
+                };
+            }
             Status::Stopped => return Ok(Change::Stopped),
             Status::Failed(failure) => return Err(Failure::NativeProducer(failure)),
             Status::TransitionRejected { visit, transition: Transition::Revoke, reason: ReadUnavailable::Stale }
@@ -336,8 +365,7 @@ impl Host {
         if let Phase::Closing { before: before_qpc } = grant.phase {
             let replacement = match &status {
                 Status::ResyncRequired { previous, visit, .. } if *previous == binding
-                    && (VisitBinding { resync_revision: visit.resync_revision, ..binding }) == *visit
-                    && next(binding.resync_revision.get())? == visit.resync_revision => Some(*visit),
+                    && next_resync(binding, *visit)? => Some(*visit),
                 Status::FocusRefreshed { visit, .. } if (VisitBinding {
                     focus_generation: visit.focus_generation, focus_revision: visit.focus_revision, ..binding
                 }) == *visit && visit.focus_revision > binding.focus_revision
@@ -416,8 +444,7 @@ impl Host {
             }
             Status::ResyncRequired { previous, visit, first_uncovered, resync_after_qpc, cause, native_gap }
                 if matches!(grant.phase, Phase::Open) && previous == binding
-                    && next(binding.resync_revision.get())? == visit.resync_revision
-                    && (VisitBinding { resync_revision: visit.resync_revision, ..binding }) == visit
+                    && next_resync(binding, visit)?
                     && first_uncovered <= resync_after_qpc && resync_after_qpc <= now =>
             {
                 grant.binding = visit;
@@ -483,7 +510,7 @@ impl Host {
                     && completed <= now && now < read.binding.deadline_qpc
                     && grant.current(self.witness)? && grant.focus.is_some_and(|focus| focus_current(grant.binding, focus))
                 {
-                    return Ok(Some(Recovered { binding: grant.binding, completed, snapshot: *snapshot }));
+                    return Ok(Some(Recovered { binding: grant.binding, started, completed, snapshot: *snapshot }));
                 }
                 return Ok(None);
             }
@@ -540,12 +567,14 @@ impl Host {
         });
         if self.optional_reads.len() == OPTIONAL_READ_CAPACITY { return Ok(None); }
         binding.request = next_request(self.request)?;
-        if !self.peer.try_query(ContextCommand::Read { query: build(binding), secondary })? {
-            return Ok(None);
-        }
+        self.peer.query(ContextCommand::Read { query: build(binding), secondary })?;
         self.request = binding.request.0;
         self.optional_reads.push_back(binding);
         Ok(Some(binding))
+    }
+
+    pub(super) fn require_held(&mut self, now: QpcTick) {
+        self.retry.after.get_or_insert(now);
     }
 
     pub(super) fn recovered(&mut self) { self.retry.after = None; }
@@ -589,7 +618,10 @@ impl Grant {
 pub(super) fn matches_target(claim: &IdentityClaim) -> Result<bool> {
     use screen_fix_elevated::normal_capture_desktop;
     if !normal_capture_desktop(claim.target.thread) || !foreground_is(claim) { return Ok(false); }
-    let access = foreground_access(claim.target.process, claim.image.as_str())?;
+    let access = match foreground_access(claim.target.process, claim.image.as_str()) {
+        Err(Failure::TargetChanged) => return Ok(false),
+        result => result?,
+    };
     Ok(access == ForegroundAccess::Elevated && foreground_is(claim) && normal_capture_desktop(claim.target.thread))
 }
 
@@ -600,6 +632,10 @@ fn foreground_is(claim: &IdentityClaim) -> bool {
 fn focus_current(binding: VisitBinding, focus: FocusAtReceipt) -> bool {
     WindowProcess::foreground().filter(|window| WindowInstance::from(*window) == binding.foreground)
         .is_some_and(|window| elevated_focus_matches(window, focus))
+}
+
+pub(super) fn next_resync(previous: VisitBinding, visit: VisitBinding) -> Result<bool> {
+    Ok((VisitBinding { resync_revision: next(previous.resync_revision.get())?, ..previous }) == visit)
 }
 
 fn next(previous: u64) -> Result<NonZeroU64> {

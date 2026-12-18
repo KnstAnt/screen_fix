@@ -19,13 +19,17 @@ const APPROVED_ACTIVITY_LIMIT: usize = 64;
 const CLIPBOARD_ACTIVITY_US: i64 = 1_000_000;
 const CLIPBOARD_STAGING_LIMIT: usize = 8;
 
+fn stage<T>(queue: &mut VecDeque<T>, item: T) {
+    super::stage_latest(queue, CLIPBOARD_STAGING_LIMIT, item);
+}
+
 /// The opt-in clipboard owner, its notices waiting for a read grant, its
 /// reads completed after the current poll and the approved input that can
 /// attribute an ownerless change.
 pub(super) struct ClipboardStaging {
     worker: Option<clipboard::Worker>,
     notices: VecDeque<clipboard::Notice>,
-    future_reads: Vec<clipboard::Read>,
+    future_reads: VecDeque<clipboard::Read>,
     activity: VecDeque<(FocusGeneration, QpcTick)>,
 }
 
@@ -36,16 +40,30 @@ impl ClipboardStaging {
         Ok(Self {
             worker,
             notices: VecDeque::with_capacity(CLIPBOARD_STAGING_LIMIT),
-            future_reads: Vec::with_capacity(CLIPBOARD_STAGING_LIMIT),
+            future_reads: VecDeque::with_capacity(CLIPBOARD_STAGING_LIMIT),
             activity: VecDeque::with_capacity(APPROVED_ACTIVITY_LIMIT),
         })
     }
 
-    /// Drop the staged notices, reads and input stamps at a pause. The owner keeps running.
-    pub fn reset(&mut self) {
-        self.notices.clear();
+    /// Never carry old read results or input attribution across a pause.
+    /// Keep notice receipts at and beyond the cutoff for interval classification.
+    pub fn pause(&mut self, at: QpcTick) {
+        self.notices.retain(|notice| notice.received >= at);
         self.future_reads.clear();
         self.activity.clear();
+    }
+
+    pub fn paused_notices(&mut self, start: QpcTick, end: QpcTick) -> u64 {
+        let mut count = 0;
+        self.notices.retain(|notice| super::retain_after_pause(notice.received, start, end, &mut count));
+        if let Some(worker) = &mut self.worker {
+            for notice in worker.notices() {
+                if super::retain_after_pause(notice.received, start, end, &mut count) {
+                    stage(&mut self.notices, notice);
+                }
+            }
+        }
+        count
     }
 
     pub fn worker(&self) -> Option<&clipboard::Worker> {
@@ -61,12 +79,9 @@ impl ClipboardStaging {
         }
         self.worker = None;
         self.notices.clear();
+        self.future_reads.clear();
+        self.activity.clear();
         true
-    }
-
-    /// Discard the owner's pending notices; returns how many there were.
-    pub fn discard_notices(&self) -> u64 {
-        self.worker.as_ref().map_or(0, |worker| worker.notices().count() as u64)
     }
 
     /// Remember approved input of visit `generation` at `at`, while the owner runs.
@@ -80,20 +95,10 @@ impl ClipboardStaging {
         self.activity.push_back((generation, at));
     }
 
-    /// Queue the owner's notices, at most `CLIPBOARD_STAGING_LIMIT`; every
-    /// notice the owner or this queue could not hold is a `clipboard_queue`
-    /// loss (C3). Returns false without an owner.
-    pub fn stage_notices(&mut self, losses: &mut Losses) -> bool {
-        let Some(worker) = &self.worker else { return false; };
-        if let Some(span) = worker.take_loss() {
-            losses.note(LossReason::ClipboardQueue, span);
-        }
+    pub fn stage_notices(&mut self) -> bool {
+        let Some(worker) = &mut self.worker else { return false; };
         for notice in worker.notices() {
-            if self.notices.len() < CLIPBOARD_STAGING_LIMIT {
-                self.notices.push_back(notice);
-            } else {
-                losses.note(LossReason::ClipboardQueue, LossSpan::at(notice.received));
-            }
+            stage(&mut self.notices, notice);
         }
         true
     }
@@ -112,36 +117,32 @@ impl ClipboardStaging {
     ) -> Vec<Value> {
         let Some(worker) = &self.worker else { return Vec::new() };
         if let Some(visit) = safe {
-            let mut pending = VecDeque::with_capacity(CLIPBOARD_STAGING_LIMIT);
-            for notice in self.notices.drain(..) {
-                if notice.observed.elapsed() >= clipboard::MAX_AGE || notice.foreground != visit.foreground
+            self.notices.retain(|&notice| {
+                if notice.foreground != visit.foreground
                     || notice.received < visit.started_at || notice.received < receipt.boundary.qpc
                 {
-                    continue;
+                    return false;
                 }
                 if notice.received > now {
-                    pending.push_back(notice);
-                    continue;
+                    return true;
                 }
                 if !change_after_visit(notice, visit, receipt) {
-                    continue;
+                    return false;
                 }
                 if notice.owner.is_none() && !recent_activity(&self.activity, notice, visit, receipt.clock) {
-                    pending.push_back(notice);
-                    continue;
+                    return true;
                 }
                 if !worker.grant(notice, visit, guard()) {
                     losses.note(LossReason::ClipboardQueue, LossSpan::at(notice.received));
                 }
-            }
-            self.notices = pending;
+                false
+            });
         } else {
-            self.notices.retain(|notice| notice.observed.elapsed() < clipboard::MAX_AGE
-                && current.is_some_and(|visit| visit.foreground == notice.foreground
-                    && notice.received >= visit.started_at));
+            self.notices.retain(|notice| current.is_some_and(|visit| visit.foreground == notice.foreground
+                && notice.received >= visit.started_at));
         }
         let mut output = Vec::new();
-        for read in self.due_reads(now, losses) {
+        for read in self.due_reads(now) {
             if safe.is_some_and(|visit| visit.generation == read.visit.generation
                 && visit.foreground == read.notice.foreground)
             {
@@ -151,21 +152,21 @@ impl ClipboardStaging {
         output
     }
 
-    /// The staged and newly completed reads completed through `now`. A later
-    /// read stays staged, at most `CLIPBOARD_STAGING_LIMIT`; every other one
-    /// is a `clipboard_queue` loss (C3).
-    pub fn due_reads(&mut self, now: QpcTick, losses: &mut Losses) -> Vec<clipboard::Read> {
-        let Some(worker) = &self.worker else { return Vec::new() };
-        let mut reads = std::mem::take(&mut self.future_reads);
-        reads.extend(worker.results());
-        let mut due = Vec::with_capacity(reads.len());
-        for read in reads {
+    /// Keep results beyond the current QPC boundary for the next poll.
+    pub fn due_reads(&mut self, now: QpcTick) -> Vec<clipboard::Read> {
+        let Some(worker) = &mut self.worker else { return Vec::new() };
+        let mut due = Vec::new();
+        // Revisit each deferred read once, before admitting fresh results.
+        for _ in 0..self.future_reads.len() {
+            let read = self.future_reads.pop_front().expect("staged read");
+            if read.completed <= now { due.push(read); }
+            else { self.future_reads.push_back(read); }
+        }
+        for read in worker.results() {
             if read.completed <= now {
                 due.push(read);
-            } else if self.future_reads.len() < CLIPBOARD_STAGING_LIMIT {
-                self.future_reads.push(read);
             } else {
-                losses.note(LossReason::ClipboardQueue, LossSpan::at(read.completed));
+                stage(&mut self.future_reads, read);
             }
         }
         due
@@ -210,4 +211,56 @@ pub(super) fn clipboard_row(read: clipboard::Read, clock: ClockOrigin) -> Value 
         "notification_receipt_t_us": clock.time(read.notice.received).ok(),
         "completed_t_us": clock.time(read.completed).ok(),
     })
+}
+
+#[test]
+fn staging_retains_fifo_survivors_without_creating_losses() {
+    let mut queue = VecDeque::new();
+    for tick in 0..CLIPBOARD_STAGING_LIMIT {
+        stage(&mut queue, QpcTick(tick as i64));
+    }
+    for tick in [90, 91] {
+        stage(&mut queue, QpcTick(tick));
+    }
+    let expected = (2..CLIPBOARD_STAGING_LIMIT as i64).chain([90, 91]).map(QpcTick).collect::<VecDeque<_>>();
+    assert_eq!(queue, expected);
+}
+
+#[test]
+fn r17_ownerless_clipboard_uses_input_to_notice_interval() {
+    let visit = super::tests::visit(1, 42, 7, 0);
+    let clock = ClockOrigin {
+        origin_qpc: QpcTick(0),
+        qpc_frequency: crate::protocol::QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap()),
+    };
+    let activity = VecDeque::from([(visit.generation, QpcTick(10))]);
+    let eligible = |tick| recent_activity(&activity, clipboard::Notice {
+        sequence: 1, source_tick: crate::protocol::MessageTickMs(0),
+        received: QpcTick(tick), foreground: visit.foreground, owner: None,
+    }, visit, clock);
+    assert!(!eligible(9));
+    assert!(eligible(500_011));
+    assert!(eligible(1_000_010));
+    assert!(!eligible(1_000_011));
+}
+
+#[test]
+fn paused_clipboard_notices_survive_until_their_receipt_can_be_classified() {
+    let visit = super::tests::visit(1, 42, 7, 0);
+    let notice = |tick| clipboard::Notice {
+        sequence: tick as u32, source_tick: crate::protocol::MessageTickMs(0),
+        received: QpcTick(tick), foreground: visit.foreground, owner: None,
+    };
+    let mut staged = ClipboardStaging {
+        worker: None,
+        notices: [9, 10, 15, 19, 20, 21].into_iter().map(notice).collect(),
+        future_reads: VecDeque::new(),
+        activity: VecDeque::from([(visit.generation, QpcTick(8))]),
+    };
+    staged.pause(QpcTick(10));
+    assert!(staged.activity.is_empty());
+    assert_eq!(staged.paused_notices(QpcTick(10), QpcTick(15)), 1);
+    assert_eq!(staged.paused_notices(QpcTick(10), QpcTick(20)), 2);
+    assert_eq!(staged.paused_notices(QpcTick(10), QpcTick(20)), 0);
+    assert_eq!(staged.notices.iter().map(|item| item.received.0).collect::<Vec<_>>(), [20, 21]);
 }

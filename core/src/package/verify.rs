@@ -40,6 +40,7 @@ struct EncodedRow {
     segment: Option<SegmentId>,
     pts_100ns: Option<i64>,
     duration_100ns: Option<i64>,
+    media_fragments: Option<Vec<super::manifest::MediaFragment>>,
 }
 
 /// Open the attempt at `root` and check it. An attempt that cannot be opened
@@ -66,6 +67,11 @@ fn decode_segments(reader: &PackageReader) -> PackageResult<Vec<SegmentDecode>> 
         let line = line.map_err(|error| PackageError::io(PackageOperation::ReadArtifact, error))?;
         let row: EncodedRow = serde_json::from_str(&line)
             .map_err(|_| PackageError::InvalidJournal { stream: StreamId::Frames, row: index as u64 + 1 })?;
+        if row.encoded && let Some(fragments) = row.media_fragments {
+            for fragment in fragments {
+                timing.entry((row.monitor, fragment.segment)).or_default().push((fragment.pts_100ns, fragment.duration_100ns));
+            }
+        }
         if let (true, Some(segment), Some(pts), Some(duration)) = (row.encoded, row.segment, row.pts_100ns, row.duration_100ns) {
             timing.entry((row.monitor, segment)).or_default().push((pts, duration));
         }

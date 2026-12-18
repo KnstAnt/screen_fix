@@ -134,3 +134,7 @@ fn integrity(process: HANDLE) -> Option<u32> {
     }
     Some(unsafe { *GetSidSubAuthority(sid, u32::from(count - 1)) })
 }
+
+#[cfg(test)]
+#[path = "desktop_comparison.rs"]
+mod desktop_comparison;

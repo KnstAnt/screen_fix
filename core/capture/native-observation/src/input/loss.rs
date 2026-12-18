@@ -45,6 +45,11 @@ impl Losses {
         self.lose(record, GapCause::Malformed);
     }
 
+    /// A native operation refused before it could produce its full record.
+    pub fn overflow(&mut self, producer: Producer, receipt: Receipt) {
+        self.absorb(gap(producer, GapCause::Overflow, receipt));
+    }
+
     /// A native packet rejected before it became a record still consumed its
     /// producer sequence number.
     pub fn malformed(&mut self, producer: Producer, receipt: Receipt) {
@@ -121,11 +126,6 @@ impl PendingStatus {
         Ok(())
     }
 
-    /// Drop a pending environment state that no longer applies.
-    pub fn discard_environment(&mut self) {
-        self.environment = None;
-    }
-
     /// Deliver the pending records through `send`, which reports whether the
     /// queue accepted one: the environment state first, then the notices in
     /// arrival order. The merged state has no single arrival position, so it
@@ -167,6 +167,12 @@ pub struct Backlog {
 }
 
 impl Backlog {
+    /// Includes pending loss reports even after a visit change discards status.
+    pub fn is_empty(&self) -> bool {
+        self.status.environment.is_none() && self.status.notices.is_empty()
+            && self.losses.0.iter().all(VecDeque::is_empty)
+    }
+
     /// Send `record`, or account for it. A status record waits behind the
     /// pending status records. Any other record follows its producer's pending
     /// gaps and never overtakes one (E3): while a gap stays pending, and when
@@ -227,11 +233,6 @@ impl Backlog {
         self.flush_status(send)
     }
 
-    /// Drop a pending environment state that no longer applies.
-    pub fn discard_environment(&mut self) {
-        self.status.discard_environment();
-    }
-
     /// Drop every pending status record; pending gaps stay (E3).
     pub fn discard_status(&mut self) {
         self.status = PendingStatus::default();
@@ -249,5 +250,111 @@ pub fn producer(record: &HelperToCore) -> Option<Producer> {
         HelperToCore::Gap(gap) => Some(gap.producer),
         HelperToCore::Progress(progress) => Some(progress.producer),
         _ => receipt(record).map(|(producer, _)| producer),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use screen_fix_protocol::{DeviceId, QpcTick, SourceSequence, ipc::ProducerProgress};
+
+    use super::*;
+
+    const PRODUCER: Producer = Producer::DeviceNotifications;
+
+    fn receipt(sequence: u64) -> Receipt {
+        Receipt { sequence: SourceSequence(sequence), qpc: QpcTick(100 + sequence as i64), message_tick_ms: None }
+    }
+
+    fn removed(sequence: u64) -> HelperToCore {
+        HelperToCore::DeviceRemoved { receipt: receipt(sequence), id: DeviceId(1) }
+    }
+
+    fn range(cause: GapCause, first: u64, last: u64) -> ProducerGap {
+        ProducerGap {
+            producer: PRODUCER, cause,
+            first_sequence: SourceSequence(first), last_sequence: SourceSequence(last),
+            first_qpc: QpcTick(100 + first as i64), last_qpc: QpcTick(100 + last as i64),
+        }
+    }
+
+    fn pending(losses: Losses) -> Vec<ProducerGap> {
+        losses.finish().collect()
+    }
+
+    #[test]
+    fn r17_collector_empty_flush_and_visit_change() {
+        let mut backlog = Backlog::default();
+        assert!(backlog.is_empty());
+        for status in [
+            HelperToCore::Environment(EnvironmentState {
+                observed_qpc: QpcTick(10), changes: 1, swapped_buttons: false,
+            }),
+            HelperToCore::OptionalUnavailable {
+                collection: screen_fix_protocol::ipc::OptionalCollection::Touchpad,
+                observed_qpc: QpcTick(11),
+            },
+        ] {
+            backlog.offer::<()>(status, |item| Ok(Sent::Full(item))).unwrap();
+            assert!(!backlog.is_empty());
+            backlog.discard_status();
+            assert!(backlog.is_empty());
+        }
+        for producer in Producer::ALL {
+            backlog.malformed(producer, receipt(1));
+            backlog.discard_status();
+            assert!(!backlog.is_empty());
+            assert!(!backlog.flush::<()>(Producer::ALL, |item| Ok(Sent::Full(item))).unwrap());
+            assert!(!backlog.is_empty());
+            let mut sent = 0;
+            assert!(backlog.flush::<()>(Producer::ALL, |item| {
+                assert!(matches!(item, HelperToCore::Gap(gap) if gap.producer == producer));
+                sent += 1;
+                Ok(Sent::Accepted)
+            }).unwrap());
+            assert_eq!(sent, 1);
+            assert!(backlog.is_empty());
+        }
+    }
+
+    #[test]
+    fn same_cause_merges_and_new_cause_stays_apart() {
+        let mut losses = Losses::default();
+        losses.malformed(PRODUCER, receipt(1));
+        losses.malformed(PRODUCER, receipt(2));
+        losses.drop_record(&removed(3));
+        // A dropped gap record joins the pending range of its cause.
+        losses.drop_record(&HelperToCore::Gap(range(GapCause::Overflow, 4, 5)));
+        // Records of no producer sequence are not losses.
+        losses.drop_record(&HelperToCore::Progress(ProducerProgress { producer: PRODUCER, before_qpc: QpcTick(1) }));
+        assert_eq!(pending(losses), [range(GapCause::Malformed, 1, 2), range(GapCause::Overflow, 3, 5)]);
+    }
+
+    #[test]
+    fn limit_extends_last_range() {
+        let mut losses = Losses::default();
+        for sequence in 1..=MAX_PENDING as u64 {
+            if sequence % 2 == 1 { losses.malformed(PRODUCER, receipt(sequence)) } else { losses.drop_record(&removed(sequence)) }
+        }
+        losses.malformed(PRODUCER, receipt(9));
+        let gaps = pending(losses);
+        assert_eq!(gaps.len(), MAX_PENDING);
+        assert_eq!(gaps[MAX_PENDING - 1], range(GapCause::Overflow, 8, 9));
+    }
+
+    #[test]
+    fn flush_stops_at_refusal_in_order() {
+        let mut losses = Losses::default();
+        losses.malformed(PRODUCER, receipt(1));
+        losses.drop_record(&removed(2));
+        losses.malformed(PRODUCER, receipt(3));
+        let mut sent = Vec::new();
+        let result = losses.flush::<()>(PRODUCER, |gap| { sent.push(gap); Ok(sent.len() < 2) });
+        assert_eq!(result, Ok(false));
+        assert_eq!(losses.flush::<()>(Producer::RawInput, |_| Ok(false)), Ok(true));
+        assert_eq!(losses.flush::<()>(PRODUCER, |gap| { sent.push(gap); Ok(true) }), Ok(true));
+        let overflow = range(GapCause::Overflow, 2, 2);
+        assert_eq!(sent, [range(GapCause::Malformed, 1, 1), overflow, overflow, range(GapCause::Malformed, 3, 3)]);
+        assert_eq!(losses.flush::<&str>(PRODUCER, |_| Err("unused")), Ok(true));
+        assert!(pending(losses).is_empty());
     }
 }

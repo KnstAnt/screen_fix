@@ -2,42 +2,37 @@
 //! the receipt prefix it has published, so a row is never submitted without
 //! advancing that prefix, and neither is reachable apart from the other.
 
-use std::{collections::BTreeMap, sync::mpsc, thread, time::{Duration, Instant}};
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
 use crate::{
     package::{
-        journal::{Flush, FlushOutcome, FlushRequest, HealthRecord, JournalIngress, Submit},
-        outcome::{HealthKind, LossEvidence, SuppressionClass},
+        journal::{Flush, HealthRecord, JournalIngress},
+        outcome::{HealthKind, LossEvidence, LossScope, SuppressionClass},
         row::RowEnvelope,
     },
-    platform::windows::controller::{Budget, Receipt, WorkerSession},
-    protocol::{AdmissionEpoch, CoarseTime, EventRef, MessageTickMs, QpcTick, RecordTime, SessionTimeUs},
+    platform::windows::controller::Receipt,
+    protocol::{AdmissionEpoch, CoarseTime, MessageTickMs, QpcTick, RecordTime, SessionTimeUs},
 };
 
 use super::{ProbeError, clock, unavailable};
+use super::super::live_repair::{CLEANUP_INTERVAL, cleanup_before};
 
-/// The bound of a lifecycle journal flush at a pause or stop boundary.
-const BOUNDARY_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The published prefix of one stream: its queued rows and the latest
-/// receipts it admitted.
+/// Receipt order is local to the producer. Only the writer assigns row numbers.
 #[derive(Default)]
-pub(in crate::platform::windows) struct ReceiptPrefix {
-    pub(in crate::platform::windows) queued: u64,
-    pub(in crate::platform::windows) last_queued: Option<SessionTimeUs>,
+struct ReceiptPrefix {
     last_receipt: Option<QpcTick>,
     last_time: Option<SessionTimeUs>,
 }
 
 impl ReceiptPrefix {
-    fn advance(&mut self, received: QpcTick, admitted: SessionTimeUs, disposition: Submit) -> Result<(), ProbeError> {
+    fn advance(&mut self, received: QpcTick, admitted: SessionTimeUs) -> Result<(), ProbeError> {
         if self.last_receipt.is_some_and(|previous| previous > received) {
             return Err(unavailable("Input receipts are out of order"));
         }
         self.last_receipt = Some(received);
-        self.advance_time(admitted, disposition)
+        self.admit(admitted)
     }
 
     /// A ledger admission raised the stream's receipt without adding a row.
@@ -54,31 +49,24 @@ impl ReceiptPrefix {
         self.last_time.map_or(at, |last| last.max(at))
     }
 
-    fn advance_time(&mut self, admitted: SessionTimeUs, disposition: Submit) -> Result<(), ProbeError> {
-        self.admit(admitted)?;
-        if disposition == Submit::Queued {
-            self.queued = self.queued.checked_add(1)
-                .ok_or_else(|| unavailable("The input record counter overflowed"))?;
-            self.last_queued = Some(admitted);
-        }
-        Ok(())
-    }
+
 }
 
 /// The context stream. Every row carries the receipt timing of the poll
 /// that wrote it, and takes the next context index.
-///
-/// Fields drop in this order: the pending flush outcome before the ingress.
 pub(super) struct ContextWriter {
-    flush: DeferredFlush,
     prefix: ReceiptPrefix,
     next_index: u64,
     journal: JournalIngress,
 }
 
 impl ContextWriter {
+    pub(super) fn revoke(&mut self, ranges: Vec<crate::package::journal::InputRange>, deadline: Option<std::time::Instant>) {
+        self.journal.revoke_input(ranges, deadline);
+    }
+
     pub(super) fn new(journal: JournalIngress) -> Self {
-        Self { flush: DeferredFlush::default(), prefix: ReceiptPrefix::default(), next_index: 0, journal }
+        Self { prefix: ReceiptPrefix::default(), next_index: 0, journal }
     }
 
     /// The timing of a context row received at `received`; none before the
@@ -107,7 +95,7 @@ impl ContextWriter {
         self.send(event, timing, true)
     }
 
-    /// Queue lifecycle rows as one batch in reserved capacity.
+    /// Queue lifecycle rows as one batch.
     pub(super) fn boundaries(&mut self, mut events: Vec<Value>, timing: InputTiming) -> Result<(), ProbeError> {
         let count = events.len();
         for event in &mut events {
@@ -115,7 +103,7 @@ impl ContextWriter {
         }
         self.journal.submit_boundary(timing.time.recv_t_us, events)?;
         for _ in 0..count {
-            self.prefix.advance(timing.received, timing.time.recv_t_us, Submit::Queued)?;
+            self.prefix.advance(timing.received, timing.time.recv_t_us)?;
             self.advance_index()?;
         }
         Ok(())
@@ -123,13 +111,12 @@ impl ContextWriter {
 
     fn send(&mut self, mut event: Value, timing: InputTiming, lifecycle: bool) -> Result<(), ProbeError> {
         apply_context_envelope(&mut event, timing)?;
-        let disposition = if lifecycle {
+        if lifecycle {
             self.journal.submit_boundary(timing.time.recv_t_us, [event])?;
-            Submit::Queued
         } else {
-            self.journal.try_submit(timing.time.recv_t_us, event)?
-        };
-        self.prefix.advance(timing.received, timing.time.recv_t_us, disposition)?;
+            self.journal.try_submit(timing.time.recv_t_us, event)?;
+        }
+        self.prefix.advance(timing.received, timing.time.recv_t_us)?;
         self.advance_index()
     }
 
@@ -147,6 +134,12 @@ impl ContextWriter {
     /// Record a context loss admitted at `at` raised to the published prefix.
     pub(super) fn record_loss(&mut self, evidence: LossEvidence, at: SessionTimeUs) -> Result<(), ProbeError> {
         let admitted = self.prefix.raised(at);
+        let span = match evidence.scope {
+            LossScope::Ordinary(range) => Some((range.first_t_us.0, range.last_t_us.0)),
+            LossScope::Sensitive => None,
+        };
+        crate::devlog::devlog!("context", "loss reason={:?} producer={:?} count={:?} span_us={span:?} sensitive={} admitted_us={}",
+            evidence.reason, evidence.producer, evidence.count, span.is_none(), admitted.0);
         Ok(self.journal.record_loss(evidence, admitted)?)
     }
 
@@ -154,22 +147,22 @@ impl ContextWriter {
         self.journal.record_suppressed(class, count);
     }
 
-    /// Emit pending gap entries at `at` when capacity allows.
+    /// Emit pending gap entries at `at`.
     pub(super) fn offer_gap(&mut self, at: SessionTimeUs) -> Result<(), ProbeError> {
         self.journal.offer_gap(at)?;
         Ok(())
     }
 
-    /// Queue an OS flush through `at` when one is due or `requested`.
-    pub(super) fn flush(&mut self, at: SessionTimeUs, requested: bool) -> Result<(), ProbeError> {
-        self.flush.poll(&mut self.journal, at, requested)
+    pub(super) fn flush_pause(&mut self, at: SessionTimeUs, finished: impl FnOnce() + Send + 'static)
+        -> Result<(), ProbeError> {
+        self.journal.request_pause_flush(at, finished)?;
+        Ok(())
     }
 
-    /// Flush the lifecycle prefix through `at`, running `drain` while waiting.
-    pub(super) fn flush_boundary(
-        &mut self, at: SessionTimeUs, session: &WorkerSession, drain: impl FnMut() -> Result<(), ProbeError>,
-    ) -> Result<(), ProbeError> {
-        flush_boundary(&mut self.journal, at, session, drain)
+    /// Queue an OS flush through `at` when one is due or `requested`.
+    pub(super) fn flush(&mut self, at: SessionTimeUs, requested: bool) -> Result<(), ProbeError> {
+        if requested { self.journal.request_flush(Flush::Os, at)?; }
+        Ok(())
     }
 
     pub(super) fn pause(&mut self) {
@@ -185,29 +178,43 @@ impl ContextWriter {
     }
 
     /// Close the stream at its closing boundary.
-    pub(super) fn seal(self, at: SessionTimeUs) -> Result<ReceiptPrefix, ProbeError> {
-        self.journal.seal(at)?;
-        Ok(self.prefix)
-    }
-
-    /// The published prefix of a stream closed without a boundary.
-    pub(super) fn into_prefix(self) -> ReceiptPrefix {
-        self.prefix
+    pub(super) fn seal(self, at: SessionTimeUs) -> Result<(), ProbeError> {
+        Ok(self.journal.seal(at)?)
     }
 }
 
 /// The input stream, published by the gate in receipt order.
-///
-/// Fields drop in this order: the pending flush outcome before the ingress.
 pub(super) struct InputWriter {
-    flush: DeferredFlush,
+    next_cleanup: i64,
     prefix: ReceiptPrefix,
     journal: JournalIngress,
 }
 
 impl InputWriter {
+    const INTERVAL_US: i64 = CLEANUP_INTERVAL.as_micros() as i64;
+
+    fn mature_before(next_cleanup: &mut i64, now: SessionTimeUs) -> Option<SessionTimeUs> {
+        if now.0 < *next_cleanup { return None; }
+        *next_cleanup = now.0.saturating_add(Self::INTERVAL_US - now.0 % Self::INTERVAL_US);
+        Some(cleanup_before(now))
+    }
+
+    pub(super) fn cleanup(&mut self, now: SessionTimeUs, context: &mut ContextWriter,
+        cuts: impl FnOnce() -> Result<Vec<crate::package::journal::InputRange>, crate::protocol::ClockRangeError>,
+    ) -> Result<(), ProbeError> {
+        let Some(before) = Self::mature_before(&mut self.next_cleanup, now) else { return Ok(()) };
+        let ranges = cuts()?;
+        self.journal.input_minute(before, ranges.clone())?;
+        context.journal.input_minute(before, ranges)?;
+        Ok(())
+    }
+
+    pub(super) fn revoke(&mut self, ranges: Vec<crate::package::journal::InputRange>, deadline: Option<std::time::Instant>) {
+        self.journal.revoke_input(ranges, deadline);
+    }
+
     pub(super) fn new(journal: JournalIngress) -> Self {
-        Self { flush: DeferredFlush::default(), prefix: ReceiptPrefix::default(), journal }
+        Self { next_cleanup: Self::INTERVAL_US, prefix: ReceiptPrefix::default(), journal }
     }
 
     /// The latest receipt the stream published.
@@ -225,27 +232,21 @@ impl InputWriter {
         self.prefix.raised(at)
     }
 
-    /// Offer a row at `at` in normal capacity; a full stream drops it.
-    pub(super) fn submit(&mut self, at: SessionTimeUs, row: Value) -> Result<Submit, ProbeError> {
-        let disposition = self.journal.try_submit(at, row)?;
-        self.prefix.advance_time(at, disposition)?;
-        Ok(disposition)
+    pub(super) fn submit(&mut self, at: SessionTimeUs, row: Value) -> Result<(), ProbeError> {
+        self.journal.try_submit(at, row)?;
+        self.prefix.admit(at)
     }
 
-    /// [`Self::submit`], with the row's event reference once it is appended.
-    pub(super) fn submit_confirmed(&mut self, at: SessionTimeUs, row: Value)
-        -> Result<(Submit, mpsc::Receiver<EventRef>), ProbeError>
-    {
-        let (disposition, event) = self.journal.try_submit_confirmed(at, row)?;
-        self.prefix.advance_time(at, disposition)?;
-        Ok((disposition, event))
+    pub(super) fn submit_linked(&mut self, at: SessionTimeUs, row: Value, links: Option<crate::package::journal::EventLinks>) -> Result<(), ProbeError> {
+        self.journal.submit(at, row, links)?;
+        self.prefix.admit(at)
     }
 
     /// Queue lifecycle rows at `at`; each is queued and advances the prefix.
     pub(super) fn submit_boundary(&mut self, at: SessionTimeUs, rows: Vec<Value>) -> Result<(), ProbeError> {
-        let count = rows.len();
+        if rows.is_empty() { return Ok(()); }
         self.journal.submit_boundary(at, rows)?;
-        (0..count).try_for_each(|_| self.prefix.advance_time(at, Submit::Queued))
+        self.prefix.admit(at)
     }
 
     /// Write a health condition admitted at its detection raised to the prefix.
@@ -271,19 +272,9 @@ impl InputWriter {
         self.journal.record_suppressed(class, count);
     }
 
-    /// Queue an OS flush when one is due or `requested`. Pending input losses
-    /// are admitted at the published prefix, never ahead of records that the
-    /// matcher or gate still holds.
-    pub(super) fn flush(&mut self, boundary: SessionTimeUs, requested: bool) -> Result<(), ProbeError> {
-        let at = self.published_or(boundary);
-        self.flush.poll(&mut self.journal, at, requested)
-    }
-
-    /// Flush the lifecycle prefix through `at`, running `drain` while waiting.
-    pub(super) fn flush_boundary(
-        &mut self, at: SessionTimeUs, session: &WorkerSession, drain: impl FnMut() -> Result<(), ProbeError>,
-    ) -> Result<(), ProbeError> {
-        flush_boundary(&mut self.journal, at, session, drain)
+    pub(super) fn flush_pause(&mut self, at: SessionTimeUs) -> Result<(), ProbeError> {
+        self.journal.request_flush(Flush::Os, at)?;
+        Ok(())
     }
 
     pub(super) fn pause(&mut self) {
@@ -299,70 +290,8 @@ impl InputWriter {
     }
 
     /// Close the stream at its closing boundary.
-    pub(super) fn seal(self, at: SessionTimeUs) -> Result<ReceiptPrefix, ProbeError> {
-        self.journal.seal(at)?;
-        Ok(self.prefix)
-    }
-
-    /// The published prefix of a stream closed without a boundary.
-    pub(super) fn into_prefix(self) -> ReceiptPrefix {
-        self.prefix
-    }
-}
-
-/// Queue OS flushes without introducing disk waits on the collection path.
-#[derive(Default)]
-struct DeferredFlush {
-    requested: bool,
-    waiting: Option<FlushOutcome>,
-}
-
-impl DeferredFlush {
-    fn poll(&mut self, journal: &mut JournalIngress, at: SessionTimeUs, requested: bool) -> Result<(), ProbeError> {
-        self.requested |= requested;
-        if let Some(waiting) = &self.waiting {
-            if !poll_flush(waiting, "A requested journal flush did not complete")? {
-                return Ok(());
-            }
-            self.waiting = None;
-        }
-        if self.requested && let FlushRequest::Queued(waiting) = journal.try_flush(Flush::Os, at)? {
-            self.waiting = Some(waiting);
-            self.requested = false;
-        }
-        Ok(())
-    }
-}
-
-/// Whether a queued flush completed; its failure, or `lost` when the journal
-/// dropped it, is an error.
-fn poll_flush(waiting: &FlushOutcome, lost: &'static str) -> Result<bool, ProbeError> {
-    match waiting.try_recv() {
-        Ok(outcome) => outcome.map(|()| true).map_err(ProbeError::from),
-        Err(mpsc::TryRecvError::Empty) => Ok(false),
-        Err(mpsc::TryRecvError::Disconnected) => Err(unavailable(lost)),
-    }
-}
-
-fn flush_boundary(
-    journal: &mut JournalIngress, at: SessionTimeUs, session: &WorkerSession,
-    mut drain: impl FnMut() -> Result<(), ProbeError>,
-) -> Result<(), ProbeError> {
-    let deadline = Instant::now() + BOUNDARY_FLUSH_TIMEOUT;
-    let mut waiting: Option<FlushOutcome> = None;
-    loop {
-        if let Some(result) = &waiting {
-            if poll_flush(result, "The journal pause flush did not complete")? {
-                return Ok(());
-            }
-        } else if let FlushRequest::Queued(result) = journal.try_flush(Flush::Os, at)? {
-            waiting = Some(result);
-        }
-        if Instant::now() >= session.bounded(deadline, Budget::Stop) {
-            return Err(unavailable("The lifecycle journal flush exceeded its deadline"));
-        }
-        drain()?;
-        thread::park_timeout(Duration::from_millis(2));
+    pub(super) fn seal(self, at: SessionTimeUs) -> Result<(), ProbeError> {
+        Ok(self.journal.seal(at)?)
     }
 }
 
@@ -408,4 +337,96 @@ pub(super) fn input_timing(
 fn apply_context_envelope(event: &mut Value, timing: InputTiming) -> Result<(), ProbeError> {
     RowEnvelope::new(timing.time, None, timing.epoch).write_keeping_tick(event)
         .map_err(|_| unavailable("The input record is not an object"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use crate::{
+        protocol::{ClockOrigin, MessageTickAnchor, QpcFrequency},
+        session::AdmissionBoundary,
+    };
+
+    use super::*;
+
+    /// A 10 MHz clock whose admission boundary and tick anchor are at 1 s
+    /// (tick 1 000 ms, a 1 µs bracket); the record is received at 1.01 s.
+    fn timing(received: i64, tick: u32) -> Result<Option<InputTiming>, ProbeError> {
+        let clock = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(NonZeroU64::new(10_000_000).expect("nonzero")) };
+        let receipt = Receipt {
+            qpc: QpcTick(received), clock,
+            boundary: AdmissionBoundary { epoch: AdmissionEpoch(2), qpc: QpcTick(10_000_000), time: SessionTimeUs(1_000_000) },
+            tick_anchor: Some(MessageTickAnchor { qpc: QpcTick(10_000_000), tick64_ms: 1_000, qpc_bracket_ticks: 10 }),
+        };
+        input_timing(receipt, QpcTick(received), Some(MessageTickMs(tick)))
+    }
+
+    #[test]
+    fn r17_id_only_minute_schedule() {
+        let mut next = InputWriter::INTERVAL_US;
+        for (now, before) in [(9_999_999,None),(10_000_000,Some(-50_000_000)),(10_000_001,None),
+            (20_000_000,Some(-40_000_000)), (59_999_999,Some(-1)),(60_000_000,Some(0)),
+            (69_999_999,None),(70_000_000,Some(10_000_000)),(70_000_001,None),
+            (80_000_000,Some(20_000_000)),(115_000_010,Some(55_000_010)),(115_000_011,None),
+            (120_000_000,Some(60_000_000))] {
+            assert_eq!(InputWriter::mature_before(&mut next, SessionTimeUs(now)), before.map(SessionTimeUs));
+        }
+    }
+
+    #[test]
+    fn r17_cleanup_input_context_ten_second_publication() {
+        use crate::{package::journal::JournalGroup, protocol::StreamId};
+        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+        let dir = std::env::temp_dir().join(format!("screen-fix-cleanup-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let paths = [dir.join("input.jsonl"), dir.join("context.jsonl")];
+        let mut group = JournalGroup::default();
+        let (input, a) = group.add(StreamId::Input, paths[0].clone(), |e| panic!("{e}"));
+        let (context, b) = group.add(StreamId::Context, paths[1].clone(), |e| panic!("{e}"));
+        let mut input = InputWriter::new(input);
+        let mut context = ContextWriter::new(context);
+        let times = [9_999_999, 10_000_000, 10_000_001, 20_000_000];
+        for t in times {
+            let at = SessionTimeUs(t);
+            input.journal.try_submit(at, serde_json::json!({"sample":t})).unwrap();
+            context.journal.try_submit(at, serde_json::json!({"kind":"display","sample":t})).unwrap();
+            let _ = group.service();
+        }
+        let verify = |count: usize| {
+            for path in &paths {
+                let text = fs::read_to_string(path).unwrap();
+                assert_eq!(text.lines().count(), count);
+                for (i, line) in text.lines().enumerate() {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(row["sample"], times[i]);
+                    assert_eq!(row["seq"], i as u64 + 1);
+                }
+            }
+        };
+        for (now, count) in [(20_000_000,0), (60_000_000,0), (69_999_999,0),
+            (70_000_000,1), (70_000_001,1), (79_999_999,1), (80_000_000,3)] {
+            assert!(input.cleanup(SessionTimeUs(now), &mut context, || Ok(Vec::new())).is_ok());
+            let _ = group.service();
+            verify(count);
+        }
+        input.journal.seal(SessionTimeUs(80_000_000)).unwrap();
+        context.journal.seal(SessionTimeUs(80_000_000)).unwrap();
+        drop((a, b));
+        group.finish();
+        verify(4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn input_timing_boundary() {
+        // Tick 983 ends at 983 000 + 16 000 + 1 µs, wholly before the boundary.
+        assert!(matches!(timing(10_100_000, 983), Ok(None)));
+        // Tick 984 reaches 1 000 001 µs: it straddles the boundary and is kept.
+        assert!(matches!(timing(10_100_000, 984), Ok(Some(kept)) if kept.time.recv_t_us == SessionTimeUs(1_010_000)
+            && kept.epoch == AdmissionEpoch(2) && kept.admitted_100ns == 10_100_000));
+        // A receipt before the boundary QPC is excluded whatever its tick.
+        assert!(matches!(timing(9_999_999, 1_000), Ok(None)));
+    }
 }

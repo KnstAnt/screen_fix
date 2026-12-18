@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 
 use crate::protocol::{ClockOrigin, FocusGeneration, QpcTick, SessionTimeUs, ipc::ForegroundAtReceipt};
 
@@ -115,16 +115,14 @@ impl VisitTimeline {
         self.swept.filter(|_| !visit.is_elevated()).map_or(visit.started_at, |swept| swept.max(visit.started_at))
     }
 
-    /// Attribute a hook-only receipt `at` (remediation §6.4). A visit covers
-    /// it when the visit started before the receipt's uncertainty interval
-    /// `[at − HOOK_UNCERTAINTY_MS, at]` and a sweep verified it unchanged through `at`.
+    /// Elevated receipts are certified by their visit. Ordinary hook-only
+    /// attribution requires a sweep covering the whole uncertainty interval.
     pub fn hook_receipt(&self, at: QpcTick, clock: ClockOrigin) -> HookReceipt {
-        let uncertainty = i64::try_from(clock.qpc_frequency.0.get() / 1_000 * HOOK_UNCERTAINTY_MS).unwrap_or(i64::MAX);
-        let lower = QpcTick(at.0.saturating_sub(uncertainty));
         if let Some(visit) = self.current.filter(|visit| visit.is_elevated()) {
-            // Elevated records reach the matcher only inside the certified visit.
-            return if visit.started_at <= lower { HookReceipt::Covered(visit) } else { HookReceipt::Unknown };
+            return if at > visit.started_at { HookReceipt::Covered(visit) } else { HookReceipt::Unknown };
         }
+        let uncertainty = clock.qpc_frequency.ticks_ceil(Duration::from_millis(HOOK_UNCERTAINTY_MS)).unwrap_or(i64::MAX);
+        let lower = QpcTick(at.0.saturating_sub(uncertainty));
         if self.swept.is_none_or(|swept| swept < at) {
             return HookReceipt::Pending;
         }
@@ -166,24 +164,15 @@ impl VisitTimeline {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU32, NonZeroU64};
+    use std::num::NonZeroU64;
 
-    use crate::protocol::{QpcFrequency, WindowId, ipc::ProcessInstance};
+    use crate::protocol::QpcFrequency;
 
-    use super::super::identity::WindowProcess;
+    use super::super::tests::visit;
     use super::*;
 
     /// One tick per microsecond: the hook uncertainty is 16 000 ticks.
     const CLOCK: ClockOrigin = ClockOrigin { origin_qpc: QpcTick(0), qpc_frequency: QpcFrequency(NonZeroU64::MIN.saturating_add(999_999)) };
-
-    fn visit(generation: u64, window: u64, pid: u32, started_at: i64) -> Visit {
-        let pid = NonZeroU32::new(pid).expect("a nonzero pid");
-        Visit {
-            generation: FocusGeneration(generation), started_at: QpcTick(started_at),
-            foreground: WindowProcess { window: WindowId(window), process: ProcessInstance { pid, creation_filetime: 5 }, thread: NonZeroU32::MIN },
-            native: None, uia_blocked: None, elevated: None,
-        }
-    }
 
     /// Visit `before` ends at 100 000 and `after` replaces it in the same sweep;
     /// a hook-only receipt at 105 000 falls inside the seam.
@@ -194,6 +183,19 @@ mod tests {
         timeline.replace(Some(after), QpcTick(100_000));
         timeline.mark_swept(QpcTick(200_000));
         timeline.hook_receipt(QpcTick(105_000), CLOCK)
+    }
+
+    #[test]
+    fn hook_visit_covers_the_full_sixteen_milliseconds() {
+        let clock = ClockOrigin { qpc_frequency: QpcFrequency(NonZeroU64::new(3_579_545).unwrap()), ..CLOCK };
+        // At this frequency 16 ms spans 57_272.72 ticks.
+        for (start, covered) in [(42_727, true), (42_728, false)] {
+            let mut timeline = VisitTimeline::new();
+            timeline.replace(Some(visit(1, 10, 7, start)), QpcTick(start));
+            timeline.mark_swept(QpcTick(100_000));
+            let receipt = timeline.hook_receipt(QpcTick(100_000), clock);
+            assert_eq!(matches!(receipt, HookReceipt::Covered(_)), covered);
+        }
     }
 
     #[test]

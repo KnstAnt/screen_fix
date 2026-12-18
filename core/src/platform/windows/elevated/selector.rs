@@ -1,24 +1,26 @@
 use std::{
     num::NonZeroU64,
-    sync::{atomic::AtomicBool, mpsc::{self, Receiver, SyncSender, TryRecvError}},
+    sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant},
 };
 
+use concurrent_queue::PopError;
 use screen_fix_elevated::{Failure, READINESS, Result};
-use screen_fix_native_observation::{LossSpan, StaticLease};
+use screen_fix_native_observation::StaticLease;
 use screen_fix_protocol::{
     AdmissionEpoch, AttemptId, GeometryId, QpcFrequency, QpcTick, SessionId,
     ipc::{EnvironmentChange, FocusAtReceipt, InputRegistration, ProducerGap, elevated::{
         ContextEvidence, HeldSnapshot, InputEvidence, Query, ReadBinding, VisitBinding, WindowInstance,
-        runtime::{CoverageLoss, CoverageReason, ContextGap, EnvironmentRevision, IdentityClaim, Observation, Revocation, Status},
+        runtime::{CoverageLoss, CoverageReason, EnvironmentRevision, IdentityClaim, Observation, Revocation, Status},
     }},
 };
 
 use crate::{
     config::ResolvedCaptureConfig,
+    devlog::devlog,
     package::metadata::{SourceBlindInterval, SourceBlindReason},
-    platform::windows::controller::{SourcePreparation, WorkerSession},
+    platform::windows::controller::{SourceChange, SourcePreparation, VisitCoverage, WorkerSession},
     session::{AdmissionBoundary, SourceStage, SourceStatus},
     util::keep_earlier,
 };
@@ -30,10 +32,20 @@ use super::{
     peer::{Peer, Progress},
     visit::{Change, Host, Recovered, add_time, matches_target},
 };
-use super::super::{clock, context::{ACCESS_RECHECK, FramePolicy, identity::WindowProcess}, display::topology::Topology,
+use super::super::{clock, context::{ACCESS_RECHECK, Context, FramePolicy, Invalidation, identity::WindowProcess}, display::topology::BufferTopology,
+    pipeline::{InputOpening, InputPrefix, channel::{self, Delivery}},
     preflight::{Foreground, ForegroundApproval, classify_expected_foreground}};
 
 static CLASSIFIER_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(in crate::platform::windows) struct ClosingHost {
+    host: Host,
+    active: Option<VisitBinding>,
+    cutoff: QpcTick,
+    deadline: Instant,
+    closed: bool,
+    stopped: bool,
+}
 
 pub(in crate::platform::windows) struct Selector<'a> {
     attempt: AttemptId,
@@ -41,8 +53,11 @@ pub(in crate::platform::windows) struct Selector<'a> {
     frequency: QpcFrequency,
     frames: &'a FramePolicy,
     session_status: &'a WorkerSession,
+    pub(in crate::platform::windows) coverage: VisitCoverage,
     blind: Option<(AdmissionEpoch, QpcTick, SourceBlindReason)>,
+    change: Option<SourceChange>,
     certified_epoch: Option<AdmissionEpoch>,
+    pub(in crate::platform::windows) retired_ordinary: Option<AdmissionEpoch>,
     classifier: Classifier,
     ticket: Option<Ticket>,
     host: Option<Host>,
@@ -64,7 +79,9 @@ pub(in crate::platform::windows) struct Selector<'a> {
     helper_check: Option<HelperCheck>,
     /// The suspend count at the last tick that found the attached collector
     /// live (E4). A larger count means the system slept since.
+    power: super::super::controller::PowerState,
     live_suspends: u64,
+    controller_progress: QpcTick,
     /// The collector was lost across a system sleep. It is not relaunched in
     /// this attempt (A2, A5): elevated foregrounds stay with the standard
     /// source and are suppressed (E4).
@@ -99,6 +116,12 @@ struct Pending {
     until: Instant,
 }
 
+impl Pending {
+    fn withdraw(slot: &mut Option<Self>, epoch: AdmissionEpoch, started: bool) -> bool {
+        started && slot.take_if(|candidate| candidate.epoch == epoch).is_some()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::platform::windows) struct OpenVisit {
     pub(in crate::platform::windows) binding: VisitBinding,
@@ -115,21 +138,25 @@ impl<'a> Selector<'a> {
         config: &ResolvedCaptureConfig, frames: &'a FramePolicy, session_status: &'a WorkerSession,
     ) -> Result<Self> {
         Ok(Self {
-            attempt, session, frequency, frames, session_status, blind: None, certified_epoch: None, classifier: Classifier::start(config)?,
+            attempt, session, frequency, frames, session_status, coverage: VisitCoverage::default(), blind: None, change: None, certified_epoch: None, retired_ordinary: None, classifier: Classifier::start(config)?,
             ticket: None, host: None, launched: false, withdrawn_dispatch: false, pending: None,
             opened: None, ingress: None, queue: ContextQueue::default(), interrupted: None,
             closed_before: None, focus_deadline: None, loss: None, recovered: None,
             environment_sequence: 0, geometry_revision: None, stopping: false, stage: SourceStage::Foreground,
-            helper_check: None, live_suspends: 0, collector_lost: false,
+            helper_check: None, power: Default::default(), live_suspends: 0, controller_progress: QpcTick(0), collector_lost: false,
         })
     }
 
     pub(in crate::platform::windows) fn tick(
-        &mut self, topology: &Topology,
-        active: Option<AdmissionBoundary>, changes: u32, ordinary: Option<QpcTick>,
+        &mut self, topology: &BufferTopology,
+        active: Option<InputOpening>, changes: u32, ordinary: Option<QpcTick>, boundaries: &mut InputPrefix,
+        context: &mut Context<'_>,
     ) -> Result<()> {
         let session = self.session_status;
-        let result = self.service(topology, active, changes, ordinary);
+        if let Some(change) = boundaries.take_source_change() {
+            self.change = Some(change);
+        }
+        let result = self.service(topology, active, changes, ordinary, boundaries, context);
         let Some(host) = self.host.as_ref() else { return result; };
         if host.live() {
             if result.is_ok() { self.mark_live(); }
@@ -141,34 +168,35 @@ impl<'a> Selector<'a> {
         // last live, and no elevated epoch open. There is no relaunch. The
         // suspend count needs no resume mark, which may not be recorded yet
         // when the dead peer is seen (D3).
-        let slept = session.suspend_marks().sequence > self.live_suspends;
-        if result.is_err() && slept && active.is_none_or(|open| !session.elevated_epoch(open.epoch)) {
+        let slept = session.power().selector.receive(&mut self.power).sequence > self.live_suspends;
+        if result.is_err() && slept && active.is_none_or(|open| !open.elevated) {
             self.host = None;
             self.pending = None;
             self.collector_lost = true;
             self.stage = SourceStage::Foreground;
             session.report_health(crate::package::outcome::HealthKind::ElevatedSourceSleep,
                 crate::package::diagnostics::Failure::new(crate::package::diagnostics::FailureComponent::ElevatedSource,
-                    "Keep the elevated collector across a system sleep", None), None, false);
+                    "Keep the elevated collector across a system sleep", None), None, false, Some(boundaries));
             return Ok(());
         }
         result
     }
 
     fn service(
-        &mut self, topology: &Topology,
-        active: Option<AdmissionBoundary>, mut changes: u32, ordinary: Option<QpcTick>,
+        &mut self, topology: &BufferTopology,
+        active: Option<InputOpening>, mut changes: u32, ordinary: Option<QpcTick>, boundaries: &mut InputPrefix,
+        context: &mut Context<'_>,
     ) -> Result<()> {
         let session = self.session_status;
         let observed = clock::qpc().map_err(|_| Failure::Supervisor)?;
-        if self.stopping || session.stop_requested() {
-            // The lease stays renewed until `stop` has sent Control::Stop (E4).
+        if self.stopping || session.closing() {
+            // The lease stays renewed until `begin_stop` sends the terminal command (E4).
             // A failed renewal surfaces as the actual Stop outcome there.
             let progress = self.progress(observed)?;
             if let Some(host) = self.host.as_mut() { let _ = host.renew_lease(progress); }
             return Ok(());
         }
-        self.withdraw_unauthorized(observed)?;
+        self.withdraw_unauthorized(observed, boundaries)?;
         let foreground = self.classifier.poll()?;
         let classified_failure = match foreground {
             Some(Foreground::Unknown(error)) => error.source_failure(),
@@ -177,13 +205,13 @@ impl<'a> Selector<'a> {
         let elevated = foreground.is_some_and(Foreground::is_elevated);
         // D-8 A: only a failure of the current grant's required access fails
         // the source; any other unclassifiable foreground stays suppressed.
-        let grant_target = self.classifier.current.as_ref().map(|(proof, _)| WindowInstance::from(*proof))
-            .is_some_and(|proof| self.host.as_ref().and_then(Host::binding).is_some_and(|visit| visit.foreground == proof));
-        if (active.is_some() || session.source_preparation().is_some_and(|pending| pending.startup.is_none()))
-            && grant_target
-            && let Some(failure) = classified_failure
+        if let Some(failure) = classified_failure
+            && let Some(visit) = self.host.as_ref().and_then(Host::binding)
+            && self.classifier.current.as_ref().is_some_and(|(proof, _)| WindowInstance::from(*proof) == visit.foreground)
+            && session.started() && self.authorized(boundaries, visit.epoch)
         {
             if session.fail_classified_source(failure) {
+                context.discard_elevated_clipboard(None);
                 self.frames.clear();
                 self.cancel();
             }
@@ -194,27 +222,40 @@ impl<'a> Selector<'a> {
             self.geometry_revision = None;
         }
         if let Some(open) = active {
-            if session.elevated_epoch(open.epoch) {
+            if open.elevated {
                 let host = self.host.as_mut().ok_or(Failure::Protocol)?;
                 if !host.foreground_current() || changes != 0 {
+                    context.discard_elevated_clipboard(None);
                     self.stage = SourceStage::Cleanup;
                     self.interrupt(observed);
-                    session.require_source_change(open.epoch);
+                    self.require_source_change(open.boundary.epoch);
                     if changes == 0 {
                         self.host.as_mut().ok_or(Failure::Protocol)?.revoke(observed)?;
                     }
                 }
             } else if elevated && !self.collector_lost {
+                self.retired_ordinary = Some(open.boundary.epoch);
+                // Revoke the old epoch before clear advances the policy revision.
+                // A fresh observation must not restore it during handoff.
+                self.require_source_change(open.boundary.epoch);
                 self.frames.clear();
-                session.require_source_change(open.epoch);
             }
         }
-        if changes != 0 && self.host.is_some() {
-            self.environment(changes, observed, session.cleanup_deadline())?;
+        if changes != 0 && let Some(host) = self.host.as_mut() {
+            let limits = session.capture_drain_limits(boundaries.latest_limits());
+            let limit = limits.segment.into_iter().chain(limits.forced).min();
+            let cleanup = limit.map(|limit| add_time(observed, self.frequency, limit.saturating_duration_since(Instant::now())))
+                .transpose()?;
+            Self::environment(host, &mut self.environment_sequence, changes, observed, cleanup)?;
         }
-        self.poll_launch()?;
-        self.poll_host(active)?;
-        let preparation = if active.is_none() { session.source_preparation() } else { None };
+        self.poll_launch(boundaries)?;
+        self.poll_host(active.map(|open| open.boundary), context)?;
+        let preparation = if active.is_none() {
+            let pending = boundaries.source_preparation();
+            if let Some(change) = boundaries.take_source_change() { self.change = Some(change); }
+            pending.filter(|phase|
+                self.change.as_ref().is_some_and(|change| change.live(phase.epoch)))
+        } else { None };
         if active.is_none() && self.host.as_ref().is_some_and(|host| self.pending.as_ref().is_some_and(|pending| {
             Instant::now() >= pending.until && (!host.configured()
                 || preparation.as_ref().is_some_and(|phase| phase.epoch == pending.epoch))
@@ -227,29 +268,45 @@ impl<'a> Selector<'a> {
         }
         let progress = self.progress(observed)?;
         if let Some(active) = active {
-            if session.elevated_epoch(active.epoch) {
+            if active.elevated && self.change.as_ref().is_some_and(|change| change.live(active.boundary.epoch)) {
                 let host = self.host.as_mut().ok_or(Failure::Protocol)?;
                 if !host.awaiting_close() && host.binding().is_some() {
                     if host.activating() {
                         self.stage = SourceStage::Activation;
-                        host.activate(active.epoch, active.qpc, progress)?;
+                        host.activate(active.boundary.epoch, active.boundary.qpc, progress)?;
                     } else {
                         host.refresh_focus(progress)?;
-                        host.retry_held(progress.now)?;
+                        if !self.recovered.is_some_and(|read| Some(read.binding) == host.binding()) {
+                            host.retry_held(progress.now)?;
+                        }
                     }
                 }
             }
         } else if let Some(phase) = preparation {
-            let candidate = match self.classifier.current.as_ref().map(|(_, classification)| classification) {
-                Some(Foreground::Approved(approval)) => Some(approval.clone()),
-                _ => None,
-            };
-            self.prepare(topology, phase, candidate, progress, ordinary)?;
+            self.prepare(topology, &phase, progress, ordinary, boundaries)?;
         }
         if let Some(host) = self.host.as_mut() {
             host.maintain(progress)?;
+            // A stale held read or local proof may have revoked the grant
+            // without a separate Invalidated status. Closed can also have
+            // removed the binding in this same poll.
+            if let Some(open) = active.filter(|open| open.elevated)
+                && (host.awaiting_close() || host.binding().is_none())
+            {
+                self.require_source_change(open.boundary.epoch);
+            }
         }
         Ok(())
+    }
+
+    pub(in crate::platform::windows) fn require_source_change(&mut self, epoch: AdmissionEpoch) {
+        SourceChange::request_once(&mut self.change, self.session_status, epoch);
+    }
+
+    fn abandon_preparation(&mut self, epoch: AdmissionEpoch) {
+        if !Pending::withdraw(&mut self.pending, epoch, self.session_status.started()) { return; }
+        self.require_source_change(epoch);
+        self.classifier.invalidate();
     }
 
     pub(in crate::platform::windows) fn close(&mut self, cutoff: QpcTick) -> Result<()> {
@@ -319,6 +376,14 @@ impl<'a> Selector<'a> {
     }
 
     pub(in crate::platform::windows) fn input_certificate(&self, cutoff: Option<QpcTick>) -> Option<InputCertificate> {
+        self.ingress.as_ref()?.certificate(self.input_cutoff(cutoff))
+    }
+
+    pub(in crate::platform::windows) fn registration_before(&self, visit: VisitBinding) -> Option<QpcTick> {
+        self.ingress.as_ref().filter(|i| i.visit() == visit)?.registration_before(self.input_cutoff(None))
+    }
+
+    fn input_cutoff(&self, cutoff: Option<QpcTick>) -> Option<QpcTick> {
         let cutoff = match (cutoff, self.closed_before) {
             (Some(left), Some(right)) => Some(left.min(right)),
             (left, right) => left.or(right),
@@ -326,9 +391,8 @@ impl<'a> Selector<'a> {
         // A native notice can sit behind an optional completion in receipt
         // order. An unmaterialized notice reserves its conservative source
         // interval even if a later lane watermark already covers it.
-        let cutoff = self.queue.earliest_notice().map_or(cutoff,
-            |first| Some(cutoff.map_or(first, |bound| bound.min(first))));
-        self.ingress.as_ref()?.certificate(cutoff)
+        self.queue.earliest_notice().map_or(cutoff,
+            |first| Some(cutoff.map_or(first, |bound| bound.min(first))))
     }
 
     pub(in crate::platform::windows) fn context_before(&self) -> Option<QpcTick> {
@@ -360,9 +424,15 @@ impl<'a> Selector<'a> {
         self.queue.ready(before, at)
     }
 
-    pub(in crate::platform::windows) fn take_input(&mut self, certificate: InputCertificate, accept: impl FnMut(InputEvidence)) {
+    pub(in crate::platform::windows) fn take_input(&mut self, visit: VisitBinding, before: QpcTick, accept: impl FnMut(InputEvidence)) {
         if let Some(ingress) = &mut self.ingress {
-            ingress.take(certificate, accept);
+            ingress.take(visit, before, accept);
+        }
+    }
+
+    pub(in crate::platform::windows) fn confirm_input(&mut self, certificate: InputCertificate) {
+        if let Some(ingress) = &mut self.ingress {
+            ingress.confirm(certificate);
         }
     }
 
@@ -381,20 +451,31 @@ impl<'a> Selector<'a> {
         self.ingress.as_mut().map(|ingress| ingress.take_prior().collect()).unwrap_or_default()
     }
 
-    pub(in crate::platform::windows) fn take_context_pressure(&mut self) -> Option<ContextGap> {
-        self.queue.take_pressure()
-    }
-
-    pub(in crate::platform::windows) fn take_optional_loss(&mut self) -> Option<LossSpan> {
-        self.queue.take_optional_loss()
+    pub(in crate::platform::windows) fn require_held(&mut self, visit: VisitBinding, now: QpcTick) {
+        if let Some(host) = self.host.as_mut().filter(|host| host.binding() == Some(visit)) {
+            host.require_held(now);
+        }
     }
 
     pub(in crate::platform::windows) fn take_recovered(&mut self) -> Option<Recovered> {
-        self.recovered.take()
+        let read = self.recovered.take()?;
+        self.ingress.as_ref()?.can_synchronize(read.binding, read.completed).then_some(read)
+    }
+
+    pub(in crate::platform::windows) fn held_installed(&mut self, visit: VisitBinding) {
+        if let Some(host) = self.host.as_mut().filter(|host| host.binding() == Some(visit)) {
+            host.recovered();
+        }
+    }
+
+    // Loss of Host::current can also mean witness or desktop loss.
+    pub(in crate::platform::windows) fn observe_visit_loss(&mut self, before: QpcTick) {
+        self.interrupt(before);
+        self.focus_deadline.get_or_insert(Instant::now() + READINESS);
     }
 
     pub(in crate::platform::windows) fn observe_focus_loss(&mut self, before: QpcTick) {
-        self.interrupt(before);
+        self.interrupt_scope(before, true);
         self.focus_deadline.get_or_insert(Instant::now() + READINESS);
     }
 
@@ -407,13 +488,11 @@ impl<'a> Selector<'a> {
     /// collector is required, which also latches the source change; approval
     /// is decided per receipt by the gate.
     pub(in crate::platform::windows) fn ordinary_allowed(&self) -> bool {
-        !self.stopping && !self.source_latched()
+        !self.stopping && !self.collector_required()
     }
 
-    /// The selector decided that the collector is required, which latches the
-    /// source change (E1). Stopping is not a latch: its standard records stay
-    /// inventory-only.
-    pub(in crate::platform::windows) fn source_latched(&self) -> bool {
+    // Current classification only. The epoch latch survives a foreground return.
+    fn collector_required(&self) -> bool {
         !self.stopping && !self.collector_lost && self.classifier.current.as_ref().is_some_and(|(_, value)| value.is_elevated())
     }
 
@@ -426,7 +505,7 @@ impl<'a> Selector<'a> {
     }
 
     pub(in crate::platform::windows) fn cancel_before(&mut self, visit: VisitBinding, cutoff: QpcTick) {
-        restrict_visit(self.frames, self.session_status, visit, cutoff);
+        restrict_visit(self.frames, self.session_status, &self.coverage, visit, cutoff);
         if self.ingress.as_ref().is_some_and(|ingress| ingress.visit() == visit) {
             self.interrupt(cutoff);
         }
@@ -440,7 +519,7 @@ impl<'a> Selector<'a> {
         }
         self.stopping = true;
         self.ticket.take();
-        // The host stays attached: `stop` still sends Control::Stop and waits
+        // The host stays attached: `begin_stop` sends the terminal command and waits
         // for the terminal acknowledgement within the cleanup bound (E4).
         self.opened = None;
         self.retire_queue();
@@ -448,75 +527,93 @@ impl<'a> Selector<'a> {
         self.recovered = None;
     }
 
-    pub(in crate::platform::windows) fn stop(&mut self, cutoff: QpcTick, limit: Option<Instant>) -> Result<()> {
-        let session = self.session_status;
+    pub(in crate::platform::windows) fn begin_stop(&mut self, cutoff: QpcTick, limit: Option<Instant>) -> Result<Option<ClosingHost>> {
         self.stopping = true;
         self.ticket.take();
         self.interrupt(cutoff);
-        let Some(host) = self.host.take() else { return Ok(()); };
+        let Some(mut host) = self.host.take() else { return Ok(None); };
         let active = host.binding();
-        let mut closed = active.is_none();
         let deadline = limit.map_or_else(|| Instant::now() + CLEANUP, |stop| (Instant::now() + CLEANUP).min(stop));
         let now = clock::qpc().map_err(|_| Failure::Supervisor)?;
         let cleanup_deadline_qpc = add_time(now, self.frequency, deadline.saturating_duration_since(Instant::now()))?;
-        host.send_stop(cutoff.min(now), cleanup_deadline_qpc)?;
-        let frames = self.frames;
-        let restrict = |visit, before| restrict_visit(frames, session, visit, before);
-        let mut stopped = false;
-        loop {
-            for _ in 0..WORK_PER_POLL {
-                if stopped { break; }
-                let status = host.next_status()?;
-                if let Some(status) = &status {
-                    let now = clock::qpc().map_err(|_| Failure::Supervisor)?;
-                    if matches!(status, Status::Invalidated { before_qpc, .. } | Status::Closed { before_qpc, .. }
-                        if *before_qpc > now)
-                    {
-                        return Err(Failure::Protocol);
-                    }
-                    apply_status_restriction(status, now, self.ingress.as_ref(), &mut self.closed_before, restrict);
-                }
-                match status {
-                    Some(Status::Stopped) => {
-                        if !closed { return Err(Failure::Protocol); }
-                        session.update_elevated_evidence(|evidence| evidence.stopped = true);
-                        stopped = true;
-                    }
-                    Some(Status::Closed { visit, before_qpc })
-                        if active.is_some_and(|active| same_grant(active, visit)) =>
-                    {
-                        keep_earlier(&mut self.closed_before, before_qpc);
-                        closed = true;
-                    }
-                    Some(Status::Invalidated { visit, before_qpc, reason })
-                        if active.is_some_and(|active| same_grant(active, visit)) =>
-                    {
-                        keep_earlier(&mut self.closed_before, before_qpc);
-                        if let Some(failure) = revocation_failure(reason) {
-                            session.source_finalization_failed(failure);
-                        }
-                    }
-                    Some(Status::Configured) => session.update_elevated_evidence(|evidence| evidence.configured = true),
-                    Some(Status::Failed(failure)) => return Err(Failure::NativeProducer(failure)),
-                    Some(_) => {}
-                    None => break,
-                }
-            }
-            if Instant::now() >= deadline {
-                // A terminal control record confirms host cleanup. The
-                // received certificates still bound the independently read data.
-                return if stopped { Ok(()) } else { Err(Failure::CleanupDeadline) };
-            }
-            let peer_exited = drain_closed_lanes(&host, &mut self.ingress, &mut self.closed_before,
-                self.frames, self.session_status, stopped)?;
-            if stopped && (peer_exited || self.closing_received(cutoff)) { return Ok(()); }
-            thread::park_timeout(Duration::from_millis(2));
+        // Both terminal commands require Closed for a bound visit, then Stopped.
+        // Keep the earlier admission cutoff for the local data drain.
+        if let Some(ended) = self.session_status.session_end_qpc(cutoff) {
+            Self::environment(&mut host, &mut self.environment_sequence, EnvironmentChange::SessionEnding.bit(),
+                ended.min(now), Some(cleanup_deadline_qpc))?;
+        } else {
+            host.send_stop(cutoff.min(now), cleanup_deadline_qpc)?;
         }
+        Ok(Some(ClosingHost { host, active, cutoff, deadline, closed: active.is_none(), stopped: false }))
+    }
+
+    pub(in crate::platform::windows) fn poll_stop(&mut self, closing: &mut ClosingHost) -> Result<bool> {
+        let session = self.session_status;
+        let frames = self.frames;
+        for _ in 0..WORK_PER_POLL {
+            if closing.stopped { break; }
+            let status = closing.host.next_status()?;
+            if let Some(status) = &status {
+                let now = clock::qpc().map_err(|_| Failure::Supervisor)?;
+                if matches!(status, Status::Invalidated { before_qpc, .. } | Status::Closed { before_qpc, .. }
+                    if *before_qpc > now)
+                {
+                    return Err(Failure::Protocol);
+                }
+                apply_status_restriction(status, now, self.ingress.as_ref(), &mut self.closed_before,
+                    |visit, before| restrict_scope(frames, session, &self.coverage, visit, before, focus_only(status)));
+                if let Some(report) = closing_resync(status, now, self.ingress.as_ref().map(Ingress::visit)) {
+                    self.loss = Some(report);
+                }
+            }
+            match status {
+                Some(Status::Stopped) => {
+                    if !closing.closed { return Err(Failure::Protocol); }
+                    session.update_elevated_evidence(|evidence| evidence.stopped = true);
+                    closing.stopped = true;
+                }
+                Some(Status::Invalidated { visit, reason, .. })
+                    if matches!(reason, Revocation::LateNotice | Revocation::WitnessLost)
+                        && closing.host.historical(visit) =>
+                {
+                    if let Some(failure) = revocation_failure(reason) {
+                        session.source_finalization_failed(failure);
+                    }
+                }
+                Some(Status::Closed { visit, before_qpc })
+                    if closing.active.is_some_and(|active| same_grant(active, visit)) =>
+                {
+                    keep_earlier(&mut self.closed_before, before_qpc);
+                    closing.closed = true;
+                }
+                Some(Status::Invalidated { visit, before_qpc, reason })
+                    if closing.active.is_some_and(|active| same_grant(active, visit)) =>
+                {
+                    keep_earlier(&mut self.closed_before, before_qpc);
+                    if let Some(failure) = revocation_failure(reason) {
+                        session.source_finalization_failed(failure);
+                    }
+                }
+                Some(Status::Configured) => session.update_elevated_evidence(|evidence| evidence.configured = true),
+                Some(Status::Failed(failure)) => return Err(Failure::NativeProducer(failure)),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        if Instant::now() >= closing.deadline {
+            // A terminal control record confirms host cleanup. The
+            // received certificates still bound the independently read data.
+            return if closing.stopped { Ok(true) } else { Err(Failure::CleanupDeadline) };
+        }
+        let peer_exited = drain_closed_lanes(&mut closing.host, &mut self.ingress, &mut self.closed_before,
+            self.frames, self.session_status, &self.coverage, closing.stopped)?;
+        if closing.stopped && (peer_exited || self.closing_received(closing.cutoff)) { return Ok(true); }
+        Ok(false)
     }
 
     fn prepare(
-        &mut self, topology: &Topology, phase: SourcePreparation,
-        candidate: Option<ForegroundApproval>, progress: Progress, ordinary: Option<QpcTick>,
+        &mut self, topology: &BufferTopology, phase: &SourcePreparation,
+        progress: Progress, ordinary: Option<QpcTick>, boundaries: &mut InputPrefix,
     ) -> Result<()> {
         let session = self.session_status;
         if self.ticket.is_some() { return Ok(()); }
@@ -544,7 +641,12 @@ impl<'a> Selector<'a> {
             }
         }
         if self.pending.is_none() {
-            let Some(approval) = phase.startup.or(candidate) else { return Ok(()); };
+            let Some(approval) = phase.startup.as_ref().or_else(|| {
+                match self.classifier.current.as_ref().map(|(_, classification)| classification) {
+                    Some(Foreground::Approved(approval)) => Some(approval),
+                    _ => None,
+                }
+            }).cloned() else { return Ok(()); };
             // A lost collector is not relaunched (E4); this candidate waits.
             if approval.elevated().is_some() && self.collector_lost { return Ok(()); }
             if approval.elevated().is_none() {
@@ -556,7 +658,7 @@ impl<'a> Selector<'a> {
                 // the standard helper newer than this switch request (E4).
                 if self.host.is_some() {
                     // The request belongs to this switch; a sleep restarts it.
-                    let suspends = session.suspend_marks().sequence;
+                    let suspends = session.power().selector.receive(&mut self.power).sequence;
                     let current = self.helper_check.filter(|check| check.epoch == phase.epoch && check.suspends == suspends);
                     let check = match current {
                         Some(check) => check,
@@ -586,8 +688,11 @@ impl<'a> Selector<'a> {
         if Instant::now() >= pending.until {
             return Err(Failure::ReadinessDeadline);
         }
-        if !matches_target(claim)? { return Ok(()); }
-        let authorization = session.source_dispatch(phase.epoch, claim);
+        if !matches_target(claim)? {
+            self.abandon_preparation(phase.epoch);
+            return Ok(());
+        }
+        let authorization = session.source_dispatch(phase, claim);
         if let Some(host) = self.host.as_mut() {
             let revision = topology.revision();
             if let Some(geometry) = geometry(topology, session, pending.approval.window())
@@ -596,12 +701,13 @@ impl<'a> Selector<'a> {
                 match host.prepare(&authorization, geometry, progress, pending.until) {
                     Ok(true) => self.geometry_revision = Some(revision),
                     Ok(false) => {}
-                    Err(Failure::Cancelled) if !session.source_authorized(phase.epoch) => {}
+                    Err(Failure::TargetChanged) => self.abandon_preparation(phase.epoch),
+                    Err(Failure::Cancelled) if session.closing() || !phase.current() || !boundaries.authorizes_collector(phase.epoch) => {}
                     Err(failure) => return Err(failure),
                 }
             }
         } else if !self.launched {
-            if session.stop_requested() || session.source_preparation().is_none_or(|current| current.epoch != phase.epoch) {
+            if session.closing() || boundaries.source_preparation().is_none_or(|pending| pending.epoch != phase.epoch) {
                 return Ok(());
             }
             self.stage = SourceStage::Consent;
@@ -624,13 +730,24 @@ impl<'a> Selector<'a> {
         Ok(())
     }
 
-    fn poll_launch(&mut self) -> Result<()> {
+    fn poll_launch(&mut self, boundaries: &mut InputPrefix) -> Result<()> {
+        let result = self.poll_launch_once(boundaries);
+        if let Err(failure) = &result {
+            devlog!("elevated", "launch failed stage={:?} failure={failure:?}", self.stage);
+        }
+        result
+    }
+
+    fn poll_launch_once(&mut self, boundaries: &mut InputPrefix) -> Result<()> {
         let session = self.session_status;
         let Some(ticket) = self.ticket.as_mut() else { return Ok(()); };
         let epoch = self.pending.as_ref().ok_or(Failure::Protocol)?.epoch;
         match ticket.poll() {
             LaunchStatus::AwaitingConsent => {}
             LaunchStatus::Authenticating => {
+                if self.stage != SourceStage::Readiness {
+                    devlog!("elevated", "consent returned epoch={}: authenticating the collector", epoch.0);
+                }
                 self.stage = SourceStage::Readiness;
                 session.source_pending(epoch, SourceStatus::AwaitingReadiness);
             }
@@ -639,6 +756,8 @@ impl<'a> Selector<'a> {
                     self.stage = SourceStage::Readiness;
                 }
                 let dispatched = ticket.was_dispatched();
+                devlog!("elevated", "launch complete epoch={} authenticating={authenticating} dispatched={dispatched} result={:?}",
+                    epoch.0, result.as_ref().map(|_| "authenticated"));
                 self.ticket.take();
                 // The shell call returned when binding began or consent failed (E4).
                 let returned = authenticating || matches!(&result, Err(Failure::ConsentDenied | Failure::ConsentLaunch));
@@ -646,75 +765,116 @@ impl<'a> Selector<'a> {
                     evidence.consent_dispatched |= dispatched;
                     evidence.consent_returned |= returned;
                 });
+                if !dispatched && matches!(&result, Err(Failure::TargetChanged)) {
+                    self.abandon_preparation(epoch);
+                    self.withdraw_launch(true);
+                    return Ok(());
+                }
                 if matches!(&result, Err(Failure::Cancelled)) && !dispatched
-                    && self.pending.as_ref().is_some_and(|pending| !session.source_authorized(pending.epoch))
+                    && !self.authorized(boundaries, epoch)
                 {
-                    self.withdraw_launch();
+                    self.withdraw_launch(false);
                     return Ok(());
                 }
                 let (authenticated, until) = result?;
                 session.update_elevated_evidence(|evidence| evidence.authenticated = true);
-                if session.stop_requested() { return Ok(()); }
+                if session.closing() { return Ok(()); }
                 let pending = self.pending.as_mut().ok_or(Failure::Protocol)?;
                 pending.until = until;
                 self.host = Some(Host::new(Peer::start(authenticated, &self.attempt, &self.session, self.frequency,
                     session.config().profile(), until)?, self.frequency)?);
                 self.mark_live();
+                devlog!("elevated", "collector ready epoch={}", epoch.0);
                 session.source_pending(epoch, SourceStatus::AwaitingReadiness);
             }
         }
         Ok(())
     }
 
-    fn withdraw_unauthorized(&mut self, observed: QpcTick) -> Result<()> {
-        let session = self.session_status;
-        if self.host.as_ref().and_then(Host::binding).is_some_and(|visit| !session.source_authorized(visit.epoch)) {
-            let before = session.paused_cutoff().map_or(observed, |closed| closed.qpc.min(observed));
+    pub(in crate::platform::windows) fn elevated_proof(
+        &self, boundaries: &mut InputPrefix, epoch: AdmissionEpoch,
+    ) -> Option<super::super::controller::ActiveSourceProof> {
+        if !self.source_active(boundaries, epoch, true) { return None; }
+        Some(self.session_status.elevated_proof(self.change.as_ref()?))
+    }
+
+    pub(in crate::platform::windows) fn source_active(
+        &self, boundaries: &mut InputPrefix, epoch: AdmissionEpoch, elevated: bool,
+    ) -> bool {
+        self.change.as_ref().is_some_and(|change| change.live(epoch))
+            && boundaries.source_active(epoch, elevated) && !self.session_status.closing()
+    }
+
+    fn authorized(&self, boundaries: &mut InputPrefix, epoch: AdmissionEpoch) -> bool {
+        !self.session_status.closing() && self.change.as_ref().is_some_and(|change| change.live(epoch))
+            && boundaries.authorizes_collector(epoch)
+    }
+
+    fn withdraw_unauthorized(&mut self, observed: QpcTick, boundaries: &mut InputPrefix) -> Result<()> {
+        if let Some(visit) = self.host.as_ref().and_then(Host::binding)
+            && !self.authorized(boundaries, visit.epoch) {
+            let before = boundaries.withdrawal_cutoff(visit.epoch, observed);
             self.close(before)?;
         }
-        if self.pending.as_ref().is_some_and(|pending| !session.source_authorized(pending.epoch))
+        if self.ticket.is_some() && self.pending.as_ref().is_some_and(|pending| !self.authorized(boundaries, pending.epoch))
             && self.ticket.as_ref().is_some_and(Ticket::withdraw_undispatched)
         {
             self.ticket.take();
-            self.withdraw_launch();
+            self.withdraw_launch(false);
         }
         Ok(())
     }
 
     /// Drop a launch that was withdrawn before its consent dispatch.
-    fn withdraw_launch(&mut self) {
-        self.pending = None;
+    fn withdraw_launch(&mut self, target_changed: bool) {
+        if !target_changed { self.pending = None; }
         self.launched = false;
         self.withdrawn_dispatch = true;
         self.session_status.update_elevated_evidence(|evidence| evidence.withdrawn_launches = evidence.withdrawn_launches.saturating_add(1));
     }
 
-    fn poll_host(&mut self, active: Option<AdmissionBoundary>) -> Result<()> {
+    fn poll_host(&mut self, active: Option<AdmissionBoundary>, context: &mut Context<'_>) -> Result<()> {
         if self.host.is_none() { return Ok(()); }
-        self.poll_status(active)?;
+        self.poll_status(active, context)?;
         self.poll_observations()?;
         self.poll_input(active)?;
-        self.revoke_on_pressure()
+        self.revoke_on_pressure(context)
     }
 
     /// Apply up to `WORK_PER_POLL` collector statuses.
-    fn poll_status(&mut self, active: Option<AdmissionBoundary>) -> Result<()> {
+    fn poll_status(&mut self, active: Option<AdmissionBoundary>, context: &mut Context<'_>) -> Result<()> {
         let (frames, session) = (self.frames, self.session_status);
-        let restrict = |visit, before| restrict_visit(frames, session, visit, before);
         for _ in 0..WORK_PER_POLL {
             let Some(host) = self.host.as_mut() else { break; };
             let Some(status) = host.next_status()? else { break; };
             let now = clock::qpc().map_err(|_| Failure::Supervisor)?;
+            let restrict = |visit, before| restrict_scope(frames, session, &self.coverage, visit, before, focus_only(&status));
             apply_status_restriction(&status, now, self.ingress.as_ref(), &mut self.closed_before, restrict);
+            // Closing grants revoke the replacement directly, without an InputClosed change.
+            if host.awaiting_close()
+                && let Some(report) = closing_resync(&status, now, self.ingress.as_ref().map(Ingress::visit))
+            {
+                self.loss = Some(report);
+            }
             let change = host.status(status, now)?;
-            self.apply_change(change, active, now)?;
+            self.apply_change(change, active, now, context)?;
         }
         Ok(())
     }
 
     /// Apply the grant change of one collector status, applied at `now`.
-    fn apply_change(&mut self, change: Change, active: Option<AdmissionBoundary>, now: QpcTick) -> Result<()> {
+    fn apply_change(&mut self, change: Change, active: Option<AdmissionBoundary>, now: QpcTick, context: &mut Context<'_>) -> Result<()> {
+        // Keep the collector's reason and original cutoff before the statuses
+        // merge into the earliest interruption for the input prefix.
+        let mut withdraw = |binding, cause| {
+            if context.visit().and_then(|visit| visit.elevated_binding()) == Some(binding) {
+                context.discard_elevated_clipboard(cause);
+            }
+        };
         let session = self.session_status;
+        if crate::devlog::ENABLED {
+            log_change(&change);
+        }
         match change {
             Change::None => {}
             Change::Configured => session.update_elevated_evidence(|evidence| evidence.configured = true),
@@ -723,13 +883,11 @@ impl<'a> Selector<'a> {
             }
             Change::ReadRejected { read, reason } => {
                 if self.opened.is_some_and(|opened| opened.binding == read.visit) {
-                    let frames = self.frames;
-                    self.queue.push(now, ContextDelivery::Rejected(read, reason),
-                        |visit, before| restrict_visit(frames, session, visit, before));
+                    self.queue.push(now, ContextDelivery::Rejected(read, reason));
                 }
             }
             Change::InputOpened { binding, focus, completed, snapshot, coverage, registration } => {
-                self.queue.clear();
+                self.queue.reopen(binding);
                 self.opened = Some(OpenVisit { binding, completed, held: snapshot, focus, coverage, registration });
                 self.ingress = Some(Ingress::new(binding, focus, completed, coverage.before_qpc));
                 self.closed_before = None;
@@ -737,7 +895,8 @@ impl<'a> Selector<'a> {
                 self.pending = None;
             }
             Change::InputClosed { binding, before, loss } => {
-                self.retire_queue();
+                withdraw(binding, loss.is_none().then_some(Invalidation::Focus(before)));
+                if loss.is_none() { self.suspend_queue(binding); } else { self.retire_queue(); }
                 self.opened = None;
                 keep_earlier(&mut self.interrupted, before);
                 keep_earlier(&mut self.closed_before, before);
@@ -746,6 +905,11 @@ impl<'a> Selector<'a> {
                 }
             }
             Change::Invalidated { binding, before, reason } => {
+                withdraw(binding, match reason {
+                    Revocation::Foreground => Some(Invalidation::Foreground(before)),
+                    Revocation::Focus => Some(Invalidation::Focus(before)),
+                    _ => None,
+                });
                 self.retire_queue();
                 self.opened = None;
                 keep_earlier(&mut self.interrupted, before);
@@ -756,12 +920,13 @@ impl<'a> Selector<'a> {
                     // D-8 A: a target change is a transition. Before admission the
                     // candidate is prepared again within its readiness budget.
                     Revocation::Foreground | Revocation::Focus | Revocation::LateNotice
-                        if session.started() => session.require_source_change(binding.epoch),
+                        if session.started() => self.require_source_change(binding.epoch),
                     Revocation::Foreground | Revocation::Focus | Revocation::LateNotice => {}
                     reason => return Err(revocation_failure(reason).ok_or(Failure::Protocol)?),
                 }
             }
             Change::Closed { binding, before } => {
+                withdraw(binding, None);
                 keep_earlier(&mut self.interrupted, before);
                 keep_earlier(&mut self.closed_before, before);
                 self.focus_deadline = None;
@@ -770,8 +935,7 @@ impl<'a> Selector<'a> {
                 if active.is_none() && session.started()
                     && self.pending.as_ref().is_some_and(|pending| pending.epoch == binding.epoch)
                 {
-                    session.abandon_source_preparation(binding.epoch);
-                    self.pending = None;
+                    self.abandon_preparation(binding.epoch);
                 }
             }
             // D-8 A: a target change during preparation is a transition.
@@ -783,8 +947,7 @@ impl<'a> Selector<'a> {
                     if active.is_some() || self.pending.as_ref().is_none_or(|pending| pending.epoch != binding.epoch) {
                         return Err(Failure::Protocol);
                     }
-                    session.abandon_source_preparation(binding.epoch);
-                    self.pending = None;
+                    self.abandon_preparation(binding.epoch);
                 }
             }
             Change::Stopped => return Err(Failure::PeerExited),
@@ -797,13 +960,12 @@ impl<'a> Selector<'a> {
     fn poll_observations(&mut self) -> Result<()> {
         let Some(host) = self.host.as_mut() else { return Ok(()); };
         let (frames, session) = (self.frames, self.session_status);
-        let restrict = |visit, before| restrict_visit(frames, session, visit, before);
+        let restrict = |visit, before| restrict_visit(frames, session, &self.coverage, visit, before);
         for _ in 0..WORK_PER_POLL {
             let Some((arrived, observation)) = host.next_observation()? else { break; };
             if let Some(recovered) = host.observation(&observation, arrived)?
                 && self.ingress.as_ref().is_some_and(|ingress| ingress.can_synchronize(recovered.binding, recovered.completed))
             {
-                host.recovered();
                 self.recovered = Some(recovered);
             }
             let same_visit = if let Some(ingress) = &mut self.ingress {
@@ -812,10 +974,14 @@ impl<'a> Selector<'a> {
             if same_visit && self.opened.is_none() {
                 cut_at_notice(&observation, &mut self.closed_before, restrict);
             }
-            if same_visit && self.opened.is_some()
+            let point = matches!(&observation, Observation::Item { evidence: ContextEvidence::PointerUia { read, .. }, .. }
+                if self.ingress.as_ref().is_some_and(|ingress|
+                    crate::platform::windows::context::same_pointer_visit(read.binding.visit, ingress.visit()))
+                    && read.completed_qpc.is_none_or(|stamp| stamp <= arrived));
+            if (point || (same_visit && self.opened.is_some()))
                 && !matches!(observation, Observation::Progress { .. } | Observation::Item { evidence: ContextEvidence::Held(_), .. })
             {
-                self.queue.push(arrived, ContextDelivery::Observation(observation), restrict);
+                self.queue.push(arrived, ContextDelivery::Observation(observation));
             }
         }
         Ok(())
@@ -824,33 +990,33 @@ impl<'a> Selector<'a> {
     /// Hand the collector's input to the ingress while a visit is open, or
     /// while the closing visit's input still drains before admission.
     fn poll_input(&mut self, active: Option<AdmissionBoundary>) -> Result<()> {
-        let Some(host) = self.host.as_ref() else { return Ok(()); };
+        let Some(host) = self.host.as_mut() else { return Ok(()); };
         if self.opened.is_some() || (active.is_none() && self.closed_before.is_some()
             && (host.awaiting_close() || host.binding().is_none()))
         {
             let (frames, session) = (self.frames, self.session_status);
-            drain_input(host, &mut self.ingress, |visit, before| restrict_visit(frames, session, visit, before), false)?;
+            drain_input(host, &mut self.ingress, |visit, before| restrict_visit(frames, session, &self.coverage, visit, before), false)?;
         }
         Ok(())
     }
 
-    /// Staging pressure ends the open visit before its first unstaged
+    /// Staging pressure ends the open visit before its earliest lost
     /// record: the visit is restricted, interrupted and revoked.
-    fn revoke_on_pressure(&mut self) -> Result<()> {
+    fn revoke_on_pressure(&mut self, context: &mut Context<'_>) -> Result<()> {
         let Some(host) = self.host.as_mut() else { return Ok(()); };
         let (frames, session) = (self.frames, self.session_status);
-        let restrict = |visit, before| restrict_visit(frames, session, visit, before);
+        let restrict = |visit, before| restrict_visit(frames, session, &self.coverage, visit, before);
         let pressure = self.ingress.as_ref().and_then(Ingress::pressure_before);
         if let Some(before) = pressure { keep_earlier(&mut self.closed_before, before); }
-        let local_cutoff = pressure.into_iter().chain(self.queue.pressure_first()).min();
-        if let Some(before) = local_cutoff
+        if let Some(before) = pressure
             && let Some(opened) = self.opened.take()
         {
+            context.discard_elevated_clipboard(None);
             restrict(opened.binding, before);
             keep_earlier(&mut self.interrupted, before);
             keep_earlier(&mut self.closed_before, before);
             self.queue.retire(&mut self.closed_before, restrict);
-            session.require_source_change(opened.binding.epoch);
+            SourceChange::request_once(&mut self.change, session, opened.binding.epoch);
             host.revoke(before)?;
         }
         Ok(())
@@ -859,18 +1025,18 @@ impl<'a> Selector<'a> {
     /// Drop the staged context deliveries (`ContextQueue::retire`).
     fn retire_queue(&mut self) {
         let (frames, session) = (self.frames, self.session_status);
-        self.queue.retire(&mut self.closed_before, |visit, before| restrict_visit(frames, session, visit, before));
+        self.queue.retire(&mut self.closed_before, |visit, before| restrict_visit(frames, session, &self.coverage, visit, before));
     }
 
-    fn environment(&mut self, bits: u32, at: QpcTick, limit: Option<Instant>) -> Result<()> {
-        let Some(host) = self.host.as_mut() else { return Ok(()); };
-        let cleanup_deadline_qpc = limit.map(|limit| add_time(at, self.frequency, limit.saturating_duration_since(Instant::now())))
-            .transpose()?;
+    fn environment(host: &mut Host, previous: &mut u64, bits: u32, at: QpcTick,
+        cleanup_deadline_qpc: Option<QpcTick>,
+    ) -> Result<()> {
+        let bits = EnvironmentChange::pending_checks(bits);
         for change in [EnvironmentChange::SessionEnding, EnvironmentChange::Session, EnvironmentChange::Display, EnvironmentChange::Settings] {
             if bits & change.bit() == 0 { continue; }
-            let sequence = self.environment_sequence.checked_add(1).and_then(NonZeroU64::new).ok_or(Failure::Protocol)?;
+            let sequence = previous.checked_add(1).and_then(NonZeroU64::new).ok_or(Failure::Protocol)?;
             host.environment(EnvironmentRevision { sequence, changed_qpc: at, change, cleanup_deadline_qpc })?;
-            self.environment_sequence = sequence.get();
+            *previous = sequence.get();
             if change == EnvironmentChange::SessionEnding { break; }
         }
         Ok(())
@@ -880,39 +1046,71 @@ impl<'a> Selector<'a> {
     /// without its resume may still precede the sleep itself, so the collector
     /// can yet die across it (D3).
     fn mark_live(&mut self) {
-        let marks = self.session_status.suspend_marks();
+        let marks = self.session_status.power().selector.receive(&mut self.power);
         let outstanding = marks.sequence != 0 && marks.resume.is_none();
         self.live_suspends = marks.sequence - u64::from(outstanding);
     }
 
-    fn progress(&self, pump: QpcTick) -> Result<Progress> {
-        let controller = self.session_status.controller_qpc();
+    fn progress(&mut self, pump: QpcTick) -> Result<Progress> {
+        if let Some(at) = self.session_status.controller_progress() { self.controller_progress = at; }
+        let controller = self.controller_progress;
         let now = clock::qpc().map_err(|_| Failure::Supervisor)?;
         Ok(Progress { now, controller, pump })
     }
 
+    fn suspend_queue(&mut self, binding: VisitBinding) {
+        let (frames, session) = (self.frames, self.session_status);
+        self.queue.close_scope(&mut self.closed_before,
+            |visit, before| restrict_visit(frames, session, &self.coverage, visit, before), Some(binding));
+    }
+
     fn interrupt(&mut self, before: QpcTick) {
-        self.retire_queue();
+        self.interrupt_scope(before, false);
+    }
+
+    fn interrupt_scope(&mut self, before: QpcTick, focus_only: bool) {
+        if focus_only && let Some(binding) = self.ingress.as_ref().map(Ingress::visit) {
+            self.suspend_queue(binding);
+        } else { self.retire_queue(); }
         if self.opened.take().is_some() {
             keep_earlier(&mut self.interrupted, before);
         }
         if let Some(ingress) = &self.ingress {
             keep_earlier(&mut self.closed_before, before);
-            restrict_visit(self.frames, self.session_status, ingress.visit(), before);
+            restrict_scope(self.frames, self.session_status, &self.coverage, ingress.visit(), before, focus_only);
         }
     }
 }
 
-fn restrict_visit(frames: &FramePolicy, session: &WorkerSession, visit: VisitBinding, before: QpcTick) {
+impl Drop for Selector<'_> {
+    fn drop(&mut self) {
+        // An early error may bypass the ordinary pause/Stop drain.
+        let _ = self.coverage.finish(self.session_status, None);
+    }
+}
+
+fn restrict_visit(frames: &FramePolicy, session: &WorkerSession, coverage: &VisitCoverage, visit: VisitBinding, before: QpcTick) {
+    restrict_scope(frames, session, coverage, visit, before, false);
+}
+
+fn focus_only(status: &Status) -> bool {
+    matches!(status, Status::FocusSuspended { .. } | Status::Invalidated { reason: Revocation::Focus, .. })
+}
+
+fn restrict_scope(frames: &FramePolicy, session: &WorkerSession, coverage: &VisitCoverage, visit: VisitBinding,
+    before: QpcTick, keys_only: bool) {
+    if keys_only { coverage.restrict_focus_input(visit, before); } else { coverage.restrict_input(visit, before); }
     frames.restrict_elevated(visit, before);
-    session.restrict_source_coverage(visit, before);
+    if let Some(time) = frames.origin().and_then(|clock| clock.time(before).ok()) {
+        coverage.restrict(session, visit, time);
+    }
 }
 
 fn drain_closed_lanes(
-    host: &Host, ingress: &mut Option<Ingress>, cutoff: &mut Option<QpcTick>, frames: &FramePolicy,
-    session: &WorkerSession, stopped: bool,
+    host: &mut Host, ingress: &mut Option<Ingress>, cutoff: &mut Option<QpcTick>, frames: &FramePolicy,
+    session: &WorkerSession, coverage: &VisitCoverage, stopped: bool,
 ) -> Result<bool> {
-    let restrict = |visit, before| restrict_visit(frames, session, visit, before);
+    let restrict = |visit, before| restrict_visit(frames, session, coverage, visit, before);
     let mut context_exited = false;
     for _ in 0..WORK_PER_POLL {
         let (arrived, record) = match host.next_observation() {
@@ -933,13 +1131,13 @@ fn drain_closed_lanes(
     Ok(context_exited && input_exited)
 }
 
-/// Hand up to `WORK_PER_POLL` input records to the `ingress`; without one a
+/// Hand input directly from the transport to the `ingress`; without one a
 /// record is dropped. Returns whether the input lane exited, which ends the
 /// drain only once the collector `stopped`.
 fn drain_input(
-    host: &Host, ingress: &mut Option<Ingress>, restrict: impl Fn(VisitBinding, QpcTick) + Copy, stopped: bool,
+    host: &mut Host, ingress: &mut Option<Ingress>, restrict: impl Fn(VisitBinding, QpcTick) + Copy, stopped: bool,
 ) -> Result<bool> {
-    for _ in 0..WORK_PER_POLL {
+    for _ in 0..screen_fix_native_observation::channel::EVIDENCE_SLOTS {
         let record = match host.next_input() {
             Ok(Some(record)) => record,
             Ok(None) => break,
@@ -990,6 +1188,18 @@ fn revocation_failure(reason: Revocation) -> Option<Failure> {
     }
 }
 
+fn closing_resync(status: &Status, now: QpcTick, admitted: Option<VisitBinding>) -> Option<CoverageLossReport> {
+    let Status::ResyncRequired { previous, visit, first_uncovered, resync_after_qpc, cause, native_gap } = status else {
+        return None;
+    };
+    if admitted != Some(*previous) || first_uncovered > resync_after_qpc || *resync_after_qpc > now
+        || !super::visit::next_resync(*previous, *visit).ok()?
+    {
+        return None;
+    }
+    Some(CoverageLossReport { binding: *previous, before: *first_uncovered, cause: *cause, gap: *native_gap })
+}
+
 fn status_restriction(status: &Status, now: QpcTick) -> Option<(VisitBinding, QpcTick)> {
     let (visit, before) = match status {
         Status::Invalidated { visit, before_qpc, .. } | Status::Closed { visit, before_qpc }
@@ -1010,20 +1220,20 @@ fn required_registration(registration: InputRegistration, pen_hid: bool) -> bool
     registration.required_ready() && (!pen_hid || registration.pen_hid)
 }
 
-fn geometry(topology: &Topology, session: &WorkerSession, foreground: WindowProcess) -> Option<GeometryId> {
+fn geometry(topology: &BufferTopology, session: &WorkerSession, foreground: WindowProcess) -> Option<GeometryId> {
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     let monitor = unsafe { MonitorFromWindow(foreground.hwnd().0, MONITOR_DEFAULTTONEAREST) };
     let snapshot = topology.snapshot()?;
     let target = snapshot.outputs.as_ref()?.iter().find(|output| output.identity == monitor as usize);
     let selected = session.config().monitors();
     target.and_then(|target| selected.iter().find(|monitor| monitor.key == target.key))
-        .and_then(|monitor| topology.geometry(monitor.id).ok().flatten())
-        .or_else(|| selected.iter().find_map(|monitor| topology.geometry(monitor.id).ok().flatten()))
+        .and_then(|monitor| topology.geometry(monitor.id))
+        .or_else(|| selected.iter().find_map(|monitor| topology.geometry(monitor.id)))
 }
 
 struct Classifier {
-    request: SyncSender<WindowProcess>,
-    completed: Receiver<(WindowProcess, Foreground)>,
+    request: channel::Sender<WindowProcess>,
+    completed: channel::Receiver<(WindowProcess, Foreground)>,
     current: Option<(WindowProcess, Foreground)>,
     pending: Option<WindowProcess>,
     checked_at: Option<Instant>,
@@ -1033,44 +1243,158 @@ impl Classifier {
     fn start(config: &ResolvedCaptureConfig) -> Result<Self> {
         let owner = StaticLease::claim(&CLASSIFIER_ACTIVE).ok_or(Failure::Busy)?;
         let config = config.clone();
-        let (request, incoming) = mpsc::sync_channel(1);
-        let (done, completed) = mpsc::sync_channel(1);
-        thread::Builder::new().name("recording-foreground-classification".into()).spawn(move || {
+        let (request, mut incoming) = channel::channel(Default::default());
+        let (done, completed) = channel::channel(Default::default());
+        thread::Builder::new().name("recording-foreground-classification".into()).spawn(crate::devlog::inherit(move || {
             let _owner = owner;
-            for proof in incoming {
+            incoming.bind();
+            // Selector.pending allows exactly one request until its reply is consumed.
+            loop {
+                let proof = match incoming.try_recv() {
+                    Ok(proof) => proof,
+                    Err(PopError::Closed) => break,
+                    Err(PopError::Empty) => { incoming.wait(None); continue; }
+                };
                 let value = classify_expected_foreground(&config, Some(proof));
-                if done.try_send((proof, value)).is_err() { break; }
+                if matches!(done.send_counted((proof, value), |_| ()), Delivery::Closed) { break; }
             }
-        }).map_err(|_| Failure::Supervisor)?;
+        })).map_err(|_| Failure::Supervisor)?;
         Ok(Self { request, completed, current: None, pending: None, checked_at: None })
     }
 
     fn poll(&mut self) -> Result<Option<&Foreground>> {
-        let foreground = WindowProcess::foreground();
-        if self.current.as_ref().is_some_and(|(proof, _)| Some(*proof) != foreground) {
-            self.current = None;
+        self.poll_window(WindowProcess::foreground())
+    }
+
+    fn invalidate(&mut self) {
+        self.current = None;
+        // Keep the outstanding request until its reply is drained, but
+        // reject that result even if the same HWND has returned.
+        self.checked_at = None;
+    }
+
+    fn poll_window(&mut self, foreground: Option<WindowProcess>) -> Result<Option<&Foreground>> {
+        if self.current.as_ref().is_some_and(|(proof, _)| Some(*proof) != foreground)
+            || self.pending.is_some_and(|proof| Some(proof) != foreground)
+        {
+            self.invalidate();
         }
         match self.completed.try_recv() {
             Ok((proof, value)) => {
-                self.pending = None;
+                let requested = self.pending.take() == Some(proof);
                 let consistent = match &value {
                     Foreground::Approved(approval) => approval.window() == proof,
                     _ => true,
                 };
-                if consistent && Some(proof) == foreground {
+                if requested && self.checked_at.is_some() && consistent && Some(proof) == foreground {
                     self.current = Some((proof, value));
                 }
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return Err(Failure::Supervisor),
+            Err(PopError::Empty) => {}
+            Err(PopError::Closed) => return Err(Failure::Supervisor),
         }
         if let Some(proof) = foreground && self.pending.is_none()
             && (self.current.is_none() || self.checked_at.is_none_or(|when| when.elapsed() >= ACCESS_RECHECK))
-            && self.request.try_send(proof).is_ok()
+            && self.request.send_or_return(proof, |_| ()).is_ok()
         {
             self.pending = Some(proof);
             self.checked_at = Some(Instant::now());
         }
         Ok(self.current.as_ref().map(|(_, value)| value))
+    }
+}
+
+/// One dev.log line for a visit lifecycle change, with the visit's grant,
+/// source generation and epoch and the session time of its QPC bound.
+fn log_change(change: &Change) {
+    let visit = |binding: &VisitBinding| format!("epoch={} generation={} grant={}",
+        binding.epoch.0, binding.source_generation, binding.grant);
+    let at = |qpc: QpcTick| crate::devlog::session_us(qpc);
+    match change {
+        Change::Configured => devlog!("elevated", "collector configured"),
+        Change::Registered { binding, at: registered, registration, held } => devlog!("elevated",
+            "visit registered {} at_us={:?} held={held:?} registration={registration:?}", visit(binding), at(*registered)),
+        Change::InputOpened { binding, completed, coverage, .. } => devlog!("elevated",
+            "visit input opened {} at_us={:?} coverage={:?} coverage_before_us={:?}", visit(binding), at(*completed),
+            coverage.reason, at(coverage.before_qpc)),
+        Change::InputClosed { binding, before, loss } => devlog!("elevated", "visit input closed {} before_us={:?} cause={:?} gap={:?}",
+            visit(binding), at(*before), loss.as_ref().map(|(cause, _)| *cause),
+            loss.as_ref().and_then(|(_, gap)| gap.as_ref()).map(|gap| (gap.producer, gap.cause))),
+        Change::Invalidated { binding, before, reason } => devlog!("elevated", "visit invalidated {} before_us={:?} revocation={reason:?}",
+            visit(binding), at(*before)),
+        Change::Closed { binding, before } => devlog!("elevated", "visit closed {} before_us={:?}", visit(binding), at(*before)),
+        Change::PrepareRejected { binding } => devlog!("elevated", "prepare rejected: the target changed {}", visit(binding)),
+        Change::Stopped => devlog!("elevated", "collector stopped"),
+        Change::None | Change::ReadRejected { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_resync_only_reports_the_admitted_visit_and_its_immediate_successor() {
+        let previous = VisitBinding {
+            epoch: AdmissionEpoch(1), source_generation: NonZeroU64::MIN, grant: NonZeroU64::MIN,
+            witness_revision: 0, foreground: ForegroundApproval::fixture_ordinary().window().into(),
+            focus_generation: screen_fix_protocol::FocusGeneration(1), focus_revision: 0,
+            resync_revision: NonZeroU64::MIN,
+        };
+        let next = VisitBinding { resync_revision: NonZeroU64::new(2).unwrap(), ..previous };
+        let status = |visit| Status::ResyncRequired {
+            previous, visit, first_uncovered: QpcTick(40), resync_after_qpc: QpcTick(50),
+            cause: CoverageReason::UncertifiedSource, native_gap: None,
+        };
+        let report = closing_resync(&status(next), QpcTick(50), Some(previous)).unwrap();
+        assert_eq!(report.binding, previous);
+        assert_eq!(report.before, QpcTick(40));
+        assert_eq!(report.cause, CoverageReason::UncertifiedSource);
+        assert!(closing_resync(&status(next), QpcTick(49), Some(previous)).is_none());
+        assert!(closing_resync(&status(next), QpcTick(50), Some(next)).is_none());
+        assert!(closing_resync(&status(previous), QpcTick(50), Some(previous)).is_none());
+        assert!(closing_resync(&status(VisitBinding { epoch: AdmissionEpoch(2), ..next }), QpcTick(50), Some(previous)).is_none());
+    }
+
+    #[test]
+    fn old_classification_cannot_restore_a_returning_window() {
+        returning_window(false);
+        returning_window(true);
+    }
+
+    fn returning_window(explicit_withdrawal: bool) {
+        let (request, mut incoming) = channel::channel(Default::default());
+        let (done, completed) = channel::channel(Default::default());
+        let mut classifier = Classifier { request, completed, current: None, pending: None, checked_at: None };
+        let approval = ForegroundApproval::fixture_ordinary();
+        let proof = approval.window();
+        assert!(classifier.poll_window(Some(proof)).unwrap().is_none());
+        assert!(incoming.try_recv().unwrap() == proof);
+        if explicit_withdrawal {
+            classifier.invalidate();
+        } else {
+            // Foreground disappears while even the first approval is in flight.
+            assert!(classifier.poll_window(None).unwrap().is_none());
+        }
+        assert!(classifier.poll_window(Some(proof)).unwrap().is_none());
+        assert!(incoming.is_empty());
+        done.send((proof, Foreground::Approved(approval)));
+        assert!(classifier.poll_window(Some(proof)).unwrap().is_none());
+        assert!(incoming.try_recv().unwrap() == proof);
+        done.send((proof, Foreground::Unapproved));
+        assert!(matches!(classifier.poll_window(Some(proof)), Ok(Some(Foreground::Unapproved))));
+    }
+
+    #[test]
+    fn target_change_keeps_startup_deadline_and_only_withdraws_matching_resume() {
+        let until = Instant::now() + READINESS;
+        let epoch = AdmissionEpoch(3);
+        let mut candidate = Some(Pending { epoch, approval: ForegroundApproval::fixture_ordinary(), until });
+        assert!(!Pending::withdraw(&mut candidate, epoch, false));
+        assert_eq!(candidate.as_ref().unwrap().until, until);
+        assert!(!Pending::withdraw(&mut candidate, AdmissionEpoch(2), true));
+        assert!(Pending::withdraw(&mut candidate, epoch, true));
+        assert!(candidate.is_none());
+        assert!(!Pending::withdraw(&mut candidate, epoch, true));
     }
 }

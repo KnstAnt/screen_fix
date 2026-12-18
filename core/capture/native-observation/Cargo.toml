@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+joint-input-probe = []
+dev-log = []
 context = [
     "dep:serde",
     "dep:windows",
@@ -16,8 +18,9 @@ context = [
 ]
 
 [dependencies]
+concurrent-queue = "2.5.0"
 screen-fix-protocol = { path = "../../../protocol" }
-blake3 = { version = "1", features = ["pure"] }
+blake3 = "1"
 serde = { version = "1", features = ["derive"], optional = true }
 windows-core = { version = "0.62.2", optional = true }
 windows = { version = "0.62.2", optional = true, features = [
@@ -50,3 +53,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# Independent session state for the manual desktop comparison only.
+windows-sys = { version = "0.61", features = ["Win32_System_RemoteDesktop"] }

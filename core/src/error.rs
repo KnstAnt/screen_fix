@@ -58,15 +58,16 @@ impl CaptureError {
         Self::new(Failure::new(FailureComponent::Interface, operation, None), message)
     }
 
-    pub(crate) fn unsupported_configuration(message: &'static str) -> Self {
-        Self::new(Failure::new(FailureComponent::Interface, "Record a display", None), message)
-    }
-
     /// A backend failure attributed to the owner that reported it.
     pub(crate) fn owned(
         component: FailureComponent, operation: &'static str, native_code: Option<i32>, message: String,
     ) -> Self {
         Self::new(Failure::new(component, operation, native_code), message)
+    }
+
+    pub(crate) fn with_io(mut self, detail: crate::package::diagnostics::cause::IoFailure) -> Self {
+        self.cause.failure = self.cause.failure.with_io(detail);
+        self
     }
 
     pub(crate) fn with_raw_input_registration(
@@ -78,7 +79,14 @@ impl CaptureError {
 
     pub(crate) fn journal(operation: &'static str, error: &crate::package::journal::JournalError) -> Self {
         let native_code = error.source.as_ref().and_then(std::io::Error::raw_os_error);
-        Self::new(Failure::journal(operation, error.stream, native_code), error.to_string())
+        let mut failure = Failure::journal(operation, error.stream, native_code);
+        let mut message = error.to_string();
+        if let Some(source) = &error.source {
+            let detail = crate::package::diagnostics::cause::IoFailure::new(source);
+            failure = failure.with_io(detail);
+            message.push_str(&format!(" {detail}"));
+        }
+        Self::new(failure, message)
     }
 
     pub(crate) fn elevated(failure: crate::session::SourceFailure) -> Self {
@@ -149,6 +157,16 @@ impl CaptureError {
         }
     }
 
+    /// Keep the worker's diagnostic context and retained recording when a prior fault won Stop.
+    pub(crate) fn with_first_attempt(mut self, first: CaptureError) -> Self {
+        let previous = self.failure();
+        self.cause = first.cause;
+        if !previous.same_cause(&self.failure()) && !self.additional_failures().iter().any(|cause| cause.same_cause(&previous)) {
+            self = self.with_additional_failure(previous);
+        }
+        self
+    }
+
     pub(crate) fn cause(&self) -> &CaptureCause {
         &self.cause
     }
@@ -161,6 +179,11 @@ impl CaptureError {
         self.cause.failure.operation()
     }
 
+    /// The secondary causes retained for diagnostics.
+    pub(crate) fn additional_failures(&self) -> &[Failure] {
+        self.context.as_ref().map_or(&self.additional_failures, |context| &context.additional_failures)
+    }
+
     pub(crate) fn with_context(mut self, mut context: DiagnosticContext) -> Self {
         if self.context.is_none() {
             context.additional_failures.append(&mut self.additional_failures);
@@ -170,7 +193,7 @@ impl CaptureError {
     }
 
     pub fn into_diagnostic(self) -> DiagnosticSnapshot {
-        let snapshot = DiagnosticSnapshot::new(self.cause.failure);
+        let snapshot = DiagnosticSnapshot::new(self.cause.failure).with_additional_failures(self.additional_failures);
         if let Some(context) = self.context {
             snapshot.with_context(*context)
         } else {

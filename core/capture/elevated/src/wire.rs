@@ -232,3 +232,65 @@ impl LaunchArguments {
 
     pub(crate) fn bootstrap(&self) -> Name { Name::hex("boot.", self.rendezvous.bytes(), ".bootstrap") }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::ffi::OsStringExt;
+
+    use super::*;
+
+    const TOKEN: &str = "00112233445566778899aabbccddeeff";
+
+    fn parse(arguments: &[&str]) -> Option<Failure> {
+        LaunchArguments::parse(arguments.iter().map(OsString::from)).err()
+    }
+
+    fn version() -> String {
+        attachment::VERSION.to_string()
+    }
+
+    #[test]
+    fn launch_arguments() {
+        let mut arguments = LaunchArguments {
+            parent: ProcessInstance { pid: NonZeroU32::new(4242).expect("a pid"), creation_filetime: u64::MAX },
+            rendezvous: Secret::zeroed(),
+        };
+        arguments.rendezvous.bytes_mut().copy_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        let command = arguments.command();
+        assert_eq!(command, format!("{} 4242 {} {TOKEN}", version(), u64::MAX));
+        let parsed = LaunchArguments::parse(command.split(' ').map(OsString::from)).expect("parsed arguments");
+        assert_eq!(parsed.parent, arguments.parent);
+        assert_eq!(parsed.rendezvous.bytes(), arguments.rendezvous.bytes());
+
+        let version = version();
+        let other_version = (attachment::VERSION + 1).to_string();
+        let upper = TOKEN.to_ascii_uppercase();
+        let short = &TOKEN[..31];
+        let long = format!("{TOKEN}0");
+        let zero = "0".repeat(32);
+        let rejected: [&[&str]; 14] = [
+            &[&other_version, "4242", "1", TOKEN],
+            &[&format!("0{version}"), "4242", "1", TOKEN],
+            &[&version, "04242", "1", TOKEN],
+            &[&version, "0", "1", TOKEN],
+            &[&version, "4294967296", "1", TOKEN],
+            &[&version, "+4242", "1", TOKEN],
+            &[&version, "", "1", TOKEN],
+            &[&version, "4242", "01", TOKEN],
+            &[&version, "4242", "1", &upper],
+            &[&version, "4242", "1", short],
+            &[&version, "4242", "1", &long],
+            &[&version, "4242", "1", TOKEN, "extra"],
+            &[&version, "4242", "1", &zero],
+            &[&version, "4242", "1"],
+        ];
+        for arguments in rejected {
+            assert_eq!(parse(arguments), Some(Failure::Arguments), "{arguments:?}");
+        }
+        // An argument that is not valid Unicode is rejected, not replaced.
+        let unpaired = OsString::from_wide(&[0xD800]);
+        let arguments = [version.clone().into(), "4242".into(), "1".into(), unpaired];
+        assert_eq!(LaunchArguments::parse(arguments.into_iter()).err(), Some(Failure::Arguments));
+    }
+}

@@ -1,6 +1,8 @@
+#[cfg(feature = "dev-log")]
+use std::sync::atomic::Ordering;
 use std::{
     collections::VecDeque, path::Path,
-    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender}},
+    sync::{Arc, atomic::AtomicBool},
     thread, time::{Duration, Instant},
 };
 
@@ -8,6 +10,8 @@ pub(in crate::platform::windows) use screen_fix_native_observation::identity::{
     MetadataScrubber, ProcessHandle, WindowProcess,
 };
 use screen_fix_native_observation::StaticLease;
+
+use super::super::pipeline::channel;
 
 use crate::{
     config::{ExecutableIdentity, ResolvedProfile},
@@ -72,6 +76,11 @@ pub(in crate::platform::windows) fn approved_image_index(image: &str, approved: 
     Ok(approved.iter().position(|entry| *entry == actual))
 }
 
+#[cfg(feature = "dev-log")]
+type Resolution = (ProcessInstance, Instant);
+#[cfg(not(feature = "dev-log"))]
+type Resolution = ProcessInstance;
+
 /// Cache only executable authorization for a verified process object. A
 /// window handle or the currently foreground app cannot grant authorization
 /// for an earlier packet.
@@ -79,36 +88,54 @@ pub(in crate::platform::windows) struct ApprovedProcesses<'a> {
     profile: &'a ResolvedProfile,
     cache: VecDeque<CachedApproval>,
     pending: VecDeque<(ProcessInstance, Instant)>,
-    requests: SyncSender<ProcessInstance>,
-    results: Receiver<(ProcessInstance, Result<Option<usize>, ResolutionError>)>,
-    stop: Arc<AtomicBool>,
+    requests: Arc<concurrent_queue::ConcurrentQueue<Resolution>>,
+    #[cfg(feature = "dev-log")]
+    traffic: Arc<crate::devlog::traffic::Counts>,
+    completed: channel::Sender<(ProcessInstance, Result<Option<usize>, ResolutionError>)>,
+    owner: Option<thread::JoinHandle<()>>,
+    results: channel::Receiver<(ProcessInstance, Result<Option<usize>, ResolutionError>)>,
     /// The resolver is blocked or gone (§6.2 row 15). Alternative spellings
     /// stay approval-unknown; no replacement thread is started.
     lost: bool,
+    start_failed: bool,
 }
 
 impl<'a> ApprovedProcesses<'a> {
-    pub fn new(profile: &'a ResolvedProfile) -> Result<Self, super::ProbeError> {
-        let lease = StaticLease::claim(&RESOLVER_ACTIVE)
-            .ok_or_else(|| super::unavailable("A previous executable path resolution owner is still active"))?;
-        let (requests, incoming) = mpsc::sync_channel::<ProcessInstance>(PROCESS_CACHE);
-        let (completed, results) = mpsc::sync_channel(PROCESS_CACHE);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
-        let approved = profile.approved_identities().to_vec();
-        thread::Builder::new().name("executable-path-resolution".into()).spawn(move || {
+    pub fn new(profile: &'a ResolvedProfile) -> Self {
+        let (completed, results) = channel::channel(Default::default());
+        Self { profile, cache: VecDeque::with_capacity(PROCESS_CACHE), pending: VecDeque::with_capacity(PROCESS_CACHE),
+            #[cfg(feature = "dev-log")]
+            traffic: Default::default(),
+            requests: Arc::new(concurrent_queue::ConcurrentQueue::bounded(channel::CAPACITY)), completed, results,
+            owner: None, lost: false, start_failed: false }
+    }
+
+    fn start_pending(&mut self) -> Result<(), ()> {
+        if self.owner.as_ref().is_some_and(|owner| owner.is_finished()) {
+            self.owner.take().expect("finished resolver").join().map_err(|_| ())?;
+        }
+        if self.owner.is_some() || self.requests.is_empty() { return Ok(()); }
+        let Some(lease) = StaticLease::claim(&RESOLVER_ACTIVE) else { return Ok(()) };
+        let requests = self.requests.clone();
+        #[cfg(feature = "dev-log")]
+        let traffic = self.traffic.clone();
+        let completed = self.completed.clone();
+        let approved = self.profile.approved_identities().to_vec();
+        self.owner = Some(thread::Builder::new().name("executable-path-resolution".into()).spawn(crate::devlog::inherit(move || {
             let _lease = lease;
-            while let Ok(proof) = incoming.recv() {
-                if stopping.load(Ordering::Acquire) { break; }
+            while !requests.is_closed() {
+                let Ok(proof) = requests.pop() else { break };
+                #[cfg(feature = "dev-log")]
+                let proof = { traffic.received(proof.1.elapsed()); proof.0 };
                 let index = ProcessHandle::open_instance(proof)
                     .ok_or(ResolutionError::ProcessIdentityUnavailable)
                     .and_then(|process| approved_index(&process, &approved)
                         .map_err(|()| ResolutionError::ExecutablePathUnavailable));
-                if stopping.load(Ordering::Acquire) || completed.try_send((proof, index)).is_err() { break; }
+                if requests.is_closed() { break; }
+                completed.send((proof, index));
             }
-        }).map_err(|error| super::super::io_error("Start executable path resolution", error))?;
-        Ok(Self { profile, cache: VecDeque::with_capacity(PROCESS_CACHE),
-            pending: VecDeque::with_capacity(PROCESS_CACHE), requests, results, stop, lost: false })
+        })).map_err(|_| ())?);
+        Ok(())
     }
 
     /// Apply resolver results. Returns the number of spellings that could not
@@ -117,11 +144,17 @@ impl<'a> ApprovedProcesses<'a> {
     /// context loop (C3).
     pub fn poll(&mut self) -> (u64, bool) {
         let mut unresolved = 0_u64;
-        let mut lost = false;
-        loop {
+        if self.lost { return (0, false); }
+        // A delayed poll must still consume replies already in the FIFO.
+        let mut lost = self.start_failed;
+        while !lost {
             match self.results.try_recv() {
                 Ok((proof, index)) => {
-                    self.pending.retain(|(pending, _)| *pending != proof);
+                    // Both routes have one producer and preserve survivor order.
+                    // Earlier outstanding proofs had their replies evicted.
+                    if let Some(position) = self.pending.iter().position(|(pending, _)| *pending == proof) {
+                        self.pending.drain(..=position);
+                    }
                     let index = match index {
                         Ok(index) => index,
                         // A queued candidate may exit or its PID may be reused.
@@ -137,16 +170,22 @@ impl<'a> ApprovedProcesses<'a> {
                     let not_before = index.map(|_| super::clock::qpc().unwrap_or(QpcTick(i64::MAX)));
                     self.remember(proof, index, not_before);
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(concurrent_queue::PopError::Empty) => break,
+                Err(concurrent_queue::PopError::Closed) => {
                     lost = true;
                     break;
                 }
             }
         }
-        // A resolution pending past the bound means the resolver is blocked in a native call.
-        lost |= self.pending.iter().any(|(_, submitted)| submitted.elapsed() >= RESOLUTION_WAIT);
+        // Only unanswered requests can time out. Pending is in submission order.
+        if self.pending.front().is_some_and(|(_, submitted)| submitted.elapsed() >= RESOLUTION_WAIT) {
+            lost = true;
+        }
+        // A request queued as the previous thread exits remains in the queue.
+        // Only this owner may start another thread, after observing the exit.
+        if !lost { lost = self.start_pending().is_err(); }
         if lost {
+            self.requests.close();
             self.pending.clear();
         }
         let newly = lost && !self.lost;
@@ -176,11 +215,30 @@ impl<'a> ApprovedProcesses<'a> {
         let index = match approval_match(&process.image_path()?, self.profile.approved_identities()).ok()? {
             ApprovalMatch::Resolved(index) => index,
             ApprovalMatch::Canonicalize(_) => {
-                if !self.lost && self.pending.len() < PROCESS_CACHE
+                if !self.lost && !self.start_failed
                     && !self.pending.iter().any(|(pending, _)| *pending == proof)
-                    && self.requests.try_send(proof).is_ok()
                 {
-                    self.pending.push_back((proof, Instant::now()));
+                    #[cfg(feature = "dev-log")]
+                    let submitted = {
+                        self.traffic.attempts.fetch_add(1, Ordering::Relaxed);
+                        (proof, Instant::now())
+                    };
+                    #[cfg(not(feature = "dev-log"))]
+                    let submitted = proof;
+                    if let Ok(_displaced) = self.requests.force_push(submitted) {
+                        #[cfg(feature = "dev-log")]
+                        {
+                            self.traffic.accepted.fetch_add(1, Ordering::Relaxed);
+                            self.traffic.peak(if _displaced.is_some() { channel::CAPACITY } else { self.requests.len() } as u64);
+                            if let Some((_, sent)) = _displaced { self.traffic.replaced(sent.elapsed()); }
+                        }
+                        if self.pending.len() == PROCESS_CACHE { self.pending.pop_front(); }
+                        self.pending.push_back((proof, Instant::now()));
+                        self.start_failed = self.start_pending().is_err();
+                    } else {
+                        #[cfg(feature = "dev-log")]
+                        self.traffic.closed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 // Unknown approval remains private. A later result may admit
                 // current evidence, never packets from before confirmation.
@@ -196,6 +254,83 @@ impl Drop for ApprovedProcesses<'_> {
     fn drop(&mut self) {
         // A blocked filesystem call retains only its own process handle and
         // immutable identities. Input and Stop never join that native call.
-        self.stop.store(true, Ordering::Release);
+        self.requests.close();
+        #[cfg(feature = "dev-log")]
+        {
+            crate::devlog::batch(|batch| {
+                self.traffic.report_into(batch, "identity", "resolve", "close", channel::CAPACITY);
+                crate::devlog::devlog!(batch; "fifo", "identity_depth={} identity_results={:?} pending={} lost={}",
+                    self.requests.len(), self.results.counts(), self.pending.len(), self.lost);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ClipboardMode;
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    fn profile() -> ResolvedProfile {
+        ResolvedProfile::m1_stub(NonZeroU16::MIN,
+            vec![ExecutableIdentity::new(r"C:\approved.exe").unwrap()],
+            ClipboardMode::Disabled, Default::default()).unwrap()
+    }
+
+    fn instance(creation_filetime: u64) -> ProcessInstance {
+        ProcessInstance { pid: NonZeroU32::MAX, creation_filetime }
+    }
+
+    #[test]
+    fn r17_identity_ready_before_late_poll() {
+        let profile = profile();
+        let mut owner = ApprovedProcesses::new(&profile);
+        let proof = instance(1);
+        owner.pending.push_back((proof, Instant::now() - RESOLUTION_WAIT));
+        owner.completed.send((proof, Ok(Some(0))));
+        assert_eq!(owner.poll(), (0, false));
+        assert!(owner.pending.is_empty() && !owner.requests.is_closed());
+        let bound = owner.cache.front().unwrap().not_before.unwrap();
+        assert_ne!(bound.0, i64::MAX);
+        assert!(owner.get_at(proof, QpcTick(bound.0 - 1)).is_none());
+        assert_eq!(owner.get_at(proof, bound), profile.approved_identities().first());
+    }
+
+    #[test]
+    fn r17_identity_partial_reply_preserves_other_instance() {
+        let profile = profile();
+        let mut owner = ApprovedProcesses::new(&profile);
+        let old = Instant::now() - RESOLUTION_WAIT;
+        owner.pending.push_back((instance(1), old));
+        owner.pending.push_back((instance(2), Instant::now()));
+        owner.completed.send((instance(1), Err(ResolutionError::ProcessIdentityUnavailable)));
+        assert_eq!(owner.poll(), (0, false));
+        assert!(owner.cache.is_empty());
+        assert_eq!(owner.pending.len(), 1);
+        assert_eq!(owner.pending[0].0, instance(2));
+        owner.pending[0].1 = old;
+        assert_eq!(owner.poll(), (0, true));
+        assert!(owner.requests.is_closed() && owner.pending.is_empty());
+        assert_eq!(owner.poll(), (0, false));
+    }
+
+    #[test]
+    fn r17_identity_ready_prefix_before_unanswered_timeout() {
+        let profile = profile();
+        let mut owner = ApprovedProcesses::new(&profile);
+        let old = Instant::now() - RESOLUTION_WAIT;
+        for id in 1..=3 { owner.pending.push_back((instance(id), old)); }
+        owner.completed.send((instance(1), Ok(Some(0))));
+        owner.completed.send((instance(2), Err(ResolutionError::ExecutablePathUnavailable)));
+        assert_eq!(owner.poll(), (1, true));
+        assert_eq!(owner.cache.len(), 2);
+        assert_eq!(owner.cache[0].process, instance(1));
+        assert_eq!(owner.cache[0].index, Some(0));
+        assert_eq!(owner.cache[1].process, instance(2));
+        assert_eq!(owner.cache[1].index, None);
+        owner.completed.send((instance(3), Ok(Some(0))));
+        assert_eq!(owner.poll(), (0, false));
+        assert_eq!(owner.cache.len(), 2);
     }
 }

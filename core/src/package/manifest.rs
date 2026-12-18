@@ -17,10 +17,9 @@ use super::{
     source::AdmissionBoundary,
 };
 
-/// The package format version (D-1 A-v6only): the manifest and every journal
-/// schema. A reader opens only this version.
-pub const MANIFEST_VERSION: u16 = 6;
-pub(super) const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+/// Version 7 adds explicit repaired media fragments per logical video slot.
+/// Readers also accept the unchanged scalar mapping of version 6.
+pub const MANIFEST_VERSION: u16 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,8 +89,7 @@ pub struct SegmentEncoding {
     pub configured_mean_bitrate: u32,
     #[serde(default)]
     pub capacity: VideoCapacity,
-    /// The slot decision grace G (D-10 A): a slot is decided once a frame
-    /// from a later slot arrives or G after its end.
+    /// Zero for immediate slot decisions. Older recordings retain their original grace.
     #[serde(default)]
     pub slot_decision_grace_us: u64,
     /// Hardware candidates rejected when this format was selected (VID-6).
@@ -107,6 +105,53 @@ pub struct RejectedEncoder {
     pub name: Option<String>,
     pub cause: std::borrow::Cow<'static, str>,
     pub native_code: Option<i32>,
+}
+
+/// Ordered capability negotiation strategies, not runtime recovery modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderStrategy { Full, TypesFirst, MinimalOutput, EncoderType }
+
+/// One configured/self-checked format, including failures before any segment.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncoderAttempt {
+    pub name: Option<String>,
+    pub software: bool,
+    pub source: [u32; 2],
+    pub size: [u32; 2],
+    pub fps: u32,
+    pub strategy: EncoderStrategy,
+    pub type_index: Option<u32>,
+    pub qualified: bool,
+    pub cause: Option<std::borrow::Cow<'static, str>>,
+    pub native_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorEncoderAttempt {
+    pub monitor: MonitorId,
+    #[serde(flatten)]
+    pub attempt: EncoderAttempt,
+}
+
+/// Bounded diagnostic history across monitors and format selections.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EncoderNegotiation {
+    pub attempts: Vec<MonitorEncoderAttempt>,
+    pub omitted: u64,
+}
+
+impl EncoderNegotiation {
+    pub(crate) const MAX_ATTEMPTS: usize = 4096;
+    pub(crate) fn push(&mut self, monitor: MonitorId, attempt: EncoderAttempt) {
+        // Independent of the health queue: failed capability probes are not
+        // losses. Keep manifest size bounded on repeated topology changes.
+        if self.attempts.len() < Self::MAX_ATTEMPTS {
+            self.attempts.push(MonitorEncoderAttempt { monitor, attempt });
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
+        }
+    }
 }
 
 /// A display property that could not be read for one monitor (VID-9).
@@ -172,6 +217,9 @@ pub struct MonitorVideo {
     pub degraded: bool,
     pub slots: u64,
     pub encoded: u64,
+    /// Physical pictures after repair; `encoded` still counts logical slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired_samples: Option<u64>,
     #[serde(default)]
     pub approval_suppressed: u64,
     pub unavailable: bool,
@@ -205,6 +253,11 @@ pub(crate) struct OpenInterval {
 }
 
 impl MonitorVideo {
+    /// New correction outputs are numbered above all input segments on this monitor.
+    pub(crate) fn last_segment_id(&self) -> Option<SegmentId> {
+        self.segments.iter().map(|segment| segment.segment).max()
+    }
+
     /// Account one published slot row to the present-and-admitted intervals.
     pub(crate) fn note_interval(
         &mut self, epoch: AdmissionEpoch, present: bool, encoded: bool,
@@ -240,7 +293,22 @@ impl MonitorVideo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PngCounters {
+    #[cfg(any(test, feature = "dev-log"))]
+    #[serde(default)]
+    pub jobs_accepted: u64,
+    #[serde(default)]
+    pub pending_at_exit: usize,
+    #[serde(default)]
+    pub publication_delay_new_max_us: u64,
+    #[serde(default)]
+    pub publication_delay_reused_max_us: u64,
+    #[serde(default)]
+    pub publication_delay_new_histogram: [u64; 10],
+    #[cfg(any(test, feature = "dev-log"))]
+    #[serde(default)]
     pub jobs_offered: u64,
+    #[cfg(any(test, feature = "dev-log"))]
+    #[serde(default)]
     pub jobs_rejected: u64,
     pub jobs_evicted: u64,
     pub queue_peak: usize,
@@ -251,10 +319,25 @@ pub struct PngCounters {
     pub queue_wait_max_us: u64,
     pub processing_max_us: u64,
     /// Image files in `images` that no journaled still row names in `file`
-    /// or `seen_file`, plus revoked images whose removal failed. The files
-    /// are kept.
+    /// or `seen_file` at the reported cleanup boundary.
     #[serde(default)]
     pub unreferenced_images: u64,
+}
+
+#[test]
+fn png_reader_accepts_recordings_without_ingress_diagnostics() {
+    let recorded = PngCounters { jobs_accepted: 3, jobs_offered: 4, jobs_rejected: 1,
+        new_images: 2, deduplicated_jobs: 1, queue_peak: 3, ..Default::default() };
+    let mut value = serde_json::to_value(recorded).unwrap();
+    let counters = value.as_object_mut().unwrap();
+    for field in ["jobs_accepted", "jobs_offered", "jobs_rejected"] {
+        assert!(counters.remove(field).is_some());
+    }
+    let parsed: PngCounters = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!((parsed.jobs_accepted, parsed.jobs_offered, parsed.jobs_rejected), (0, 0, 0));
+    assert_eq!((parsed.new_images, parsed.deduplicated_jobs, parsed.queue_peak), (2, 1, 3));
+    assert!(value.as_object_mut().unwrap().remove("new_images").is_some());
+    assert!(serde_json::from_value::<PngCounters>(value).is_err());
 }
 
 /// One image file published by its owner. The canonical file name is its digest.
@@ -269,6 +352,20 @@ pub struct ImageFile {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CaptureCounters {
+    #[serde(default, skip_serializing)]
+    pub still_buffer: StillBufferCounters,
+    #[cfg(any(test, feature = "dev-log"))]
+    #[serde(default)]
+    pub still_cpu_bytes_reserved_peak: u64,
+    #[cfg(any(test, feature = "dev-log"))]
+    #[serde(default)]
+    pub still_readbacks_completed: u64,
+    #[cfg(any(test, feature = "dev-log"))]
+    #[serde(default)]
+    pub still_readback_max_us: u64,
+    #[cfg(any(test, feature = "dev-log"))]
+    #[serde(default)]
+    pub still_map_copy_max_us: u64,
     pub captured: u64,
     #[serde(default)]
     pub frames_dequeued: u64,
@@ -283,17 +380,37 @@ pub struct CaptureCounters {
     pub thumbnail_pressure: u64,
     #[serde(default)]
     pub video_pressure: u64,
-    /// Frames held for the epoch timeline and not used when it was published.
+    #[serde(default)]
+    pub video_evidence_evicted: u64,
+    /// Historical manifests could report a frame held for timeline publication.
     #[serde(default)]
     pub timeline_pending: u64,
     /// Frames whose video conversion was discarded by a pause, a topology
     /// change, a rejected approval or an unavailable video worker.
     #[serde(default)]
     pub video_discarded: u64,
-    /// Frames not converted for the software encoder because their video
-    /// slot already had a converted frame: conversion runs at encoding pace.
+    /// Historical count of frames skipped by software first-frame pacing.
     #[serde(default)]
     pub video_software_paced: u64,
+}
+
+/// Bounded aggregate diagnostics; no private event identifiers or timestamps.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StillBufferCounters {
+    pub ram_peak: u64,
+    pub selected_peak: u64,
+    pub unconfirmed_peak: u64,
+    pub spilled: u64,
+    pub promoted: u64,
+    pub unconfirmed_evicted: u64,
+    pub selected_evicted: u64,
+    pub unconfirmed_rejected: u64,
+    pub selected_rejected: u64,
+    pub retention_to_readback_max_us: u64,
+    pub receipt_to_dispatch_max_us: Option<u64>,
+    pub opening_queue_max_us: u64,
+    pub receipt_to_handle_max_us: u64,
 }
 
 /// Actual mode reported by one selected monitor's capture owner.
@@ -650,6 +767,15 @@ impl HealthSummary {
     }
 }
 
+/// A physical retained piece of one logical frames row (package v7).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MediaFragment {
+    pub segment: SegmentId,
+    pub frame_in_segment: u64,
+    pub pts_100ns: i64,
+    pub duration_100ns: i64,
+}
+
 /// Common time for every stream, independent of whether any segment was saved.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AttemptClock {
@@ -693,6 +819,12 @@ impl From<&ResolvedCaptureConfig> for ProfileInventory {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AttemptManifest {
+    /// Final accepted foreground journal revision used by post-capture repair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_revision: Option<u64>,
+    /// Optional v6 diagnostic extension; absent in earlier recordings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_negotiation: Option<EncoderNegotiation>,
     pub version: u16,
     pub attempt_id: AttemptId,
     pub state: PackageState,
@@ -739,7 +871,9 @@ impl AttemptManifest {
         let inconsistent = || PackageError::InconsistentInventory;
         let clock = self.clock.as_ref().ok_or_else(inconsistent)?;
         let input = self.input_capture.as_ref().ok_or_else(inconsistent)?;
-        if clock.stop.is_none() || clock.last_admitted_boundary.is_none()
+        if (self.version < 7 && (self.approval_revision.is_some() || self.monitor_video.iter().any(|video| video.repaired_samples.is_some())))
+            || (self.monitor_video.iter().any(|video| video.repaired_samples.is_some()) && self.approval_revision.is_none())
+            || clock.stop.is_none() || clock.last_admitted_boundary.is_none()
             || clock.utc_anchors.first().is_none_or(|first| first.sample.qpc != clock.origin.origin_qpc)
             || input.blind.is_some() || input.uncertified_closing_tail.is_some()
             || self.monitor_video.len() != self.selected_displays.len()
@@ -778,7 +912,7 @@ impl AttemptManifest {
             }
             let missing = video.counters.missing_by_reason.values().try_fold(0_u64, |total, count| total.checked_add(*count))
                 .ok_or_else(inconsistent)?;
-            if video.encoded != frames || video.encoded != video.counters.indexed_encoded
+            if video.repaired_samples.unwrap_or(video.encoded) != frames || video.encoded != video.counters.indexed_encoded
                 || missing != video.slots - video.encoded
             {
                 return Err(inconsistent());

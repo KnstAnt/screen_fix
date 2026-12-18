@@ -83,6 +83,53 @@ impl FaultReport {
     }
 }
 
+/// Reports waiting for the controller. Activities have finite producer bounds.
+pub(crate) struct PendingFaults {
+    pub reports: Vec<FaultReport>,
+    attempts: usize,
+    omitted: Vec<Failure>,
+    untracked: u64,
+}
+
+impl PendingFaults {
+    pub fn one(report: FaultReport) -> Self {
+        Self { attempts: usize::from(report.class == FaultClass::Attempt), reports: vec![report], omitted: Vec::new(), untracked: 0 }
+    }
+
+    pub fn merge(&mut self, mut older: Self) {
+        for report in self.reports.drain(..) {
+            if report.class == FaultClass::Attempt {
+                if older.reports.iter().any(|old| old.class == FaultClass::Attempt && old.failure().same_cause(&report.failure())) { continue; }
+                if older.attempts == MAX_ATTEMPT_REPORTS {
+                    older.note_omitted(report.failure());
+                    continue;
+                }
+                older.attempts += 1;
+            }
+            older.reports.push(report);
+        }
+        for cause in self.omitted.drain(..) { older.note_omitted(cause); }
+        older.untracked = older.untracked.saturating_add(self.untracked);
+        *self = older;
+    }
+
+    fn note_omitted(&mut self, failure: Failure) {
+        if self.omitted.iter().any(|old| old.same_cause(&failure)) { return; }
+        if !push_bounded(&mut self.omitted, failure, MAX_OMITTED_CAUSES) {
+            self.untracked = self.untracked.saturating_add(1);
+        }
+    }
+
+    pub fn finish(self, log: &mut FaultLog) {
+        for cause in self.omitted {
+            if !log.reports.iter().any(|old| old.class == FaultClass::Attempt && old.failure().same_cause(&cause)) {
+                log.omit(cause);
+            }
+        }
+        log.omitted = log.omitted.saturating_add(self.untracked);
+    }
+}
+
 /// One selected cause of the fault log with the other retained causes.
 pub(crate) struct FaultOutcome {
     /// The selected cause as an error.
@@ -105,9 +152,9 @@ impl FaultLog {
     /// Record a report in arrival order. A newly lost activity is returned for the status.
     pub(crate) fn record(&mut self, mut report: FaultReport, now: Option<SessionTimeUs>) -> Option<DegradedActivity> {
         report.detected = report.detected.or(now);
-        crate::devlog::devlog!("fault", "{:?} component={} operation={:?} message={:?} native_code={:?} monitor={:?} detected_us={:?}",
+        crate::devlog::devlog!("fault", "{:?} component={} operation={:?} message={:?} native_code={} monitor={:?} detected_us={:?}",
             report.class, report.failure().component().label(), report.failure().operation(), report.cause.message,
-            report.failure().native_code().map(|code| format!("{:#010x}", code as u32)),
+            crate::devlog::native_code(report.failure().native_code()),
             report.monitor.map(|monitor| monitor.0), report.detected.map(|time| time.0));
         match report.class {
             FaultClass::Attempt => {
@@ -143,24 +190,40 @@ impl FaultLog {
         self.omitted = self.omitted.saturating_add(1);
     }
 
+    fn attempt_index(&self) -> Option<usize> {
+        self.reports.iter().position(|report| report.class == FaultClass::Attempt)
+    }
+
     pub(crate) fn attempt_failure(&self) -> Option<&FaultReport> {
-        self.reports.iter().find(|report| report.class == FaultClass::Attempt)
+        self.attempt_index().map(|index| &self.reports[index])
+    }
+
+    /// The controller needs the latest causes after publication, not a second
+    /// copy of the package health report.
+    pub(crate) fn attempt_causes(&self) -> (Option<CaptureError>, impl Iterator<Item = Failure> + '_) {
+        self.causes(self.attempt_index())
+    }
+
+    fn causes(&self, selected: Option<usize>) -> (Option<CaptureError>, impl Iterator<Item = Failure> + '_) {
+        let additional = self.reports.iter().enumerate()
+            .filter(move |(index, _)| Some(*index) != selected)
+            .map(|(_, report)| report.failure());
+        (selected.map(|index| self.reports[index].error()), additional)
     }
 
     /// The attempt result at finalization: the first attempt failure, if any.
     pub(crate) fn outcome(&self) -> FaultOutcome {
-        self.select(self.reports.iter().position(|report| report.class == FaultClass::Attempt))
+        self.select(self.attempt_index())
     }
 
     /// The result when the attempt could not finish: the primary cause.
+    #[cfg(test)]
     pub(crate) fn primary_outcome(&self) -> FaultOutcome {
         self.select((!self.reports.is_empty()).then_some(0))
     }
 
     fn select(&self, selected: Option<usize>) -> FaultOutcome {
-        let additional = self.reports.iter().enumerate()
-            .filter(|(index, _)| Some(*index) != selected)
-            .map(|(_, report)| report.failure()).collect();
+        let (error, additional) = self.causes(selected);
         let activity_losses = self.reports.iter().filter_map(|report| match report.class {
             FaultClass::Activity(activity) => Some(ActivityLoss {
                 component: report.failure().component(), activity, monitor: report.monitor,
@@ -170,8 +233,63 @@ impl FaultLog {
             FaultClass::Attempt => None,
         }).collect();
         FaultOutcome {
-            error: selected.map(|index| self.reports[index].error()),
-            additional, omitted: self.omitted, activity_losses,
+            error, additional: additional.collect(), omitted: self.omitted, activity_losses,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::package::diagnostics::FailureComponent;
+
+    use super::*;
+
+    fn attempt(code: i32) -> FaultReport {
+        FaultReport::attempt(&CaptureError::owned(FailureComponent::Video, "Encode a frame", Some(code), "failed".to_owned()))
+    }
+
+    fn code(error: Option<CaptureError>) -> Option<i32> {
+        error.and_then(|error| error.failure().native_code())
+    }
+
+    #[test]
+    fn fault_log_bounds() {
+        let mut log = FaultLog::default();
+        assert!(log.record(attempt(1), None).is_none());
+        log.record(attempt(1), None);
+        for cause in 2..=MAX_ATTEMPT_REPORTS as i32 {
+            log.record(attempt(cause), None);
+        }
+        assert_eq!(log.outcome().additional.len(), MAX_ATTEMPT_REPORTS - 1, "a repeated cause is retained once");
+        assert_eq!(log.outcome().omitted, 0);
+        log.record(attempt(1_000), None);
+        assert_eq!(log.outcome().omitted, 1);
+        log.record(attempt(1_000), None);
+        log.record(attempt(1), None);
+        let outcome = log.outcome();
+        assert_eq!((outcome.omitted, outcome.additional.len()), (1, MAX_ATTEMPT_REPORTS - 1));
+        assert_eq!(code(outcome.error), Some(1));
+    }
+
+    #[test]
+    fn primary_outcome_is_the_first_report() {
+        let mut log = FaultLog::default();
+        assert!(log.primary_outcome().error.is_none() && log.outcome().error.is_none());
+        let stills = Failure::new(FailureComponent::Stills, "Write a still", Some(7));
+        let degraded = log.record(FaultReport::activity(LostActivity::Auxiliary, stills, None, None), Some(SessionTimeUs(40)));
+        assert!(degraded.is_some_and(|degraded| degraded.component == FailureComponent::Stills && !degraded.required));
+        log.record(attempt(2), Some(SessionTimeUs(50)));
+
+        let primary = log.primary_outcome();
+        assert_eq!(code(primary.error), Some(7));
+        assert_eq!(primary.additional.iter().map(Failure::native_code).collect::<Vec<_>>(), [Some(2)]);
+        let outcome = log.outcome();
+        assert_eq!(code(outcome.error), Some(2));
+        assert!(matches!(outcome.activity_losses.as_slice(), [loss] if loss.first_t_us == Some(SessionTimeUs(40))));
+
+        log.record(attempt(3), Some(SessionTimeUs(60)));
+        let (first, additional) = log.attempt_causes();
+        assert_eq!(code(first), Some(2));
+        assert_eq!(additional.map(|cause| cause.native_code()).collect::<Vec<_>>(), [Some(7), Some(3)]);
     }
 }

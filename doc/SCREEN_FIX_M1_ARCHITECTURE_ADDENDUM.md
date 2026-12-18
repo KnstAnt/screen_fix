@@ -1,6 +1,71 @@
 # M1 architecture addendum: stable foundations for M1-M6
 
-Date: 2026-11-15 (Europe/Moscow)
+## M1 owner contracts
+
+**R17 ordinary input delivery, 17 December 2026.** The recorder passes the existing CPU buffer event to the helper with EVENT_MODIFY_STATE access. Update the two executables together. Mapping layout 4, slot ownership, overflow reporting and ProducerGap are unchanged. The helper signals after publishing a nonempty pass. It makes one final flush without polling for free space.
+
+Raw input, device identification requests and replies use their existing FIFOs directly. The collector services up to 512 records per source per pass. The recorder samples the published IPC count before checking Start or Resume. It consumes only that prefix if the lane is still valid. Otherwise all records remain in IPC. The ordinary live lane uses the existing stall deadline when idle. Control, media and Windows messages can wake it sooner.
+
+Input alone owns pointer rest. Context resolves the route and owns UIA reads. See [M1 operating rules](M1_CURRENT.md) and ALG §8.
+
+**R17 v7 · persistent controller.** The controller owns native hotkeys from application startup through exit. Registration and dispatch run on the same thread as the existing session state machine. UI posts complete setup changes and acts on actual status and attempt results. The attempt owns its clock, handles, output, deadlines and workers. A controller lifetime never extends an attempt or reuses its consent. Direct Stop precedes downstream publication. The single outcome route uses [the dedicated REL-2 policy](SCREEN_FIX_M1_SPEC_ADDENDUM.md#controller-and-hotkeys). See [R12 §29](SCREEN_FIX_ARCHITECTURE_R12.md) and [event processing](SCREEN_FIX_M1_ALGORITHMS_ADDENDUM.md#controller-event-loop).
+
+Context owns the single pending elevated clipboard operation. The existing grants FIFO carries Read and Invalidate to the isolated Clipboard owner. A withdrawal applies to the bound visit and carries the original focus or foreground invalidation when available. The existing notices and results paths, worker wake, helper protocol and ordinary focus guard remain in place. No per-read lifetime token, shared cancellation flag, additional channel or acknowledgement is used.
+
+The [R12 amendment](SCREEN_FIX_ARCHITECTURE_R12.md) governs these paths. Each monitor replaces its active 22-buffer pool on resize. Old occupied allocations may coexist with the new pool until released. Capture sends timestamped media and control messages to CPU selection on separate inputs. Keep each FIFO independent and preserve source identity through a late transfer.
+
+The metadata owner receives journal inputs before close and final package data after cleanup. It retains the prepared Complete manifest, reports readiness and handles the controller decision on its existing thread. Only this owner replaces the file. The controller publishes final status before the attempt result. No synchronous request, per-operation acknowledgement, added worker or polling loop is required.
+
+**R17 §5.1 implementation.** The attempt's existing publication channel now carries Journals, Repair, Package and Complete events. The next milestone follows consumption of the previous event. No per-request sender is passed. The former repair receiver is removed. The metadata thread owns the journal handles, repair inputs, closed inventory and finally the prepared recording as successive steps require them. Earlier report request descriptions are historical.
+
+**R17 §5.2 implementation.** Capture posts Open, Start, Resume, Mode, Retire and Boundary to the control FIFO. Frame, Change and Still use the frame FIFO. Both wake the existing CPU buffer owner. A delivery pass examines the two heads locally, rechecks control after taking a frame and consumes the surviving prefix of each delivered control. Frame pressure cannot evict a control. Closure requires both inputs to have ended and drained.
+
+**R17 §5.3.** An immutable operation identity connects Input, the ordering registration and the actual Done halves. Only the journal owns a mutable row. Selection and dropping a reservation send no messages. The existing producer progress input carries the certified receipt bound and the current physical work deadline. Input matching and the receiving monitor share the resolved registration bound through their existing progress channel. This bound is independent from source certification. Individual frame withdrawal is inclusive through 60 seconds. The existing event reference map keeps a written Input reference, when available, and the receipt bound through which the operation can still use it. A later scroll registration advances that bound regardless of the order of the two deliveries. The operation token carries immutable timing only.
+
+The journal joins received results by operation identity. Discard evicted Input, Done and Append messages silently. A missing input link leaves event_ref null. Normal journal and Windows errors remain authoritative.
+
+## Still frame handoff · 14 December 2026
+
+Capture owns the D3D11 context, the mapping and the destination while writing it. After Unmap the frame channel takes ownership of the complete packed frame by move. CPU receives the frame, manages history and selection, and passes the same storage to PNG when needed. Capture retains no still job, mapped pointer, frame interest or reply endpoint. Reuse of staging is independent of CPU and PNG progress.
+
+[R12 §§6, 7 and 39](SCREEN_FIX_ARCHITECTURE_R12.md) supersede earlier implementation notes about CPU checkout for mapped rows, HeldFrame and replies. No second pixel store, shared mutable state, new queues, locks, acknowledgements or waits. Use the existing allocation return channel for all 22 interchangeable buffers per monitor. Capture takes one by value without a preliminary capacity check. The CPU owner restores two free places during normal receive processing under §39. Do not send credits or wake capture to signal a free place. R16 still implements the old handoff.
+
+**User decision, 13 December 2026, A7.** Move scroll-next and quiet candidate selection and tracking into the existing CPU buffer owner. Capture retains native GPU operations. Use existing channels without new role-change messages, acknowledgements or shared mutable state. PNG keeps its queue policy and the journal associates actual results. See R12 §§6–7, 36 and 39.
+
+**R17 Settled, 18 December 2026.** The CPU owner tracks visual stability in the existing still slots and shares physical work by FrameId. Input publishes activity for Observe and existing progress bounds. It no longer sends an action mark to reset Settled. The existing CPU schedule covers individual quiet and expiry times. Completion packets, minute correction and the Pause, Resume and Stop boundaries retain their existing owners.
+
+**R17 §4.7 ownership.** NativeImages retains only sources queued for staging and the previous published id. Thumbnail completion carries immutable metadata for the matching video conversion and the slot mark. CPU history owns temporal selection. A FrameId in Stills.copies identifies the pending transfer, packed pixels, outstanding PNG ticket or completed result. Publication moves the pixels to PNG once and later consumers share the ticket outcome. Pending still work is subject to forced closure and the progress deadline. A snapshot of package finalization at Stop is not a new still deadline. The R17 resize decision permits old occupied allocations to outlive their pool.
+
+## M1 owner boundaries, 13 December 2026
+
+**R15 implementation.** During Stop the controller reads the first attempt cause in receive_faults before merging the later batch. Journal bounds precede writer closure. Package evidence includes cleanup failures.
+
+**R15 A9.** Still commands, confirmed saves and progress use the capture wake already bound by the shared monitor loop. PNG receives its own jobs and boundary updates.
+
+The CPU selector offers ready public copies directly to PNG. Native resources under readback remain with capture through the last CPU read. The buffer computes the progress deadline. The journal owner associates events with actual outcomes. The controller supplies journal inputs, the last Context failure and the final package evidence at their respective boundaries.
+
+**R6 implementation, 13 December 2026.** Native startup has one result channel. At the existing deadline close its receiver and consume any accepted result. A late owner whose send fails exits. Keep the native join where required by borrowed resources. UI Automation availability follows producer closure. A completed GPU callback is drained once before releasing its resources. Withdrawal and history messages feed correction directly. The history owner supplies the readable prefix, while context keeps its own observation revision.
+
+**R5 ownership.** A package launch carries its failure component. The controller reports spawn failure and collects thread outcomes. The completed prefix identifies the repair boundary. IME and UI Automation have one request FIFO each. Focus notifications wake the existing reader. WGC arrival wakes capture and item closure is permanent for that capture. The encoder observes retained sample references through their existing lifetime. GPU mappings remain valid until native use ends.
+
+The [M1 decisions of 13 December 2026](SCREEN_FIX_M1_SPEC_ADDENDUM.md#m1-decisions-of-13-december-2026) supersede earlier correction checkpoints below. The controller publishes the accepted origin once. Keep Receipt on existing handoffs. History and live-media-repair Video copy the first available origin from the attempt OnceLock without waiting or caching absence. On the normal Final path use reports.clock, including absence. On loss of the first report request, retain the first failure and Stop request and use the one available local copy for cleanup. The started() fact remains independent. Discard local copies with the attempt. Do not add a second Start field to limits.
+
+Under CLK-2/6 keep recv_t_us and reliable source_t_us or null. Order by (recv_t_us, seq). For PNG selection use reliable occurrence time directly. Only without it apply the applicable receiver rule once, including IMG-2 keyboard T8 or mouse T20 p99.9 subtraction from receipt. PRIV-2 compares the cutoff with frame capture and input receipt. Use mapped tick_ms minus 16 ms only for its specified pause cutoff. No added delivery interval, second correction or required third timestamp.
+
+The raw evidence writer serves at most 256 of its 10,000 queued commands per pass. The two media recipients own separate history and withdrawal inputs. The PNG owner keeps publication and deduplication. The Frames owner applies verified video replacements. The package owner installs final corrections and checks the sealed revision. Live corrections change references. Final cleanup removes unreferenced PNG files. P6/14 includes elevated and ordinary segments in the same correction inventory. P6/15 removes FrameCoverage. Capture and video retain their own policy views. PNG refreshes its prohibitions before publication. The journal owner applies changes to pending halves before joining them. No common cancellation flag is required for PNG. A completed still can outlive its pixel buffer and a trimmed prohibition snapshot. The pre-submit check alone cannot prove this case. Mixed MP4 parts and changes after segment closure also depend on live and final correction.
+
+**Live PNG journal readers.** Each PNG owner lazily opens one independent read handle for image provenance and one for the ordinary evidence shortcut. Both journals are append-only for that attempt. Each pass creates a fresh buffered reader and seeks to the required committed boundary, including retries, withdrawals and admission changes. Dropping the owner releases both handles. Full ordering and sealed replay retain their existing readers.
+
+**Still history.** A prohibition releases unselected ready pixels early only when a closed interval intersects the retained source bounds. An open interval can still end before the source. Normal capacity and history eviction rules remain in force. Selection and publication continue to check current prohibitions, including open ones.
+
+**PreAction at a foreground transition.** Input passes one eligibility flag through the existing opening. The policy owner distinguishes timed foreground changes from other prohibitions and combines mixed causes conservatively. Still progress includes the span of retained metadata in the current admission so that trimming preserves gaps between records. The still owner keeps the last matching predecessor of a known covering transition when the ordinary input frontier would release it. This holds at most one extra ready image within the existing pool and eviction order. It adds no copy, queue, wait or thread. A transition arriving after release cannot recover those pixels.
+
+**Live PNG permission checks.** The PNG owner uses the refreshed evidence prefix after withdrawals, admission lookup and capture fences. It retains a cursor and three timestamps for one ordinary admission. An uncertain observation clears the allowed interval. A new read must start strictly after all applicable uncertainty and its grant must start strictly after any applicable prohibition. Only the end of that read can start a new allowed interval. A late observation can invalidate an earlier permission. The cursor and timestamps advance together after a successful read.
+
+The first batch for a newer ordinary admission replays the prefix to include attempt-wide prohibitions. Later batches read only appended evidence. Each ordinary capture whose inclusive bounds fit inside the proven interval and current admission uses the shortcut. Only the remaining requests seed ordered replay against the same refreshed evidence. The owner checks each source and applies the decision to the original occurrence. Older admissions and elevated capture requests use the full ordered calculation. Legacy elevated records retain their existing handling. Read errors propagate. The package owner still verifies sealed evidence independently.
+
+The [consolidated current architecture](SCREEN_FIX_ARCHITECTURE.md) is the entry point
+for implemented ownership, Stop/repair lifecycle, optimizations and current validation limits.
 Project: screen_fix / Intercall Recorder
 The [elevated capture specification addendum](SCREEN_FIX_ELEVATED_COMPONENT_SPEC_ADDENDUM.md) defines the approved source selection, collector trust boundary and collector lifetime.
 
@@ -14,13 +79,11 @@ Read in order:
 
 The PDF text governs behavior; screenshots govern visual inspiration only. target.txt and the PDF are not changed. The [capture architecture](SCREEN_FIX_ARCHITECTURE.md) summarizes the current M1 ownership and runtime boundaries.
 
-M1 covers the capture core. Hardware acceptance requires results from the applicable Windows, pen and instrumentation scenarios. M1 reports detected failures without restarting workers, the helper, devices or encoders. Automatic failure recovery belongs to a later milestone.
+M1 covers the capture core. Hardware acceptance requires results from the applicable Windows, pen and instrumentation scenarios. The video owner may reactivate its selected hardware encoder once per incident under M1 A2. That attempt retains the input path and device. On unsuccessful reactivation Video qualifies the existing software mode. Capture owns and installs the converter used for that probe. Both operations reuse the format probe channel. Video owns the slot boundary and segment change. Worker, helper and GPU device restarts remain deferred.
 
 The goal is extension without replacement of the capture architecture. This does not mean freezing every private struct or implementing every future subsystem now. Stable boundaries are observable data contracts, ownership and package formats. Private code may evolve without forcing unrelated subsystems to change.
 
-The session controller runs on a dedicated thread as required by PDF section 2. Each journal has its own stream writer.
-
-No build, test, benchmark or source migration has been performed as part of this document.
+The controller lives on its own thread across attempts. One journal owner services the ordered streams. See R12 §§29, 43 and 47.
 
 ## 2. Target system and stage allocation
 
@@ -87,7 +150,7 @@ Use a small workspace matching the PDF layers, not a crate per subsystem:
 The helpers depend on native observation and protocol. The Recorder links the Recorder-side protected endpoint code and owns input normalization for both sources. Protocol contains portable typed evidence, framing records and bounded validation.
 
 Current module layout of the core crate (`core/src/`):
-- `session.rs` and `session/{fault,hotkey,labels}.rs`: the public session values, fault log and hotkey bindings. `SessionHandle` → `Control` is the only entry into the controller.
+- `session.rs` and `session/{fault,hotkey,labels}.rs`: the public session values, fault log and hotkey bindings. `SessionHandle` → `Control` serves the active UI attempt. The persistent controller receives idle setup and handles native activations itself.
 - `platform/windows/controller.rs` and `platform/windows/controller/{facts,lifecycle,transitions,startup,source,worker,environment,disk}.rs`: the controller thread, `Facts`, the lifecycle state machine and `WorkerSession`, the worker-facing view of the session.
 - `package.rs` and `package/{manifest,owner,error,source,finalize,row}.rs`, with `metadata`, `reader`, `journal`, `outcome` and `diagnostics`: manifest types and `MANIFEST_VERSION`, the metadata owner, package errors, the source, pause and admission values that the session re-exports, the final rows that the input and context journals write when an attempt closes, and the typed journal rows (`RowEnvelope`, `RowKind`, `RowCounts`). `package/tests.rs` holds the package golden and gate tests.
 - `platform/windows/stills/{mod,slot,work,settle,scroll,private}.rs`: the still owner.
@@ -99,7 +162,7 @@ Current module layout of the core crate (`core/src/`):
 
 In `screen-fix-native-observation`, `owner` holds the owner-thread start handshake, `wake` the `WakeEvent`, `com` the `ComApartment` guard and `channel` the unnamed input channel between the Recorder and a helper.
 
-The workspace builds only for Windows: each crate except the platform-independent `screen-fix-protocol` fails on another target with `compile_error!`, and there are no non-Windows stubs (SPEC addendum A7.4). The desktop crate's default `dev-log` feature writes a development `dev.log` into each attempt directory. It is for manual testing only; a release build uses `--no-default-features`, and `elevated-release` together with `dev-log` is a compile error (A7.5).
+The workspace builds only for Windows: each crate except the platform-independent `screen-fix-protocol` fails on another target with `compile_error!`, and there are no non-Windows stubs (SPEC addendum A7.4). The desktop crate's opt-in `dev-log` feature writes a development `dev.log` into each attempt directory. It is off by default and enabled with `--features dev-log` for manual testing; a release build uses `--no-default-features`, and `elevated-release` together with `dev-log` is a compile error (A7.5).
 
 The PDF core/capture/screen, input, context, files; privacy; hub; package; packs; pipeline; tools remain logical locations. Cargo manifests and source paths can reflect them without one package per directory. Existing source files should be moved only when the ownership/dependency split needs it.
 
@@ -134,14 +197,14 @@ The observation selector is app-neutral. It does not normalize full training act
 
 No subsystem receives a universal CoreContext containing all queues, tasks and resources. Route only the commands and facts it consumes. Do not introduce a broadcast bus for every record or a shared mutable session object queried by every worker.
 
-**Permitted process-wide state (explicit exceptions to "no global mutable state").** Each item is an atomic latch or counter, a once-initialized immutable value or callback context for a native callback without a user-data pointer, with one documented purpose. In the core crate:
+**Existing process-wide state inventory.** Prior narrow exceptions do not authorize any additional use by the persistent controller. Assess each remaining use under the [acceptance checks](M1_ACCEPTANCE.md). Never add a process-wide or shared mutable object for persistent control. The following entries identify prior uses in the core crate.
 - `RECORDING_OWNED` (`core/src/platform/windows/controller.rs`): the process-wide one-recording latch.
 - `REPORT_SERIAL` (`core/src/package/diagnostics.rs`): a counter that makes diagnostic report names unique.
 - `DESKTOP_SIGNALS` (`core/src/platform/windows/controller/environment.rs`, thread-local): the context of the out-of-context desktop WinEvent callback, which has no user-data pointer. The message loop clears it before removing the hook.
 - `IN_FLIGHT` (`core/src/platform/windows/elevated/launcher.rs`): the one-flight latch of the elevated launch. It stays set until the shell call returns, so consent prompts cannot stack across attempts.
 - `RESOLVER_ACTIVE` (`core/src/platform/windows/context/identity.rs`) and `CLASSIFIER_ACTIVE` (`core/src/platform/windows/elevated/selector.rs`): single-owner latches. No replacement resolver or classifier starts while an earlier one may still be blocked in a native call.
 - `FUNCTIONS` (`core/src/platform/windows/mf.rs`): the Media Foundation function table, loaded once and immutable afterwards.
-- `SINK` (`core/src/devlog.rs`, only with the `dev-log` feature): the open `dev.log` of the current attempt.
+- The diagnostic writer owns its file. Thread-local producers are scoped to one attempt. See [logging](SCREEN_FIX_M1_LOGGING.md).
 
 In the shared native crates `screen-fix-native-observation` and `screen-fix-elevated`, linked by the Recorder and, as applicable, the standard helper and the collector:
 - `KEYBOARD` and `POINTER` (`core/capture/native-observation/src/input/hooks.rs`): the lock-free rings that the low-level hook callbacks write, because those callbacks have no user-data pointer. One hook owner per process holds them at a time, through an exclusive claim (`RINGS_CLAIMED`) released when that owner is dropped; a second concurrent owner fails to start. `PROGRESS_PENDING` coalesces progress probes posted to the hook thread, and the thread-local `SCOPE` holds the hook thread's capture scope, set once before the hooks are installed.
@@ -149,37 +212,39 @@ In the shared native crates `screen-fix-native-observation` and `screen-fix-elev
 - `SERIAL` and `CHANGES` (`core/capture/elevated/src/runtime/witness.rs`, thread-local): the context of the collector witness's WinEvent callbacks.
 - `DRAINING` (`core/capture/elevated/src/pipe.rs`): a counter of abandoned overlapped pipe operations whose buffers are retained until the kernel acknowledges cancellation. While it is nonzero, no new attachment starts in that process.
 
-**Known M1 deviation: worker-mutated session facts (S4 reduced).** The controller-owned `Facts` are not yet mutated only by the controller. Workers change them through `WorkerSession` methods under the lifecycle lock. The full move to a bounded owner/message channel was deferred by the remediation plan because it fixes no observable defect. The mutating methods are:
-- source selection and evidence: `require_source_change`, `abandon_source_preparation`, `source_ready`, `source_pending`, `source_enhanced`, `update_standard_evidence`, `update_elevated_evidence`, `elevated_registration`, `record_source_coverage`, `restrict_source_coverage`, `record_uncertified_tail`, `record_source_blind`, `source_resynchronizing`, `fail_classified_source`, `fail_source`, `required_elevated_hook_failed`, `source_finalization_failed`;
-- faults and health: `report_fault`, `report_health`, `video_failed`, `set_video_report`, `input_failed`, `set_input_report_for`, `set_input_report`;
-- lifecycle and boundaries: `request_stop`, `mark_input_prefix`, `finish_video_pause`, `finish_pause`, `complete_prefix`, `authorize_complete_publication`, `verify_startup`, `startup_step`, `video_ready`, `input_ready`, `window_coverage`, `windows_evidence`;
-- drained notices and environment: `take_fixture_saves`, `take_hotkeys`, `request_journal_flush`, `take_input_environment`, `take_elevated_environment`.
-
-The lifecycle state machine is one phase value with several latch flags, not one enum. Its states, transitions and latches are documented on `Facts` in `core/src/platform/windows/controller/facts.rs`. Suspend data is read only through `WorkerSession::suspend_marks`. The power, desktop and window-message callbacks run inside `catch_unwind` and take no lock.
+**R17 controller ownership.** Only the controller changes its attempt Facts. WorkerSession reports existing events. Earlier shared lifecycle locking and take_hotkeys are not valid design options. The previous attempt can still hold resources after timeout. Keep the existing resource exclusion until actual release without waiting, inferring completion from reference counts or reusing its channels. Review remaining implementation deviations under R17 §6. Keep the existing panic boundary on power, desktop and window-message callbacks. Callbacks take no lock.
 
 ## 5. Threads, blocking and queues
 
 Use standard Rust threads and bounded channels for these native workloads. No async runtime is required for M1. Future local/network transports can use their own event-driven implementation behind hub/upload boundaries; they must not impose an executor on capture.
 
 - UI thread renders snapshots and sends commands. It performs no capture, database transaction, hashing, PNG encoding, manifest flush or blocking adapter request.
-- Session controller has its own thread. It owns transitions and does not write files directly.
-- Each monitor has a capture thread, as VID-12 requires. All immediate-context operations stay there.
-- Video/mux work is isolated from capture so synchronous Finalize cannot block frame collection. One worker per monitor initially is sufficient.
-- One PNG worker initially; increase up to the PDF limit only on measured need.
-- Native producers run the required Raw Input and hook loops. Callbacks copy bounded evidence; matching stays on the Recorder Receiver.
+- The controller retains one thread across attempts, including while idle. It owns transitions and does not write files directly.
+- A single capture owner services per-monitor WGC pools and GPU contexts, including native frame release. A separate capture-buffer loop owns per-monitor CPU state, classification and still selection.
+- One video worker per monitor selects slots and encodes pictures. It hands completed recording sinks to the PNG owner for finalization. Synchronous repair stays local.
+- One PNG worker owns image deduplication, encoding, publication and live image correction. Runnable image jobs take priority over MP4 finish work. Frames receives one result per segment on the journal wake.
+- R17 collector. The ordinary Raw Input owner forwards the current WM_INPUT before reading buffered input. Each successful GetRawInputBuffer call reuses the same scratch vector and forwards its decoded records before the next call. A native count of zero ends the drain. An empty decoded portion can occur earlier. A later read failure preserves the delivered prefix. The scoped owner retains E3 validation across the whole read. The supplied RawScope selects the path, independently of Cargo feature unification.
+- The collector services up to 512 records per source per pass. It checks control and owner exit between passes. A pending Raw FIFO record or an unread keyboard or pointer hook slot selects a zero timeout. The existing 4 ms idle poll covers isolated hook arrivals. Producer progress, native timestamps and IPC wakeups retain their existing semantics.
+- Native producers run the required Raw Input and hook loops. Callbacks copy bounded evidence; matching stays on the Recorder Receiver. After forwarding a batch containing a key, button or wheel transition, the collector asynchronously requests progress from both native owners. Each owner timestamps its own progress in its message loop. The hook owner signals the existing data event after posting progress. Periodic progress remains available during idle periods and pure motion. No callback waits for a peer or IPC.
 - Context has its main hidden-window loop, separate location-change callback loop and UIA worker. Optional clipboard reading has its own isolated worker; delayed rendering never runs in the journal writer.
-- Journal IO uses one writer per logical stream, not one writer per producer/monitor. The frames stream merges per-monitor record values without carrying GPU data.
-- A catalog worker owns redb writes. It is never on the per-frame/per-key path.
+- One journal thread services the logical streams. The frames stream merges per-monitor record values without carrying GPU data.
+- When catalog persistence is introduced, its worker owns redb writes. It is never on the per-frame/per-key path.
 - File service adds the PDF two workers in M2; the adapter hub adds its own IO owner.
 - Post-Stop package processing, verifiers and upload use bounded jobs independent of capture owners.
 
-Queue overflow policies are contract-specific: input/context drop-newest with out-of-queue gap counters; stills use IMG priorities; video records skipped slots. Control/boundary delivery has reserved capacity or a separate bounded control queue so a full data queue cannot swallow Stop. This is lifecycle signaling, not a general internal RPC system.
+The channel is the sole delivery queue. Process messages as received. Retain only state needed by a specified algorithm, such as a certified input prefix. Ordinary loss-tolerant Input and Context FIFOs evict the oldest waiting record under the [REL-2 amendment](SCREEN_FIX_M1_SPEC_ADDENDUM.md). Keep independently reported gaps separate from silent channel eviction. Stills use IMG priorities for surviving jobs. Video records skipped slots. Apply the hotkey outcome exception above. Preserve direct Stop and mandatory boundaries in [R12](SCREEN_FIX_ARCHITECTURE_R12.md).
 
-Each admitted request has one terminal outcome or a recorded deadline/failure. Data counters distinguish offered, retained, suppressed, dropped and persisted. Progress/ordering markers are local to the stream, never a global barrier across all capture paths.
+Each admitted request has one terminal outcome or a recorded deadline/failure. Where required, owner accounting distinguishes offered, retained, suppressed, dropped and persisted data. It does not instrument silent evictions. Progress/ordering markers are local to the stream, never a global barrier across all capture paths.
 
-A frame is copied from WGC into recorder-owned storage then the borrowed frame is closed as VID-12 requires. Owned surfaces remain alive until consumers release them. Treat encoder sample ownership, staging copies and PNG buffers explicitly; no assumptions that input acceptance means GPU consumption is complete.
+The shared capture thread acquires the WGC frame, copies it into recorder-owned storage and closes the source after the last source alias is released. Propagate actual Close failures. The owned surface can still be in use by video. Retain the native ownership rules for encoder leases, staging and PNG buffers.
 
 Native resources cross thread boundaries only where their actual API/threading contract permits it. Do not add blanket unsafe Send/Sync implementations to make a planned queue compile. Keep thread-affine COM objects on their owner and use the required native handoff/marshalling or a value-only request; immediate GPU-context work stays on the capture thread.
+
+#### Recording MP4 ownership inside the process MTA
+
+The controller starts PNG through Package. Only after COM initialization succeeds does PNG open the finish FIFO on its existing wake and submit Media with the sender. The controller checks Stop before capture and each Video launch. It retains no permanent finish sender. Image ingress and finish ingress close independently. No worker waits for an acknowledgement. Before submission PNG reports startup failure before cancelling the pending launch. After submission the controller owns cancellation.
+
+Each Video binds its port to a local MTA guard before opening a recording sink. After the last sample, publishing the segment description to Frames precedes submission. A local failure releases the reference in Video. The private transfer type moves a single owned sink reference between threads in the same MTA. It provides no shared access. Eviction or rejected submission releases the writer in Video. PNG consumes accepted jobs and closes and drains the tail before releasing COM on exit or unwind. Both sides retain the attempt's Media Foundation runtime. Only normal processing may finalize. PNG sends the finish outcome once to the receiver in the corresponding Frames packet. The sender closing without a value retires that unfinished operation. The row FIFO still carries complete contiguous prefixes, including gaps. See R12 §4.1 for admission and ALG §13.14 for ordered release. The synchronous repair path stays local.
 
 Instantiate the catalog worker only when persistent settings/catalog functionality is actually used. Do not create an empty M1 database/service merely to reserve the architecture boundary.
 
@@ -225,7 +290,7 @@ A mask can change pixels without changing which source frame was observed. Hashe
 
 Retention needed by before/seen and the future privacy hold may share the same immutable source frame. Masking writes a controlled destination or an exclusively owned unshared surface; it must not mutate a texture already being encoded/read by another consumer. This is a narrow frame-pipeline lifetime rule, not a universal GPU memory manager.
 
-For collector-backed visits the policy includes the exact source visit and exclusive certified interval. Native frame history shares its bounded retention with private frames awaiting proof. Converted samples, still readback, PNG and MP4 owners use the same visit cut for work awaiting publication. An authorized original slot keeps its PTS when proof arrives within bounds. The collector holds no frames or pixels.
+Collector authorization remains bound to the exact source visit and certified interval. Carry capture facts through conversion, readback and publication. For media correction use the scoped time rule above. Keep the original PTS of a permitted slot. The collector holds no frames or pixels.
 
 ### 7.2 Input/context/app/file paths
 
@@ -454,9 +519,33 @@ The official release requires a machine-wide installation in the protected 64-bi
 
 ## 14. Recording paths and closed packages
 
-The Recorder uses the selected monitors and one controller clock. Per-monitor capture owners supply both paced video and history for native stills. Video uses independently verified segments. A still can reference a native observation even when that observation has no encoded video sample.
+The Recorder uses the selected monitors and one controller clock. One capture owner supplies paced video and packed images for CPU selection. Ordinary segment closure does not decode the full video. A still can reference a native observation even when that observation has no encoded video sample.
 
-The package writer publishes v6 attempts ([M1 journal schema](SCREEN_FIX_M1_JOURNAL_SCHEMA.md)). The reader opens only v6 attempts (D-1 A-v6only) and can inspect optional selected-source evidence when present. The package inventory supplies native still references.
+The package writer publishes v7 attempts ([M1 journal schema](SCREEN_FIX_M1_JOURNAL_SCHEMA.md)); the reader also accepts legacy v6 scalar mappings. V7 supports physical fragment mappings without duplicating logical slots; C6.4 repair emits at most one whole retained sample per original encoded frame. The package inventory supplies native still references.
+
+Live-video repair serially inspects released segments using published Frames prefixes. Its existing reply for an installed replacement belongs to the pending operation. The final package owner reconciles closed mappings against the sealed evidence.
+
+Reuse the existing selector, decoder, software encoder scheduler and MP4 checks for whole samples. Deliver individual withdrawals to each affected owner. A permitted occurrence keeps its digest even when another occurrence is withdrawn.
+
+The existing pipeline Wake latch now also belongs to the live-video correction owner.
+Control/Policy notifications reach that owner; Input continues to reach PNG without waking
+video correction. Epoch publication/closure and disk samples notify both correction owners;
+verified video bundle registration notifies video only. Epoch revision is separate from the
+bundle generation, so a video handoff cannot dirty PNG history. Queues and journal revisions
+remain authoritative; notifications may coalesce. Publish state before notification, clear
+the persistent latch before observing state, and retain changes arriving during native work.
+
+PNG uses the current capture-time prohibitions and direct withdrawals. The existing journal owner supplies the correction prefix. No file handoff or secondary approval queue is required for a live frame.
+
+After Stop, capture closes within its ordinary bounds. PNG correction yields cooperatively;
+the package owner joins the live chain in post-capture repair state. Foreground subscription
+closure requires both completed postprocessing and at least one second from fixed Stop.
+All accepted close/drain evidence is sealed and checked against the current files. Equivalent
+histories reuse staged output; changed decisions repair only affected current segments.
+Final validation and sensitive-copy cleanup precede Complete. UI responsiveness, OS/suspend,
+disk and codec progress checks remain; active live scopes carry the suspend budget separately
+from capture deadlines. Input/focus privacy and elevated certificates keep their independent
+authorities. See ALG §14 and the current acceptance criteria.
 
 ## 15. M1 scope and later extensions
 
@@ -508,3 +597,23 @@ Future recovery must not be assumed to make arbitrary blocked OS calls cancellab
 
 All milestones retain their PDF required/expected/optional strength. Architecture availability is not implementation, and implementation is not measured acceptance.
 
+## Event-pipeline production integration — 2026-12-03
+
+The E4 implementation connects the existing GPU executor to a fixed destination
+notification owner (conversion1/thumbnail3/still1) and the existing single PNG
+worker to an event latch. No new CPU worker pool or image history is introduced.
+Cancelled native registrations remain owned until actual event signalling and
+callback draining. Pause and format replacement retire the prior generation;
+CPU buffers still held by a consumer survive pool replacement until their last release.
+Native registration lifetime and output authorization are independent.
+
+Capture and PNG wait on published work or exact existing domain deadlines. The
+other owners retain their domain-specific deadlines.
+
+## Current seen selection clarification (2026-12-04)
+
+C1.1 accepts an older permitted ordinary seen frame across a foreground exclusion gap.
+The existing still_time selector and sole PNG publisher remain unchanged. Preserve source
+identity/time and independent temporal validation; no stale-age cutoff, new retention pool
+or altered elevated-visit policy is introduced. Publication-delay counters include source
+age before selection and are not an encoder-latency measurement.

@@ -192,13 +192,19 @@ impl RawWindow {
     }
 
     pub(super) fn read(
-        &mut self, message: &MSG, receipt_qpc: QpcTick, buffered: bool, mut publish: impl FnMut(RawRecord),
+        &mut self, message: &MSG, qpc: QpcTick, batch: &mut Vec<RawRecord>, scoped: bool,
         stopping: impl Fn() -> bool,
+        deliver: impl FnMut(&mut Self, &mut Vec<RawRecord>) -> Result<(), NativeError>,
     ) -> Result<(), NativeError> {
-        let result = self.read_current(message, receipt_qpc, &mut publish)
-            .and_then(|()| if buffered { self.drain(&mut publish, stopping) } else { Ok(()) });
-        // Always give the retrieved message its default cleanup, even when
-        // the packet fails validation or the session ends during a burst.
+        let result = read_series(self, batch, scoped, &stopping, |raw, batch, current| {
+            if current {
+                raw.read_current(message, qpc, &mut |record| batch.push(record))?;
+                Ok(true)
+            } else {
+                raw.read_buffer(&mut |record| batch.push(record), &stopping)
+            }
+        }, deliver);
+        // One cleanup per retrieved WM_INPUT, including Stop and delivery errors.
         unsafe { DefWindowProcW(self.handle, message.message, message.wParam, message.lParam) };
         result
     }
@@ -240,10 +246,12 @@ impl RawWindow {
         Ok(())
     }
 
-    fn drain(
+    // A successful native read may yield no decoded rows. Only a zero
+    // native count (or Stop) ends the drain.
+    fn read_buffer(
         &mut self, publish: &mut impl FnMut(RawRecord), stopping: impl Fn() -> bool,
-    ) -> Result<(), NativeError> {
-        while !stopping() {
+    ) -> Result<bool, NativeError> {
+        loop {
             self.check_registration()?;
             let mut capacity = (self.buffered.len() * 8) as u32;
             let count = unsafe {
@@ -258,9 +266,10 @@ impl RawWindow {
                 let new_bytes = required.max((self.buffered.len() * 16).min(MAX_RAW_BYTES));
                 if new_bytes <= self.buffered.len() * 8 { return Err(error); }
                 grow(&mut self.buffered, new_bytes)?;
+                if stopping() { return Ok(false); }
                 continue;
             }
-            if count == 0 { return Ok(()); }
+            if count == 0 { return Ok(false); }
             // The retrieval instant is shared by the batch; each packet still
             // gets its native order and a distinct sequence. Buffered records
             // do not have a corresponding MSG.time.
@@ -294,9 +303,8 @@ impl RawWindow {
                 result = result.and_then(|()| self.malformed(qpc, None, publish));
             }
             self.buffered = buffered;
-            result?;
+            return result.map(|()| true);
         }
-        Ok(())
     }
 }
 
@@ -568,4 +576,19 @@ fn native_copy<T: NativePod>(bytes: &[u8]) -> Result<T, NativeError> {
 
 fn invalid_raw() -> NativeError {
     NativeError::without_code(HelperFailureStage::MessageLoop)
+}
+
+pub(super) fn read_series<R, T>(
+    raw: &mut R, batch: &mut Vec<T>, scoped: bool, stopping: impl Fn() -> bool,
+    mut read: impl FnMut(&mut R, &mut Vec<T>, bool) -> Result<bool, NativeError>,
+    mut deliver: impl FnMut(&mut R, &mut Vec<T>) -> Result<(), NativeError>,
+) -> Result<(), NativeError> {
+    let mut current = true;
+    while current || !stopping() {
+        if !read(raw, batch, current)? { break; }
+        // Scoped input remains private until the owner checks the entire read.
+        if !scoped { deliver(raw, batch)?; }
+        current = false;
+    }
+    Ok(())
 }

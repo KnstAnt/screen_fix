@@ -54,12 +54,13 @@ impl Hung {
         self.ghosts.iter().find(|(window, _)| *window == ghost).map(|(_, original)| *original)
     }
 
-    pub fn coverage_limited(&self) -> bool {
-        self.coverage_limited
-    }
 
-    pub fn processes(&self) -> impl Iterator<Item = ProcessInstance> + '_ {
-        self.active.iter().map(|observation| observation.window.process)
+    pub fn blocked(&self, process: ProcessInstance) -> Option<super::uia::ReadUnavailable> {
+        if self.contains(process) {
+            Some(super::uia::ReadUnavailable::Hung)
+        } else {
+            self.coverage_limited.then_some(super::uia::ReadUnavailable::Unavailable)
+        }
     }
 
     pub fn poll(

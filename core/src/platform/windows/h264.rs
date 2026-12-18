@@ -343,3 +343,120 @@ impl<'a> Bits<'a> {
         Some((1_u32 << zeros) - 1 + self.read(zeros)?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INVALID: &str = "The H.264 access unit or parameter sets are invalid or incomplete";
+    /// High profile, level 3.1, id 0, 4:2:0, 8-bit, POC type 2, 1x1 MB, no VUI.
+    const SPS: [u8; 7] = [0x67, 0x64, 0x00, 0x1F, 0xAC, 0xBB, 0xC8];
+    /// PPS 0 of SPS 0.
+    const PPS: [u8; 2] = [0x68, 0xE0];
+    /// IDR I slice (type 7) of PPS 0.
+    const IDR: [u8; 3] = [0x65, 0x88, 0x80];
+    /// Non-IDR P slice (type 0) of PPS 0.
+    const P: [u8; 2] = [0x41, 0xE0];
+    /// Non-IDR B slice (type 1) of PPS 0.
+    const B: [u8; 2] = [0x41, 0xA8];
+
+    fn ok<T>(result: Result<T, ProbeError>) -> T {
+        result.unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn error<T>(result: Result<T, ProbeError>) -> Option<String> {
+        result.err().map(|error| error.to_string())
+    }
+
+    fn nals(bytes: &[u8], framing: impl FnOnce(&[u8], &mut dyn FnMut(&[u8]) -> Result<(), ProbeError>) -> Result<(), ProbeError>)
+        -> Result<Vec<Vec<u8>>, ProbeError>
+    {
+        let mut found = Vec::new();
+        framing(bytes, &mut |nal| { found.push(nal.to_vec()); Ok(()) })?;
+        Ok(found)
+    }
+
+    fn annex(bytes: &[u8]) -> Result<Vec<Vec<u8>>, ProbeError> {
+        nals(bytes, |bytes, visit| annex_b(bytes, visit))
+    }
+
+    fn prefixed(bytes: &[u8], width: usize) -> Result<Vec<Vec<u8>>, ProbeError> {
+        nals(bytes, |bytes, visit| length_prefixed(bytes, width, visit))
+    }
+
+    /// Annex B with 4-byte start codes.
+    fn stream(units: &[&[u8]]) -> Vec<u8> {
+        units.iter().flat_map(|nal| [&[0, 0, 0, 1][..], nal].concat()).collect()
+    }
+
+    #[test]
+    fn bits_and_framing() {
+        // `00 00 03` drops the 03; a zero after it starts a new zero run.
+        let mut bits = Bits::new(&[0, 0, 3, 0, 0, 3, 1]);
+        assert_eq!((bits.read(32), bits.read(8)), (Some(0), Some(1)));
+        assert_eq!(bits.read(1), None);
+        // 1 | 010 | 011 | 00100 | 00101: ue 0, 1, 2; se 2, -2.
+        let mut bits = Bits::new(&[0b1010_0110, 0b0100_0010, 0b1000_0000]);
+        assert_eq!((bits.ue(), bits.ue(), bits.ue()), (Some(0), Some(1), Some(2)));
+        assert_eq!((bits.se(), bits.se()), (Some(2), Some(-2)));
+        // 30 leading zeros are the longest accepted code; 31 are rejected.
+        assert_eq!(Bits::new(&[0, 0, 0, 2, 0, 0, 0, 0]).ue(), Some((1 << 30) - 1));
+        assert_eq!(Bits::new(&[0, 0, 0, 1, 0xFF, 0xFF, 0xFF, 0xFF]).ue(), None);
+
+        let expected = Ok(vec![IDR.to_vec(), P.to_vec()]);
+        let mixed = [&[0, 0, 0, 1][..], &IDR, &[0, 0, 1], &P].concat();
+        assert_eq!(annex(&mixed).map_err(|error| error.to_string()), expected.clone());
+        // Zero bytes before the first start code and after a NAL are not part of it.
+        let padded = [&[0, 0, 0, 0, 1][..], &IDR, &[0, 0], &[0, 0, 1], &P, &[0]].concat();
+        assert_eq!(annex(&padded).map_err(|error| error.to_string()), expected.clone());
+        assert_eq!(error(annex(&[&[0xFF, 0, 0, 1][..], &IDR].concat())).as_deref(), Some(INVALID));
+        assert_eq!(error(annex(&[&[0, 0, 1, 0, 0, 1][..], &IDR].concat())).as_deref(), Some(INVALID));
+        assert_eq!(error(annex(&[0, 0, 1])).as_deref(), Some(INVALID));
+        assert_eq!(error(annex(&IDR)).as_deref(), Some(INVALID));
+
+        assert_eq!(prefixed(&[0, 3, 0x65, 0x88, 0x80, 0, 2, 0x41, 0xE0], 2).map_err(|error| error.to_string()), expected);
+        assert_eq!(error(prefixed(&[0, 0, 0, 0], 4)).as_deref(), Some(INVALID));
+        assert_eq!(error(prefixed(&[0, 0, 0, 4, 0x65, 0x88, 0x80], 4)).as_deref(), Some(INVALID));
+        assert_eq!(error(prefixed(&[0, 0, 0], 4)).as_deref(), Some(INVALID));
+    }
+
+    #[test]
+    fn inspect_rules() {
+        let mut headers = Headers::default();
+        // Parameter sets in the sample are read; the IDR opens a segment.
+        let picture = ok(headers.inspect_bytes(&stream(&[&SPS, &PPS, &IDR])));
+        assert!(picture.idr && !picture.b_slice);
+        assert_eq!(headers.segment_header(&picture).ok(), Some(stream(&[&SPS, &PPS])));
+        // Without a 4-byte start code the sample is length-prefixed.
+        let picture = ok(headers.inspect_bytes(&[0, 0, 0, 2, 0x41, 0xE0, 0, 0, 0, 2, 0x41, 0xA8]));
+        assert!(!picture.idr && picture.b_slice);
+        assert!(headers.segment_header(&picture).is_err());
+
+        for sample in [
+            stream(&[&[0x65, 0xA8, 0x80]]),       // an IDR B slice
+            stream(&[&IDR, &P]),                  // IDR and non-IDR slices
+            stream(&[&P, &[0x41, 0xD0]]),         // slices of PPS 0 and PPS 1
+            stream(&[&[0x42, 0xE0]]),             // a data partition (NAL type 2)
+            stream(&[&[0x44, 0xE0]]),             // NAL type 4
+            stream(&[&[0xC1, 0xE0]]),             // the forbidden bit
+            stream(&[&SPS, &PPS]),                // no slice
+        ] {
+            assert_eq!(error(headers.inspect_bytes(&sample)).as_deref(), Some(INVALID));
+        }
+        assert!(headers.inspect_bytes(&stream(&[&B])).is_ok());
+
+        // The segment header needs both the PPS and the SPS it refers to.
+        let idr = || Picture { idr: true, b_slice: false, pps: 0 };
+        let mut sps_only = Headers::default();
+        ok(sps_only.parameter_set(&SPS));
+        assert_eq!(error(sps_only.segment_header(&idr())).as_deref(), Some(INVALID));
+        let mut pps_only = Headers::default();
+        ok(pps_only.parameter_set(&PPS));
+        assert_eq!(error(pps_only.segment_header(&idr())).as_deref(), Some(INVALID));
+
+        // Main profile (77) is not qualified.
+        let main = [0x67, 0x4D, 0x00, 0x1F, 0xAC, 0xBB, 0xC8];
+        assert_eq!(error(Headers::default().parameter_set(&main)).as_deref(),
+            Some("The H.264 SPS does not signal High profile with 8-bit 4:2:0"));
+    }
+}

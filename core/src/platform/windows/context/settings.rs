@@ -84,8 +84,8 @@ fn controllers() -> Option<Vec<ControllerHint>> {
         return None;
     }
     let mut result = Vec::new();
-    for (_, name) in inventory.images {
-        let hint = match name.to_ascii_lowercase().as_str() {
+    for entry in inventory.images {
+        let hint = match entry.name.to_ascii_lowercase().as_str() {
             "wacom_tablet.exe" | "wacom_tabletuser.exe" | "pentablet.exe" | "huiontablet.exe" => Some(ControllerHint::TabletDriver),
             "3dxservice.exe" => Some(ControllerHint::ThreeDxWare),
             "streamdeck.exe" => Some(ControllerHint::StreamDeck),

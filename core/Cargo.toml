@@ -6,16 +6,17 @@ edition = "2024"
 [features]
 # Development-only `dev.log` in each attempt directory. To be removed or
 # disabled for production.
-dev-log = []
+dev-log = ["screen-fix-native-observation/dev-log"]
 
 [dependencies]
+concurrent-queue = "2.5.0"
 screen-fix-protocol = { path = "../protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 screen-fix-elevated = { path = "capture/elevated" }
 screen-fix-native-observation = { path = "capture/native-observation", features = ["context"] }
 png = "0.18"
-blake3 = { version = "1", features = ["pure"] }
+blake3 = "1"
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
     "Foundation",

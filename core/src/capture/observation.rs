@@ -1,10 +1,8 @@
 use crate::protocol::{
-    AdmissionEpoch, DeviceId, Evidence, GeometryId, ObservationId, PhysicalPoint, RecordTime, SourceSequence,
-    ipc::{ForegroundAtReceipt, Producer},
+    AdmissionEpoch, DeviceId, Evidence, GeometryId, ObservationId, RecordTime, ipc::ForegroundAtReceipt,
 };
 
-/// Input uses only a private ID and direct receipt evidence here. P10 can
-/// retain candidates from this envelope before matching or focus resolution.
+/// Private input identity and receipt evidence used until classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ProvisionalInputObservation {
     pub id: ObservationId,
@@ -12,12 +10,8 @@ pub(crate) struct ProvisionalInputObservation {
     pub time: RecordTime,
     pub kind: ProvisionalInputKind,
     pub geometry: Evidence<GeometryId>,
-    pub position: Evidence<PhysicalPoint>,
     pub device: Option<DeviceId>,
     pub foreground_at_receipt: Option<ForegroundAtReceipt>,
-    pub producer: Producer,
-    pub source_sequence: SourceSequence,
-    pub packet_part: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

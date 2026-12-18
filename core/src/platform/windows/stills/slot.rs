@@ -1,6 +1,5 @@
 //! Public still slots and the still journal row each one writes (schema §6).
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use crate::{
     capture::{
@@ -8,28 +7,31 @@ use crate::{
         observation::ProvisionalInputKind,
         save::{MonitorRoutingBasis, SaveKind, SaveObservation},
     },
-    package::row::RowKind,
+    package::{row::RowKind, metadata::SelectedSourceKind},
     protocol::{
         AdmissionEpoch, DeviceId, EventRef, Evidence, FrameId, FrameSequence, GeometryId, MonitorId, SaveId, SessionTimeUs,
     },
 };
 
 use super::super::{
-    context::PointerLink, native::HeldFrame, readback, still_png, still_rows,
+    context::PointerLink, readback, still_png, still_rows,
     still_time::{Adjustment, Interval, Missing},
 };
-use super::work::FrameWork;
 
 pub(super) enum Selected {
-    Retained(Rc<HeldFrame>),
+    AwaitNext(Option<FrameId>),
+    Retained(FrameId),
     Missing(Missing),
-    Capacity,
     Waiting,
 }
 
 impl Selected {
-    pub(super) fn retained(&self) -> Option<&Rc<HeldFrame>> {
-        match self { Self::Retained(frame) => Some(frame), _ => None }
+    pub(super) fn needs_next(&self, history: &super::super::native::FrameHistory) -> bool {
+        match self {
+            Self::Waiting => true,
+            Self::AwaitNext(tail) => *tail != history.records.back().map(|f| f.metadata.id),
+            _ => false,
+        }
     }
 }
 
@@ -136,12 +138,13 @@ pub(in crate::platform::windows) enum DropReason {
     CaptureIntervalChanged,
     ElevatedFrameUncertified,
     FrameNotApproved,
+    ApprovalRevoked,
     GeometryChanged,
     GeometryChangedBeforeScrollEnd,
     GeometryChangedBeforeSelection,
     GeometryChangedBeforeStartFrame,
-    LowerPriority,
     MonitorRoutingUnknown,
+    CaptureGeometryUnavailable,
     NativeCaptureEpochClosed,
     NoApprovedInterval,
     NoApprovedSettledInterval,
@@ -151,21 +154,15 @@ pub(in crate::platform::windows) enum DropReason {
     PauseBeforeSelection,
     PauseBeforeStartFrame,
     PauseDrainDeadline,
-    PointerRestHandoffUnavailable,
-    ProvisionalRetentionUnavailable,
     ReadbackCapacity,
     ReadbackDeadline,
     RetentionCapacity,
     RetentionLowerPriority,
-    SaveHandoffUnavailable,
     SaveIntervalChanged,
-    ScrollBurstCapacity,
     ScrollEndUncertified,
     SettledDeadline,
-    SettledRetentionPressure,
-    StartFrameUnavailable,
-    StillJobCapacity,
     /// The slot did not finish by the ordered still deadline.
+    #[cfg(test)]
     StillOrderedDeadline,
     /// The still owner closed before the slot finished.
     StillOwnerClosed,
@@ -201,6 +198,7 @@ impl From<readback::Rejected> for DropReason {
 }
 
 pub(super) struct Public {
+    pub(super) link: Option<crate::package::journal::EventKey>,
     pub(super) event: Option<EventRef>,
     pub(super) trigger: Trigger,
     pub(super) role: Role,
@@ -210,9 +208,8 @@ pub(super) struct Public {
     pub(super) interval: Option<Interval>,
     pub(super) adjustment: Option<Adjustment>,
     pub(super) frame: Option<FrameEvidence>,
-    /// The bound the row of an elevated visit's frame is checked against.
-    pub(super) coverage: Option<still_rows::StillCoverage>,
     pub(super) state: State,
+    pub(super) closed_selection: Option<(crate::session::AdmissionBoundary, DropReason)>,
     pub(super) pointer: Option<PointerLink>,
     pub(super) save: Option<SaveObservation>,
     pub(super) reservation: Option<still_rows::Reservation>,
@@ -225,7 +222,9 @@ pub(super) struct FrameEvidence {
     id: FrameId,
     source_t_us: SessionTimeUs,
     recv_t_us: SessionTimeUs,
-    approval_generation: ApprovalGeneration,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_generation: Option<ApprovalGeneration>,
+    capture_source: SelectedSourceKind,
     width: u32,
     height: u32,
     color: crate::capture::frame::CaptureColor,
@@ -233,9 +232,9 @@ pub(super) struct FrameEvidence {
 }
 
 pub(super) enum State {
-    Settling,
+    Settling(super::settle::Quiet),
     Selected(Selected),
-    Work(Rc<RefCell<FrameWork>>),
+    Work(FrameId),
     Done(SlotOutcome),
 }
 
@@ -251,8 +250,8 @@ impl Public {
         trigger: Trigger, role: Role, at: SessionTimeUs, geometry: GeometryId, admission: AdmissionEpoch, state: State,
     ) -> Self {
         Self { event: None, trigger, role, at, geometry, admission, interval: None, adjustment: None, frame: None,
-            coverage: None, state, pointer: None, save: None, reservation: None, settled_confirmed_t_us: None,
-            scroll_device: None }
+            state, closed_selection: None, pointer: None, save: None, reservation: None, settled_confirmed_t_us: None,
+            scroll_device: None, link: None }
     }
 
     pub(super) fn priority(&self) -> still_png::Priority {
@@ -269,31 +268,33 @@ impl Public {
 
     /// Whether this slot still waits for its frame to be selected.
     pub(super) fn unselected(&self) -> bool {
-        matches!(self.state, State::Settling | State::Selected(Selected::Waiting))
+        matches!(self.state, State::Settling(_) | State::Selected(Selected::Waiting | Selected::AwaitNext(_)))
     }
 
-    /// Record the evidence of the frame this slot selected, and the bound
-    /// its row is checked against when the frame belongs to an elevated visit.
     pub(super) fn record_frame(&mut self, meta: &FrameMetadata) {
         self.frame = Some(FrameEvidence::new(meta));
-        self.coverage = meta.coverage.as_ref().map(|coverage| still_rows::StillCoverage {
-            visit: Arc::clone(coverage),
-            last: self.settled_confirmed_t_us.unwrap_or(meta.source_t_us).max(meta.source_t_us),
-        });
     }
 
     /// Clear the frame evidence of a withdrawn image.
     pub(super) fn withdraw_frame(&mut self) {
         self.frame = None;
-        self.coverage = None;
     }
 
     /// The row of this slot. A seen slot is the second half of its trigger's
     /// row, which `still_rows` joins to the before half (IMG-2).
-    pub(super) fn row(&self, outcome: &SlotOutcome) -> StillRow {
-        crate::devlog::devlog!("stills", "slot m{} trigger={} role={} trigger_t_us={} outcome={} reason={}",
-            self.geometry.monitor.0, json_text(&self.trigger), json_text(&self.role), self.at.0, json_text(outcome),
-            json_text(&outcome.reason()));
+    pub(super) fn row(&self, outcome: &SlotOutcome, _log: &mut DropLog) -> StillRow {
+        // A saved image is in the stills journal; dev.log names the others,
+        // a dropped slot once per run of its reason (A7.5).
+        #[cfg(feature = "dev-log")]
+        {
+            let detail = || format!("m{} trigger={} role={} trigger_t_us={} outcome={}",
+                self.geometry.monitor.0, json_text(&self.trigger), json_text(&self.role), self.at.0, json_text(outcome));
+            match outcome {
+                SlotOutcome::Saved { .. } => {}
+                SlotOutcome::Dropped { reason } => _log.note(*reason, detail),
+                _ => crate::devlog::devlog!("stills", "slot {} reason={}", detail(), json_text(&outcome.reason())),
+            }
+        }
         self.row_value(outcome)
     }
 
@@ -320,12 +321,36 @@ impl Public {
     }
 
     /// The approved fallback row of this slot's reservation (schema §6).
+    #[cfg(test)]
     pub(super) fn fallback(&self, reason: DropReason) -> StillRow {
         self.row_value(&SlotOutcome::dropped(reason)).fallback(Evidence::Observed(self.geometry))
     }
 }
 
+/// Development log of dropped slots (A7.5): per drop reason, the first slot
+/// of a run in full, then a per-second count. Inert without `dev-log`.
+#[derive(Default)]
+pub(super) struct DropLog(#[cfg(feature = "dev-log")] Vec<(String, crate::devlog::RunLog)>);
+
+#[cfg(feature = "dev-log")]
+impl DropLog {
+    fn note(&mut self, reason: DropReason, detail: impl FnOnce() -> String) {
+        if !crate::devlog::ENABLED {
+            return;
+        }
+        // The serialized name: a PNG drop carries its own reason.
+        let key = json_text(&reason);
+        let index = self.0.iter().position(|(known, _)| *known == key).unwrap_or_else(|| {
+            let what = format!("slot dropped reason={key}");
+            self.0.push((key, crate::devlog::RunLog::named("stills", what)));
+            self.0.len() - 1
+        });
+        self.0[index].1.note(detail);
+    }
+}
+
 /// The JSON text of a row field, for the developer log.
+#[cfg(feature = "dev-log")]
 fn json_text(value: &impl serde::Serialize) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
@@ -334,6 +359,7 @@ impl FrameEvidence {
     fn new(meta: &FrameMetadata) -> Self {
         Self { id: meta.id, source_t_us: meta.source_t_us, recv_t_us: meta.recv_t_us,
             approval_generation: meta.approval_generation, width: meta.extent.width.get(),
+            capture_source: meta.capture_source,
             height: meta.extent.height.get(), color: meta.color, source_uncertainty_us: meta.source_uncertainty_us }
     }
 }
@@ -419,6 +445,8 @@ impl SaveRef {
 }
 
 impl StillRow {
+    pub(in crate::platform::windows) fn link_input(&mut self, event: EventRef) { self.event_ref = Some(event); }
+
     /// The encoded journal row.
     pub(in crate::platform::windows) fn value(&self) -> serde_json::Result<serde_json::Value> {
         serde_json::to_value(self)
@@ -430,18 +458,45 @@ impl StillRow {
         self
     }
 
-    /// This fallback row, reserved for a confirmed `save`.
-    pub(in crate::platform::windows) fn with_save(mut self, save: &SaveObservation) -> Self {
-        self.save = Some(Some(SaveRef::of(save)));
-        self
+    pub(in crate::platform::windows) fn settled_bounds(&self) -> Option<crate::package::revocation::timeline::Bounds> {
+        if self.file.is_none() || !matches!((self.trigger, self.role),
+            (Trigger::Settled, _) | (Trigger::Final, Role::FinalSaveSettled)) { return None; }
+        let start = self.slot.as_ref()?.frame.as_ref()?.source_t_us;
+        super::super::repair::settled_bounds(start)
     }
 
-    /// Withdraw the image of a still past its elevated visit's certified
-    /// bound: the row becomes a dropped row without frame evidence.
-    pub(in crate::platform::windows) fn withdraw_uncertified(&mut self) {
-        // Only slot rows carry a frame coverage, so only they are withdrawn.
+    pub(in crate::platform::windows) fn correct_settled(&mut self, bans: &super::super::context::BanSnapshot) {
+        if self.settled_bounds().is_some_and(|bounds| bans.prohibited(self.admission_epoch, bounds)) {
+            self.drop_saved(DropReason::CaptureIntervalChanged);
+        }
+    }
+
+    /// Check only a saved reference. Preserve independent failure reasons.
+    pub(in crate::platform::windows) fn apply_bans(&mut self, bans: &super::super::context::BanSnapshot) {
+        self.reject_saved(false, |frame, epoch| {
+            super::super::repair::capture_bounds(frame.source_t_us, frame.source_uncertainty_us)
+                .map_or(true, |bounds| bans.prohibited(epoch, bounds))
+        });
+    }
+
+    // Before joining, each half owns its reference, even for equal digests.
+    pub(in crate::platform::windows) fn apply_withdrawal(&mut self, live: &super::super::live_repair::ImageProgress) {
+        self.reject_saved(true, |frame, _| live.withdrawn(frame.id));
+    }
+
+    fn reject_saved(&mut self, withdrawn: bool, prohibited: impl FnOnce(&FrameEvidence, AdmissionEpoch) -> bool) {
+        let Some(slot) = self.slot.as_ref() else { return; };
+        if !matches!(&slot.outcome, SlotOutcome::Saved { image: Some(_), .. }) { return; }
+        let Some(frame) = slot.frame.as_ref() else { return; };
+        if !prohibited(frame, self.admission_epoch) { return; }
         debug_assert!(self.slot.is_some(), "an uncertified still row must be a slot row");
-        let reason = DropReason::ElevatedFrameUncertified;
+        let reason = if withdrawn { DropReason::ApprovalRevoked } else if frame.capture_source == SelectedSourceKind::Elevated {
+            DropReason::ElevatedFrameUncertified
+        } else { DropReason::FrameNotApproved };
+        self.drop_saved(reason);
+    }
+
+    fn drop_saved(&mut self, reason: DropReason) {
         self.kind = RowKind::StillDropped;
         self.source_t_us = None;
         self.frame_obs_id = None;
@@ -456,6 +511,43 @@ impl StillRow {
         }
     }
 
+    pub(in crate::platform::windows) fn unrouted(trigger: Trigger, role: Role, at: SessionTimeUs,
+        geometry: Evidence<GeometryId>, admission: AdmissionEpoch, monitor: Option<MonitorId>,
+    ) -> Self {
+        let reason = if monitor.is_some() { DropReason::CaptureGeometryUnavailable } else { DropReason::MonitorRoutingUnknown };
+        let mut row = fallback_row(trigger, role, at, geometry, admission, None, reason);
+        row.monitor = monitor;
+        row
+    }
+
+    pub(in crate::platform::windows) fn includes_seen(&self) -> bool { self.seen.is_some() }
+
+    /// Exactly one actual result survived. Keep its file in its own role.
+    pub(in crate::platform::windows) fn incomplete_pair(mut self, seen_only: bool) -> Self {
+        let reason = DropReason::StillOwnerClosed;
+        let missing = SlotOutcome::dropped(reason);
+        let half = if seen_only {
+            self.kind = RowKind::StillDropped;
+            self.role = Role::Before;
+            self.reason = missing.reason();
+            self.source_t_us = None;
+            self.width = None;
+            self.height = None;
+            let fields = self.slot.as_mut().expect("completed still slot");
+            fields.settled_confirmed_t_us = None;
+            Seen { seen_obs_id: self.frame_obs_id.take(), joined: Some(SeenHalf {
+                seen_file: self.file.take(), seen_frame: fields.frame.take(),
+                seen_outcome: Some(std::mem::replace(&mut fields.outcome, missing)),
+            }) }
+        } else {
+            Seen { seen_obs_id: None, joined: Some(SeenHalf {
+                seen_file: None, seen_frame: None, seen_outcome: Some(missing),
+            }) }
+        };
+        self.seen = Some(half);
+        self
+    }
+
     /// One row per trigger (IMG-2): this before half's row with the `seen`
     /// half's frame, and its file only when it differs from this row's file.
     pub(in crate::platform::windows) fn join_seen(mut self, seen: Self) -> Self {
@@ -467,22 +559,17 @@ impl StillRow {
 
     /// An approved fallback written because its slot missed the ordered
     /// deadline, or the owner closed first: its own reason moves to `fallback_reason`.
+    #[cfg(test)]
     pub(in crate::platform::windows) fn deadline(&mut self, finishing: bool) {
         let reason = if finishing { DropReason::StillOwnerClosed } else { DropReason::StillOrderedDeadline };
         self.fallback_reason = self.reason.replace(StillReason::Dropped(reason));
-    }
-
-    /// The image files this row names, relative to `raw/`.
-    pub(in crate::platform::windows) fn images(&self) -> impl Iterator<Item = &str> {
-        let seen = self.seen.as_ref().and_then(|seen| seen.joined.as_ref()).and_then(|joined| joined.seen_file.as_deref());
-        self.file.as_deref().into_iter().chain(seen)
     }
 }
 
 /// The approved fallback row of a still slot (schema §6): the PDF fields
 /// with nulls, `seen_obs_id` on a paired row, and `geometry_evidence`, which
 /// every approved fallback carries.
-pub(in crate::platform::windows) fn fallback_row(
+pub(super) fn fallback_row(
     trigger: Trigger, role: Role, at: SessionTimeUs, geometry: Evidence<GeometryId>,
     admission: AdmissionEpoch, event: Option<EventRef>, reason: DropReason,
 ) -> StillRow {
@@ -507,13 +594,14 @@ pub(super) mod tests {
     const GEOMETRY: GeometryId = GeometryId { monitor: MonitorId(1), epoch: GeometryEpoch(2) };
 
     fn slot() -> Public {
-        Public::new(Trigger::PreAction, Role::Before, SessionTimeUs(1000), GEOMETRY, AdmissionEpoch(3), State::Settling)
+        Public::new(Trigger::PreAction, Role::Before, SessionTimeUs(1000), GEOMETRY, AdmissionEpoch(3), State::Selected(Selected::Waiting))
     }
 
     fn frame(sequence: u64) -> FrameEvidence {
         FrameEvidence {
             id: FrameId { monitor: MonitorId(1), epoch: CaptureEpoch(5), sequence: FrameSequence(sequence) },
-            source_t_us: SessionTimeUs(900), recv_t_us: SessionTimeUs(950), approval_generation: ApprovalGeneration(6),
+            source_t_us: SessionTimeUs(900), recv_t_us: SessionTimeUs(950), approval_generation: None,
+            capture_source: SelectedSourceKind::Ordinary,
             width: 8, height: 6, color: CaptureColor::Sdr, source_uncertainty_us: None,
         }
     }
@@ -528,6 +616,24 @@ pub(super) mod tests {
         slot.row_value(&saved("images/a.png", false))
     }
 
+    pub(in crate::platform::windows) fn settled_fixture(final_save: bool) -> StillRow {
+        let mut row = saved_row();
+        (row.trigger, row.role) = if final_save { (Trigger::Final, Role::FinalSaveSettled) }
+            else { (Trigger::Settled, Role::Image) };
+        row.slot.as_mut().unwrap().settled_confirmed_t_us = Some(SessionTimeUs(500_900));
+        row
+    }
+
+    pub(in crate::platform::windows) fn elevated_row(sequence: u64) -> StillRow {
+        elevated_row_at(sequence, SessionTimeUs(900))
+    }
+
+    pub(in crate::platform::windows) fn elevated_row_at(sequence: u64, source_t_us: SessionTimeUs) -> StillRow {
+        let frame = FrameEvidence { capture_source: SelectedSourceKind::Elevated, source_t_us,
+            approval_generation: Some(ApprovalGeneration(1)), ..frame(sequence) };
+        Public { frame: Some(frame), ..slot() }.row_value(&saved("images/a.png", false))
+    }
+
     /// A slot's row before a frame is selected: saved, dropped and its approved fallback.
     #[test]
     fn row_value_bytes() -> serde_json::Result<()> {
@@ -540,6 +646,26 @@ pub(super) mod tests {
         slot.event = Some(EventRef { stream: StreamId::Input, seq: StreamSequence(7) });
         assert_eq!(serde_json::to_string(&slot.fallback(DropReason::StillOwnerClosed).value()?)?,
             r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":{"seq":7,"stream":"input"},"file":null,"frame":null,"frame_obs_id":null,"geometry":{"epoch":2,"monitor":1},"geometry_evidence":{"detail":{"epoch":2,"monitor":1},"status":"observed"},"height":null,"kind":"still_dropped","monitor":1,"outcome":{"kind":"dropped","reason":"still_owner_closed"},"reason":"still_owner_closed","role":"before","save":null,"scroll_device":null,"settled_confirmed_t_us":null,"source_t_us":null,"trigger":"pre_action","trigger_t_us":1000,"width":null}"#);
+        slot.adjustment = Some(Adjustment::provider(SessionTimeUs(750)));
+        let selected = slot.row_value(&saved).value()?;
+        let fallback = slot.fallback(DropReason::StillOwnerClosed).value()?;
+        assert_eq!(selected["trigger_t_us"], 1000);
+        assert_eq!(selected["trigger_t_us"], fallback["trigger_t_us"]);
+        assert_eq!(selected["adjustment"]["boundary"], 750);
+        assert!(selected["adjustment"]["measured_delay_us"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn rest_reports_the_route_at_expiry() -> serde_json::Result<()> {
+        for (monitor, reason) in [(None, "monitor_routing_unknown"), (Some(MonitorId(2)), "capture_geometry_unavailable")] {
+            let row = StillRow::unrouted(Trigger::PointerRest, Role::Image, SessionTimeUs(500_000),
+                Evidence::Unavailable(UnavailableReason::NotObserved), AdmissionEpoch(3), monitor).value()?;
+            assert_eq!(row["trigger"], "pointer_rest");
+            assert_eq!(row["reason"], reason);
+            assert_eq!(row["monitor"], serde_json::to_value(monitor)?);
+            assert_eq!(row["trigger_t_us"], 500_000);
+        }
         Ok(())
     }
 
@@ -562,8 +688,24 @@ pub(super) mod tests {
     #[test]
     fn saved_row_bytes() -> serde_json::Result<()> {
         assert_eq!(serde_json::to_string(&saved_row().value()?)?,
-            r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":null,"file":"images/a.png","frame":{"approval_generation":6,"color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":4},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8},"frame_obs_id":4,"geometry":{"epoch":2,"monitor":1},"height":6,"kind":"still","monitor":1,"outcome":{"deduplicated":false,"image":"images/a.png","kind":"saved"},"reason":null,"role":"before","save":null,"scroll_device":null,"settled_confirmed_t_us":980,"source_t_us":900,"trigger":"pre_action","trigger_t_us":1000,"width":8}"#);
+            r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":null,"file":"images/a.png","frame":{"capture_source":"ordinary","color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":4},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8},"frame_obs_id":4,"geometry":{"epoch":2,"monitor":1},"height":6,"kind":"still","monitor":1,"outcome":{"deduplicated":false,"image":"images/a.png","kind":"saved"},"reason":null,"role":"before","save":null,"scroll_device":null,"settled_confirmed_t_us":980,"source_t_us":900,"trigger":"pre_action","trigger_t_us":1000,"width":8}"#);
         Ok(())
+    }
+
+    #[test]
+    fn individual_withdrawal_preserves_the_other_use_of_the_same_digest() {
+        for sequence in [4, 5] {
+            let mut before = saved_row();
+            let mut seen = elevated_row(5);
+            let mut progress = super::super::super::live_repair::ImageProgress::default();
+            progress.mark_active(frame(sequence).id, SessionTimeUs(900));
+            before.apply_withdrawal(&progress);
+            seen.apply_withdrawal(&progress);
+            let row = before.join_seen(seen).value().unwrap();
+            assert_eq!(row["file"].is_string(), sequence == 5);
+            assert_eq!(row["seen_file"].is_string(), sequence == 4);
+            assert_eq!(row["seen_frame"].is_null(), sequence == 5);
+        }
     }
 
     /// The seen half joins the before half's row (IMG-2), naming its file
@@ -572,7 +714,7 @@ pub(super) mod tests {
     fn join_seen_bytes() -> serde_json::Result<()> {
         const BEFORE: &str = r#"{"adjustment":null,"admission_epoch":3,"element":null,"event_ref":null,"file":"images/a.png","frame":null,"frame_obs_id":null,"geometry":{"epoch":2,"monitor":1},"height":null,"kind":"still","monitor":1,"outcome":{"deduplicated":false,"image":"images/a.png","kind":"saved"},"reason":null,"role":"before","save":null,"scroll_device":null,"#;
         const AFTER: &str = r#""settled_confirmed_t_us":null,"source_t_us":null,"trigger":"pre_action","trigger_t_us":1000,"width":null}"#;
-        const FRAME: &str = r#"{"approval_generation":6,"color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":5},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8}"#;
+        const FRAME: &str = r#"{"capture_source":"ordinary","color":"sdr","height":6,"id":{"epoch":5,"monitor":1,"sequence":5},"recv_t_us":950,"source_t_us":900,"source_uncertainty_us":null,"width":8}"#;
         let before = || slot().row_value(&saved("images/a.png", false));
         let seen = Public { role: Role::Seen, frame: Some(frame(5)), ..slot() };
         let joined = before().join_seen(seen.row_value(&saved("images/b.png", false)));
@@ -581,9 +723,9 @@ pub(super) mod tests {
         let joined = before().join_seen(seen.row_value(&saved("images/a.png", true)));
         assert_eq!(serde_json::to_string(&joined.value()?)?, format!(
             r#"{BEFORE}"seen_frame":{FRAME},"seen_obs_id":5,"seen_outcome":{{"deduplicated":true,"image":"images/a.png","kind":"saved"}},{AFTER}"#));
-        let dropped = Public { role: Role::Seen, ..slot() }.row_value(&SlotOutcome::dropped(DropReason::LowerPriority));
+        let dropped = Public { role: Role::Seen, ..slot() }.row_value(&SlotOutcome::dropped(DropReason::RetentionLowerPriority));
         assert_eq!(serde_json::to_string(&before().join_seen(dropped).value()?)?, format!(
-            r#"{BEFORE}"seen_frame":null,"seen_obs_id":null,"seen_outcome":{{"kind":"dropped","reason":"lower_priority"}},{AFTER}"#));
+            r#"{BEFORE}"seen_frame":null,"seen_obs_id":null,"seen_outcome":{{"kind":"dropped","reason":"retention_lower_priority"}},{AFTER}"#));
         Ok(())
     }
 
@@ -609,9 +751,7 @@ pub(super) mod tests {
         let names = [
             (DropReason::StopDrainDeadline, "stop_drain_deadline"),
             (DropReason::PauseDrainDeadline, "pause_drain_deadline"),
-            (DropReason::SaveHandoffUnavailable, "save_handoff_unavailable"),
-            (DropReason::PointerRestHandoffUnavailable, "pointer_rest_handoff_unavailable"),
-            (DropReason::ProvisionalRetentionUnavailable, "provisional_retention_unavailable"),
+            (DropReason::CaptureGeometryUnavailable, "capture_geometry_unavailable"),
             (DropReason::MonitorRoutingUnknown, "monitor_routing_unknown"),
             (DropReason::StillOrderedDeadline, "still_ordered_deadline"),
         ];

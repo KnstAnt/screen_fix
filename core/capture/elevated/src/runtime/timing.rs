@@ -14,9 +14,6 @@ pub(super) const POLL: Duration = Duration::from_millis(4);
 /// A read deadline that is not meant to expire.
 pub(super) const LONG_WAIT: Duration = Duration::from_secs(86_400);
 
-/// Input received within this span after the read floor is not forwarded;
-/// an accepted resync reports it as uncovered.
-pub(super) const INPUT_HOLDBACK: Duration = Duration::from_millis(32);
 /// The longest an essential producer's coverage, or one egress write, may
 /// stall.
 pub(super) const ESSENTIAL_PROGRESS: Duration = Duration::from_millis(500);

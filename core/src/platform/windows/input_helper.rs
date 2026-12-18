@@ -28,7 +28,10 @@ use windows_sys::Win32::{
     },
 };
 
-use screen_fix_native_observation::{channel::RecorderEndpoint, wake::WakeEvent};
+use screen_fix_native_observation::{channel::{EvidencePrefix, RecorderEndpoint}, wake::WakeEvent};
+
+#[cfg(feature = "dev-log")]
+use crate::{devlog::devlog, protocol::{DeviceId, ipc::EnvironmentChange}};
 
 use crate::protocol::{
     QpcTick, SourceSequence,
@@ -40,8 +43,6 @@ use crate::protocol::{
 const WAIT_ONLY: u32 = 0x0010_0000;
 const CLEANUP_WAIT: Duration = Duration::from_millis(750);
 pub(super) const READY_WAIT: Duration = Duration::from_secs(5);
-const POLL_BATCH: usize = 512;
-const WAIT_SLICE: Duration = Duration::from_millis(4);
 const HELPER_NAME: &str = "screen-fix-input-helper.exe";
 
 #[derive(Debug)]
@@ -57,37 +58,79 @@ pub(super) enum HelperError {
     ProducerStalled(Producer),
 }
 
+/// The startup owner waits for actual child cleanup after the buffer releases its job.
+pub(super) struct HelperExit(std::sync::Arc<OwnedHandle>);
+
+impl Drop for HelperExit {
+    fn drop(&mut self) {
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), CLEANUP_WAIT.as_millis() as u32) };
+    }
+}
+
+pub(super) struct HelperShutdown {
+    deadline: Instant,
+}
+
 pub(super) struct InputHelper {
     channel: RecorderEndpoint,
+    #[cfg(feature = "dev-log")]
+    received_count: u64,
+    #[cfg(feature = "dev-log")]
+    deferred: u64,
+    #[cfg(feature = "dev-log")]
+    full_passes: u64,
     wake: WakeEvent,
-    process: OwnedHandle,
+    process: std::sync::Arc<OwnedHandle>,
     // Closing this is the last-resort process cleanup, including parent crash.
     job: Option<OwnedHandle>,
-    received: [Option<(SourceSequence, QpcTick)>; Producer::ALL.len()],
+    received: [Option<(SourceSequence, QpcTick, u64)>; Producer::ALL.len()],
     progress: [Option<QpcTick>; Producer::ALL.len()],
     registration: Option<InputRegistration>,
+    /// Devices already logged as present (`dev-log` only): the helper repeats
+    /// its inventory, and dev.log names each device once while it is present.
+    #[cfg(feature = "dev-log")]
+    logged_devices: std::collections::BTreeSet<DeviceId>,
+}
+
+// Only the prefix published before the admission check belongs to this pass.
+fn intake(channel: &RecorderEndpoint, dispatch: impl FnOnce() -> bool) -> Result<Option<EvidencePrefix>, PacketError> {
+    let prefix = channel.prefix()?;
+    Ok(dispatch().then_some(prefix))
+}
+
+#[cfg(feature = "dev-log")]
+impl Drop for InputHelper {
+    fn drop(&mut self) {
+        crate::devlog::devlog!("fifo", "input_ipc received={} deferred={} full_passes={} evicted={}",
+            self.received_count, self.deferred, self.full_passes, self.channel.evicted());
+    }
 }
 
 impl InputHelper {
-    pub(super) fn start(config: ConfigureInput) -> Result<Self, HelperError> {
+    pub(super) fn start(config: ConfigureInput, buffer: &WakeEvent) -> Result<(HelperExit, Self), HelperError> {
         let exe = std::env::current_exe().map_err(|error|
             HelperError::Windows("Find the recorder executable", error))?.with_file_name(HELPER_NAME);
+        Self::start_at(config, exe, buffer)
+    }
+
+    fn start_at(config: ConfigureInput, exe: std::path::PathBuf, buffer: &WakeEvent) -> Result<(HelperExit, Self), HelperError> {
         let executable = super::wide(&exe);
         let mut channel = RecorderEndpoint::create()
             .map_err(|error| HelperError::Windows("Create the anonymous input channel", error))?;
         if !channel.configure(&CoreToHelper::Configure(config)).map_err(HelperError::Protocol)? {
             return Err(HelperError::Protocol(PacketError::InvalidRecord("Input configuration queue was full.")));
         }
-        // Both objects start non-inheritable. Only the explicit duplicates below
-        // enter the launch list, and their parent copies close after CreateProcessW.
+        // Only explicit duplicates enter the launch list.
         let wake = WakeEvent::new(false).map_err(|error| HelperError::Windows("Create the input control wake", error))?;
         let job = configured_job()?;
         let parent = unsafe { GetCurrentProcess() };
         let mapping_for_child = duplicate(channel.mapping_handle().as_raw_handle(), None)?;
         let wake_for_child = duplicate(wake.as_raw_handle(), None)?;
         let parent_for_child = duplicate(parent, Some(WAIT_ONLY))?;
+        // EVENT_MODIFY_STATE only. The child cannot consume a buffer wake.
+        let buffer_for_child = duplicate(buffer.as_raw_handle(), Some(0x0002))?;
         let handles = [
-            mapping_for_child.as_raw_handle(), wake_for_child.as_raw_handle(), parent_for_child.as_raw_handle(),
+            mapping_for_child.as_raw_handle(), wake_for_child.as_raw_handle(), parent_for_child.as_raw_handle(), buffer_for_child.as_raw_handle(),
         ];
         let mut attributes = HandleList::new()?;
         attributes.set_handles(&handles)?;
@@ -96,8 +139,8 @@ impl InputHelper {
         startup.lpAttributeList = attributes.pointer();
         // argv[0] has no user-controlled characters. The separate application
         // argument supplies an explicit absolute path, with no PATH search.
-        let arguments = format!("{HELPER_NAME} --recorder-child {} {} {}",
-            handles[0] as usize, handles[1] as usize, handles[2] as usize);
+        let arguments = format!("{HELPER_NAME} --recorder-child {} {} {} {}",
+            handles[0] as usize, handles[1] as usize, handles[2] as usize, handles[3] as usize);
         let mut arguments = super::wide(&arguments);
         let mut child = PROCESS_INFORMATION::default();
         let result = unsafe {
@@ -124,13 +167,27 @@ impl InputHelper {
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(native_error("Resume the input helper"));
         }
-        Ok(Self {
+        let process = std::sync::Arc::new(process);
+        Ok((HelperExit(process.clone()), Self {
             channel, wake, process, job: Some(job), received: [None; Producer::ALL.len()], progress: [None; Producer::ALL.len()], registration: None,
-        })
+            #[cfg(feature = "dev-log")]
+            received_count: 0,
+            #[cfg(feature = "dev-log")]
+            deferred: 0,
+            #[cfg(feature = "dev-log")]
+            full_passes: 0,
+            #[cfg(feature = "dev-log")]
+            logged_devices: Default::default(),
+        }))
     }
 
-    pub(super) fn poll(&mut self, consume: impl FnMut(HelperToCore)) -> Result<(), HelperError> {
-        self.drain(consume)?;
+    pub(super) fn poll(&mut self, dispatch: impl FnOnce() -> bool, consume: impl FnMut(HelperToCore)) -> Result<(), HelperError> {
+        let Some(prefix) = intake(&self.channel, dispatch).map_err(HelperError::Protocol)? else {
+            #[cfg(feature = "dev-log")]
+            { self.deferred += 1; }
+            return Ok(());
+        };
+        self.drain(prefix, consume)?;
         self.poll_status()?;
         if let Some(code) = self.exit_code()? {
             self.poll_status()?;
@@ -153,13 +210,20 @@ impl InputHelper {
         }
     }
 
-    fn drain(&mut self, mut consume: impl FnMut(HelperToCore)) -> Result<bool, HelperError> {
-        for _ in 0..POLL_BATCH {
-            let Some(record) = self.channel.receive().map_err(HelperError::Protocol)? else { return Ok(true) };
+    fn drain(&mut self, prefix: EvidencePrefix, mut consume: impl FnMut(HelperToCore)) -> Result<(), HelperError> {
+        #[cfg(feature = "dev-log")]
+        if prefix.count == screen_fix_native_observation::channel::EVIDENCE_SLOTS { self.full_passes += 1; }
+        for _ in 0..prefix.count {
+            let Some(record) = self.channel.receive_before(prefix).map_err(HelperError::Protocol)? else { break; };
             self.validate(&record)?;
+            #[cfg(feature = "dev-log")]
+            {
+                self.received_count += 1;
+                devlog_record(&record, &mut self.logged_devices);
+            }
             consume(record);
         }
-        Ok(false)
+        Ok(())
     }
 
     fn validate(&mut self, record: &HelperToCore) -> Result<(), HelperError> {
@@ -184,23 +248,26 @@ impl InputHelper {
         };
         let index = producer.index();
         let previous = &mut self.received[index];
-        let expected = previous.map_or(Some(1), |(seq, _)| seq.0.checked_add(1));
-        if Some(first.0) != expected || first_qpc.0 < 0
+        let evicted = self.channel.evicted();
+        let skipped = previous.map_or(0, |(_, _, count)| count) < evicted;
+        let next = previous.map_or(Some(1), |(seq, _, _)| seq.0.checked_add(1));
+        let ordered = next.is_some_and(|next| match producer {
+            Producer::RawInput | Producer::DeviceNotifications | Producer::OptionalHid => first.0 >= next,
+            // An evicted packet could itself have covered a whole source gap.
+            Producer::KeyboardHook | Producer::PointerHook => first.0 == next || (skipped && first.0 > next),
+        });
+        if !ordered || first_qpc.0 < 0
             || self.progress[index].is_some_and(|bound| first_qpc < bound)
-            || previous.is_some_and(|(_, at)| first_qpc < at)
+            || previous.is_some_and(|(_, at, _)| first_qpc < at)
         {
             return Err(HelperError::Protocol(PacketError::InvalidRecord("An input producer prefix is inconsistent.")));
         }
-        *previous = Some((last, last_qpc));
+        *previous = Some((last, last_qpc, evicted));
         Ok(())
     }
 
     pub(super) fn exit_code(&self) -> Result<Option<u32>, HelperError> {
-        self.wait_for_exit(Duration::ZERO)
-    }
-
-    fn wait_for_exit(&self, timeout: Duration) -> Result<Option<u32>, HelperError> {
-        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), timeout.as_millis() as u32) } {
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
             WAIT_TIMEOUT => Ok(None),
             WAIT_OBJECT_0 => {
                 let mut code = 0;
@@ -223,27 +290,28 @@ impl InputHelper {
         drop(self.job.take());
     }
 
-    pub(super) fn shutdown(
-        &mut self, limit: Option<Instant>, mut consume: impl FnMut(HelperToCore),
-    ) -> Result<(), HelperError> {
+    pub(super) fn begin_shutdown(&mut self, limit: Option<Instant>) -> Result<HelperShutdown, HelperError> {
         self.channel.request_stop();
         self.signal()?;
         let normal = Instant::now() + CLEANUP_WAIT;
-        let deadline = limit.map_or(normal, |limit| normal.min(limit));
-        loop {
-            self.drain(&mut consume)?;
-            if let Some(code) = self.wait_for_exit(WAIT_SLICE)? {
-                while !self.drain(&mut consume)? {
-                    if Instant::now() >= deadline { return Err(HelperError::ShutdownTimeout); }
-                }
-                self.poll_status()?;
-                return if code == 0 { Ok(()) } else { Err(HelperError::UnexpectedExit(code)) };
-            }
-            if Instant::now() >= deadline {
-                drop(self.job.take());
-                return Err(HelperError::ShutdownTimeout);
-            }
+        Ok(HelperShutdown { deadline: limit.map_or(normal, |limit| normal.min(limit)) })
+    }
+
+    pub(super) fn poll_shutdown(&mut self, stop: &HelperShutdown, consume: impl FnMut(HelperToCore))
+        -> Result<bool, HelperError> {
+        // An empty ring certifies the tail only when exit was observed before reading.
+        let exited = self.exit_code()?;
+        let prefix = self.channel.prefix().map_err(HelperError::Protocol)?;
+        self.drain(prefix, consume)?;
+        if let Some(code) = exited {
+            self.poll_status()?;
+            return if code == 0 { Ok(true) } else { Err(HelperError::UnexpectedExit(code)) };
         }
+        if Instant::now() >= stop.deadline {
+            drop(self.job.take());
+            return Err(HelperError::ShutdownTimeout);
+        }
+        Ok(false)
     }
 
     fn signal(&self) -> Result<(), HelperError> {
@@ -251,12 +319,24 @@ impl InputHelper {
     }
 }
 
-impl Drop for InputHelper {
-    fn drop(&mut self) {
-        // Closing the job kills the helper; the wait for its exit keeps the
-        // ordinary cleanup bound (A2).
-        drop(self.job.take());
-        unsafe { WaitForSingleObject(self.process.as_raw_handle(), CLEANUP_WAIT.as_millis() as u32) };
+/// A brief dev.log line for a status-like helper record. Input and progress
+/// records are not logged; a device logs its id and kind only, never its
+/// descriptor strings, and only when it becomes present.
+#[cfg(feature = "dev-log")]
+fn devlog_record(record: &HelperToCore, logged_devices: &mut std::collections::BTreeSet<DeviceId>) {
+    match record {
+        HelperToCore::DeviceArrived { descriptor, .. } => if logged_devices.insert(descriptor.id) {
+            devlog!("input", "device arrived id={:?} kind={:?}", descriptor.id, descriptor.kind);
+        },
+        HelperToCore::DeviceRemoved { id, .. } => if logged_devices.remove(id) {
+            devlog!("input", "device removed id={id:?}");
+        },
+        HelperToCore::Gap(gap) => devlog!("input", "helper gap producer={:?} cause={:?} records={}", gap.producer, gap.cause,
+            gap.last_sequence.0.saturating_sub(gap.first_sequence.0).saturating_add(1)),
+        HelperToCore::Environment(state) => devlog!("input", "helper environment changes={:?} swapped_buttons={}",
+            EnvironmentChange::ALL.iter().filter(|change| state.changes & change.bit() != 0).collect::<Vec<_>>(), state.swapped_buttons),
+        HelperToCore::OptionalUnavailable { collection, .. } => devlog!("input", "optional collection unavailable {collection:?}"),
+        _ => {}
     }
 }
 
@@ -334,6 +414,22 @@ impl Drop for HandleList {
 }
 
 impl HelperError {
+    /// The variant and its typed detail for dev.log: never OS message text.
+    pub(super) fn devlog_detail(&self) -> String {
+        match self {
+            Self::Missing => "Missing".into(),
+            Self::Windows(stage, error) => format!("Windows({stage:?}, os_error={:?})", error.raw_os_error()),
+            Self::Protocol(error) => format!("Protocol({error:?})"),
+            Self::Reported(failure) => format!("Reported({failure:?})"),
+            Self::UnexpectedExit(code) => format!("UnexpectedExit(exit_code={code} {:?})",
+                crate::protocol::exit::HelperExit::from_code(*code)),
+            Self::ReadyTimeout => "ReadyTimeout".into(),
+            Self::ShutdownTimeout => "ShutdownTimeout".into(),
+            Self::SuspectedHookLoss(producer) => format!("SuspectedHookLoss(producer={producer:?})"),
+            Self::ProducerStalled(producer) => format!("ProducerStalled(producer={producer:?})"),
+        }
+    }
+
     /// The operation text reported for this failure.
     fn stage(&self) -> &'static str {
         match self {
@@ -389,13 +485,13 @@ impl HelperError {
     }
 
     pub(super) fn runtime_failure(
-        self, at: crate::protocol::SessionTimeUs, first_missing: crate::protocol::SessionTimeUs,
+        &self, at: crate::protocol::SessionTimeUs, first_missing: crate::protocol::SessionTimeUs,
     ) -> crate::platform::windows::controller::InputFailure {
         use crate::{
             package::{diagnostics::{Failure, FailureComponent}, metadata::InputBlindReason},
             platform::windows::controller::InputFailure,
         };
-        let reason = match &self {
+        let reason = match self {
             Self::UnexpectedExit(_) => InputBlindReason::HelperExited,
             Self::ShutdownTimeout => InputBlindReason::HelperCleanupFailed,
             Self::SuspectedHookLoss(_) => InputBlindReason::HookLost,
@@ -428,3 +524,37 @@ impl From<HelperError> for super::ProbeError {
             .owned_by(crate::package::diagnostics::FailureComponent::InputHelper)
     }
 }
+
+#[test]
+fn resume_during_intake_leaves_records_in_ipc() {
+    use screen_fix_native_observation::channel::HelperEndpoint;
+    use screen_fix_protocol::ipc::ProducerProgress;
+    let mut reader = RecorderEndpoint::create().unwrap();
+    let mut writer = unsafe { HelperEndpoint::attach(reader.mapping_handle()) }.unwrap();
+    let progress = |i| HelperToCore::Progress(ProducerProgress {
+        producer: Producer::KeyboardHook, before_qpc: QpcTick(i),
+    });
+    writer.send(&progress(1)).unwrap();
+    assert_eq!(intake(&reader, || {
+        writer.send(&progress(2)).unwrap();
+        false
+    }).unwrap(), None);
+    assert_eq!(reader.available().unwrap(), 2);
+    #[cfg(feature = "dev-log")]
+    println!("PERF_FIFO input_ipc capacity={} unread={} local=0",
+        screen_fix_native_observation::channel::EVIDENCE_SLOTS, reader.available().unwrap());
+    let prefix = intake(&reader, || {
+        writer.send(&progress(3)).unwrap();
+        true
+    }).unwrap().unwrap();
+    assert_eq!(prefix.count, 2);
+    for i in 1..=2 { assert_eq!(reader.receive_before(prefix).unwrap(), Some(progress(i))); }
+    assert_eq!(reader.receive_before(prefix).unwrap(), None);
+    assert_eq!(reader.available().unwrap(), 1);
+    assert_eq!(reader.receive().unwrap(), Some(progress(3)));
+    assert_eq!(reader.available().unwrap(), 0);
+}
+
+#[cfg(all(test,feature="dev-log"))]
+#[path="joint_native.rs"]
+mod joint_native;

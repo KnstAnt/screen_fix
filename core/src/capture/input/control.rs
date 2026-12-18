@@ -1,19 +1,10 @@
 use std::collections::{BTreeSet, VecDeque};
 
-use crate::{
-    protocol::{MessageTickMs, SessionTimeUs, ipc::InputSample},
-    util::raise,
-};
+use crate::protocol::SessionTimeUs;
 
 use super::{Action, HeldInput, HeldSynchronization, Modifier, held::{HeldIdentity, Holding, compatible, modifier_bit}};
 
-const ASSOCIATION_US: i64 = 70_000;
-const RAW_ONLY_ASSOCIATION_US: u64 = 20_000;
-const MAX_CONTROL_WAIT_US: i64 = 200_000;
-const PREFIX_WAIT_US: i64 = 120_000;
-const COARSE_DISTANCE_MS: u32 = 16;
 const MAX_PREFIX: usize = 1_024;
-const MAX_NOTICES: usize = 32;
 const MAX_CONSUMED: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,26 +32,11 @@ struct Staged {
     boundary: Option<ControlBoundary>,
 }
 
-/// The key and message tick of a Recorder hotkey that the control owner
-/// confirmed; the receiver associates it with the matching raw key press.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ControlNotice {
-    pub virtual_key: u16,
-    pub message_tick: MessageTickMs,
-}
-
-struct Confirmation {
-    notice: ControlNotice,
-    at: SessionTimeUs,
-}
-
 pub(crate) struct ControlChords {
     keys: [u16; 4],
     pending: VecDeque<Staged>,
-    confirmations: VecDeque<Confirmation>,
     consumed: BTreeSet<HeldIdentity>,
     bound: Option<SessionTimeUs>,
-    lost_through: Option<SessionTimeUs>,
     start_chord: bool,
     startup_changes: u8,
 }
@@ -68,8 +44,8 @@ pub(crate) struct ControlChords {
 impl ControlChords {
     pub fn new(keys: [u16; 4]) -> Self {
         Self {
-            keys, pending: VecDeque::new(), confirmations: VecDeque::new(), consumed: BTreeSet::new(),
-            bound: None, lost_through: None, start_chord: false, startup_changes: 0,
+            keys, pending: VecDeque::new(), consumed: BTreeSet::new(),
+            bound: None, start_chord: false, startup_changes: 0,
         }
     }
 
@@ -103,56 +79,49 @@ impl ControlChords {
         omit
     }
 
-    pub fn confirm(&mut self, notice: ControlNotice, at: SessionTimeUs) {
-        if self.confirmations.len() == MAX_NOTICES {
-            self.note_loss(at);
-            return;
-        }
-        self.confirmations.push_back(Confirmation { notice, at });
-    }
-
     pub fn note_loss(&mut self, through: SessionTimeUs) {
-        raise(&mut self.lost_through, through);
+        for slot in self.pending.iter_mut().take_while(|slot| slot.input.receipt() <= through) {
+            if possible_prefix(&slot.input) && slot.disposition.is_none() {
+                slot.disposition = Some(ControlDisposition::Uncertain);
+            }
+        }
     }
 
     pub fn progress(&mut self, bound: SessionTimeUs) {
-        raise(&mut self.bound, bound);
+        crate::util::raise(&mut self.bound, bound);
     }
 
     pub fn local_before(&self) -> Option<SessionTimeUs> {
         let native = self.bound?;
-        [Some(native), self.pending.front().map(|slot| slot.input.receipt()),
-            self.confirmations.front().map(|notice| notice.at)].into_iter().flatten().min()
+        Some(self.pending.front().map_or(native, |slot| native.min(slot.input.receipt())))
     }
 
-    pub fn stage(&mut self, input: HeldInput) -> Result<(), HeldInput> {
-        if self.pending.len() == MAX_PREFIX {
-            self.note_loss(input.receipt());
-            return Err(input);
-        }
+    /// Return the displaced input for release of its private reservations.
+    pub fn stage(&mut self, input: HeldInput) -> Option<HeldInput> {
+        let displaced = if self.pending.len() == MAX_PREFIX { self.pending.pop_front() } else { None };
         self.pending.push_back(Staged { input, disposition: None, boundary: None });
-        Ok(())
-    }
-
-    pub fn discard_from(&mut self, at: SessionTimeUs) -> impl Iterator<Item = HeldInput> + '_ {
-        let first = self.pending.iter().position(|slot| slot.input.receipt() >= at).unwrap_or(self.pending.len());
-        self.pending.drain(first..).map(|slot| slot.input)
+        displaced.map(|slot| slot.input)
     }
 
     pub fn close_interval(&mut self, through: SessionTimeUs) {
         self.note_loss(through);
         self.consumed.clear();
-        self.confirmations.retain(|confirmation| confirmation.at > through);
     }
 
-    pub fn release(
-        &mut self, input_before: Option<SessionTimeUs>, now: SessionTimeUs, closing: bool,
-    ) -> Vec<ClassifiedControlInput> {
-        self.associate(input_before, closing);
-        let mut ready = Vec::new();
-        while let Some(front) = self.pending.front() {
-            let Some(disposition) = self.decision(front, input_before, now, closing) else { break };
-            let Some(slot) = self.pending.pop_front() else { break };
+    pub fn release(&mut self, closing: bool) -> impl Iterator<Item = ClassifiedControlInput> + '_ {
+        std::iter::from_fn(move || {
+            self.resolve_action();
+            let front = self.pending.front()?;
+            let disposition = if let Some(disposition) = front.disposition {
+                disposition
+            } else if front.input.edge.is_some_and(|edge| self.consumed.iter().any(|id| compatible(*id, edge.identity))) {
+                ControlDisposition::Recorder
+            } else if possible_prefix(&front.input) {
+                closing.then_some(ControlDisposition::Uncertain)?
+            } else {
+                ControlDisposition::Application
+            };
+            let slot = self.pending.pop_front()?;
             if disposition == ControlDisposition::Recorder {
                 if let Some(boundary) = slot.boundary {
                     for modifier in control_modifiers() {
@@ -163,105 +132,27 @@ impl ControlChords {
                 }
                 self.consume_edge(&slot.input);
             }
-            ready.push(ClassifiedControlInput { input: slot.input, disposition, boundary: slot.boundary });
-        }
-        ready
+            Some(ClassifiedControlInput { input: slot.input, disposition, boundary: slot.boundary })
+        })
     }
 
-    fn decision(
-        &self, front: &Staged, input_before: Option<SessionTimeUs>, now: SessionTimeUs, closing: bool,
-    ) -> Option<ControlDisposition> {
-        if let Some(disposition) = front.disposition {
-            return Some(disposition);
+    fn resolve_action(&mut self) {
+        let Some(head) = self.pending.front() else { return };
+        if head.disposition.is_some() || head.input.edge.is_some_and(|edge|
+            self.consumed.iter().any(|id| compatible(*id,edge.identity))) { return; }
+        let Some(i) = self.pending.iter().position(|s| !possible_prefix(&s.input)) else { return };
+        let trigger = &self.pending[i].input;
+        let bits = trigger.held.modifiers;
+        let command = recorder_key_down(trigger,&self.keys) && !trigger.held.alt_gr
+            && definite_modifiers(bits) == bits && bits.count_ones() == 2;
+        if command {
+            let at = trigger.receipt();
+            self.pending[i].boundary = Some(ControlBoundary { at, modifiers: bits });
+            self.pending[i].disposition = Some(ControlDisposition::Recorder);
         }
-        if front.input.edge.is_some_and(|edge| self.consumed.iter().any(|held| compatible(*held, edge.identity))) {
-            return Some(ControlDisposition::Recorder);
-        }
-        let Action::Key(key) = front.input.first().action else {
-            return Some(ControlDisposition::Application);
-        };
-        let modifier_prefix = key.modifier.is_some_and(is_chord_modifier);
-        if !modifier_prefix && !self.keys.contains(&key.virtual_key) {
-            return Some(ControlDisposition::Application);
-        }
-        let at = front.input.receipt();
-        let wait = if modifier_prefix { PREFIX_WAIT_US } else { ASSOCIATION_US };
-        let until = SessionTimeUs(at.0.saturating_add(wait));
-        let timed_out = now.0.saturating_sub(at.0) >= MAX_CONTROL_WAIT_US;
-        let decidable = input_before.is_some_and(|bound| bound > until) && self.bound.is_some_and(|bound| bound > until);
-        if self.lost_through.is_some_and(|loss| at.0.saturating_sub(ASSOCIATION_US) <= loss.0)
-            && (decidable || timed_out || closing)
-        {
-            return Some(ControlDisposition::Uncertain);
-        }
-        let awaiting_confirmation = self.confirmations.iter().any(|notice| {
-            eligible(&front.input, notice) || modifier_prefix
-                && self.pending.iter().skip(1).take_while(|slot| !ordinary_use(&slot.input, &self.keys))
-                    .any(|slot| eligible(&slot.input, notice))
-        });
-        if awaiting_confirmation {
-            return (timed_out || closing).then_some(ControlDisposition::Uncertain);
-        }
-        if modifier_prefix {
-            for slot in self.pending.iter().skip(1) {
-                if recorder_key_down(&slot.input, &self.keys) {
-                    break;
-                }
-                if ordinary_use(&slot.input, &self.keys) {
-                    return Some(ControlDisposition::Application);
-                }
-            }
-        }
-        if decidable {
-            return Some(ControlDisposition::Application);
-        }
-        if timed_out || closing {
-            return Some(ControlDisposition::Uncertain);
-        }
-        None
-    }
-
-    fn associate(&mut self, input_before: Option<SessionTimeUs>, closing: bool) {
-        while let Some(confirmation) = self.confirmations.front() {
-            if closing && input_before.is_some_and(|cutoff| confirmation.at > cutoff) {
-                break;
-            }
-            let end = SessionTimeUs(confirmation.at.0.saturating_add(ASSOCIATION_US));
-            if !closing && input_before.is_none_or(|bound| bound <= end) {
-                break;
-            }
-            let Some(confirmation) = self.confirmations.pop_front() else { break };
-            let candidates: Vec<_> = self.pending.iter().enumerate().filter_map(|(index, slot)| {
-                (slot.disposition.is_none() && eligible(&slot.input, &confirmation)).then_some(index)
-            }).collect();
-            let lost = self.lost_through.is_some_and(|loss| confirmation.at.0.saturating_sub(ASSOCIATION_US) <= loss.0);
-            if lost || candidates.len() != 1 {
-                for index in candidates {
-                    self.pending[index].disposition = Some(ControlDisposition::Uncertain);
-                }
-                continue;
-            }
-            let key_index = candidates[0];
-            let modifiers = definite_modifiers(self.pending[key_index].input.held.modifiers);
-            self.pending[key_index].disposition = Some(ControlDisposition::Recorder);
-            self.pending[key_index].boundary = Some(ControlBoundary { at: confirmation.at, modifiers });
-            // Only the current modifier holdings before the triggering down
-            // can be exclusively control-owned. Ordinary use stops the search.
-            let mut open = modifiers;
-            for slot in self.pending.range_mut(..key_index).rev() {
-                if ordinary_use(&slot.input, &self.keys) {
-                    break;
-                }
-                if let Some(edge) = slot.input.edge && let Some(modifier) = modifier_of(edge.identity) {
-                    let bit = modifier_bit(modifier);
-                    if open & bit != 0 {
-                        if edge.down && slot.disposition.is_none() {
-                            slot.disposition = Some(ControlDisposition::Recorder);
-                        }
-                        open &= !bit;
-                    }
-                }
-            }
+        for item in self.pending.iter_mut().take(i) {
+            item.disposition = Some(if command { ControlDisposition::Recorder }
+                else { ControlDisposition::Application });
         }
     }
 
@@ -291,40 +182,12 @@ impl ControlChords {
     }
 }
 
-fn eligible(input: &HeldInput, confirmation: &Confirmation) -> bool {
-    let correlated = &input.normalized.correlated;
-    let Action::Key(key) = correlated.first.action else { return false };
-    if !key.down || key.virtual_key != confirmation.notice.virtual_key {
-        return false;
-    }
-    let distance = input.receipt().0.abs_diff(confirmation.at.0);
-    if distance > ASSOCIATION_US as u64 {
-        return false;
-    }
-    let hook_tick = correlated.slots().find_map(|slot| {
-        matches!(slot.packet.sample, InputSample::HookKey(_)).then_some(slot.packet.receipt.message_tick_ms).flatten()
-    });
-    let tick = hook_tick.or(correlated.first.packet.receipt.message_tick_ms);
-    tick.map_or(distance <= RAW_ONLY_ASSOCIATION_US, |tick| {
-        tick_distance(tick, confirmation.notice.message_tick) <= COARSE_DISTANCE_MS
-    })
-}
-
-fn tick_distance(left: MessageTickMs, right: MessageTickMs) -> u32 {
-    (left.0.wrapping_sub(right.0) as i32).unsigned_abs()
+fn possible_prefix(input: &HeldInput) -> bool {
+    matches!(input.first().action, Action::Key(k) if k.down && k.modifier.is_some_and(is_chord_modifier))
 }
 
 fn recorder_key_down(input: &HeldInput, keys: &[u16; 4]) -> bool {
     matches!(input.first().action, Action::Key(key) if key.down && keys.contains(&key.virtual_key))
-}
-
-fn ordinary_use(input: &HeldInput, keys: &[u16; 4]) -> bool {
-    match input.first().action {
-        Action::Key(key) => key.down && key.modifier.is_none() && !keys.contains(&key.virtual_key),
-        Action::Button { down, .. } => down,
-        Action::Wheel { .. } => true,
-        _ => false,
-    }
 }
 
 pub(crate) fn modifier_of(identity: HeldIdentity) -> Option<Modifier> {
@@ -350,4 +213,94 @@ fn definite_modifiers(held: u8) -> u8 {
     let ctrl = if ctrl.count_ones() == 1 { ctrl } else { 0 };
     let alt = if alt.count_ones() == 1 { alt } else { 0 };
     ctrl | alt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::{PhysicalHeld, normalize::LLKHF_UP, test_support::{hook_key, observe}}, *};
+
+    use ControlDisposition::{Application, Recorder, Uncertain};
+
+    /// The Recorder hotkeys F9–F12; F12 has scan 0x58.
+    const KEYS: [u16; 4] = [0x78, 0x79, 0x7a, 0x7b];
+    const F12: u16 = 0x7b;
+    const TICK: u32 = 1_000;
+
+    /// Stages hook keys `(vk, scan, up, at)` through one held state; the key tick
+    /// equals `TICK` at receipt 0 and advances with it.
+    fn staged(keys: &[(u16, u32, bool, i64)]) -> ControlChords {
+        let mut chords = ControlChords::new(KEYS);
+        let mut held = PhysicalHeld::default();
+        for &(vk, scan, up, at) in keys {
+            let flags = if up { LLKHF_UP } else { 0 };
+            let tick = TICK + u32::try_from(at / 1_000).expect("a small receipt");
+            assert!(chords.stage(observe(&mut held, hook_key(u32::from(vk), scan, flags), at, Some(tick))).is_none());
+        }
+        chords
+    }
+
+    const CTRL: (u16, u32) = (0xa2, 0x1d);
+    const C: (u16, u32) = (0x43, 0x2e);
+
+    #[test]
+    fn full_prefix_displaces_only_the_oldest_inputs() {
+        let mut chords = ControlChords::new(KEYS);
+        let mut held = PhysicalHeld::default();
+        for at in 0..MAX_PREFIX as i64 + 2 {
+            let input = observe(&mut held, hook_key(u32::from(C.0), C.1, 0), at, None);
+            let displaced = chords.stage(input);
+            assert_eq!(displaced.map(|row| row.receipt().0),
+                (at >= MAX_PREFIX as i64).then_some(at - MAX_PREFIX as i64));
+        }
+        let retained = chords.release(true);
+        assert!(retained.map(|row| row.input.receipt().0).eq(2..MAX_PREFIX as i64 + 2));
+    }
+
+    #[test]
+    fn r17_action_fast_control_no_notice() {
+        let mut chords = staged(&[(CTRL.0, CTRL.1, false, 0), (0xa4, 0x38, false, 1),
+            (F12, 0x58, false, 2), (F12, 0x58, true, 3), (0xa4, 0x38, true, 4),
+            (CTRL.0, CTRL.1, true, 5), (C.0,C.1,false,6)]);
+        let rows: Vec<_> = chords.release(false).collect();
+        assert_eq!(rows.iter().map(|r| r.disposition).collect::<Vec<_>>(),
+            [Recorder, Recorder, Recorder, Recorder, Recorder, Recorder, Application]);
+        assert_eq!(rows[2].boundary.unwrap().at, SessionTimeUs(2));
+    }
+
+    #[test]
+    fn r17_action_lone_modifier_at_close_and_loss() {
+        for closing in [false, true] {
+            let mut chords = staged(&[(CTRL.0,CTRL.1,false,0)]);
+            assert!(chords.release(false).next().is_none());
+            if !closing { chords.note_loss(SessionTimeUs(1)); }
+            assert_eq!(chords.release(closing).next().unwrap().disposition, Uncertain);
+        }
+    }
+
+    #[test]
+    fn ordinary_altgr_use_survives_control_matching() {
+        let mut held = PhysicalHeld::default();
+        let mut chords = ControlChords::new(KEYS);
+        const EXTENDED: u32 = 0x01;
+        for (vk, scan, flags, at) in [
+            (0xa2, 0x21d, 0, 0), (0xa5, 0x38, EXTENDED, 1_000),
+            (0x43, 0x2e, 0, 2_000), (0x43, 0x2e, LLKHF_UP, 3_000),
+            (0xa5, 0x38, EXTENDED | LLKHF_UP, 4_000), (0xa2, 0x21d, LLKHF_UP, 5_000),
+        ] {
+            let input = observe(&mut held, hook_key(vk, scan, flags), at, None);
+            if vk == 0x43 { assert!(input.held.alt_gr); }
+            assert!(chords.stage(input).is_none());
+        }
+        chords.progress(SessionTimeUs(150_000));
+        assert_eq!(chords.release(false).map(|row| row.disposition).collect::<Vec<_>>(), [Application; 6]);
+    }
+
+    #[test]
+    fn hotkey_chords() {
+        for vk in [C.0, F12] {
+            let mut chords = staged(&[(CTRL.0, CTRL.1, false, 0), (vk, 0x58, false, 1)]);
+            assert_eq!(chords.release(false).map(|row| row.disposition).collect::<Vec<_>>(),
+                [Application, Application]);
+        }
+    }
 }

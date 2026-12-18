@@ -6,7 +6,7 @@ use crate::{
     capture::{
         context::ControllerHint,
         input::{
-            ControlChords, ControlNotice, Discarded, HeldBoundary, HeldInput, InputGap,
+            ControlChords, Discarded, HeldBoundary, InputGap,
             InputMatcher, InputStep, Key, MotionSampler,
             NormalizedInput, PendingInput, PhysicalHeld, Sampled, ScanCode, ScanPrefix,
             modifier_bit, modifier_of, startup_modifier,
@@ -28,7 +28,7 @@ use crate::{
 
 use crate::capture::input::{
     blind::Blinds, devices::Devices, hook_health::{HookHealth, HookLoss},
-    loss::{ProducerLoss, SampleLoss, is_key, record_loss},
+    loss::{ProducerLoss, is_key, record_loss},
 };
 use super::{
     ProbeError, clock, gate::{Gate, Selection}, provisional::ProvisionalRequests, resync, text::hkl, unavailable,
@@ -38,7 +38,7 @@ use super::super::{context::{ConfirmedText, Context, Visit}, elevated::InputCert
 
 /// A producer without progress for this long, suspend excluded, opens a
 /// `producer_stall` blind interval (§6.2 row 11, G).
-const STALL_BLIND: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const STALL_BLIND: std::time::Duration = std::time::Duration::from_millis(250);
 /// The REL-5 heartbeat interval: a stall this long is an input activity loss (L).
 const STALL_LOSS: std::time::Duration = std::time::Duration::from_secs(5);
 /// Resync not performed this long after its request opens `resync_unavailable`.
@@ -161,7 +161,7 @@ impl Resync {
     fn open(&mut self, at: SessionTimeUs) {
         if !self.opened {
             self.opened = true;
-            self.after = Some(at);
+            if self.required { self.after.get_or_insert(at); }
         }
     }
 
@@ -187,8 +187,12 @@ impl Resync {
 
     /// The opening at `qpc` carried no held state to stage.
     fn assume(&mut self, qpc: QpcTick) {
-        self.required = false;
-        self.synchronized = Some(qpc);
+        self.install(qpc, None);
+    }
+
+    /// The entire read must follow the last lost receipt, including its microsecond.
+    fn covers_gap(&self, started: SessionTimeUs) -> bool {
+        self.after.is_none_or(|through| started > through)
     }
 
     /// Whether input received at `qpc` waits for a resync and is lost.
@@ -211,6 +215,42 @@ impl Resync {
         self.last_attempt = Some(now);
         true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn gap_requires_a_fresh_snapshot_before_input_resumes() {
+    let mut resync = Resync::new();
+    resync.open(SessionTimeUs(0));
+    resync.install(QpcTick(10), None);
+    assert!(!resync.blocks(QpcTick(11)));
+    resync.request(SessionTimeUs(20));
+    resync.request(SessionTimeUs(18));
+    assert!(!resync.covers_gap(SessionTimeUs(19)));
+    assert!(!resync.covers_gap(SessionTimeUs(20)));
+    assert!(resync.covers_gap(SessionTimeUs(21)));
+    assert!(resync.blocks(QpcTick(25)));
+    resync.install(QpcTick(30), None);
+    assert!(resync.blocks(QpcTick(30)));
+    assert!(!resync.blocks(QpcTick(31)));
+    assert!(!resync.due(SessionTimeUs(1_000_000)));
+}
+
+#[cfg(test)]
+#[test]
+fn first_advance_preserves_opening_and_pending_gap() {
+    let mut resync = Resync::new();
+    resync.install(QpcTick(10), None);
+    resync.open(SessionTimeUs(50));
+    assert!(!resync.due(SessionTimeUs(50)));
+    resync.reopen(SessionTimeUs(60));
+    resync.assume(QpcTick(65));
+    resync.request(SessionTimeUs(70));
+    assert_eq!(resync.after, Some(SessionTimeUs(70)));
+    let mut pending = Resync::new();
+    pending.request(SessionTimeUs(80));
+    pending.open(SessionTimeUs(90));
+    assert_eq!(pending.after, Some(SessionTimeUs(80)));
 }
 
 /// Device identities by owner, and the bounded manifest inventory.
@@ -240,6 +280,7 @@ impl DeviceInventory {
 }
 
 pub(super) struct Receiver {
+    failed_operations: Vec<&'static str>,
     matcher: InputMatcher,
     provisional: ProvisionalRequests,
     physical: PhysicalHeld,
@@ -251,7 +292,6 @@ pub(super) struct Receiver {
     overflow: bool,
     devices: DeviceInventory,
     source: Option<VisitBinding>,
-    source_certificate: Option<InputCertificate>,
     past_hook_loss: HookLoss,
     blinds: Blinds,
     liveness: Liveness,
@@ -272,11 +312,12 @@ impl Receiver {
         injector_hints: Vec<ControllerHint>,
     ) -> Self {
         Self {
+            failed_operations: Vec::new(),
             matcher: InputMatcher::new(), provisional: ProvisionalRequests::new(endpoints, rows), overflow: false,
             physical: PhysicalHeld::default(), gate: Gate::new(injector_hints), sampler: MotionSampler::default(),
             controls: ControlChords::new(hotkey_keys), devices: DeviceInventory::default(),
             hook_health: HookHealth::default(), resync: Resync::new(),
-            source: None, source_certificate: None, past_hook_loss: HookLoss::default(),
+            source: None, past_hook_loss: HookLoss::default(),
             blinds: Blinds::default(), liveness: Liveness::new(),
             foreground_blind: false, foreground_losses: [ProducerLoss::default(); Producer::ALL.len()],
             optional_lost: Vec::new(), helper_checked: QpcTick(0),
@@ -317,8 +358,8 @@ impl Receiver {
     }
 
     fn begin_stall(&mut self, start: SessionTimeUs, now: SessionTimeUs, stalled: Vec<(Producer, QpcTick)>) {
-        let producers: Vec<_> = stalled.iter().map(|(producer, _)| *producer).collect();
-        self.blinds.open_for(InputBlindReason::ProducerStall, start, &producers);
+        let producers = stalled.iter().map(|(producer, _)| *producer);
+        self.blinds.open_for(InputBlindReason::ProducerStall, start, producers);
         self.gate.note_health(HealthKind::InputProducerStall,
             Failure::new(FailureComponent::Receiver, "Input producer progress", None), now, start);
         // Records before the last progress are decided; later admitted ones
@@ -354,6 +395,13 @@ impl Receiver {
 
     /// The input health row of an input activity loss whose condition is an
     /// input health condition (INP-1, INP-12, §6.2 row 11).
+    pub fn first_failure(&mut self, operation: &'static str) -> Option<usize> {
+        if self.failed_operations.len() == crate::platform::windows::controller::MAX_INPUT_FAILURES
+            || self.failed_operations.contains(&operation) { return None; }
+        self.failed_operations.push(operation);
+        Some(self.failed_operations.len())
+    }
+
     pub fn note_failure_health(&mut self, failure: &InputFailure) {
         let kind = match failure.reason {
             InputBlindReason::RegistrationLost => HealthKind::InputRegistrationLost,
@@ -396,34 +444,39 @@ impl Receiver {
         if self.elevated_hook_loss().is_some_and(|before| certificate.before > before) {
             return false;
         }
-        self.source_certificate = Some(certificate);
         context.certify_elevated_input(certificate);
         true
     }
 
-    pub fn accept_elevated(
-        &mut self, record: InputEvidence, receipt: Receipt, closing: Option<AdmissionBoundary>,
+    pub fn register_elevated(
+        &mut self, visit: VisitBinding, record: InputEvidence, receipt: Receipt, closing: Option<AdmissionBoundary>,
         context: &mut Context<'_>,
     ) -> Result<(), ProbeError> {
-        let Some(certificate) = self.source_certificate else { return Ok(()); };
-        if self.source != Some(certificate.visit) { return Ok(()); }
-        // Producer progress counts only through the certificate's bounds.
-        if matches!(record, InputEvidence::Progress(_)) || record.last_qpc() >= certificate.before {
-            return Ok(());
-        }
+        if self.source != Some(visit) || visit.epoch != receipt.boundary.epoch { return Ok(()); }
         self.accept(record.into(), receipt, closing, context)
     }
 
-    pub fn finish_elevated_delivery(&mut self, receipt: Receipt) -> Result<(), ProbeError> {
-        let Some(certificate) = self.source_certificate else { return Ok(()); };
-        for progress in certificate.producers {
-            // The matcher may consume only the part of each original
-            // producer bound materialized inside this certified delivery.
-            let eligible = progress.before_qpc.min(certificate.before).min(certificate.context_before);
-            let before = receipt.clock.time(eligible)?;
-            self.matcher.progress(progress.producer, before);
+    pub fn finish_elevated_delivery(&mut self, before: SessionTimeUs) {
+        for producer in Producer::ALL {
+            self.matcher.progress(producer, before);
         }
-        Ok(())
+    }
+
+    /// Pause and helper shutdown may both drain the retiring opening.
+    /// Keep progress and gap processing so certification can still finish.
+    pub fn accept_closing(
+        &mut self, record: HelperToCore, receipt: Receipt, cutoff: AdmissionBoundary,
+        retired: bool, context: &mut Context<'_>,
+    ) -> Result<(), ProbeError> {
+        if let HelperToCore::Input(packet) = &record {
+            use super::Lane;
+            match Lane::closing_packet(retired, packet.receipt.qpc, cutoff) {
+                Lane::Latched => return self.drain_after_latch(record, receipt),
+                Lane::OrdinaryLive => {}
+                Lane::Inactive | Lane::Elevated => return Ok(()),
+            }
+        }
+        self.accept(record, receipt, Some(cutoff), context)
     }
 
     pub fn accept(
@@ -501,24 +554,31 @@ impl Receiver {
                     self.note_packet_lost(LossReason::ResyncPending, &packet.sample, at);
                     return Ok(());
                 }
-                if closing.is_none() && matches!(packet.sample,
-                    crate::protocol::ipc::InputSample::RawPointer(_) | crate::protocol::ipc::InputSample::HookPointer(_))
-                {
-                    context.sample_cursor(true);
-                }
+                let sample_cursor = closing.is_none() && matches!(packet.sample,
+                    crate::protocol::ipc::InputSample::RawPointer(_) | crate::protocol::ipc::InputSample::HookPointer(_));
                 let layout = packet.foreground_at_receipt.and_then(|foreground| foreground.focus)
                     .map(|focus| focus.keyboard_layout);
                 let qpc = packet.receipt.qpc;
-                let window_geometry = packet.foreground_at_receipt.map_or(Evidence::Unavailable(UnavailableReason::NotObserved),
-                    |proof| context.window_geometry_at(proof, qpc));
+                // Freeze placement at this packet. Input still approves the key separately.
+                let routing_proof = match &packet.sample {
+                    InputSample::HookKey(_) => context.visit().map(|visit| visit.receipt_proof()),
+                    InputSample::RawKey(_) => packet.foreground_at_receipt,
+                    _ => None,
+                };
+                let (window_geometry, window_monitor, additional) = routing_proof
+                    .map_or((Evidence::Unavailable(UnavailableReason::NotObserved), None, Vec::new()),
+                        |proof| context.window_routes_at(proof, qpc));
                 let requests = &mut self.provisional;
                 let source = self.source;
                 self.matcher.push(packet, timing.epoch, timing.time, receipt.tick_anchor,
                     |vk| scan_from_layout(vk, layout),
-                    |point| context.pointer_geometry_at(point, qpc),
-                    window_geometry,
-                    |change| requests.stage(change, source),
+                    |point| context.pointer_route_at(point, qpc),
+                    (Evidence::from_option(window_monitor, UnavailableReason::NotObserved), window_geometry),
+                    |change| requests.stage(change, source, &additional),
                 ).map_err(|_| unavailable("The input request ID counter overflowed"))?;
+                // The early request has already woken capture; cursor enrichment
+                // remains on this owner before the record can be published.
+                if sample_cursor { context.sample_cursor(true); }
             }
             HelperToCore::Progress(progress) => {
                 let before = receipt.clock.time(progress.before_qpc)?;
@@ -638,7 +698,6 @@ impl Receiver {
             }
         }
         self.source = source;
-        self.source_certificate = None;
         if source.is_some() {
             self.devices.ids.new_elevated_owner();
         }
@@ -652,31 +711,28 @@ impl Receiver {
         }
     }
 
-    pub fn accept_controls(&mut self, prefix: &ControlPrefix, receipt: Receipt) -> Result<(), ProbeError> {
-        for notice in prefix.notices() {
+    /// During Pause the previous prefix is already closed. Keep loss and
+    /// Resume evidence without adding paused commands to the next chord history.
+    pub fn accept_controls(&mut self, prefix: &ControlPrefix, receipt: Receipt, paused: bool) -> Result<bool, ProbeError> {
+        let mut resume_chord = false;
+        for record in &prefix.records {
+            for loss in [record.loss, record.stall].into_iter().flatten() {
+                self.overflow = true;
+                self.controls.note_loss(receipt.clock.time(loss.last)?);
+            }
+            let Some(notice) = record.notice else { continue };
+            resume_chord |= notice.outcome == ControlOutcome::ResumeRequested;
+            if paused { continue; }
             if matches!(notice.outcome, ControlOutcome::StartRequested)
                 || (notice.outcome == ControlOutcome::ResumeRequested && notice.activation.at <= receipt.boundary.qpc)
             {
                 self.controls.start_chord();
-            } else {
-                let at = receipt.clock.time(notice.activation.at)?;
-                let control = ControlNotice { virtual_key: notice.activation.virtual_key, message_tick: notice.activation.message_tick };
-                self.controls.confirm(control, at);
             }
-        }
-        if let Some(loss) = prefix.loss {
-            self.overflow = true;
-            self.controls.note_loss(receipt.clock.time(loss.last)?);
         }
         if let Some(before) = prefix.before {
             self.controls.progress(receipt.clock.time(before)?);
         }
-        if prefix.failed {
-            let unavailable_at = receipt.clock.time(receipt.qpc)?;
-            self.controls.note_loss(unavailable_at);
-            self.controls.progress(unavailable_at);
-        }
-        Ok(())
+        Ok(resume_chord)
     }
 
     pub fn inventory(&mut self, record: HelperToCore) {
@@ -701,9 +757,8 @@ impl Receiver {
         self.devices.keep(descriptor);
     }
 
-    pub fn finish_still_prefix(&mut self, through: SessionTimeUs) {
-        self.gate.resolve_confirmed(&mut self.provisional);
-        self.provisional.advance(SessionTimeUs(through.0.saturating_add(1)), false);
+    pub fn finish_still_prefix(&mut self, through: SessionTimeUs, closed: bool) {
+        self.provisional.advance(SessionTimeUs(through.0.saturating_add(1)), closed);
     }
 
     pub fn open_elevated_stills(&mut self, source: VisitBinding, before: SessionTimeUs) {
@@ -743,7 +798,7 @@ impl Receiver {
         if let Some(bound) = self.matcher.unresolved_before() {
             self.process_samples(|sampler, emit| sampler.advance(bound.min(admitted_through), emit));
         }
-        self.release_controls(self.sampled_before().map(|bound| bound.min(admitted_through)), admitted_through, false);
+        self.release_controls(admitted_through, false);
     }
 
     pub fn try_synchronize(&mut self, receipt: Receipt, now: SessionTimeUs, context: &Context<'_>) -> Result<(), ProbeError> {
@@ -780,13 +835,22 @@ impl Receiver {
     }
 
     pub fn recovered_synchronization(
-        &mut self, receipt: Receipt, completed: QpcTick, snapshot: screen_fix_protocol::ipc::elevated::HeldSnapshot,
+        &mut self, receipt: Receipt, started: QpcTick, completed: QpcTick, snapshot: screen_fix_protocol::ipc::elevated::HeldSnapshot,
         visit: Visit,
-    ) -> Result<(), ProbeError> {
+    ) -> Result<bool, ProbeError> {
         let at = receipt.clock.time(completed)?;
-        self.resync.visit = Some(visit);
-        self.matcher.stage_synchronization(completed, at, resync::from_snapshot(snapshot));
-        Ok(())
+        if self.resync.required && !self.resync.covers_gap(receipt.clock.time(started)?) {
+            return Ok(false);
+        }
+        let state = resync::from_snapshot(snapshot);
+        if self.resync.required {
+            self.install_synchronization(completed, at, state, Some(visit));
+        } else {
+            // Optional recovery of an unknown opening snapshot keeps its original admission.
+            self.resync.visit = Some(visit);
+            self.matcher.stage_synchronization(completed, at, state);
+        }
+        Ok(true)
     }
 
     pub fn note_native_gap(&mut self) { self.overflow = true; }
@@ -797,12 +861,21 @@ impl Receiver {
     pub fn note_elevated_loss(
         &mut self, reason: LossReason, gap: Option<ProducerGap>, before: QpcTick, receipt: Receipt,
     ) -> Result<(), ProbeError> {
+        if let Some(evidence) = Self::elevated_loss(reason, gap, before, receipt)? {
+            self.note_loss(evidence);
+        }
+        Ok(())
+    }
+
+    pub(super) fn elevated_loss(
+        reason: LossReason, gap: Option<ProducerGap>, before: QpcTick, receipt: Receipt,
+    ) -> Result<Option<LossEvidence>, ProbeError> {
         let (first_qpc, last_qpc) = gap.map_or((before, before), |gap| (gap.first_qpc, gap.last_qpc));
-        if last_qpc < receipt.boundary.qpc { return Ok(()); }
+        if last_qpc < receipt.boundary.qpc { return Ok(None); }
         let clipped = first_qpc < receipt.boundary.qpc;
         let first_qpc = first_qpc.max(receipt.boundary.qpc);
         let count = gap.map_or(LossCount::Unknown, |gap| native_count(gap, clipped));
-        self.gate.note_loss(LossEvidence {
+        Ok(Some(LossEvidence {
             reason, producer: gap.map(|gap| LossProducer::from(gap.producer)), count,
             scope: LossScope::Ordinary(LossRange {
                 first_t_us: receipt.clock.time(first_qpc)?,
@@ -810,8 +883,7 @@ impl Receiver {
                 source_seq: gap.map(|gap| [gap.first_sequence.0, gap.last_sequence.0]),
                 qpc: Some([first_qpc, last_qpc]),
             }),
-        });
-        Ok(())
+        }))
     }
 
     /// The helper drained and exited normally: every producer delivered its
@@ -881,8 +953,17 @@ impl Receiver {
             let at = receipt.clock.time(before)?;
             certified.map(|bound| bound.min(at))
         } else { certified };
-        self.gate.drain(context, output, &mut self.provisional, &mut self.blinds, receipt, through, certified, final_boundary)
+        let gap = self.gate.drain(context, output, &mut self.provisional, &mut self.blinds,
+            receipt, through, certified, final_boundary)?;
+        if !final_boundary && let Some(at) = gap {
+            // REL-2. Rebuild held state after publication loss, without replaying the lost input.
+            self.physical.invalidate();
+            self.request_sync(at);
+        }
+        Ok(())
     }
+
+    pub(super) fn needs_synchronization(&self) -> bool { self.resync.required }
 
     pub fn synchronization_qpc(&self) -> Option<QpcTick> {
         self.resync.synchronized
@@ -904,7 +985,6 @@ impl Receiver {
     pub fn reopen(&mut self, at: SessionTimeUs, hotkey: bool) {
         self.matcher.reopen();
         self.resync.reopen(at);
-        self.source_certificate = None;
         self.hook_health.reopen();
         self.provisional.clear_motion();
         self.controls.reopen(hotkey);
@@ -936,7 +1016,7 @@ impl Receiver {
             && let Some(step) = self.matcher.finish(limit)
         { self.consume(step); }
         self.process_samples(|sampler, emit| sampler.flush(emit));
-        self.release_controls(Some(cutoff), cutoff, true);
+        self.release_controls(cutoff, true);
         self.controls.close_interval(cutoff);
         self.physical.invalidate();
         let hook_before = self.elevated_hook_loss();
@@ -946,13 +1026,13 @@ impl Receiver {
         if hook_before.is_some() {
             // The elevated hook loss is a blind interval from the first missed receipt.
             let loss = self.hook_health.loss();
-            let lost: Vec<_> = [(loss.keyboard, Producer::KeyboardHook), (loss.pointer, Producer::PointerHook)]
-                .into_iter().filter_map(|(lost, producer)| lost.then_some(producer)).collect();
-            self.blinds.open_for(InputBlindReason::HookLost, self.hook_health.first_lost_at().unwrap_or(cutoff).min(close_at), &lost);
+            let lost = [(loss.keyboard, Producer::KeyboardHook), (loss.pointer, Producer::PointerHook)]
+                .into_iter().filter_map(|(lost, producer)| lost.then_some(producer));
+            self.blinds.open_for(InputBlindReason::HookLost, self.hook_health.first_lost_at().unwrap_or(cutoff).min(close_at), lost);
             self.blinds.close(InputBlindReason::HookLost, close_at);
-            self.gate.boundary(close_at, HeldBoundary::HookUnavailable, Selection::All);
+            self.gate.boundary(close_at, HeldBoundary::HookUnavailable, Selection::All, &mut self.provisional);
         }
-        self.gate.boundary(close_at, boundary, Selection::All);
+        self.gate.boundary(close_at, boundary, Selection::All, &mut self.provisional);
         let reason = |input: &PendingInput| if hook_before.is_some_and(|before| input.packet.receipt.qpc >= before) {
             LossReason::HookLost
         } else {
@@ -1001,8 +1081,8 @@ impl Receiver {
     fn consume(&mut self, step: InputStep) {
         match step {
             InputStep::Record(input) => {
-                // Absorbed records are represented by their row (raw motion stays
-                // for its evidence); cluster excess hooks count once, via the first row.
+                // Absorbed records are represented by their row. Cluster
+                // excess hooks count once, via the first row.
                 self.provisional.resolve_records(&input.absorbed);
                 if let Some(cluster) = input.cluster {
                     self.gate.note_suppressed(SuppressionClass::ClusterExcessHook, u64::from(cluster.excess_hooks));
@@ -1020,10 +1100,10 @@ impl Receiver {
                 if let InputSample::Hid(report) = &input.first.packet.sample && crate::capture::input::pen::continuity_uncertain(report) {
                     self.flush_motion();
                     let at = input.first.time.recv_t_us;
-                    self.release_controls(Some(at), at, true);
+                    self.release_controls(at, true);
                     self.physical.invalidate_pen(report.device);
                     self.gate.boundary(input.first.time.recv_t_us, HeldBoundary::HidReportUnavailable,
-                        Selection::PenDevice(report.device));
+                        Selection::PenDevice(report.device), &mut self.provisional);
                 }
                 if !elevated {
                     let prior_loss = self.hook_health.loss();
@@ -1040,7 +1120,6 @@ impl Receiver {
             InputStep::Gap(gap) if gap.producer == Producer::OptionalHid => {
                 // Optional HID loss keeps keyboard and pointer state.
                 self.overflow = true;
-                self.provisional.note_gap(gap);
                 self.note_gap_loss(gap);
                 self.gate.reset_optional_hid();
             }
@@ -1048,7 +1127,7 @@ impl Receiver {
                 self.overflow = true;
                 self.hook_health.reset_streaks();
                 self.flush_motion();
-                self.apply_gap(gap.first(), gap.last(), HeldBoundary::InputGap, [Some(gap)]);
+                self.apply_gap(gap.first(), gap.last(), HeldBoundary::InputGap);
                 self.note_gap_loss(gap);
             }
             InputStep::Undecidable { records, since } => {
@@ -1059,28 +1138,25 @@ impl Receiver {
             InputStep::DeviceRemoved { id, at } => {
                 self.flush_motion();
                 self.controls.note_loss(at);
-                self.release_controls(Some(at), at, true);
+                self.release_controls(at, true);
                 self.controls.close_interval(at);
                 self.physical.remove(id);
-                self.gate.boundary(at, HeldBoundary::DeviceRemoved, Selection::Removed(id));
+                self.gate.boundary(at, HeldBoundary::DeviceRemoved, Selection::Removed(id), &mut self.provisional);
                 // Held state is unknown from the removal until the next resync.
                 self.blinds.open(InputBlindReason::DeviceRemoved, at);
                 self.request_sync(at);
             }
             InputStep::Synchronize { state, at } => {
-                if self.flush_motion() {
-                    self.request_sync(at);
-                    return;
-                }
+                self.flush_motion();
                 self.blinds.close(InputBlindReason::DeviceRemoved, at);
-                self.release_controls(Some(at), at, true);
+                self.release_controls(at, true);
                 let omitted = self.controls.omitted_from_sync(state);
-                let mut edges = self.physical.synchronize(state, at);
+                let mut edges = self.physical.synchronize(state);
                 edges.retain(|edge| modifier_of(edge.edge.identity).is_none_or(|modifier| omitted & modifier_bit(modifier) == 0));
                 if let Some(visit) = self.resync.visit.take() {
                     let eligible_modifiers = !omitted;
                     self.gate.synchronize(at, visit,
-                        state.modifiers & eligible_modifiers, !state.modifiers & eligible_modifiers, edges);
+                        state.modifiers & eligible_modifiers, !state.modifiers & eligible_modifiers, edges, &mut self.provisional);
                 } else {
                     self.gate.note_suppressed(SuppressionClass::UnconfirmedSynchronization, edges.len() as u64);
                 }
@@ -1095,92 +1171,45 @@ impl Receiver {
 
     fn invalidate(&mut self, at: SessionTimeUs, through: SessionTimeUs, reason: HeldBoundary) {
         self.flush_motion();
-        self.apply_gap(at, through, reason, []);
+        self.apply_gap(at, through, reason);
     }
 
-    /// Invalidate held state over a loss from `at` through `through`. The
-    /// caller records the loss evidence of `gaps`.
-    fn apply_gap(
-        &mut self, at: SessionTimeUs, through: SessionTimeUs, reason: HeldBoundary,
-        gaps: impl IntoIterator<Item = Option<InputGap>>,
-    ) {
+    fn apply_gap(&mut self, at: SessionTimeUs, through: SessionTimeUs, reason: HeldBoundary) {
         self.controls.note_loss(through);
-        self.release_controls(Some(at), at, true);
-        for gap in gaps.into_iter().flatten() {
-            self.provisional.note_gap(gap);
-        }
+        self.release_controls(at, true);
         self.controls.close_interval(through);
         self.physical.invalidate();
-        self.gate.boundary(at, reason, Selection::All);
+        self.gate.boundary(at, reason, Selection::All, &mut self.provisional);
         self.request_sync(through);
     }
 
-    fn flush_motion(&mut self) -> bool {
+    fn flush_motion(&mut self) {
         self.process_samples(|sampler, emit| sampler.flush(emit))
     }
 
-    /// A failed batch cannot continue staging records with pre-gap snapshots.
-    /// Take unresolved sampler output once, preserving the earlier prefix,
-    /// then apply a single boundary
-    /// without re-entering either bounded queue.
     fn process_samples(
         &mut self, run: impl FnOnce(&mut MotionSampler, &mut dyn FnMut(Sampled)),
-    ) -> bool {
-        let mut losses = SampleLoss::default();
-        let requests = &mut self.provisional;
-        let controls = &mut self.controls;
+    ) {
         run(&mut self.sampler, &mut |sample| {
-            match sample {
-                Sampled::Retained(input) if losses.interval.is_none() => {
-                    if let Err(input) = controls.stage(input) {
-                        retire_lost(&mut losses, input, requests);
-                    }
-                }
-                Sampled::Thinned(mut input) if losses.interval.is_none() => {
+            let input = match sample {
+                Sampled::Retained(input) => input,
+                Sampled::Thinned(mut input) => {
                     input.motion_thinned = true;
-                    if let Err(input) = controls.stage(input) {
-                        retire_lost(&mut losses, input, requests);
-                    }
+                    input
                 }
-                Sampled::Retained(input) | Sampled::Dropped(input) | Sampled::Thinned(input) => {
-                    retire_lost(&mut losses, input, requests);
-                }
-
+                Sampled::Dropped(input) => return self.provisional.retire_input(input),
+            };
+            if let Some(displaced) = self.controls.stage(input) {
+                self.provisional.retire_input(displaced);
             }
         });
-        if losses.interval.is_none() {
-            return false;
-        }
-        for input in self.sampler.discard_pending() {
-            let at = input.receipt();
-            if losses.interval.is_some_and(|(first, _)| at < first) {
-                if let Err(input) = self.controls.stage(input) {
-                    retire_lost(&mut losses, input, &mut self.provisional);
-                }
-            } else {
-                retire_lost(&mut losses, input, &mut self.provisional);
-            }
-        }
-        let Some((first, _)) = losses.interval else { return false };
-        for input in self.controls.discard_from(first) {
-            retire_lost(&mut losses, input, &mut self.provisional);
-        }
-        let Some((first, last)) = losses.interval else { return false };
-        self.overflow = true;
-        self.hook_health.reset_streaks();
-        self.matcher.invalidate_through(last);
-        self.apply_gap(first, last, HeldBoundary::InputGap, losses.by_producer);
-        for evidence in losses.evidence() {
-            self.gate.note_loss(evidence);
-        }
-        true
     }
 
-    fn release_controls(&mut self, before: Option<SessionTimeUs>, at: SessionTimeUs, closing: bool) {
-        for classified in self.controls.release(before, at, closing) {
+    fn release_controls(&mut self, at: SessionTimeUs, closing: bool) {
+        for classified in self.controls.release(closing) {
             if let Some(boundary) = classified.boundary && (!closing || boundary.at <= at) {
                 self.gate.boundary(classified.input.receipt(),
-                    HeldBoundary::RecorderControl, Selection::Modifiers(boundary.modifiers));
+                    HeldBoundary::RecorderControl, Selection::Modifiers(boundary.modifiers), &mut self.provisional);
             }
             self.gate.push(classified, &mut self.provisional);
         }
@@ -1192,12 +1221,6 @@ impl Receiver {
 fn native_count(gap: ProducerGap, clipped: bool) -> LossCount {
     std::num::NonZeroU64::new(gap.last_sequence.0.saturating_sub(gap.first_sequence.0).saturating_add(1))
         .filter(|_| !clipped).map_or(LossCount::Unknown, LossCount::Known)
-}
-
-/// Record one input lost to staging pressure and retire its provisional requests.
-fn retire_lost(losses: &mut SampleLoss, input: HeldInput, requests: &mut ProvisionalRequests) {
-    losses.record(&input);
-    requests.retire_input(input);
 }
 
 fn scan_from_layout(vk: u16, layout: Option<u64>) -> Option<ScanCode> {
@@ -1262,3 +1285,7 @@ fn key_name(key: Key, layout: Option<u64>) -> Option<String> {
     };
     Some(fixed.to_owned())
 }
+
+#[cfg(all(test, feature="dev-log"))]
+#[path="origin_gap_tests.rs"]
+mod origin_gap_tests;

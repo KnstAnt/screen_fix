@@ -89,21 +89,16 @@ impl ConfirmedSave {
         Ok(Self { attempt, evidence, routing })
     }
 
-    /// A save observation can be requested only for a routed selected monitor.
-    pub(crate) fn for_monitor(&self, monitor: MonitorId) -> Option<SaveObservation> {
-        let SaveRouting::Monitors { monitors, basis } = &self.routing else {
-            return None;
-        };
-        if !monitors.as_slice().contains(&monitor) {
-            return None;
-        }
-        Some(SaveObservation {
+    /// Only monitors validated by new can produce a save observation.
+    pub(crate) fn observations(&self) -> Option<impl ExactSizeIterator<Item = SaveObservation> + '_> {
+        let SaveRouting::Monitors { monitors, basis } = &self.routing else { return None };
+        Some(monitors.as_slice().iter().map(move |&monitor| SaveObservation {
             save: self.evidence.id,
             kind: self.evidence.kind,
             time: self.evidence.time,
             monitor,
             basis: *basis,
-        })
+        }))
     }
 }
 
@@ -202,3 +197,30 @@ pub enum FixtureSaveError {
 }
 
 pub type FixtureSaveResult = Result<SaveId, FixtureSaveError>;
+
+#[test]
+fn fixture_observations_follow_the_original_route_and_time() {
+    let time = RecordTime { recv_t_us: crate::protocol::SessionTimeUs(51), source_t_us: None,
+        source_uncertainty_us: None, coarse: None };
+    let mut save = ConfirmedSave {
+        attempt: AttemptId::new("fixture-routing").unwrap(),
+        evidence: SaveEvidence { id: SaveId(7), time, kind: SaveKind::Final, source: ConfirmationSource::Fixture,
+            executable: ExecutableIdentity::new("fixture.exe").unwrap(), request: None },
+        routing: SaveRouting::Monitors {
+            monitors: BoundedList::new(vec![MonitorId(2), MonitorId(1)]).unwrap(),
+            basis: MonitorRoutingBasis::ApprovedWindowGeometry,
+        },
+    };
+    {
+        let mut routed = save.observations().unwrap();
+        assert_eq!(routed.len(), 2);
+        for id in [MonitorId(2), MonitorId(1)] {
+            let item = routed.next().unwrap();
+            assert_eq!((item.monitor(), item.time(), item.id()), (id, time, SaveId(7)));
+            assert_eq!((item.kind(), item.routing_basis()), (SaveKind::Final, MonitorRoutingBasis::ApprovedWindowGeometry));
+        }
+        assert!(routed.next().is_none());
+    }
+    save.routing = SaveRouting::Unavailable(UnavailableReason::NotObserved);
+    assert!(save.observations().is_none());
+}

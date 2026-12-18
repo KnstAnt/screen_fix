@@ -236,3 +236,107 @@ impl MessageTickAnchor {
 fn checked_i64(value: i128) -> Result<i64, ClockRangeError> {
     i64::try_from(value).map_err(|_| ClockRangeError::OutOfRange)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frequency(hz: u64) -> QpcFrequency {
+        QpcFrequency(NonZeroU64::new(hz).expect("a nonzero frequency"))
+    }
+
+    fn clock(origin: i64, hz: u64) -> ClockOrigin {
+        ClockOrigin { origin_qpc: QpcTick(origin), qpc_frequency: frequency(hz) }
+    }
+
+    /// A WGC stamp of `qpc`: the absolute 100 ns count, rounded down.
+    fn wgc_stamp(qpc: i64, hz: u64) -> i64 {
+        i64::try_from((i128::from(qpc) * 10_000_000).div_euclid(i128::from(hz))).expect("an i64 stamp")
+    }
+
+    #[test]
+    fn session_time_floor() {
+        // floor(-10^7 / 3 579 545) = -3; floor(-10^7 / 10^7) = -1.
+        for (hz, offset) in [(3_579_545, -3), (10_000_000, -1)] {
+            let clock = clock(1_000_000, hz);
+            assert_eq!(clock.time(QpcTick(1_000_000)), Ok(SessionTimeUs(0)));
+            // Pre-origin samples floor toward negative infinity, never to 0.
+            assert_eq!(clock.time(QpcTick(999_999)), Ok(SessionTimeUs(-1)));
+            assert_eq!(clock.offset_100ns(QpcTick(999_999)), Ok(offset));
+        }
+        // One second of a non-divisible frequency is exactly 10^6 µs.
+        assert_eq!(clock(5, 3_579_545).time(QpcTick(5 + 3_579_545)), Ok(SessionTimeUs(1_000_000)));
+    }
+
+    #[test]
+    fn wgc_time_not_after_receipt() {
+        for hz in [3_579_545_u64, 10_000_000] {
+            let origin = 7 * hz as i64 + 123;
+            let clock = clock(origin, hz);
+            for qpc in (origin - 50..origin + 50).chain([origin - 3 * hz as i64 - 1, origin + 5 * hz as i64 + 7]) {
+                let stamp = wgc_stamp(qpc, hz);
+                let receipt = clock.time(QpcTick(qpc)).expect("a receipt time");
+                assert!(clock.wgc_time(stamp).expect("a WGC time") <= receipt, "hz {hz} qpc {qpc}");
+                assert!(clock.wgc_offset_100ns(stamp).expect("an offset") <= clock.offset_100ns(QpcTick(qpc)).expect("an offset"));
+            }
+            // A QPC value whose 100 ns count is exact maps identically on both paths.
+            let exact = 9 * hz as i64;
+            assert_eq!(clock.wgc_offset_100ns(wgc_stamp(exact, hz)), clock.offset_100ns(QpcTick(exact)));
+            assert_eq!(clock.wgc_time(wgc_stamp(exact, hz)), clock.time(QpcTick(exact)));
+        }
+    }
+
+    #[test]
+    fn ticks_rounding() {
+        let f = frequency(3_579_545);
+        let nanosecond = Duration::from_nanos(1);
+        assert_eq!(f.ticks(nanosecond), Some(0));
+        assert_eq!(f.ticks_ceil(nanosecond), Some(1));
+        assert_eq!(f.ticks(Duration::from_secs(2)), Some(7_159_090));
+        assert_eq!(f.ticks_ceil(Duration::from_secs(2)), Some(7_159_090));
+        assert_eq!(f.ticks(Duration::MAX), None);
+        assert_eq!(f.ticks_ceil(Duration::MAX), None);
+        let below_second = f.duration(3_579_544);
+        assert!(below_second < Duration::from_secs(1) && below_second > Duration::from_nanos(999_999_000));
+        assert_eq!(f.duration(3_579_545), Duration::from_secs(1));
+        assert_eq!(frequency(10_000_000).ticks_to_us_ceil(1), 1);
+        assert_eq!(frequency(10_000_000).ticks_to_us_ceil(10), 1);
+        assert_eq!(frequency(10_000_000).ticks_to_us_ceil(11), 2);
+        assert_eq!(f.ticks_to_us_ceil(0), 0);
+    }
+
+    #[test]
+    fn message_tick_wrap() {
+        assert_eq!(MessageTickMs(0x10).delta_from(0xFFFF_FFF0), Some(32));
+        assert_eq!(MessageTickMs(0xFFFF_FFE0).delta_from(0xFFFF_FFF0), Some(-16));
+        assert_eq!(MessageTickMs(0x8000_0000).delta_from(0), None);
+        assert_eq!(MessageTickMs(0x7FFF_FFFF).delta_from(0), Some(i32::MAX));
+        assert_eq!(MessageTickMs(0x8000_0001).delta_from(0), Some(i32::MIN + 1));
+        // Only the low 32 bits of the 64-bit count take part.
+        assert_eq!(MessageTickMs(7).delta_from(0x3_0000_0005), Some(2));
+
+        let clock = clock(0, 10_000_000);
+        let anchor = MessageTickAnchor { qpc: QpcTick(10_000_000), tick64_ms: 0x1_FFFF_FFF0, qpc_bracket_ticks: 0 };
+        assert_eq!(anchor.coarse_estimate(clock, MessageTickMs(0x10)), Ok(SessionTimeUs(1_032_000)));
+        assert_eq!(anchor.coarse_estimate(clock, MessageTickMs(0xFFFF_FFE0)), Ok(SessionTimeUs(984_000)));
+        assert_eq!(anchor.coarse_estimate(clock, MessageTickMs(0x7FFF_FFF0)), Err(ClockRangeError::OutOfRange));
+    }
+
+    #[test]
+    fn bracket_and_interpolate() {
+        assert_eq!(QpcTick(i64::MIN).bracket(QpcTick(i64::MAX)), Ok((QpcTick(-1), u64::MAX)));
+        assert_eq!(QpcTick(i64::MAX).bracket(QpcTick(i64::MAX)), Ok((QpcTick(i64::MAX), 0)));
+        assert_eq!(QpcTick(10).bracket(QpcTick(13)), Ok((QpcTick(11), 3)));
+        assert_eq!(QpcTick(1).bracket(QpcTick(0)), Err(ClockRangeError::ReversedSample));
+
+        let start = UtcAnchor { qpc: QpcTick(100), utc_filetime_100ns: 1_000, qpc_bracket_ticks: 0 };
+        let end = UtcAnchor { qpc: QpcTick(200), utc_filetime_100ns: 2_000, qpc_bracket_ticks: 0 };
+        assert_eq!(start.interpolate_filetime(end, QpcTick(100)), Ok(1_000));
+        assert_eq!(start.interpolate_filetime(end, QpcTick(200)), Ok(2_000));
+        assert_eq!(start.interpolate_filetime(end, QpcTick(150)), Ok(1_500));
+        assert_eq!(start.interpolate_filetime(end, QpcTick(99)), Err(ClockRangeError::OutOfRange));
+        assert_eq!(start.interpolate_filetime(end, QpcTick(201)), Err(ClockRangeError::OutOfRange));
+        assert_eq!(end.interpolate_filetime(start, QpcTick(150)), Err(ClockRangeError::ReversedSample));
+        assert_eq!(start.interpolate_filetime(start, QpcTick(100)), Err(ClockRangeError::ReversedSample));
+    }
+}

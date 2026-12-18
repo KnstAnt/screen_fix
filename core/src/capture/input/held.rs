@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::protocol::{DeviceId, Evidence, SessionTimeUs, UnavailableReason, ipc::InputSample};
 
@@ -51,7 +51,6 @@ pub(crate) struct HeldSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SyntheticHeldEdge {
-    pub t_us: SessionTimeUs,
     pub edge: HeldEdge,
     pub reason: HeldBoundary,
 }
@@ -76,13 +75,22 @@ pub(crate) enum HeldBoundary {
     Pause,
     Stop,
     FocusChanged,
+    SuppressionEnd,
     RecorderControl,
     HookUnavailable,
     HidReportUnavailable,
     Synchronization,
 }
 
+// Captured before apply can upgrade an anonymous holding to a known device.
+// No identifiers, payloads or private receipt times travel with this diagnostic.
+#[cfg(feature = "dev-log")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ButtonPrior { None, Exact, Anonymous, Compatible, Ambiguous, Uncertain }
+
 pub(crate) struct HeldInput {
+    #[cfg(feature = "dev-log")]
+    pub button_prior: ButtonPrior,
     pub normalized: NormalizedInput,
     pub held: HeldSnapshot,
     pub edge: Option<HeldEdge>,
@@ -188,9 +196,31 @@ impl PhysicalHeld {
         };
         let edge = holding.map(|(holding, down)| HeldEdge { identity: HeldIdentity { device, holding }, down });
         let uncertain_edge = normalized.correlated.correlation == Correlation::Ambiguous && device.is_none();
+        #[cfg(feature = "dev-log")]
+        let mut button_prior = ButtonPrior::None;
         let repeat = match edge {
-            Some(edge) if !uncertain_edge => self.apply(edge),
-            Some(_) => Evidence::Unavailable(UnavailableReason::Ambiguous),
+            Some(edge) if !uncertain_edge => {
+                let prior = held_match(self.held.iter(), edge.identity);
+                #[cfg(feature = "dev-log")]
+                if matches!(edge.identity.holding, Holding::Button { .. }) {
+                    button_prior = match &prior {
+                        Err(_) => ButtonPrior::Ambiguous,
+                        Ok(None) => ButtonPrior::None,
+                        Ok(Some(old)) if old.device.is_none() => ButtonPrior::Anonymous,
+                        Ok(Some(old)) if *old == edge.identity => ButtonPrior::Exact,
+                        Ok(Some(_)) => ButtonPrior::Compatible,
+                    };
+                }
+                match prior {
+                    Ok(existing) => self.apply(edge, existing),
+                    Err(reason) => Evidence::Unavailable(reason),
+                }
+            }
+            Some(_) => {
+                #[cfg(feature = "dev-log")]
+                { button_prior = ButtonPrior::Uncertain; }
+                Evidence::Unavailable(UnavailableReason::Ambiguous)
+            }
             None => Evidence::Unavailable(UnavailableReason::Unsupported),
         };
         if let Action::Key(Key { virtual_key: VK_CAPITAL, down: true, .. }) = action {
@@ -202,6 +232,8 @@ impl PhysicalHeld {
         }
         let held = self.snapshot();
         HeldInput {
+            #[cfg(feature = "dev-log")]
+            button_prior,
             normalized, held, edge, repeat,
             held_motion: held.buttons != 0 || self.held.iter().any(|id| matches!(id.holding, Holding::PenTip { .. })),
             motion_thinned: false,
@@ -246,7 +278,7 @@ impl PhysicalHeld {
     /// Called only with a desktop/integrity-verified modifier/button snapshot.
     /// Ordinary keys retain any independently observed evidence.
     pub fn synchronize(
-        &mut self, synchronization: HeldSynchronization, t_us: SessionTimeUs,
+        &mut self, synchronization: HeldSynchronization,
     ) -> Vec<SyntheticHeldEdge> {
         let HeldSynchronization { modifiers, physical_buttons, swapped, caps_lock, keys } = synchronization;
         let prior = self.snapshot();
@@ -263,28 +295,28 @@ impl PhysicalHeld {
             let identity = HeldIdentity { device: None, holding: Holding::Key {
                 vk: modifier.vk(), scan: None, modifier: Some(modifier),
             } };
-            self.synchronize_one(identity, modifiers & bit != 0, prior.modifiers & bit != 0, t_us, &mut edges);
+            self.synchronize_one(identity, modifiers & bit != 0, prior.modifiers & bit != 0, &mut edges);
         }
         for physical in Button::ALL {
             let logical = physical.mapped(swapped);
             let identity = HeldIdentity { device: None, holding: Holding::Button { logical, physical: Some(physical) } };
             self.synchronize_one(
                 identity, physical_buttons & button_bit(physical) != 0, prior.buttons & button_bit(logical) != 0,
-                t_us, &mut edges,
+                &mut edges,
             );
         }
         edges
     }
 
     fn synchronize_one(
-        &mut self, identity: HeldIdentity, down: bool, previously_down: bool, t_us: SessionTimeUs,
+        &mut self, identity: HeldIdentity, down: bool, previously_down: bool,
         edges: &mut Vec<SyntheticHeldEdge>,
     ) {
         if down {
             self.held.insert(identity);
         }
         if down != previously_down {
-            edges.push(SyntheticHeldEdge { edge: HeldEdge { identity, down }, t_us, reason: HeldBoundary::Synchronization });
+            edges.push(SyntheticHeldEdge { edge: HeldEdge { identity, down }, reason: HeldBoundary::Synchronization });
         }
     }
 
@@ -297,14 +329,8 @@ impl PhysicalHeld {
         up
     }
 
-    fn apply(&mut self, edge: HeldEdge) -> Evidence<bool> {
+    fn apply(&mut self, edge: HeldEdge, existing: Option<HeldIdentity>) -> Evidence<bool> {
         let own = edge.identity;
-        let mut matching = self.held.iter().filter(|old| compatible(**old, own)).copied();
-        let existing = matching.next();
-        let ambiguous = matching.next().is_some();
-        if ambiguous {
-            return Evidence::Unavailable(UnavailableReason::Ambiguous);
-        }
         if edge.down {
             if let Some(old) = existing {
                 if old.device.is_none() && own.device.is_some() {
@@ -318,7 +344,7 @@ impl PhysicalHeld {
                 return Evidence::Unavailable(UnavailableReason::Blind);
             }
             self.held.insert(own);
-            let released = self.known_released.iter().find(|old| compatible(**old, own)).copied();
+            let released = unique_held(self.known_released.iter(), own);
             let known_up = match own.holding {
                 Holding::Key { modifier: Some(modifier), .. } => self.modifiers_known & modifier_bit(modifier) != 0,
                 Holding::Key { vk, modifier: None, .. } => self.take_key_up(vk),
@@ -350,50 +376,73 @@ impl PhysicalHeld {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publication { Held, PendingClose }
+
 #[derive(Default, Clone)]
 pub(crate) struct PublishedHeld {
-    held: BTreeSet<HeldIdentity>,
+    held: BTreeMap<HeldIdentity, Publication>,
 }
 
 impl PublishedHeld {
     /// The modifier and button masks of the published holdings.
     pub fn modifiers_and_buttons(&self) -> (u8, u8) {
-        masks(&self.held)
+        masks(self.held.keys())
     }
 
     pub fn buttons_down(&self) -> bool {
         self.modifiers_and_buttons().1 != 0
-            || self.held.iter().any(|id| matches!(id.holding, Holding::PenTip { .. }))
+            || self.held.keys().any(|id| matches!(id.holding, Holding::PenTip { .. }))
     }
 
     pub fn contains(&self, edge: HeldEdge) -> bool {
-        self.held.iter().filter(|old| compatible(**old, edge.identity)).take(2).count() == 1
+        unique_held(self.held.iter().filter_map(|(id, state)| (*state == Publication::Held).then_some(id)),
+            edge.identity).is_some()
+    }
+
+    /// Keep only a flag on a previously public press. Never store a private
+    /// timestamp, a new identity or a hidden re-press in the publication map.
+    pub fn defer_release(&mut self, input: &HeldInput) {
+        let Some(edge) = input.edge else { return };
+        if edge.down || !matches!(edge.identity.holding, Holding::Key { .. } | Holding::Button { .. })
+            || matches!(input.repeat, Evidence::Unavailable(UnavailableReason::Ambiguous)) {
+            return;
+        }
+        if let Some(id) = unique_held(self.held.keys(), edge.identity)
+            && let Some(state) = self.held.get_mut(&id) {
+            *state = Publication::PendingClose;
+        }
+    }
+
+    pub fn finish_suppression(&mut self) -> Vec<SyntheticHeldEdge> {
+        if !self.held.values().any(|state| *state == Publication::PendingClose) {
+            return Vec::new();
+        }
+        self.close(HeldBoundary::SuppressionEnd, |_| true)
     }
 
     /// Call after a successful, approved edge publication. Repeats share
     /// the existing published holding.
     pub fn published(&mut self, edge: HeldEdge) {
         if edge.down {
-            if self.held.len() < MAX_HELD && !self.held.iter().any(|old| compatible(*old, edge.identity)) {
-                self.held.insert(edge.identity);
+            if self.held.len() < MAX_HELD && !self.held.keys().any(|old| compatible(*old, edge.identity)) {
+                self.held.insert(edge.identity, Publication::Held);
             }
-        } else {
-            let mut candidates = self.held.iter().filter(|old| compatible(**old, edge.identity)).copied();
-            if let Some(old) = candidates.next() && candidates.next().is_none() {
-                self.held.remove(&old);
-            }
+        } else if let Some(old) = unique_held(self.held.keys(), edge.identity) {
+            self.held.remove(&old);
         }
     }
 
     pub fn close(
-        &mut self, t_us: SessionTimeUs, reason: HeldBoundary, selection: impl Fn(HeldIdentity) -> bool,
+        &mut self, reason: HeldBoundary, selection: impl Fn(HeldIdentity) -> bool,
     ) -> Vec<SyntheticHeldEdge> {
         let mut closed = Vec::new();
-        self.held.retain(|identity| {
-            if !selection(*identity) {
+        self.held.retain(|identity, state| {
+            if (reason == HeldBoundary::SuppressionEnd && *state != Publication::PendingClose)
+                || !selection(*identity) {
                 return true;
             }
-            closed.push(SyntheticHeldEdge { t_us, edge: HeldEdge { identity: *identity, down: false }, reason });
+            closed.push(SyntheticHeldEdge { edge: HeldEdge { identity: *identity, down: false }, reason });
             false
         });
         closed
@@ -412,6 +461,19 @@ fn masks<'a>(held: impl IntoIterator<Item = &'a HeldIdentity>) -> (u8, u8) {
         }
     }
     (modifiers, buttons)
+}
+
+/// Missing evidence is compatible, but never breaks a tie between devices.
+pub(crate) fn unique_held<'a>(ids: impl Iterator<Item = &'a HeldIdentity>, target: HeldIdentity) -> Option<HeldIdentity> {
+    held_match(ids, target).ok().flatten()
+}
+
+fn held_match<'a>(ids: impl Iterator<Item = &'a HeldIdentity>, target: HeldIdentity)
+    -> Result<Option<HeldIdentity>, UnavailableReason>
+{
+    let mut candidates = ids.copied().filter(|id| compatible(*id, target));
+    let first = candidates.next();
+    if candidates.next().is_some() { Err(UnavailableReason::Ambiguous) } else { Ok(first) }
 }
 
 pub(super) fn compatible(left: HeldIdentity, right: HeldIdentity) -> bool {
@@ -444,3 +506,110 @@ pub(crate) fn modifiers_in(bits: u8) -> Vec<Modifier> {
 pub(crate) fn buttons_in(bits: u8) -> Vec<Button> {
     Button::ALL.into_iter().filter(|button| bits & button_bit(*button) != 0).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{super::test_support::{hook_key, hook_pointer, observe}, *};
+
+    /// `LLKHF_EXTENDED`, and `WM_LBUTTONDOWN` of the pointer hook.
+    const EXTENDED: u32 = 0x01;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+
+    #[test]
+    fn r17_elevated_split_held_after_interruption() {
+        for reason in [HeldBoundary::FocusChanged, HeldBoundary::InputGap, HeldBoundary::Pause, HeldBoundary::Stop] {
+            for down in [false, true] {
+                let mut physical = PhysicalHeld::default();
+                let mut published = PublishedHeld::default();
+                let shift = || hook_key(0xa0, 0x2a, 0);
+                let first = observe(&mut physical, shift(), 10, None);
+                let bit = physical.snapshot().modifiers;
+                assert_ne!(bit, 0);
+                published.published(first.edge.unwrap());
+                physical.invalidate();
+                assert_eq!(published.close(reason, |_| true).len(), 1);
+                assert_eq!(published.modifiers_and_buttons(), (0, 0));
+                assert_eq!(physical.snapshot().modifiers_known, 0);
+                if matches!(reason, HeldBoundary::Stop) { continue; }
+                let edges = physical.synchronize(HeldSynchronization {
+                    modifiers: if down { bit } else { 0 }, physical_buttons: 0,
+                    swapped: false, caps_lock: false, keys: [0; 4],
+                });
+                assert_eq!(edges.len(), usize::from(down));
+                for edge in edges { published.published(edge.edge); }
+                assert_eq!(published.modifiers_and_buttons().0, if down { bit } else { 0 });
+                assert_eq!(observe(&mut physical, shift(), 20, None).repeat, Evidence::Observed(down));
+            }
+        }
+    }
+
+    #[test]
+    fn r17_click_837_release_is_device_scoped() {
+        let mut physical = PhysicalHeld::default();
+        let mut published = PublishedHeld::default();
+        let mut up = observe(&mut physical, hook_key(0x41, 0x1e, 0x80), 1, None);
+        let mut down = up.edge.unwrap();
+        down.down = true;
+        down.identity.device = Some(DeviceId(1));
+        published.published(down);
+        let mut other = down;
+        other.identity.device = Some(DeviceId(2));
+        published.published(other);
+        // Hook alone cannot select one of two matching keyboards.
+        published.defer_release(&up);
+        assert!(published.finish_suppression().is_empty());
+        up.edge = Some(HeldEdge { down: false, ..down });
+        published.defer_release(&up);
+        published.defer_release(&up);
+        assert!(!published.contains(down) && published.contains(other));
+        assert_eq!(published.finish_suppression(), [SyntheticHeldEdge {
+            edge: up.edge.unwrap(), reason: HeldBoundary::SuppressionEnd,
+        }]);
+        assert!(published.finish_suppression().is_empty());
+        assert!(published.contains(other));
+    }
+
+    fn companion(flags: u32) -> InputSample { hook_key(0xa2, 0x21d, flags) }
+    fn right_alt(flags: u32) -> InputSample { hook_key(0xa5, 0x38, EXTENDED | flags) }
+
+    fn alt_gr(first: InputSample, second: InputSample, apart_us: i64) -> bool {
+        let mut held = PhysicalHeld::default();
+        observe(&mut held, first, 0, None);
+        observe(&mut held, second, apart_us, None).held.alt_gr
+    }
+
+    #[test]
+    fn altgr_and_boundaries() {
+        // The companion and the right Alt within 20 000 µs, in either order.
+        assert!(alt_gr(companion(0), right_alt(0), 20_000));
+        assert!(!alt_gr(companion(0), right_alt(0), 20_001));
+        assert!(alt_gr(right_alt(0), companion(0), 20_000));
+        assert!(!alt_gr(right_alt(0), companion(0), 20_001));
+        // Releasing either ends it.
+        for release in [right_alt(LLKHF_UP), companion(LLKHF_UP)] {
+            let mut held = PhysicalHeld::default();
+            observe(&mut held, companion(0), 0, None);
+            assert!(observe(&mut held, right_alt(0), 1_000, None).held.alt_gr);
+            assert!(!observe(&mut held, release, 2_000, None).held.alt_gr);
+        }
+
+        // A pause closes the selected published holdings with synthetic releases.
+        let mut held = PhysicalHeld::default();
+        let shift = observe(&mut held, hook_key(0xa0, 0x2a, 0), 0, None).edge.expect("a shift edge");
+        let button = observe(&mut held, hook_pointer(WM_LBUTTONDOWN, 0), 1_000, None).edge.expect("a button edge");
+        let mut published = PublishedHeld::default();
+        published.published(shift);
+        published.published(button);
+        let keys = published.close(HeldBoundary::Pause, |identity| matches!(identity.holding, Holding::Key { .. }));
+        assert_eq!(keys, [SyntheticHeldEdge {
+            edge: HeldEdge { identity: shift.identity, down: false }, reason: HeldBoundary::Pause,
+        }]);
+        assert_eq!(published.modifiers_and_buttons(), (0, button_bit(Button::Left)));
+        assert_eq!(published.close(HeldBoundary::Pause, |_| true).len(), 1);
+        assert!(!published.buttons_down());
+    }
+}
+
+#[cfg(test)]
+#[path = "pairing_tests.rs"]
+mod pairing_tests;

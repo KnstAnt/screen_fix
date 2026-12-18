@@ -23,11 +23,13 @@ mod normalize;
 pub(crate) mod pen;
 pub(crate) mod publication;
 mod sampling;
-pub(crate) use control::{ClassifiedControlInput, ControlChords, ControlDisposition, ControlNotice, modifier_of};
+#[cfg(test)]
+pub(crate) mod test_support;
+pub(crate) use control::{ClassifiedControlInput, ControlChords, ControlDisposition, modifier_of};
 pub(crate) use evidence::NormalizedInput;
 pub(crate) use held::{
     HeldBoundary, HeldIdentity, HeldInput, Holding, HeldSynchronization, PhysicalHeld, PublishedHeld, SyntheticHeldEdge,
-    button_bit, buttons_in, modifier_bit, modifiers_in,
+    button_bit, buttons_in, modifier_bit, modifiers_in, unique_held,
 };
 pub(crate) use matching::injected_hook;
 pub(crate) use matching::{CorrelatedInput, Correlation, Discarded, PenPromotion, InputGap, InputMatcher, InputStep, ProvisionalInputChange};
@@ -44,6 +46,7 @@ pub(crate) struct PendingInput {
     pub packet: Arc<CollectedInput>,
     pub part: u8,
     pub action: Action,
+    pub monitor: Evidence<MonitorId>,
     pub geometry: Evidence<GeometryId>,
     pub observation: Option<ObservationId>,
     pub pen_transition: Option<bool>,

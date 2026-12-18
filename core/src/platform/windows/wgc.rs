@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -42,11 +42,26 @@ const BORDERLESS_ACCESS_POLL: Duration = Duration::from_millis(10);
 /// Start capture in the monitor's color mode. HDR is tone-mapped from FP16
 /// only with a known SDR white level; otherwise, or when FP16 is rejected,
 /// it uses the system BGRA8 conversion (VID-8).
+mod returns;
+mod intake;
+pub(super) use intake::{Capture, BorrowedFrame};
+type FaultHandler = Arc<dyn Fn(&ProbeError) + Send + Sync>;
+
 pub(super) fn start_monitor(
     item: GraphicsCaptureItem, device: &ID3D11Device, size: SizeInt32,
     hdr: bool, white_known: bool, borderless: bool,
+    monitor: crate::protocol::MonitorId, generation: u64, notify: super::pipeline::Notify,
+    worker: Option<&super::controller::WorkerSession>,
 ) -> Result<(Capture, CaptureColor, Option<i32>), ProbeError> {
-    with_color_fallback(hdr, white_known, |format| Capture::start(item.clone(), device, size, format, borderless))
+    let fault: Option<FaultHandler> = worker.map(|worker| {
+        let worker = worker.clone();
+        Arc::new(move |error: &ProbeError| {
+            use crate::{package::diagnostics::FailureComponent, session::fault::FaultReport};
+            worker.report_fault(FaultReport::attempt(&error.to_error(FailureComponent::Capture)));
+            worker.request_stop();
+        }) as FaultHandler
+    });
+    Capture::start(item, device.clone(), size, hdr, white_known, borderless, monitor, generation, notify, fault)
 }
 
 /// The VID-8 color rule: FP16 for an HDR monitor with a known SDR white
@@ -85,23 +100,23 @@ fn format_rejection(error: &ProbeError) -> Option<i32> {
         && matches!(code, E_INVALIDARG | E_NOTIMPL | DXGI_ERROR_UNSUPPORTED)).then_some(code.0)
 }
 
-pub(super) struct Capture {
+struct NativeCapture {
     item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: Option<GraphicsCaptureSession>,
     device: IDirect3DDevice,
     arrival_token: Option<i64>,
     closed_token: Option<i64>,
-    item_closed: Arc<AtomicBool>,
     pub size: SizeInt32,
     pub border_visible: bool,
     pool_closed: bool,
 }
 
-impl Capture {
+impl NativeCapture {
     fn start(
         item: GraphicsCaptureItem, device: &ID3D11Device, size: SizeInt32,
         format: DirectXPixelFormat, borderless_allowed: bool,
+        signals: Arc<intake::Signals>,
     ) -> Result<Self, ProbeError> {
         let dxgi: IDXGIDevice = stage(device.cast(), "Get the DXGI device")?;
         let winrt = stage(unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }, "Create the WinRT capture device")?;
@@ -110,22 +125,20 @@ impl Capture {
             "Create the free-threaded WGC frame pool")?;
         let mut capture = Self {
             item, pool, session: None, device, arrival_token: None, closed_token: None,
-            item_closed: Arc::new(AtomicBool::new(false)), size, border_visible: true, pool_closed: false,
+            size, border_visible: true, pool_closed: false,
         };
-        let wake = thread::current();
+        let arrival = signals.clone();
         capture.arrival_token = Some(stage(capture.pool.FrameArrived(
             &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
-                wake.unpark();
+                arrival.arrival();
                 Ok(())
             })
         ), "Subscribe to WGC frame availability")?);
 
-        let wake = thread::current();
-        let item_closed = Arc::clone(&capture.item_closed);
+        let closed = signals;
         capture.closed_token = Some(stage(capture.item.Closed(
             &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-                item_closed.store(true, Ordering::Release);
-                wake.unpark();
+                closed.close();
                 Ok(())
             })
         ), "Subscribe to WGC item closure")?);
@@ -140,36 +153,13 @@ impl Capture {
         Ok(capture)
     }
 
-    pub fn item_closed(&self) -> bool {
-        self.item_closed.load(Ordering::Acquire)
-    }
-
-    pub fn newest(&self) -> Result<Option<BorrowedFrame>, ProbeError> {
-        let mut newest = None;
-        // Fixed upper bound even if the producer replenishes while draining.
-        for _ in 0..POOL_BUFFERS {
-            let frame = match self.pool.TryGetNextFrame() {
-                Ok(frame) => frame,
-                // The native empty result is a null interface with a success HRESULT.
-                Err(error) if error.code().is_ok() => break,
-                Err(error) => return stage(Err(error), "Get the next WGC frame"),
-            };
-            let mut borrowed = BorrowedFrame { frame: Some(frame), received: QpcTick(0) };
-            borrowed.received = clock::qpc()?;
-            if let Some(old) = newest.replace(borrowed) {
-                old.close()?;
-            }
-        }
-        Ok(newest)
-    }
-
     pub fn reconfigure(&mut self, size: SizeInt32, hdr: bool, white_known: bool) -> Result<(CaptureColor, Option<i32>), ProbeError> {
         let ((), color, fallback) = with_color_fallback(hdr, white_known, |format| self.recreate(size, format))?;
         Ok((color, fallback))
     }
 
     fn recreate(&mut self, size: SizeInt32, format: DirectXPixelFormat) -> Result<(), ProbeError> {
-        // BorrowedFrame never escapes a single capture-thread iteration.
+        // Intake drains every lease before entering this generation barrier.
         setup(self.pool.Recreate(&self.device, format, POOL_BUFFERS, size), "Recreate the WGC frame pool")?;
         self.size = size;
         Ok(())
@@ -187,46 +177,38 @@ impl Capture {
             stage(self.item.RemoveClosed(token), "Unsubscribe from WGC item closure")
         });
         let session = self.session.take().map_or(Ok(()), |session| {
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("wgc_close", "phase=callback_removal_finished arrival_ok={} closed_ok={}", arrival.is_ok(), closed.is_ok());
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("wgc_session_close");
             stage(session.Close(), "Close the WGC session")
         });
         let pool = if self.pool_closed {
             Ok(())
         } else {
             self.pool_closed = true;
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("wgc_close", "phase=before_pool_close session_ok={}", session.is_ok());
+            #[cfg(feature = "dev-log")]
+            let _cpu = super::gpu_diagnostics::Cpu::new("wgc_pool_close");
             stage(self.pool.Close(), "Close the WGC frame pool")
         };
         arrival.and(closed).and(session).and(pool)
     }
 }
 
-impl Drop for Capture {
+impl Drop for NativeCapture {
     fn drop(&mut self) {
         let _ = self.close_resources();
     }
 }
 
-pub(super) struct BorrowedFrame {
-    frame: Option<Direct3D11CaptureFrame>,
-    pub received: QpcTick,
-}
-
-impl BorrowedFrame {
-    fn frame(&self) -> Result<&Direct3D11CaptureFrame, ProbeError> {
-        self.frame.as_ref().ok_or_else(|| unavailable("The WGC frame lease is closed"))
-    }
-
-    pub fn source_100ns(&self) -> Result<i64, ProbeError> {
-        Ok(stage(self.frame()?.SystemRelativeTime(), "Read the WGC source timestamp")?.Duration)
-    }
-
-    pub fn with_texture<T>(
-        &self, expected: SizeInt32, format: DXGI_FORMAT, copy: impl FnOnce(&ID3D11Texture2D) -> Result<T, ProbeError>,
-    ) -> Result<Option<T>, ProbeError> {
-        let frame = self.frame()?;
-        let size = stage(frame.ContentSize(), "Read the WGC frame bounds")?;
-        if size != expected {
-            return Ok(None);
-        }
+fn with_texture<T>(
+    frame: &Direct3D11CaptureFrame, size: SizeInt32, format: DXGI_FORMAT,
+    copy: impl FnOnce(&ID3D11Texture2D) -> Result<T, ProbeError>,
+) -> Result<Option<T>, ProbeError> {
+        #[cfg(feature = "dev-log")]
+        let access_timer = super::gpu_diagnostics::Cpu::new("wgc_texture_access");
         let surface = stage(frame.Surface(), "Get the WGC frame surface")?;
         let access: IDirect3DDxgiInterfaceAccess = stage(surface.cast(), "Get DXGI access to the WGC surface")?;
         let texture: ID3D11Texture2D = stage(unsafe { access.GetInterface() }, "Get the WGC texture")?;
@@ -240,20 +222,9 @@ impl BorrowedFrame {
         if description.Format != format {
             return Err(unavailable("The WGC surface pixel format differs from the configured pool format"));
         }
+        #[cfg(feature = "dev-log")]
+        drop(access_timer);
         copy(&texture).map(Some)
-    }
-
-    pub fn close(mut self) -> Result<(), ProbeError> {
-        self.frame.take().map_or(Ok(()), |frame| stage(frame.Close(), "Return the borrowed frame to WGC"))
-    }
-}
-
-impl Drop for BorrowedFrame {
-    fn drop(&mut self) {
-        if let Some(frame) = self.frame.take() {
-            let _ = frame.Close();
-        }
-    }
 }
 
 pub(super) fn request_borderless() -> bool {
@@ -278,3 +249,6 @@ pub(super) fn request_borderless() -> bool {
         }
     }
 }
+
+#[cfg(test)]
+mod e1_tests;

@@ -4,7 +4,7 @@ compile_error!("Screen Fix supports only Windows.");
 mod app;
 
 // The development log writes timing details into every attempt directory and
-// must never ship in a signed release (`dev-log` is on by default for testing).
+// must never ship in a signed release (`dev-log` is explicitly enabled for testing).
 #[cfg(all(feature = "elevated-release", feature = "dev-log"))]
 compile_error!("Build releases with `--no-default-features --features elevated-release`: `dev-log` must not ship.");
 

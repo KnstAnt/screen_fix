@@ -1,10 +1,13 @@
 mod busy;
+#[cfg(feature = "dev-log")]
+mod refresh_diagnostics;
 mod clipboard_staging;
-mod cursor;
+pub(super) mod cursor;
 mod events;
+pub(super) use events::{Foreground, ForegroundInbox};
 mod elevated;
 mod frame_policy;
-pub(super) use frame_policy::{ApprovalReadError, ELEVATED_FRAME_WAIT_US, FrameApproval, FramePolicy, Transition};
+pub(super) use frame_policy::{ELEVATED_FRAME_WAIT_US, FrameApproval, FramePolicy, BanSnapshot, MediaBans, MediaPolicy, MediaProgress, MediaSnapshot, Transition};
 mod hung;
 mod ime;
 pub(super) use ime::State as ImeState;
@@ -37,7 +40,6 @@ use crate::{
     devlog::devlog,
     capture::{context::{BusyLevel, InputSettings, TextTarget}, save::SaveWindowContext},
     config::ResolvedCaptureConfig,
-    package::metadata::AttemptLayout,
     package::outcome::{LossEvidence, LossProducer, LossReason},
     package::row::MessageTick,
     protocol::{BoundedList, ClockOrigin, CoarseTime, Evidence, FocusGeneration, GeometryId, MonitorId, PhysicalPoint, QpcTick, RequestId, SessionTimeUs, WindowId, ipc::{ForegroundAtReceipt, ProcessInstance}},
@@ -79,6 +81,10 @@ impl ExecutableVersions {
     }
 }
 
+pub(super) fn same_pointer_visit(a: VisitBinding, b: VisitBinding) -> bool {
+    VisitBinding { focus_generation: b.focus_generation, focus_revision: b.focus_revision, ..a } == b
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Visit {
     pub generation: FocusGeneration,
@@ -90,6 +96,17 @@ pub(super) struct Visit {
 }
 
 impl Visit {
+    /// Pointer dispatch and reuse share the same foreground and grant scope.
+    pub fn same_pointer_target(previous: Option<Self>, current: Option<Self>) -> bool {
+        previous.zip(current).is_some_and(|(a, b)| {
+            a.foreground == b.foreground && match (a.elevated, b.elevated) {
+                (None, None) => true,
+                (Some((a, _)), Some((b, _))) => same_pointer_visit(a, b),
+                _ => false,
+            }
+        })
+    }
+
     pub fn is_elevated(self) -> bool { self.elevated.is_some() }
 
     pub fn elevated_binding(self) -> Option<VisitBinding> { self.elevated.map(|(binding, _)| binding) }
@@ -248,11 +265,39 @@ enum AccessUnknown {
 /// Open and unwritten suppression intervals; a further one extends the last.
 const SUPPRESSION_LIMIT: usize = 32;
 
+/// Retain the newest arrivals in FIFO order.
+pub(super) fn stage_latest<T>(queue: &mut VecDeque<T>, limit: usize, item: T) {
+    if queue.len() == limit { queue.pop_front(); }
+    queue.push_back(item);
+}
+
 /// Context losses waiting for the context journal, at most one per reason (C3).
 #[derive(Default)]
 struct Losses(Vec<(LossReason, LossSpan)>);
 
 impl Losses {
+    fn begin_countdown_drain(&mut self, observed_at: QpcTick) {
+        self.0.retain(|(_, span)| span.last >= observed_at);
+    }
+
+    fn close_pending(&mut self, pending: [Option<LossSpan>; 2], cutoff: QpcTick) {
+        // Filter sources before merging. A later source cannot enlarge an earlier gap.
+        self.0.retain(|(_, span)| span.first <= cutoff);
+        for span in pending.into_iter().flatten().filter(|span| span.first <= cutoff) {
+            self.note(LossReason::NotificationOverflow, span);
+        }
+    }
+
+    fn clipboard_before_resume(&mut self, end: QpcTick) -> Option<LossSpan> {
+        self.0.iter().position(|(reason, span)| *reason == LossReason::ClipboardQueue && span.first < end)
+            .map(|index| self.0.remove(index).1)
+    }
+
+    fn take_notification_overflow(&mut self) -> Option<LossSpan> {
+        let index = self.0.iter().position(|(reason, _)| *reason == LossReason::NotificationOverflow)?;
+        Some(self.0.remove(index).1)
+    }
+
     fn note(&mut self, reason: LossReason, span: LossSpan) {
         if span.count == 0 { return; }
         match self.0.iter_mut().find(|(noted, _)| *noted == reason) {
@@ -294,6 +339,9 @@ struct NoticeScan {
 
 pub(super) struct Context<'a> {
     notifications: Notifications,
+    // Already counted in the ledger. The first ordinary snapshot must
+    // not borrow a WinEvent tick from a sequence with missing notices.
+    opening_loss: Option<LossSpan>,
     losses: Losses,
     /// Elevated TextEdit losses waiting to become typed input losses (I7).
     text_losses: Losses,
@@ -305,72 +353,105 @@ pub(super) struct Context<'a> {
     elevated: elevated::Observations,
     ime: ime::Reader,
     last_ime_focus: Option<(FocusGeneration, ImeState)>,
-    future_text: Vec<uia_commits::Commit>,
+    future_text: VecDeque<uia_commits::Commit>,
     clipboard: ClipboardStaging,
     cursor: cursor::Tracker,
     busy: busy::Busy,
     executable_versions: ExecutableVersions,
-    cursor_completions: Vec<cursor::Completion>,
+    cursor_completions: VecDeque<cursor::Completion>,
     routes: DisplayRoutes<'a>,
-    future_notices: Vec<Notice>,
+    future_notices: VecDeque<Notice>,
     approvals: ApprovedProcesses<'a>,
     /// Foreground access per process, until its expiry.
     ordinary_access: VecDeque<(ProcessInstance, Instant, Result<screen_fix_elevated::ForegroundAccess, AccessUnknown>)>,
     scrubber: MetadataScrubber,
     timeline: VisitTimeline,
+    pub(super) input_cuts: Vec<crate::package::journal::InputRange>,
     hung: hung::Hung,
     observed_foreground_window: WindowId,
     observed_foreground: Option<WindowProcess>,
     next_sweep: Instant,
+    #[cfg(feature = "dev-log")]
+    refresh_diagnostics: refresh_diagnostics::History,
     started: bool,
 }
 
 impl<'a> Context<'a> {
-    pub fn start(layout: &AttemptLayout, config: &'a ResolvedCaptureConfig, topology: &'a display::topology::Topology,
-        executable_versions: ExecutableVersions) -> Result<Self, ProbeError> {
+    pub fn start(cursor_port: cursor::Port, config: &'a ResolvedCaptureConfig, topology: &'a display::topology::BufferTopology,
+        executable_versions: ExecutableVersions, foreground: ForegroundInbox) -> Result<Self, ProbeError> {
         let now = Instant::now();
         let scrubber = MetadataScrubber::new();
         let queries = Queries::start(scrubber.clone())?;
         let clipboard = ClipboardStaging::start(config)?;
         Ok(Self {
-            notifications: Notifications::start()?, losses: Losses::default(), text_losses: Losses::default(),
+            notifications: Notifications::start(foreground)?, opening_loss: None, losses: Losses::default(), text_losses: Losses::default(),
             health: Vec::new(), uia_lost: false,
             suppressions: Vec::new(), location: LocationLimiter::new(), queries, elevated: elevated::Observations::default(), ime: ime::Reader::spawn()?, last_ime_focus: None,
-            future_text: Vec::with_capacity(FUTURE_COMMIT_LIMIT),
-            clipboard, cursor: cursor::Tracker::start(layout)?, busy: busy::Busy::default(),
+            future_text: VecDeque::with_capacity(FUTURE_COMMIT_LIMIT),
+            clipboard, cursor: cursor::Tracker::start(cursor_port), busy: busy::Busy::default(),
             executable_versions,
-            cursor_completions: Vec::with_capacity(CURSOR_STAGING_LIMIT),
+            cursor_completions: VecDeque::with_capacity(CURSOR_STAGING_LIMIT),
             routes: DisplayRoutes::new(config, topology, now),
-            future_notices: Vec::with_capacity(FUTURE_NOTICE_LIMIT),
-            approvals: ApprovedProcesses::new(config.profile())?, ordinary_access: VecDeque::with_capacity(ACCESS_CACHE_LIMIT), scrubber,
-            timeline: VisitTimeline::new(),
+            future_notices: VecDeque::with_capacity(FUTURE_NOTICE_LIMIT),
+            approvals: ApprovedProcesses::new(config.profile()), ordinary_access: VecDeque::with_capacity(ACCESS_CACHE_LIMIT), scrubber,
+            timeline: VisitTimeline::new(), input_cuts: Vec::new(),
             hung: hung::Hung::new(now), observed_foreground_window: WindowId(0),
             observed_foreground: None, next_sweep: now,
+            #[cfg(feature = "dev-log")] refresh_diagnostics: Default::default(),
             started: false,
         })
     }
 
-    pub fn pause(&mut self, at: QpcTick) -> Result<(), ProbeError> {
+    // Process the last ordinary notices before Pause resets the visit or Stop seals Input.
+    pub fn close_input_visit(&mut self, receipt: Receipt, end: QpcTick) -> Result<(), ProbeError> {
+        let Some(old) = self.timeline.current().filter(|v| !v.is_elevated()) else { return Ok(()) };
+        let (notices, lost) = self.take_notices(receipt, end);
+        let scan = self.scan_notices(&notices);
+        if (scan.invalidated || lost != 0 || self.queries.changed())
+            && let Some(cut) = ordinary_input_cut(receipt, old, self.timeline.swept(), end,
+                &notices, !scan.foreground && lost == 0)?
+        {
+            self.input_cuts.push(cut);
+        }
+        Ok(())
+    }
+
+    pub fn pause(&mut self, at: QpcTick) -> Result<u64, ProbeError> {
+        self.reset_visit(at, false)
+    }
+
+    pub(super) fn reset_visit(&mut self, at: QpcTick, focus_suspended: bool) -> Result<u64, ProbeError> {
+        self.discard_elevated_clipboard(None);
         let generation = self.timeline.reset(at)?;
         // The final drain before the pause wrote every interval up to the cutoff.
         self.suppressions.clear();
         self.location.reset();
         self.ordinary_access.clear();
-        self.queries.focus(generation, None, Instant::now())?;
+        self.queries.set_focus(generation, None, Instant::now(), focus_suspended)?;
         self.elevated = elevated::Observations::default();
         self.ime.focus_changed(None);
         self.last_ime_focus = None;
         self.future_text.clear();
-        self.clipboard.reset();
-        self.future_notices.clear();
-        self.cursor_completions.clear();
-        self.cursor.reset_observation();
+        self.opening_loss = None;
+        self.clipboard.pause(at);
+        let staged = self.cursor_completions.len();
+        self.cursor_completions.retain(|change| change.received() < at);
+        let discarded = (staged - self.cursor_completions.len()) as u64;
+        self.cursor.reset_observation(at);
         self.routes.reset();
         self.observed_foreground_window = WindowId(0);
         self.observed_foreground = None;
         self.busy = busy::Busy::default();
         self.started = false;
-        Ok(())
+        Ok(discarded)
+    }
+
+    pub fn stop_enrichment(&mut self) {
+        self.notifications.enrichment.request_stop();
+    }
+
+    pub fn enrichment_running(&self) -> bool {
+        self.notifications.enrichment.running()
     }
 
     pub fn close_hung_observation(&mut self) -> Vec<Value> {
@@ -378,18 +459,68 @@ impl<'a> Context<'a> {
         self.hung.close()
     }
 
-    pub fn discard_paused_notifications(&mut self) -> u64 {
-        let notifications = self.notifications.drain().count() as u64;
-        let lost = self.notifications.take_loss().map_or(0, |span| span.count);
-        let _ = self.cursor.results();
-        let clipboard = self.clipboard.discard_notices();
-        notifications.saturating_add(lost).saturating_add(clipboard)
+    pub fn discard_countdown_notifications(&mut self, observed_at: QpcTick) {
+        // This sample precedes the Starting admission read. Start may have
+        // opened since then, so keep equal and later receipts for normal intake.
+        // Staging can evict a retained receipt and merge it with an older
+        // loss of the same kind. Retire countdown losses before that merge.
+        self.losses.begin_countdown_drain(observed_at);
+        self.discard_paused_notifications(observed_at, observed_at);
+        std::mem::swap(&mut self.notifications.resumed, &mut self.future_notices);
+        for span in self.notifications.take_losses().into_iter().flatten() {
+            if span.last >= observed_at { self.losses.note(LossReason::NotificationOverflow, span); }
+        }
+        self.opening_loss = self.losses.0.iter().find_map(|(reason, span)|
+            (*reason == LossReason::NotificationOverflow).then_some(*span));
+    }
+
+    pub fn discard_paused_notifications(&mut self, start: QpcTick, end: QpcTick) -> u64 {
+        let windows = self.paused_window_notices(start, end);
+        windows.saturating_add(self.clipboard.paused_notices(start, end))
+    }
+
+    pub fn take_paused_clipboard_loss(&mut self, receipt: Receipt, end: QpcTick) -> Option<LossEvidence> {
+        let span = self.losses.clipboard_before_resume(end)?;
+        admitted_gap(LossReason::ClipboardQueue, span, receipt, end)
+    }
+
+    pub fn take_paused_window_loss(&mut self, receipt: Receipt, start: QpcTick, end: QpcTick, stopping: bool)
+        -> Result<Option<(LossEvidence, u64)>, ProbeError>
+    {
+        let [foreground, enrichment] = self.notifications.take_losses();
+        let deferred = self.losses.take_notification_overflow();
+        let (span, suppressed) = paused_window_losses([foreground, enrichment, deferred], start, end, stopping);
+        self.opening_loss = span.filter(|loss| !stopping && loss.last >= end);
+        #[cfg(feature = "dev-log")]
+        if let Some(span) = span {
+            crate::devlog::devlog!("pause_loss", "combined={span:?} suppressed={suppressed} opening_loss={} stopping={stopping}", self.opening_loss.is_some());
+        }
+        let Some(span) = span else { return Ok(None) };
+        let Some(count) = std::num::NonZeroU64::new(span.count) else { return Ok(None) };
+        let first = receipt.clock.time(span.first.max(receipt.clock.origin_qpc).min(end))?;
+        let last = receipt.clock.time(span.last.max(receipt.clock.origin_qpc).min(end))?;
+        let evidence = context_gap(LossReason::NotificationOverflow, span, count, first, last);
+        Ok(Some((evidence, suppressed)))
+    }
+
+    fn paused_window_notices(&mut self, start: QpcTick, end: QpcTick) -> u64 {
+        let mut count = 0u64;
+        self.future_notices.retain(|notice| {
+            retain_after_pause(notice.receipt, start, end, &mut count)
+        });
+        for notice in self.notifications.drain() {
+            if retain_after_pause(notice.receipt, start, end, &mut count) {
+                defer_notice(&mut self.future_notices, notice);
+            }
+        }
+        count
     }
 
     /// Drain the notice ring while an elevated epoch has no open visit, so
     /// that a stale overflow does not reach the next visit (D1). No visit
     /// observes these notices; a ring loss is still counted (C3).
     pub fn discard_unbound_notifications(&mut self) {
+        self.opening_loss = None;
         self.notifications.drain().for_each(|_| ());
         if let Some(span) = self.notifications.take_loss() {
             self.losses.note(LossReason::NotificationOverflow, span);
@@ -397,6 +528,9 @@ impl<'a> Context<'a> {
     }
 
     pub fn resume(&mut self) {
+        // These receipts belong to the reopened epoch. Elevated input must see
+        // them through its ordinary invalidation path before metadata replay.
+        std::mem::swap(&mut self.notifications.resumed, &mut self.future_notices);
         let now = Instant::now();
         self.next_sweep = now;
         self.routes.resume(now);
@@ -411,6 +545,7 @@ impl<'a> Context<'a> {
         let foreground = binding.foreground.into();
         let visit = Visit { generation, started_at: at, foreground,
             native: None, uia_blocked: None, elevated: Some((binding, focus)) };
+        self.discard_elevated_clipboard(None);
         self.timeline.activate(visit);
         self.elevated = elevated::Observations::default();
         self.queries.focus(visit.generation, Some(visit), Instant::now())?;
@@ -423,17 +558,12 @@ impl<'a> Context<'a> {
         if !self.notifications.running() {
             return Err(screen_fix_elevated::Failure::Witness);
         }
-        let mut invalidation: Option<Invalidation> = None;
-        if let Some(span) = self.notifications.take_loss() {
-            self.losses.note(LossReason::NotificationOverflow, span);
-            // A loss that ended before the visit opened hid none of its
-            // notices. A later loss may have hidden a foreground change, so
-            // the visit is revoked from its first possible notice (D1).
-            if span.last >= after {
-                invalidation = Some(Invalidation::Foreground(span.first.max(after)));
-            }
-        }
+        // The collector opens only after activation and a held read.
+        // Pre-activation losses cannot invalidate that later visit.
+        let mut invalidation = self.observation_loss(after, None)
+            .map(|span| Invalidation::Foreground(span.first.max(after)));
         for notice in self.notifications.drain() {
+            let notice = pin_notice(notice, receipt);
             if notice.receipt < after {
                 continue;
             }
@@ -445,7 +575,7 @@ impl<'a> Context<'a> {
             if !foreground && !focus_change {
                 // The collector reports the target's own notices.
                 if !target {
-                    defer_notice(&mut self.future_notices, &mut self.losses, notice);
+                    defer_notice(&mut self.future_notices, notice);
                 }
                 continue;
             }
@@ -486,31 +616,89 @@ impl<'a> Context<'a> {
         }
     }
 
-    pub fn poll(&mut self, receipt: Receipt, at: QpcTick, frame_policy: &FramePolicy) -> Result<Vec<Value>, ProbeError> {
+    pub fn poll(&mut self, receipt: Receipt, at: QpcTick, frame_policy: &FramePolicy,
+        source: impl FnOnce(crate::protocol::AdmissionEpoch) -> bool) -> Result<Vec<Value>, ProbeError> {
+        #[cfg(feature = "dev-log")]
+        {
+            let mut history = std::mem::take(&mut self.refresh_diagnostics);
+            let result = self.poll_inner(receipt, at, frame_policy, source, &mut history.begin());
+            self.refresh_diagnostics = history;
+            result
+        }
+        #[cfg(not(feature = "dev-log"))]
+        self.poll_inner(receipt, at, frame_policy, source)
+    }
+
+    fn poll_inner(&mut self, receipt: Receipt, at: QpcTick, frame_policy: &FramePolicy,
+        source: impl FnOnce(crate::protocol::AdmissionEpoch) -> bool,
+        #[cfg(feature = "dev-log")] refresh_trace: &mut refresh_diagnostics::Trace<'_>,
+    ) -> Result<Vec<Value>, ProbeError> {
         self.poll_health(at);
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("health");
         let origin = receipt.clock;
         if !self.notifications.running() {
             return Err(unavailable("A context notification owner exited unexpectedly"));
         }
-        let (notices, lost) = self.take_notices(receipt.boundary.qpc, at);
+        let (notices, lost) = self.take_notices(receipt, at);
+        #[cfg(feature = "dev-log")]
+        let notice_drained_at = notices.iter().any(|n| matches!(n.event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH))
+            .then(|| clock::qpc().ok().and_then(|qpc| origin.time(qpc).ok())).flatten();
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("take_notices");
         let mut output = Vec::new();
+        let approval_revision = frame_policy.event_revision();
+        let read_before = clock::qpc()?;
         let foreground = self.read_foreground();
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("read_foreground");
         // A foreground notice keeps the approval only when it names a window
         // of the approved process instance: a brief visit to another process
         // between two polls must still end it. The notice window is read now,
         // not at notice time: a window that is gone or reused reads as another
         // process or not at all, and so interrupts, the safe direction.
-        let interrupted = lost != 0 || notices.iter().any(|notice| match notice.event {
-            EVENT_SYSTEM_DESKTOPSWITCH => true,
-            EVENT_SYSTEM_FOREGROUND => foreground.approved.is_none_or(|approved| read_window(notice.window)
-                .is_none_or(|proof| proof.process != approved.process
-                    || notice.thread != 0 && proof.thread.get() != notice.thread)),
+        let interrupted = notices.iter().any(|notice| match notice.event {
+            EVENT_SYSTEM_DESKTOPSWITCH => {
+                #[cfg(feature = "dev-log")]
+                devlog!("approval_notice", "reason=desktop_switch");
+                true
+            }
+            EVENT_SYSTEM_FOREGROUND => {
+                let reason = match foreground.approved {
+                    None => Some("foreground_not_approved"),
+                    Some(approved) => match read_window(notice.window) {
+                        None => Some("notice_window_unreadable"),
+                        Some(proof) if proof.process != approved.process => Some("notice_other_process"),
+                        Some(proof) if notice.thread != 0 && proof.thread.get() != notice.thread => Some("notice_thread_mismatch"),
+                        Some(_) => None,
+                    },
+                };
+                #[cfg(feature = "dev-log")]
+                if let Some(reason) = reason { devlog!("approval_notice", "reason={reason}"); }
+                reason.is_some()
+            },
             _ => false,
         });
-        let observed_at = origin.time(clock::qpc()?)?;
-        if let Some(transition) = frame_policy.publish(foreground.approved, observed_at, receipt.boundary, interrupted)
-            && crate::devlog::ENABLED
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("validate_notices");
+        let read_after = clock::qpc()?;
+        let observed_at = origin.time(read_after)?;
+        let transition = frame_policy.publish_observed_for_source(foreground.approved,
+            crate::package::revocation::raw::Read { clock: origin, before: read_before, after: read_after },
+            receipt.boundary, interrupted, approval_revision, source);
+        #[cfg(feature = "dev-log")]
         {
+            let policy_return_at = notice_drained_at.and_then(|_| clock::qpc().ok().and_then(|qpc| origin.time(qpc).ok()));
+            refresh_trace.published(notices.len(), lost, interrupted);
+            for (index, notice) in notices.iter().enumerate().filter(|(_, n)| matches!(n.event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH)) {
+                let source = notice_interval(*notice, receipt).and_then(|(lo, hi)|
+                    Some((origin.time(lo).ok()?.0, origin.time(hi).ok()?.0)));
+                refresh_trace.notice_latency(index, if notice.event == EVENT_SYSTEM_FOREGROUND { "foreground" } else { "desktop_switch" },
+                    source, origin.time(notice.receipt).ok().map(|t| t.0), notice_drained_at.map(|t| t.0),
+                    policy_return_at.map(|t| t.0), interrupted, lost);
+            }
+        }
+        if let Some(transition) = transition && crate::devlog::ENABLED {
             Self::log_approval(&foreground, transition, observed_at);
         }
         let now = Instant::now();
@@ -521,37 +709,70 @@ impl<'a> Context<'a> {
         let approval_changed = self.timeline.current().map(|visit| visit.foreground) != foreground.approved;
         let foreground_changed = !self.started || approval_changed || foreground.window != self.observed_foreground_window
             || foreground.observed != self.observed_foreground || scan.foreground;
+        #[cfg(feature = "dev-log")]
+        if foreground_changed {
+            devlog!("foreground_boundary",
+                "stage=read sweep_us={:?} read_start_us={:?} read_end_us={} observed={} approved={}",
+                origin.time(at).ok().map(|t| t.0), origin.time(read_before).ok().map(|t| t.0),
+                observed_at.0, foreground.observed.is_some(), foreground.approved.is_some());
+        }
         self.observed_foreground_window = foreground.window;
         self.observed_foreground = foreground.observed;
         let hung_sampled = self.hung.poll(now, foreground_changed, foreground.window, &mut self.approvals, &mut output);
         if hung_sampled {
             self.queries.update_hung(&self.hung);
         }
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("scan_and_hung");
         self.routes.refresh(at, &mut output, display_changed);
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("routes");
         if sweep || foreground_changed || hung_sampled {
             let facts = PollFacts { foreground, invalidated, foreground_changed, display_changed };
+            let previous = self.timeline.current();
+            let verified = self.timeline.swept();
             let approved = self.sweep_foreground(&facts, now, at, origin, &mut output)?;
+            if let Some(old) = previous.filter(|visit| !visit.is_elevated())
+                && self.timeline.current().is_none_or(|visit| visit.generation != old.generation)
+            {
+                // A focus-only change affects keys and text, never an unrelated pointer action.
+                // UIA has no source timestamp. Bound it by the last verified observation.
+                let keys_only = !interrupted && approved.is_some_and(|new| new.process == old.foreground.process);
+                let end = self.timeline.focus_boundary().unwrap_or(at);
+                if let Some(cut) = ordinary_input_cut(receipt, old, verified, end, &notices, keys_only)? {
+                    self.input_cuts.push(cut);
+                }
+            }
             if foreground_changed {
                 let row = self.foreground_row(approved, &facts.foreground, &notices, lost, receipt)?;
                 output.push(row);
             }
         }
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("foreground_sweep");
         let process_hung = self.timeline.current().is_some_and(|visit| self.hung.contains(visit.foreground.process));
         output.extend(self.busy_row(process_hung, &notices, false, at, origin));
         output.extend(self.caret_change(&notices, receipt)?);
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("busy_and_caret");
         let cursor_notified = cursor_notified(&notices);
         self.notice_rows(notices, now, at, receipt, &mut output)?;
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("notice_rows");
         self.trailing_locations(now, at, &mut output)?;
-        if let Some(point) = self.queries.pointer_rest(now) && let Some(geometry) = self.routes.point_geometry(point) {
-            self.pointer_query(point, geometry, origin, at, None)?;
-        }
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("trailing_locations");
         self.sample_cursor(cursor_notified);
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("cursor_sample");
         self.ime.poll();
         let extras = queries::FocusExtras {
             cursor: self.cursor.current_hint(),
             ime: self.timeline.current().and_then(|visit| self.ime.focus_state(visit.generation)),
         };
         self.queries.poll(now, at, origin, Some(&extras), &mut output);
+        #[cfg(feature = "dev-log")]
+        refresh_trace.mark("ime_and_queries");
         self.cursor_rows(at, origin, &mut output);
         if let Some(visit) = self.timeline.current() && let Some(state) = self.ime.focus_state(visit.generation)
             && self.last_ime_focus != Some((visit.generation, state))
@@ -560,30 +781,42 @@ impl<'a> Context<'a> {
             output.push(json!({ "kind": "ime_state", "generation": visit.generation, "ime": state }));
         }
         self.started = true;
+        #[cfg(feature = "dev-log")]
+        refresh_trace.finish();
         Ok(output)
+    }
+
+    fn observation_loss(&mut self, after: QpcTick, opening: Option<LossSpan>) -> Option<LossSpan> {
+        let fresh = self.notifications.take_losses();
+        for span in fresh.into_iter().flatten() {
+            self.losses.note(LossReason::NotificationOverflow, span);
+        }
+        relevant_losses([opening, fresh[0], fresh[1]], after)
     }
 
     /// The deferred and new notices from the admission start through `at`,
     /// and the number lost. A later notice is deferred (C3).
-    fn take_notices(&mut self, start: QpcTick, at: QpcTick) -> (Vec<Notice>, u64) {
+    fn take_notices(&mut self, receipt: Receipt, at: QpcTick) -> (Vec<Notice>, u64) {
+        let start = receipt.boundary.qpc;
         let mut notices = Vec::new();
-        let ring_loss = self.notifications.take_loss();
-        let mut lost = ring_loss.map_or(0, |span| span.count);
-        if let Some(span) = ring_loss {
-            self.losses.note(LossReason::NotificationOverflow, span);
+        let opening = self.opening_loss.take();
+        let lost = self.observation_loss(start, opening).map_or(0, |span| span.count);
+        let mut is_future = |notice: Notice| {
+            if notice.receipt < start { return false; }
+            if notice.receipt > at { return true; }
+            notices.push(notice);
+            false
+        };
+        // Keep future receipts in their existing FIFO, including when a poll
+        // finds no new events. Due deferred notices precede newly read ones.
+        self.future_notices.retain_mut(|notice| {
+            *notice = pin_notice(*notice, receipt);
+            is_future(*notice)
+        });
+        for notice in self.notifications.drain() {
+            let notice = pin_notice(notice, receipt);
+            if is_future(notice) { defer_notice(&mut self.future_notices, notice); }
         }
-        let mut future = Vec::with_capacity(FUTURE_NOTICE_LIMIT);
-        for notice in self.future_notices.drain(..).chain(self.notifications.drain()) {
-            if notice.receipt < start {
-                continue;
-            }
-            if notice.receipt <= at {
-                notices.push(notice);
-            } else if !defer_notice(&mut future, &mut self.losses, notice) {
-                lost = lost.saturating_add(1);
-            }
-        }
-        self.future_notices = future;
         (notices, lost)
     }
 
@@ -614,7 +847,10 @@ impl<'a> Context<'a> {
     /// a window of the approved process, its class. Never titles, text or
     /// paths, and nothing about a window of another process.
     fn log_approval(foreground: &ForegroundRead, transition: Transition, at: SessionTimeUs) {
-        let class = |window: Option<WindowProcess>| window.map_or_else(String::new, |window| {
+        // The class is read for an approved-process window only, and never for
+        // a hung Ghost (A7.5): only without a refusal or on a window mismatch.
+        let readable = matches!(foreground.refusal, None | Some("window_mismatch"));
+        let class = |window: Option<WindowProcess>| window.filter(|_| readable).map_or_else(String::new, |window| {
             let mut class = [0_u16; 64];
             let length = unsafe { GetClassNameW(window.window.0 as usize as _, class.as_mut_ptr(), class.len() as i32) };
             format!(" class={:?}", String::from_utf16_lossy(&class[..usize::try_from(length).unwrap_or(0).min(class.len())]))
@@ -696,7 +932,7 @@ impl<'a> Context<'a> {
         &mut self, approved: Option<WindowProcess>, invalidated: bool, now: Instant, output: &mut Vec<Value>,
     ) -> Result<Option<QpcTick>, ProbeError> {
         let native = approved.and_then(FocusSnapshot::read);
-        let uia_blocked = approved.and_then(|proof| self.queries.blocked(proof.process));
+        let uia_blocked = approved.and_then(|proof| self.hung.blocked(proof.process));
         let old = self.timeline.current()
             .map(|visit| (visit.foreground, visit.native.map(|native| (native.focus, native.hung)), visit.uia_blocked));
         let new = approved.map(|proof| (proof, native.map(|native| (native.focus, native.hung)), uia_blocked));
@@ -708,6 +944,7 @@ impl<'a> Context<'a> {
         }
         let generation = self.timeline.next_generation()?;
         let stamp = clock::qpc()?;
+        self.discard_elevated_clipboard(None);
         let ended = self.timeline.replace(approved.map(|foreground| Visit {
             generation, started_at: stamp, foreground, native, uia_blocked, elevated: None,
         }), stamp);
@@ -738,6 +975,15 @@ impl<'a> Context<'a> {
                     if let Some(last) = self.suppressions.last_mut() { last.end = None; }
                 } else {
                     self.suppressions.push(Suppression { start, end: None, reason, input: 0 });
+                    #[cfg(feature = "dev-log")]
+                    {
+                        let basis = if ended.is_some() { "verified" }
+                            else if self.timeline.swept().is_some() { "previous_sweep" } else { "current_sweep" };
+                        devlog!("foreground_boundary",
+                            "stage=suppression start_us={} basis={} sweep_us={:?} visit_end_us={:?}",
+                            start.0, basis, origin.time(at).ok().map(|t| t.0),
+                            ended.and_then(|_| self.timeline.focus_boundary()).and_then(|q| origin.time(q).ok()).map(|t| t.0));
+                    }
                 }
             }
             Some(visit) if open => if let Some(last) = self.suppressions.last_mut() {
@@ -893,6 +1139,12 @@ impl<'a> Context<'a> {
         Ok(())
     }
 
+    pub fn paused_cursor_rows(&mut self, cutoff: QpcTick, origin: ClockOrigin) -> Vec<Value> {
+        let mut rows = Vec::new();
+        self.cursor_rows(cutoff, origin, &mut rows);
+        rows
+    }
+
     /// Cursor changes received through `at` as rows; a later one stays staged.
     fn cursor_rows(&mut self, at: QpcTick, origin: ClockOrigin, rows: &mut Vec<Value>) {
         let mut changes = std::mem::take(&mut self.cursor_completions);
@@ -908,27 +1160,19 @@ impl<'a> Context<'a> {
 
     /// Stage a cursor change; one beyond the bound is a counted loss (C3).
     fn stage_cursor(&mut self, change: cursor::Completion) {
-        if self.cursor_completions.len() < CURSOR_STAGING_LIMIT {
-            self.cursor_completions.push(change);
-        } else {
-            self.losses.note(LossReason::StagingPressure, LossSpan::at(change.received()));
-        }
+        stage_latest(&mut self.cursor_completions, CURSOR_STAGING_LIMIT, change);
     }
 
-    /// A context loss found outside this owner, such as elevated evidence the
-    /// Recorder could not stage; it is admitted with the owner's own losses.
-    pub fn note_loss(&mut self, reason: LossReason, span: LossSpan) {
-        self.losses.note(reason, span);
+    /// Stop can interrupt a poll before its normal loss publication.
+    pub fn closing_losses(&mut self, receipt: Receipt, cutoff: QpcTick) -> Vec<LossEvidence> {
+        self.losses.close_pending(self.notifications.take_losses(), cutoff);
+        self.take_losses(receipt, cutoff)
     }
 
-    /// Context losses since the last call, clipped to the admission through `at` (C3).
+    /// Context losses through `at`, retaining earlier window loss ranges (C3).
     pub fn take_losses(&mut self, receipt: Receipt, at: QpcTick) -> Vec<LossEvidence> {
         std::mem::take(&mut self.losses.0).into_iter().filter_map(|(reason, span)| {
-            let last = span.last.min(at);
-            if last < receipt.boundary.qpc { return None; }
-            let first = receipt.clock.time(span.first.max(receipt.boundary.qpc).min(last)).ok()?;
-            let last = receipt.clock.time(last).ok()?;
-            Some(LossEvidence::ordinary(reason, None, std::num::NonZeroU64::new(span.count)?, first, last))
+            admitted_gap(reason, span, receipt, at)
         }).collect()
     }
 
@@ -1006,7 +1250,7 @@ impl<'a> Context<'a> {
     }
 
     pub fn poll_clipboard(&mut self, receipt: Receipt, now: QpcTick) -> Vec<Value> {
-        if !self.clipboard.stage_notices(&mut self.losses) { return Vec::new(); }
+        if !self.clipboard.stage_notices() { return Vec::new(); }
         let current = self.timeline.current();
         let safe = current.filter(|visit| self.queries.clipboard_safe() && visit.clipboard_focus_is_current());
         self.clipboard.poll(safe, current, || self.queries.clipboard_guard(), receipt, now, &mut self.losses)
@@ -1080,11 +1324,7 @@ impl<'a> Context<'a> {
                 continue;
             };
             if commit.receipt > now {
-                if self.future_text.len() < FUTURE_COMMIT_LIMIT {
-                    self.future_text.push(commit);
-                } else {
-                    lose(LossReason::CommitCapacity, LossSpan::at(commit.receipt));
-                }
+                stage_latest(&mut self.future_text, FUTURE_COMMIT_LIMIT, commit);
                 continue;
             }
             if commit.receipt < visit.started_at || !self.queries.accepts_commit(commit.generation, commit.revision)
@@ -1110,7 +1350,7 @@ impl<'a> Context<'a> {
     }
 
     pub fn ime_for_key(
-        &mut self, visit: Visit, key: RequestId, original_qpc: QpcTick, max_wait: Duration,
+        &mut self, visit: Visit, key: RequestId, original_qpc: QpcTick, max_wait: Duration, remaining: Duration,
     ) -> Option<ImeState> {
         if !self.confirm_focus(visit) {
             return Some(ImeState::Unknown);
@@ -1118,7 +1358,7 @@ impl<'a> Context<'a> {
         if visit.elevated.is_some() {
             self.elevated_ime_for_key(key, original_qpc, max_wait)
         } else {
-            self.ime.key_state(visit, key)
+            self.ime.key_state(visit, key, remaining)
         }
     }
 
@@ -1128,7 +1368,7 @@ impl<'a> Context<'a> {
                 && WindowProcess::foreground() == Some(visit.foreground)
                 && elevated_focus_matches(visit.foreground, focus);
         }
-        !self.queries.changed() && self.queries.blocked(visit.foreground.process).is_none()
+        !self.queries.changed() && self.hung.blocked(visit.foreground.process).is_none()
             && WindowProcess::foreground() == Some(visit.foreground)
             && FocusSnapshot::read(visit.foreground).is_some_and(|native|
                 !native.hung && visit.native.is_some_and(|expected| native.focus == expected.focus))
@@ -1157,16 +1397,11 @@ impl<'a> Context<'a> {
         self.timeline.current().is_some_and(|visit| visit.receipt_proof() == proof && generation == Some(visit.generation))
     }
 
-    pub fn finish_cursor(&mut self, cutoff: QpcTick, origin: ClockOrigin) -> Vec<Value> {
+    pub async fn finish_cursor(&mut self, cutoff: QpcTick, origin: ClockOrigin, wait: &std::cell::Cell<Duration>) -> Vec<Value> {
         let mut completions = std::mem::take(&mut self.cursor_completions);
-        completions.extend(self.cursor.close());
+        completions.extend(self.cursor.close(wait).await);
         completions.into_iter().filter(|completion| completion.received() <= cutoff)
             .map(|completion| completion.row(origin)).collect()
-    }
-
-    /// Stop the cursor asset owner; every asset it published, unless it failed.
-    pub fn cursor_inventory(&mut self) -> Option<Vec<crate::package::metadata::ImageFile>> {
-        self.cursor.finish()
     }
 
     pub fn sample_cursor(&mut self, force: bool) {
@@ -1182,12 +1417,17 @@ impl<'a> Context<'a> {
         }
     }
 
-    pub fn pointer_geometry_at(&self, point: PhysicalPoint, at: QpcTick) -> Evidence<GeometryId> {
-        self.routes.pointer_geometry_at(point, at)
+    /// See `DisplayRoutes::take_unselected_change`.
+    pub fn take_unselected_change(&mut self) -> Option<bool> {
+        self.routes.take_unselected_change()
     }
 
-    pub fn window_geometry_at(&self, proof: ForegroundAtReceipt, at: QpcTick) -> Evidence<GeometryId> {
-        self.routes.window_geometry_at(self.timeline.current(), proof, at)
+    pub fn pointer_route_at(&self, point: PhysicalPoint, at: QpcTick) -> (Evidence<MonitorId>, Evidence<GeometryId>) {
+        self.routes.pointer_route_at(point, at)
+    }
+
+    pub fn window_routes_at(&self, proof: ForegroundAtReceipt, at: QpcTick) -> routes::WindowRoutes {
+        self.routes.window_routes_at(self.timeline.current(), proof, at)
     }
 
     fn observe_visit_geometry(&mut self, visit: Visit, lower_bound: QpcTick) -> Result<(), ProbeError> {
@@ -1219,7 +1459,7 @@ impl<'a> Context<'a> {
         } else {
             PointerBackend::Unavailable
         };
-        self.queries.pointer(point, geometry, visit, window, root, backend, origin, at, action_at)
+        self.queries.pointer(point, geometry, visit, window, root, backend, self.hung.blocked(window.process), origin, at, action_at)
     }
 
     fn window_row(&mut self, proof: WindowProcess, kind: WindowRowKind) -> Option<Value> {
@@ -1293,18 +1533,49 @@ impl<'a> Context<'a> {
     }
 }
 
-/// The QPC interval in which a notice's source message tick was posted;
-/// `None` without a tick anchor or a source tick.
+fn project_notice(notice: Notice, anchor: Option<crate::protocol::MessageTickAnchor>,
+    frequency: crate::protocol::QpcFrequency) -> Option<(QpcTick, QpcTick)> {
+    clock::message_tick_interval(anchor?, frequency, CoarseTime::windows_message(notice.source_tick?))
+}
+
+/// A failed first projection is final too. Never reinterpret a deferred notice.
+fn pin_notice(mut notice: Notice, receipt: Receipt) -> Notice {
+    if notice.timing.is_none() {
+        let anchor = receipt.tick_anchor;
+        let interval = project_notice(notice, anchor, receipt.clock.qpc_frequency);
+        notice.timing = Some(crate::protocol::ipc::elevated::WindowTiming { anchor, interval });
+    }
+    notice
+}
+
+fn ordinary_input_cut(receipt: Receipt, old: Visit, verified: Option<QpcTick>, end: QpcTick,
+    notices: &[Notice], keys_only: bool,
+) -> Result<Option<crate::package::journal::InputRange>, crate::protocol::ClockRangeError> {
+    let fallback = verified.unwrap_or(old.started_at).max(old.started_at);
+    let first = notices.iter().filter(|n| match n.event {
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH => true,
+        EVENT_OBJECT_FOCUS => keys_only && (n.thread == 0 || n.thread == old.foreground.thread.get()
+            || old.native.is_some_and(|native| native.focus.thread.get() == n.thread)),
+        _ => false,
+    }).map(|n| notice_interval(*n, receipt).map_or(fallback, |(lo, _)| lo.min(n.receipt)))
+        .min().unwrap_or(fallback).max(old.started_at).max(receipt.boundary.qpc);
+    if first >= end { return Ok(None); }
+    Ok(Some(crate::package::journal::InputRange {
+        epoch: receipt.boundary.epoch, keys_only, start: receipt.clock.time(first)?,
+        end: SessionTimeUs(receipt.clock.time(QpcTick(end.0 - 1))?.0.saturating_add(1)),
+    }))
+}
+
 fn notice_interval(notice: Notice, receipt: Receipt) -> Option<(QpcTick, QpcTick)> {
-    receipt.tick_anchor.zip(notice.source_tick).and_then(|(anchor, tick)|
-        clock::message_tick_interval(anchor, receipt.clock.qpc_frequency, CoarseTime::windows_message(tick)))
+    pin_notice(notice, receipt).timing?.interval
 }
 
 fn add_win_event_timing(row: &mut Value, notice: Notice, receipt: Receipt) -> Result<(), ProbeError> {
     let Some(tick) = notice.source_tick else { return Ok(()); };
     let received = receipt.clock.time(notice.receipt)?;
     let coarse = CoarseTime::windows_message(tick);
-    let late = clock::message_tick_estimate(receipt.clock, receipt.tick_anchor, coarse)
+    let anchor = pin_notice(notice, receipt).timing.and_then(|t| t.anchor);
+    let late = clock::message_tick_estimate(receipt.clock, anchor, coarse)
         .map(|estimate| estimate.is_late(received));
     // The observation uses the poll receipt. The callback receipt remains
     // independently available, including when notifications arrive out of order.
@@ -1317,16 +1588,77 @@ fn unreadable_window_row(kind: WindowRowKind, proof: WindowProcess) -> Value {
     json!({ "kind": kind, "approved": true, "window": proof.window, "pid": proof.process.pid, "metadata": "unavailable" })
 }
 
-/// Keep `notice` for a later poll. One beyond `FUTURE_NOTICE_LIMIT` is a
-/// counted loss (C3); returns whether it was kept.
-fn defer_notice(future: &mut Vec<Notice>, losses: &mut Losses, notice: Notice) -> bool {
-    if future.len() < FUTURE_NOTICE_LIMIT {
-        future.push(notice);
-        true
-    } else {
-        losses.note(LossReason::NotificationOverflow, LossSpan::at(notice.receipt));
-        false
+/// Preserve native receipts even if the journal admission clips the session-time range.
+pub(super) fn admitted_gap(reason: LossReason, span: LossSpan, receipt: Receipt, at: QpcTick) -> Option<LossEvidence> {
+    // A window loss can arrive after Resume. The context ledger retains its
+    // original range even if it belongs entirely to the previous interval.
+    let floor = if reason == LossReason::NotificationOverflow { receipt.clock.origin_qpc } else { receipt.boundary.qpc };
+    let last = span.last.min(at);
+    #[cfg(feature = "dev-log")]
+    if matches!(reason, LossReason::NotificationOverflow | LossReason::ClipboardQueue) {
+        let delivery = if span.last < receipt.boundary.qpc { "late_before_open" }
+            else if span.first < receipt.boundary.qpc { "crossing_open" } else { "current" };
+        crate::devlog::devlog!("pause_gap", "reason={reason:?} source={span:?} delivery={delivery} opening={:?} at={at:?} floor={floor:?} before_floor={}",
+            receipt.boundary.qpc, last < floor);
     }
+    if last < floor { return None; }
+    let first = receipt.clock.time(span.first.max(floor).min(last)).ok()?;
+    let last = receipt.clock.time(last).ok()?;
+    Some(context_gap(reason, span, std::num::NonZeroU64::new(span.count)?, first, last))
+}
+
+fn context_gap(reason: LossReason, span: LossSpan, count: std::num::NonZeroU64,
+    first: SessionTimeUs, last: SessionTimeUs) -> LossEvidence
+{
+    use crate::package::outcome::{LossCount, LossRange, LossScope};
+    LossEvidence { reason, producer: None, count: LossCount::Known(count),
+        scope: LossScope::Ordinary(LossRange { first_t_us: first, last_t_us: last,
+            source_seq: None, qpc: Some([span.first, span.last]) }) }
+}
+
+// A loss ending before observation started hid none of its notices.
+// Exclude it before combining sources so it cannot move the cut earlier.
+fn relevant_losses(spans: [Option<LossSpan>; 3], after: QpcTick) -> Option<LossSpan> {
+    spans.into_iter().flatten().filter(|span| span.last >= after)
+        .reduce(|mut first, second| { first.merge(second); first })
+}
+
+fn paused_window_losses(losses: [Option<LossSpan>; 3], start: QpcTick, end: QpcTick, stopping: bool) -> (Option<LossSpan>, u64) {
+    let mut suppressed = 0u64;
+    #[cfg(feature = "dev-log")]
+    for (name, source) in ["foreground", "enrichment", "deferred"].into_iter().zip(losses) {
+        let Some(span) = source else { continue };
+        let position = if span.last < start { "before" }
+            else if span.first >= end { "after" }
+            else if span.first < start && span.last >= end { "cross_both" }
+            else if span.first < start { "cross_start" }
+            else if span.last >= end { "cross_end" } else { "inside" };
+        crate::devlog::devlog!("pause_loss", "source={name} span={span:?} start={start:?} end={end:?} position={position} stopping={stopping} included={} contribution={}",
+            !stopping || span.first <= end, paused_loss_count(span, start, end));
+    }
+    // Match close_pending on paused Stop. A source wholly beyond Stop cannot
+    // extend an earlier gap. A crossing span is indivisible, even at Stop.
+    let combined = losses.into_iter().flatten().filter(|span| !stopping || span.first <= end).map(|span| {
+        suppressed = suppressed.saturating_add(paused_loss_count(span, start, end));
+        span
+    }).reduce(|mut first, second| { first.merge(second); first });
+    (combined, suppressed)
+}
+
+fn paused_loss_count(span: LossSpan, start: QpcTick, end: QpcTick) -> u64 {
+    if span.first >= start && span.last < end { span.count } else { 0 }
+}
+
+/// Context metadata uses the callback receipt. Resume itself belongs to the new epoch.
+fn retain_after_pause(received: QpcTick, start: QpcTick, end: QpcTick, count: &mut u64) -> bool {
+    if received >= end { return true; }
+    if received >= start { *count += 1; }
+    false
+}
+
+fn defer_notice(future: &mut VecDeque<Notice>, notice: Notice) {
+    if future.len() == FUTURE_NOTICE_LIMIT { future.pop_front(); }
+    future.push_back(notice);
 }
 
 /// The `kind` of a window row: the foreground window, or a top-level window event.
@@ -1392,10 +1724,229 @@ fn read_window(window: WindowId) -> Option<WindowProcess> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::num::NonZeroU32;
 
     use super::*;
+
+    pub(in crate::platform::windows) fn visit(generation: u64, window: u64, pid: u32, started_at: i64) -> Visit {
+        let pid = NonZeroU32::new(pid).expect("a nonzero pid");
+        Visit {
+            generation: FocusGeneration(generation), started_at: QpcTick(started_at),
+            foreground: WindowProcess { window: WindowId(window), process: ProcessInstance { pid, creation_filetime: 5 }, thread: NonZeroU32::MIN },
+            native: None, uia_blocked: None, elevated: None,
+        }
+    }
+
+    pub(in crate::platform::windows) fn paused_fixture(receipt: Receipt, start: QpcTick, end: QpcTick, stopping: bool)
+        -> (LossEvidence, u64) {
+        use screen_fix_native_observation::LossCounter;
+        let foreground = LossCounter::default();
+        let enrichment = LossCounter::default();
+        let mut deferred = Losses::default();
+        foreground.note(LossSpan::at(QpcTick(11)));
+        foreground.note(LossSpan::at(QpcTick(14)));
+        enrichment.note(LossSpan { count: 2, first: QpcTick(24), last: QpcTick(31) });
+        deferred.note(LossReason::NotificationOverflow, LossSpan::at(QpcTick(15)));
+        let take = |deferred: &mut Losses| [foreground.take(), enrichment.take(), deferred.take_notification_overflow()];
+        let (combined, suppressed) = paused_window_losses(take(&mut deferred), start, end, stopping);
+        let span = combined.unwrap();
+        // Reopening can invalidate a pending observation. It must not place the
+        // same loss in the context ledger again on the next poll or at Stop.
+        let opening = combined.filter(|loss| !stopping && loss.last >= end);
+        assert_eq!(relevant_losses([opening, None, None], end).is_some(), !stopping);
+        assert_eq!(paused_window_losses(take(&mut deferred), start, end, stopping), (None, 0));
+        deferred.close_pending([foreground.take(), enrichment.take()], end);
+        assert!(deferred.take_notification_overflow().is_none());
+        let first = receipt.clock.time(span.first).unwrap();
+        let last = receipt.clock.time(span.last.min(end)).unwrap();
+        (context_gap(LossReason::NotificationOverflow, span, std::num::NonZeroU64::new(span.count).unwrap(),
+            first, last), suppressed)
+    }
+
+    #[test]
+    fn opening_loss_invalidates_only_overlapping_observations() {
+        let after = QpcTick(10);
+        let old = Some(LossSpan::at(QpcTick(9)));
+        let equal = Some(LossSpan::at(after));
+        let fresh = Some(LossSpan::at(QpcTick(13)));
+        assert_eq!(relevant_losses([old, None, None], after), None);
+        assert_eq!(relevant_losses([equal, None, None], after), equal);
+        assert_eq!(relevant_losses([old, None, fresh], after), fresh);
+        assert_eq!(relevant_losses([fresh, None, old], after), fresh);
+        let crossing = Some(LossSpan { count: 2, first: QpcTick(8), last: after });
+        assert_eq!(relevant_losses([crossing, None, fresh], after),
+            Some(LossSpan { count: 3, first: QpcTick(8), last: QpcTick(13) }));
+    }
+
+    #[test]
+    fn countdown_eviction_does_not_restore_an_expired_loss() {
+        let sample = QpcTick(10);
+        let mut losses = Losses::default();
+        let crossing = LossSpan { count: 2, first: QpcTick(8), last: sample };
+        losses.note(LossReason::ClipboardQueue, crossing);
+        losses.note(LossReason::NotificationOverflow, LossSpan::at(QpcTick(9)));
+        losses.begin_countdown_drain(sample);
+        losses.note(LossReason::NotificationOverflow, LossSpan::at(sample));
+        assert_eq!(losses.take_notification_overflow(), Some(LossSpan::at(sample)));
+        assert_eq!(losses.clipboard_before_resume(QpcTick(11)), Some(crossing));
+        assert!(losses.0.is_empty());
+    }
+
+    #[test]
+    fn deferred_notice_overflow_keeps_the_newest_without_a_loss_event() {
+        let mut future = VecDeque::new();
+        let mut losses = Losses::default();
+        for index in 0..=FUTURE_NOTICE_LIMIT {
+            let notice = Notice { event: EVENT_SYSTEM_FOREGROUND, window: WindowId(1), object: 0, thread: 0,
+                timing: None, source_tick: None, receipt: QpcTick(index as i64 + 1) };
+            defer_notice(&mut future, notice);
+        }
+        assert_eq!(future.len(), FUTURE_NOTICE_LIMIT);
+        assert_eq!(future.front().unwrap().receipt, QpcTick(2));
+        assert_eq!(future.back().unwrap().receipt, QpcTick(FUTURE_NOTICE_LIMIT as i64 + 1));
+        assert!(losses.take_notification_overflow().is_none());
+    }
+
+    #[test]
+    fn stop_collects_pending_notification_loss_once_and_excludes_later_sources() {
+        let mut losses = Losses::default();
+        losses.note(LossReason::NotificationOverflow, LossSpan::at(QpcTick(8)));
+        losses.note(LossReason::ClipboardQueue, LossSpan::at(QpcTick(7)));
+        losses.note(LossReason::StagingPressure, LossSpan::at(QpcTick(13)));
+        let crossing = LossSpan { first: QpcTick(10), last: QpcTick(12), count: 2 };
+        losses.note(LossReason::ClipboardQueue, LossSpan::at(QpcTick(10)));
+        losses.close_pending([Some(crossing), Some(LossSpan::at(QpcTick(11)))], QpcTick(10));
+        assert_eq!(losses.take_notification_overflow(),
+            Some(LossSpan { first: QpcTick(8), last: QpcTick(12), count: 3 }));
+        losses.close_pending([None, None], QpcTick(10));
+        assert_eq!(losses.take_notification_overflow(), None);
+        assert_eq!(losses.0, vec![(LossReason::ClipboardQueue,
+            LossSpan { first: QpcTick(7), last: QpcTick(10), count: 2 })]);
+    }
+
+    #[test]
+    fn clipboard_loss_at_resume_stays_separate_from_paused_loss() {
+        let end = QpcTick(20);
+        let paused = LossSpan::at(QpcTick(12));
+        let resumed = LossSpan::at(end);
+        let mut losses = Losses::default();
+        losses.note(LossReason::ClipboardQueue, paused);
+        assert_eq!(losses.clipboard_before_resume(end), Some(paused));
+        losses.note(LossReason::ClipboardQueue, resumed);
+        assert_eq!(losses.clipboard_before_resume(end), None);
+        assert_eq!(losses.0, vec![(LossReason::ClipboardQueue, resumed)]);
+        let mut losses = Losses::default();
+        losses.note(LossReason::ClipboardQueue, paused);
+        let crossing = LossSpan { first: QpcTick(19), last: QpcTick(21), count: 2 };
+        losses.note(LossReason::ClipboardQueue, crossing);
+        assert_eq!(losses.clipboard_before_resume(end),
+            Some(LossSpan { first: QpcTick(12), last: QpcTick(21), count: 3 }));
+        assert!(losses.0.is_empty());
+    }
+
+    #[test]
+    fn late_window_overflow_preserves_a_closed_interval_after_resume() {
+        use crate::protocol::{AdmissionEpoch, QpcFrequency};
+        let receipt = Receipt {
+            clock: ClockOrigin { origin_qpc: QpcTick(10), qpc_frequency: QpcFrequency(std::num::NonZeroU64::new(1_000_000).unwrap()) },
+            qpc: QpcTick(40), tick_anchor: None,
+            boundary: crate::session::AdmissionBoundary { epoch: AdmissionEpoch(2), qpc: QpcTick(30), time: SessionTimeUs(20) },
+        };
+        let span = LossSpan { first: QpcTick(15), last: QpcTick(25), count: 3 };
+        let gap = admitted_gap(LossReason::NotificationOverflow, span, receipt, receipt.qpc).unwrap();
+        let crate::package::outcome::LossScope::Ordinary(range) = gap.scope else { panic!("ordinary gap") };
+        println!("PERF_PAUSE late source={:?} count={:?} opening={} received={}", range.qpc.map(|ticks| ticks.map(|tick| tick.0)), gap.count.known(), receipt.boundary.qpc.0, receipt.qpc.0);
+        assert_eq!(gap.count.known(), Some(3));
+        assert_eq!(range.qpc, Some([span.first, span.last]));
+        assert_eq!((range.first_t_us, range.last_t_us), (SessionTimeUs(5), SessionTimeUs(15)));
+        assert!(admitted_gap(LossReason::ClipboardQueue, span, receipt, receipt.qpc).is_none());
+        assert!(admitted_gap(LossReason::NotificationOverflow, LossSpan::at(QpcTick(9)), receipt, receipt.qpc).is_none());
+    }
+
+    #[test]
+    fn context_gap_keeps_native_bounds_when_admission_clips_the_range() {
+        let span = LossSpan { first: QpcTick(9), last: QpcTick(21), count: 5 };
+        let gap = context_gap(LossReason::NotificationOverflow, span,
+            std::num::NonZeroU64::new(span.count).unwrap(), SessionTimeUs(10), SessionTimeUs(20));
+        let crate::package::outcome::LossScope::Ordinary(range) = gap.scope else { panic!("ordinary gap") };
+        assert_eq!(gap.count.known(), Some(5));
+        assert_eq!(range.qpc, Some([QpcTick(9), QpcTick(21)]));
+        assert_eq!((range.first_t_us, range.last_t_us), (SessionTimeUs(10), SessionTimeUs(20)));
+    }
+
+    #[test]
+    fn only_a_wholly_paused_loss_span_contributes_to_resume() {
+        for (first, last, expected) in [(9, 12, 0), (10, 19, 5), (11, 20, 0), (9, 21, 0), (20, 22, 0)] {
+            let span = LossSpan { count: 5, first: QpcTick(first), last: QpcTick(last) };
+            let actual = paused_loss_count(span, QpcTick(10), QpcTick(20));
+            println!("PERF_PAUSE extent first={first} last={last} count={} expected={expected} actual={actual}", span.count);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn staging_evicts_by_arrival_even_when_source_times_are_reversed() {
+        for limit in [FUTURE_COMMIT_LIMIT, CURSOR_STAGING_LIMIT] {
+            let mut queue = VecDeque::new();
+            for stamp in (1..=limit as i64).rev() {
+                stage_latest(&mut queue, limit, QpcTick(stamp));
+            }
+            stage_latest(&mut queue, limit, QpcTick(0));
+            assert_eq!(queue.into_iter().collect::<Vec<_>>(), (0..limit as i64).rev().map(QpcTick).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn paused_loss_count_is_decided_before_combining_notification_sources() {
+        let inside = LossSpan { count: 5, first: QpcTick(10), last: QpcTick(19) };
+        let outside = LossSpan::at(QpcTick(20));
+        for losses in [[Some(inside), Some(outside), None], [Some(outside), Some(inside), None]] {
+            let (combined, suppressed) = paused_window_losses(losses, QpcTick(10), QpcTick(20), false);
+            let gap = combined.unwrap();
+            println!("PERF_PAUSE merged first={} last={} count={} suppressed={suppressed}", gap.first.0, gap.last.0, gap.count);
+            assert_eq!((gap.first, gap.last, gap.count), (QpcTick(10), QpcTick(20), 6));
+            assert_eq!(suppressed, 5);
+        }
+    }
+
+    #[test]
+    fn paused_stop_excludes_only_sources_entirely_after_the_stop() {
+        let start = QpcTick(10);
+        let end = QpcTick(20);
+        let inside = LossSpan::at(QpcTick(19));
+        let crossing = LossSpan { first: end, last: QpcTick(21), count: 2 };
+        let later = LossSpan::at(QpcTick(22));
+        let mut sources = [Some(inside), Some(crossing), Some(later)];
+        for _ in 0..sources.len() {
+            let (gap, suppressed) = paused_window_losses(sources, start, end, true);
+            println!("PERF_PAUSE stop gap={:?} suppressed={suppressed}", gap.map(|span| (span.first.0, span.last.0, span.count)));
+            assert_eq!(gap, Some(LossSpan { first: QpcTick(19), last: QpcTick(21), count: 3 }));
+            assert_eq!(suppressed, 1);
+            sources.rotate_left(1);
+        }
+        assert_eq!(paused_window_losses([Some(later), None, None], start, end, true), (None, 0));
+        assert_eq!(paused_window_losses([Some(later), None, None], start, end, false), (Some(later), 0));
+    }
+
+    #[test]
+    fn paused_window_receipts_cover_only_the_half_open_interval() {
+        let mut count = 0;
+        let receipts: Vec<_> = [20, 9, 10, 21, 19].into_iter().filter(|tick| {
+            let notice = Notice { event: EVENT_SYSTEM_FOREGROUND, window: WindowId(1), object: 0,
+                thread: 0, timing: None, source_tick: None, receipt: QpcTick(*tick) };
+            retain_after_pause(notice.receipt, QpcTick(10), QpcTick(20), &mut count)
+        }).collect();
+        assert_eq!(count, 2);
+        assert_eq!(receipts, [20, 21]);
+
+        let mut countdown = 0;
+        let sample = QpcTick(20);
+        let kept: Vec<_> = [19, 20, 21].into_iter().filter(|tick|
+            retain_after_pause(QpcTick(*tick), sample, sample, &mut countdown)).collect();
+        assert_eq!(kept, [20, 21]);
+        assert_eq!(countdown, 0);
+    }
 
     /// The row of an approved window whose metadata cannot be read.
     #[test]
@@ -1407,3 +1958,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "context/winevent_direct_tests.rs"]
+mod winevent_direct_tests;

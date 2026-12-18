@@ -423,3 +423,78 @@ fn scan_extent(raw: i64, spec: HidValueSpec) -> Option<(i128, i128)> {
     let tick_us = (spec.unit == 0x1001).then(|| 10_i128.checked_pow(power)).flatten()?;
     Some((i128::from(max) - i128::from(min) + 1, tick_us))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::protocol::{BoundedList, ipc::HidField};
+
+    use super::*;
+
+    fn spec(logical: [i64; 2], physical: [i64; 2], unit: u32, exponent: i8) -> HidValueSpec {
+        HidValueSpec { logical, physical, bits: 8, unit, exponent }
+    }
+
+    fn close(actual: Option<f64>, expected: f64) -> bool {
+        actual.is_some_and(|actual| (actual - expected).abs() < 1e-9)
+    }
+
+    /// An 8-bit SI Scan Time of 100 µs ticks (exponent -4 s).
+    const SCAN: HidValueSpec = HidValueSpec { logical: [0, 255], physical: [0, 0], bits: 8, unit: 0x1001, exponent: -4 };
+
+    fn scan(publication: &mut HidPublication, raw: i64, at: i64) -> Option<i64> {
+        let field = HidField { link: 0, usage: HidUsage::ScanTime, value: HidValue::Number { raw: Some(raw), spec: SCAN } };
+        let report = HidReport {
+            device: DeviceId(1), usage_page: Some(0x0D), usage: Some(5), sub_index: 0, report_id: Some(1),
+            result: HidReportResult::Report(DecodedHidReport { id: 1, fields: BoundedList::new(vec![field]).expect("one field") }),
+        };
+        publication.scan_time(&report, SessionTimeUs(at)).map(|time| time.0)
+    }
+
+    #[test]
+    fn hid_scaling() {
+        assert_eq!(normalize(5, [0, 10]), Some(0.5));
+        assert_eq!(normalize(-1, [-1, 1]), Some(0.0));
+        assert_eq!(normalize(3, [3, 3]), None);
+        assert_eq!(normalize(11, [0, 10]), None);
+
+        let degrees_unit = spec([0, 255], [0, 3600], 0x14, -1);
+        assert!(close(degrees(HidAngleReading::ScaledPhysical(450), degrees_unit), 45.0));
+        let radians = spec([0, 255], [0, 0], 0x12, -2);
+        assert!(close(degrees(HidAngleReading::ScaledPhysical(157), radians), 1.57_f64.to_degrees()));
+        assert_eq!(degrees(HidAngleReading::ScaledPhysical(1), spec([0, 1], [0, 1], 0, 0)), None);
+        // The fallback scales the logical value over the physical range.
+        let tilt = spec([-127, 127], [-90, 90], 0x14, 0);
+        assert!(close(degrees(HidAngleReading::SignedLogicalFallback(127), tilt), 90.0));
+        assert_eq!(degrees(HidAngleReading::SignedLogicalFallback(128), tilt), None);
+        // An undeclared physical range [0, 0] keeps the logical value.
+        let undeclared = spec([-60, 60], [0, 0], 0x14, 0);
+        assert!(close(degrees(HidAngleReading::SignedLogicalFallback(-60), undeclared), -60.0));
+        assert_eq!(degrees(HidAngleReading::SignedLogicalFallback(61), undeclared), None);
+        assert_eq!(degrees(HidAngleReading::SignedLogicalFallback(0), spec([-60, 60], [5, 1], 0x14, 0)), None);
+    }
+
+    #[test]
+    fn scan_clock() {
+        let mut publication = HidPublication::default();
+        // The first report only starts the fit (CLK-2).
+        assert_eq!(scan(&mut publication, 250, 1_000), None);
+        // 250 → 4 wraps the 8-bit counter: 10 ticks of 100 µs.
+        assert_eq!(scan(&mut publication, 4, 2_000), Some(2_000));
+        // A late receipt does not move the sliding-minimum fit.
+        assert_eq!(scan(&mut publication, 14, 3_500), Some(3_000));
+        // A value outside the declared range maps to nothing and keeps the base.
+        assert_eq!(scan(&mut publication, 256, 3_600), None);
+        assert_eq!(scan(&mut publication, 24, 4_000), Some(4_000));
+        // A receipt gap above three periods (3 ms) starts a new base.
+        assert_eq!(scan(&mut publication, 34, 7_001), None);
+        assert_eq!(scan(&mut publication, 44, 8_001), Some(8_001));
+        // A reversed receipt also starts a new base.
+        assert_eq!(scan(&mut publication, 54, 8_000), None);
+
+        assert!(scan_extent(0, HidValueSpec { bits: 7, ..SCAN }).is_none());
+        assert!(scan_extent(0, HidValueSpec { logical: [-1, 255], ..SCAN }).is_none());
+        assert!(scan_extent(0, HidValueSpec { unit: 0, ..SCAN }).is_none());
+        assert!(scan_extent(0, HidValueSpec { exponent: -7, ..SCAN }).is_none());
+        assert_eq!(scan_extent(255, HidValueSpec { bits: 32, ..SCAN }), Some((256, 100)));
+    }
+}

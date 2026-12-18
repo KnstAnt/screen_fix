@@ -98,3 +98,62 @@ pub(crate) fn pen_capture(
         app_tablet_settings: Evidence::Unavailable(UnavailableReason::Unsupported),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{protocol::ipc::HookTimeoutEvidence, session::SourceStage};
+
+    use super::*;
+
+    use PauseBlindLabel as Label;
+
+    fn failure(reason: SourceFailureReason) -> Option<SourceFailure> {
+        Some(SourceFailure { stage: SourceStage::Capture, reason, admitted: true, native: None, token_identity: None })
+    }
+
+    #[test]
+    fn pause_labels_and_tail_reason() {
+        let latch = PauseReason::ElevationTransition;
+        assert_eq!(pause_blind_reason(&BTreeSet::from([latch])), SourceBlindReason::ElevationTransition);
+        assert_eq!(pause_blind_reason(&BTreeSet::from([latch, PauseReason::User])), SourceBlindReason::Pause(PauseReason::User));
+        assert!(matches!(pause_blind_labels(&[latch]).as_slice(), [Label::ElevationTransition]));
+        assert!(matches!(pause_blind_labels(&[PauseReason::User, latch]).as_slice(), [Label::User]));
+        assert!(matches!(pause_blind_labels(&[PauseReason::Sleep, latch, PauseReason::LowDisk]).as_slice(), [Label::Sleep, Label::LowDisk]));
+        assert!(matches!(pause_blind_labels(&[PauseReason::LockScreen]).as_slice(), [Label::SecureDesktop]));
+        assert!(matches!(pause_blind_labels(&[PauseReason::LockScreen, latch]).as_slice(), [Label::SecureDesktop]));
+
+        let hook = failure(SourceFailureReason::RequiredHook);
+        let other = failure(SourceFailureReason::StandardHelperUnavailable);
+        assert_eq!(input_tail_reason(true, other, true, false), InputTailReason::RequiredHook);
+        assert_eq!(input_tail_reason(false, hook, true, true), InputTailReason::RequiredHook);
+        assert_eq!(input_tail_reason(false, other, true, false), InputTailReason::SourceFailure);
+        assert_eq!(input_tail_reason(false, None, true, false), InputTailReason::ActivationPending);
+        assert_eq!(input_tail_reason(false, None, true, true), InputTailReason::ElevatedCoverage);
+        assert_eq!(input_tail_reason(false, None, false, false), InputTailReason::ProducerProgress);
+    }
+
+    #[test]
+    fn pen_capture_inventory() {
+        let registration = InputRegistration {
+            raw_keyboard: true, raw_pointer: true, keyboard_hook: true, pointer_hook: true, pen_hid: true,
+            touchpad: false, multi_axis: false, hook_timeout: HookTimeoutEvidence::Absent,
+        };
+        let pressure = |observed, registration, remote, truncated| pen_capture(observed, registration, remote, &[], truncated).pressure;
+        // A truncated inventory cannot prove that no pen collection exists.
+        assert!(matches!(pressure((true, false), registration, false, true), PenPressure::UnavailableUnknown));
+        assert!(matches!(pressure((true, false), registration, false, false), PenPressure::UnavailableNoHidCollection));
+        assert!(matches!(pressure((true, false), registration, true, false), PenPressure::UnavailableVmOrRemote));
+        assert!(matches!(pressure((false, false), InputRegistration { pen_hid: false, ..registration }, true, false), PenPressure::UnavailableUnknown));
+        assert!(matches!(pressure((true, true), registration, true, true), PenPressure::Captured));
+        let capture = pen_capture((false, false), registration, false, &[], false);
+        assert!(capture.pen_hid_collection_enabled && capture.observed_path.is_none());
+        // Pens are tagged by the observed input path, not by driver mode
+        // (INP-8): HID pen reports with pressure do not establish
+        // `windows_ink`, and their absence does not establish `wintab`.
+        let capture = pen_capture((true, true), registration, false, &[], false);
+        assert!(matches!(capture.observed_path, Some(TabletInputPath::NativeDigitizerHid)));
+        assert!(matches!(capture.driver_mode, TabletDriverMode::Unknown));
+        let capture = pen_capture((true, false), registration, false, &[], true);
+        assert!(matches!((capture.pressure, capture.driver_mode), (PenPressure::UnavailableUnknown, TabletDriverMode::Unknown)));
+    }
+}

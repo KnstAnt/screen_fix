@@ -1,3 +1,26 @@
+// Timed closures preserve early-return/error semantics in both feature modes.
+macro_rules! trace_result {
+    ($stage:ident, $id:expr, $body:block) => {{
+        #[cfg(feature = "dev-log")]
+        let mut trace = $crate::platform::windows::video_diagnostics::owner_span(
+            $crate::platform::windows::video_diagnostics::Stage::$stage, $id);
+        let result = (|| $body)();
+        #[cfg(feature = "dev-log")]
+        trace.outcome(if result.is_ok() { 1 } else { 2 });
+        result
+    }};
+}
+pub(super) use trace_result;
+
+// Shared test-only CSV distribution, including fixtures without dev-log.
+#[cfg(test)]
+fn fixture_distribution(values: &mut [u128]) -> String {
+    values.sort_unstable();
+    let n = values.len();
+    let quantile = |percent: usize| values[(n * percent).div_ceil(100) - 1];
+    format!("{n},{},{},{},{}", values.iter().sum::<u128>(), quantile(50), quantile(95), values[n - 1])
+}
+
 mod display;
 pub(crate) mod ui_window;
 mod os;
@@ -7,15 +30,33 @@ mod monitor;
 mod native;
 mod pixels;
 mod readback;
+mod readback_selection;
 mod still_time;
 mod still_png;
 mod still_rows;
 mod stills;
 mod wgc;
 mod gpu;
+mod gpu_completion;
+mod pipeline;
+#[cfg(test)]
+mod event_api_tests;
+#[cfg(test)]
+mod diagnostic_tests;
+#[cfg(feature = "dev-log")]
+mod video_diagnostics;
+#[cfg(feature = "dev-log")]
+pub(crate) use video_diagnostics::order_span;
+#[cfg(all(test, feature = "dev-log"))]
+pub(crate) use video_diagnostics::fixture_order;
+#[cfg(feature = "dev-log")]
+mod gpu_diagnostics;
 mod h264;
 mod slots;
 mod video;
+mod repair_video;
+mod live_repair;
+mod repair;
 mod encode;
 mod encoder;
 mod mp4;
@@ -31,7 +72,7 @@ mod clipboard;
 pub(crate) mod clock;
 pub(crate) mod controller;
 
-use std::{collections::BTreeMap, fmt, sync::{atomic::{AtomicBool, Ordering}, mpsc}, thread};
+use std::{collections::BTreeMap, fmt, sync::mpsc};
 
 use screen_fix_native_observation::com::ComApartment;
 
@@ -40,15 +81,15 @@ use crate::{
     package::{
         ArtifactKind,
         diagnostics::{DiagnosticContext, DiagnosticSnapshot, FailureComponent, ReportOutcome},
-        finalize::{self, ContextReport, FinalRows, InputLoss, VideoLoss},
-        journal::{HealthRecord, JournalError, JournalIngress, JournalLimits, JournalOwner, JournalStep, StreamSummary},
+        finalize::{FinalRows, InputLoss},
+        journal::{JournalError, JournalGroup, JournalIngress, JournalOwner, JournalStep, StreamSummary},
         metadata::{AttemptFaults, AttemptLayout, CaptureDisposition, ImageFile, MetadataOwner, MonitorCapture, MonitorVideo, PackageError, PngCounters, UndeliveredFrames},
     },
     protocol::{MonitorId, StreamId},
     session::{AdmissionBoundary, DiskPreflight, SessionOutcome, SessionResult, StartupStep, fault::FaultReport},
 };
 
-use controller::{Admission, InputFailure, MAX_INPUT_FAILURES, VideoFailure, WorkerSession, disk};
+use controller::{InputFailure, VideoFailure, WorkerSession, disk};
 
 use windows::{
     Win32::{
@@ -81,6 +122,12 @@ pub(crate) enum ProbeKind {
     ProbeInterrupted,
     /// The startup encoder probe found a B-frame.
     BFrameFound,
+    /// A live transform call or the codec progress watchdog failed.
+    EncoderStream,
+    /// A probe could not release its transform; another activation is unsafe.
+    EncoderReleaseFailed,
+    /// Enumeration cannot supply another output type for this configuration.
+    EncoderTypesUnavailable,
     /// The elevated video prefix was revoked before publication.
     Revoked,
     /// The MP4 publication deadline expired.
@@ -94,6 +141,8 @@ pub(crate) struct ProbeError {
     kind: ProbeKind,
     source: Option<core::Error>,
     journal: Option<JournalError>,
+    io: Option<crate::package::diagnostics::cause::IoFailure>,
+    retained_cause: Option<crate::error::CaptureCause>,
     raw_input_registration: Option<crate::protocol::ipc::RawInputRegistrationMismatch>,
     /// The owner that first attributed the error at its boundary.
     owner: Option<FailureComponent>,
@@ -101,12 +150,18 @@ pub(crate) struct ProbeError {
 
 impl fmt::Display for ProbeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(cause) = &self.retained_cause {
+            return f.write_str(&cause.message);
+        }
         if let Some(journal) = &self.journal {
             return fmt::Display::fmt(journal, f);
         }
         f.write_str(self.stage)?;
         if let Some(source) = &self.source {
             write!(f, " ({:#010x}): {source}", source.code().0 as u32)?;
+        }
+        if let Some(detail) = &self.io {
+            write!(f, ": {detail}")?;
         }
         Ok(())
     }
@@ -115,7 +170,7 @@ impl fmt::Display for ProbeError {
 impl ProbeError {
     /// A failure at `stage` with no native source, owner or journal error.
     fn new(stage: &'static str) -> Self {
-        Self { stage, kind: ProbeKind::Other, source: None, journal: None, raw_input_registration: None, owner: None }
+        Self { stage, kind: ProbeKind::Other, source: None, journal: None, io: None, retained_cause: None, raw_input_registration: None, owner: None }
     }
 
     fn with_source(mut self, source: Option<core::Error>) -> Self {
@@ -146,14 +201,19 @@ impl ProbeError {
 
     /// The error of the owner at this boundary, unless a deeper owner attributed it.
     pub(crate) fn to_error(&self, owner: FailureComponent) -> CaptureError {
+        if let Some(cause) = &self.retained_cause {
+            return CaptureError::from(cause.clone());
+        }
         if let Some(journal) = &self.journal {
             return CaptureError::journal(self.stage, journal);
         }
         let code = self.source.as_ref().map(|source| source.code().0);
         let remedy = (self.kind == ProbeKind::MediaFoundationMissing).then_some(crate::Remedy::InstallMediaFeaturePack);
-        CaptureError::owned(self.owner.unwrap_or(owner), self.stage, code, self.to_string())
+        let mut error = CaptureError::owned(self.owner.unwrap_or(owner), self.stage, code, self.to_string())
             .with_raw_input_registration(self.raw_input_registration)
-            .with_remedy(remedy)
+            .with_remedy(remedy);
+        if let Some(detail) = self.io { error = error.with_io(detail); }
+        error
     }
 }
 
@@ -181,11 +241,14 @@ pub(crate) fn unavailable(stage: &'static str) -> ProbeError {
     ProbeError::new(stage)
 }
 
-/// An I/O failure at `stage`. Only an operating-system error carries a native
-/// code; any other I/O error has no source and reports the stage alone.
+/// Preserve typed technical facts; arbitrary custom/serde Display may contain
+/// captured journal values. Native errors keep the existing HRESULT mapping.
 fn io_error(stage: &'static str, error: std::io::Error) -> ProbeError {
+    let retained_cause = error.get_ref().and_then(|source| source.downcast_ref::<CaptureError>())
+        .map(|capture| capture.cause().clone());
     let source = error.raw_os_error().map(|code| core::Error::new(core::HRESULT::from_win32(code as u32), error.to_string()));
-    ProbeError::new(stage).with_source(source)
+    ProbeError { io: Some(crate::package::diagnostics::cause::IoFailure::from_io(error)), retained_cause,
+        ..ProbeError::new(stage).with_source(source) }
 }
 
 /// A NUL-terminated UTF-16 copy of `value` for a wide Win32 parameter.
@@ -211,7 +274,7 @@ fn com_apartment() -> Result<ComApartment, ProbeError> {
     stage(ComApartment::initialize(COINIT_MULTITHREADED), "Initialize COM")
 }
 
-pub(super) fn record_attempt(worker: &WorkerSession) -> Result<SessionResult, CaptureError> {
+fn record_attempt(worker: &WorkerSession, controls: controller::ControlInbox, decision: controller::PublicationDecision, log_input: crate::devlog::LogInput) -> Result<SessionResult, CaptureError> {
     let cancelled = || Ok(SessionResult { outcome: SessionOutcome::Cancelled, message: "Recording cancelled before capture started.".into() });
     if worker.stop_requested() {
         return cancelled();
@@ -222,105 +285,348 @@ pub(super) fn record_attempt(worker: &WorkerSession) -> Result<SessionResult, Ca
         return cancelled();
     }
     worker.startup_step(StartupStep::ApprovedApplication);
-    preflight::validate_processes(worker.config())?;
+    preflight::validate_approved_list(worker.config())?;
     worker.window_coverage(preflight::window_coverage(worker.config()));
     if worker.stop_requested() {
         return cancelled();
     }
     worker.startup_step(StartupStep::OutputSpace);
-    let (disk, preflight) = disk::Monitor::start(worker)?;
+    let (disk, preflight) = disk::Sampler::start(worker)?;
     if worker.stop_requested() {
         return cancelled();
     }
-    record_with_disk(worker, preflight, disk, windows)
+    record_with_disk(worker, preflight, disk, windows, controls, decision, log_input)
 }
 
-fn record_with_disk(worker: &WorkerSession, preflight: DiskPreflight, disk: disk::Monitor, windows: crate::platform::WindowsEvidence) -> Result<SessionResult, CaptureError> {
-    let config = worker.config();
-    let mut metadata = MetadataOwner::create(config, preflight, windows)
-        .map_err(package_error)?;
+fn record_with_disk(worker: &WorkerSession, preflight: DiskPreflight, disk: disk::Sampler, windows: crate::platform::WindowsEvidence, controls: controller::ControlInbox, decision: controller::PublicationDecision, log_input: crate::devlog::LogInput) -> Result<SessionResult, CaptureError> {
+    let metadata = MetadataOwner::create(worker.config(), preflight, windows, log_input).map_err(package_error)?;
     let layout = metadata.layout().clone();
+    let (finish_png, correction_done) = mpsc::channel();
+    worker.bind_correction_input(controller::CorrectionOwner::Final);
+    let mut result = record_package(worker, disk, metadata, &layout, finish_png, correction_done, controls, decision);
+    // After returning its image result PNG only samples free space.
+    // It no longer owns either temporary journal.
+    for (name, operation) in [
+        ("raw/approval_native.jsonl", "Remove native approval journal"),
+        ("raw/image_provenance.jsonl", "Remove image provenance journal"),
+    ] {
+        if let Err(error) = repair::remove_file_if_present(&layout.root().join(name)) {
+            let error = io_error(operation, error).to_error(FailureComponent::Journal);
+            result = Err(match result {
+                Err(first) => first.with_additional_failure(error.failure()),
+                Ok(_) => error,
+            });
+        }
+    }
+    result
+}
+
+fn record_package(worker: &WorkerSession, disk: disk::Sampler, metadata: MetadataOwner,
+    layout: &AttemptLayout, finish_png: mpsc::Sender<()>,
+    correction_done: mpsc::Receiver<()>, controls: controller::ControlInbox, decision: controller::PublicationDecision) -> Result<SessionResult, CaptureError> {
+    #[cfg(feature = "dev-log")]
+    crate::devlog::devlog!("stop", "phase=record_begin qpc={:?}", clock::qpc().ok());
+    let config = worker.config();
     let mut diagnostics = DiagnosticContext::for_config(config);
     diagnostics.attempt = Some(layout.id().clone());
     let mut owners = Vec::new();
+    let mut foreground = None;
+    let mut approval_evidence = None;
+    let mut live_correction = None;
     let output: Result<RecordedVideo, CaptureError> = (|| {
-        let mut stream = |id| {
-            let (ingress, owner) = spawn_journal(worker, id, layout.path(ArtifactKind::Journal(id)), JournalLimits::for_stream(id))?;
+        let mut journals = JournalGroup::default();
+        let mut stream = |id, health| {
+            let (ingress, owner) = spawn_journal(&mut journals, worker, id, layout.path(ArtifactKind::Journal(id)), health);
             owners.push((id, owner));
             Ok::<_, CaptureError>(ingress)
         };
-        let input = stream(StreamId::Input)?;
-        let context = stream(StreamId::Context)?;
-        let frames = stream(StreamId::Frames)?;
-        let stills = stream(StreamId::Stills)?;
-        let frames = video::Frames::spawn(worker, frames.into_verified())
+        let input = stream(StreamId::Input, None)?;
+        let context = stream(StreamId::Context, Some(decision.health))?;
+        let stills = stream(StreamId::Stills, None)?;
+        let observer_qpc = clock::qpc().map_err(|error| error.to_error(FailureComponent::Context))?;
+        let frequency = clock::frequency().map_err(|error| error.to_error(FailureComponent::Context))?;
+        let evidence_worker = worker.clone();
+        let evidence = crate::package::revocation::journal::Owner::in_group(&mut journals,
+            layout.root().join("raw/approval_native.jsonl"), move |error| {
+                evidence_worker.report_fault(FaultReport::attempt(&CaptureError::journal(journal_operation(error.step), error)));
+            });
+        let frame_policy = context::FramePolicy::with_evidence(worker.pipeline_notify(),
+            crate::package::revocation::raw::Capture { observer_qpc, frequency, recorder: evidence.recorder() });
+        let (png, lanes, mut still_worker, rows) = still_png::Worker::connect(worker.config().monitors().len() + 1, journals.wake.clone());
+        let mut progress = live_repair::ImageProgress::default();
+        progress.bans = Some(frame_policy.connect_bans(journals.wake.clone()));
+        let corrections = stills.corrections();
+        rows.install(&mut journals, stills, worker.clone(), progress);
+        let frames = video::Frames::spawn(worker, layout.path(ArtifactKind::Journal(StreamId::Frames)), journals, &frame_policy)
             .map_err(|error| error.to_error(FailureComponent::Journal))?;
-        record(worker, &layout, input, context, frames, stills)
+        let recorder = evidence.recorder();
+        approval_evidence = Some(evidence);
+        let live = live_repair::Owner::start(layout.root(), worker, recorder, frames.corrections.clone(), frames.commands.clone())
+            .map_err(|error| io_error("Start live recording correction", error).to_error(FailureComponent::Video))?;
+        worker.register_repair_epochs(live.epochs.clone()).map_err(|error| error.to_error(FailureComponent::Video))?;
+        if !frame_policy.attach_live(live.handle()) {
+            return Err(unavailable("Live correction was attached twice").to_error(FailureComponent::Video));
+        }
+        live_correction = Some(live);
+        let buffer_wake = std::sync::Arc::new(pipeline::Wake::for_messages(worker.buffer_endpoint()
+            .map_err(|error| error.to_error(FailureComponent::Context))?.wake.clone()));
+        let (survey, topology, buffer_topology) = display::topology::SurveyOwner::connect(
+            worker.config().monitors().iter().map(|monitor| monitor.id), worker.pipeline_notify(), buffer_wake);
+        let media = worker.config().monitors().iter().map(|monitor| {
+            frame_policy.connect_monitor(monitor.id)
+                .ok_or_else(|| unavailable("Connect the monitor policy channels").to_error(FailureComponent::Video))
+        }).collect::<Result<Vec<_>, _>>()?;
+        still_worker.attach_live(&frame_policy).map_err(|error| error.to_error(FailureComponent::Video))?;
+        #[cfg(test)]
+        let fixture = frame_policy.clone();
+        let (observer, inbox, buffer, buffer_input) = context::Foreground::start(frame_policy, worker, survey)
+            .map_err(|error| error.to_error(FailureComponent::Context))?;
+        foreground = Some(observer);
+        record(worker, layout, input, context, frames, corrections, #[cfg(test)] &fixture, media, (png, lanes, still_worker), inbox, buffer, buffer_input, controls, topology, buffer_topology, disk, correction_done, decision.monitors)
             .map_err(|error| error.to_error(FailureComponent::Controller))
     })();
 
     // Every attempt failure found here joins the controller's fault log, which
     // retains the first cause (§6.2 rule 2) and decides the attempt outcome.
     let report = |error: &CaptureError| report_attempt(worker, error);
-    let recorded = output.unwrap_or_else(|error| {
+    #[cfg(feature = "dev-log")]
+    crate::devlog::devlog!("stop", "phase=record_return qpc={:?} ok={}", crate::platform::windows::clock::qpc().ok(), output.is_ok());
+    use crate::package::metadata::{EncoderNegotiation, PreparedRecording};
+    use controller::{MetadataEvent, Milestone, PackageLimits};
+
+    // Ownership follows the same attempt from the last producer to the Windows move.
+    struct Closed {
+        metadata: MetadataOwner,
+        streams: BTreeMap<StreamId, StreamSummary>,
+        history: EncoderNegotiation,
+        video: Vec<MonitorVideo>,
+        png: Option<PngCounters>,
+        undelivered_frames: Vec<UndeliveredFrames>,
+    }
+    struct Summary {
+        failure: Option<CaptureError>,
+        frame_count: u64,
+        unavailable_video: usize,
+        video_reports: Vec<crate::session::VideoReport>,
+        input_report: Option<ReportOutcome>,
+    }
+    enum Phase {
+        Journals(MetadataOwner, Vec<(StreamId, JournalOwner)>, RecordedVideo, mpsc::Sender<()>),
+        Repair(Closed, PackageLimits, Option<crate::protocol::ClockOrigin>, live_repair::Withdrawals, mpsc::Sender<()>),
+        Package(Closed),
+        Complete(PreparedRecording, Summary),
+    }
+
+    let mut recorded = output.unwrap_or_else(|error| {
         report(&error);
         RecordedVideo::default()
     });
-    let RecordedVideo {
-        video, png, images, input: mut producer_prefix, failure, required_finalization_failure, undelivered_frames,
-        monitor_capture, monitor_epochs,
-    } = recorded;
-    if let Some(error) = failure {
+    if let Some(error) = recorded.failure.take() {
         report(&error.to_error(FailureComponent::Controller));
     }
-    let mut rows = input_final_rows(worker, producer_prefix.as_mut());
-    // Reported before the context journal closes, so that a finalization
-    // failure as the primary cause has its `attempt_failure` health row.
-    if let Some(operation) = required_finalization_failure {
-        report(&unavailable(operation).to_error(FailureComponent::Video));
-    }
-    let mut streams = BTreeMap::new();
-    let context_owner = close_journals(worker, owners, &mut rows, &mut streams);
-    // Capture health reported after the input loop's last hand-off, for example
-    // a still write failure while the PNG worker drains at Stop, is written with
-    // the final context rows (§6.1). Without a context journal it is counted.
-    let late_health = producer_prefix.as_ref().map_or_else(Vec::new, |prefix| worker.health_after(prefix.health_seen));
-    let omitted_health = finalize::omitted_health(worker.omitted_health(), late_health.len(), context_owner.is_some());
-    if let Some(owner) = context_owner {
-        close_context(worker, owner, rows, producer_prefix.as_ref(), late_health, &mut streams);
-    }
-    diagnostics.input_registration = worker.input_registration();
-    metadata.set_input_capture(
-        producer_prefix.as_mut().and_then(|prefix| prefix.capture.take()), diagnostics.input_registration,
-    );
-    metadata.set_image_inventory(images, producer_prefix.as_mut().and_then(|prefix| prefix.cursors.take()));
-    if !worker.attempt_failed() && let Some(prefix) = producer_prefix {
-        verify_prefixes(worker, &prefix, &streams, &video);
-    }
-    drop(disk);
-    let faults = worker.fault_outcome();
-    diagnostics.additional_failures.extend(faults.additional);
-    diagnostics.omitted_fault_reports = faults.omitted;
-    let failure = faults.error;
-    let failed_step = failure.as_ref().map(|error| error.operation());
-    let frame_count = video.iter().map(|monitor| monitor.encoded).sum::<u64>();
-    let unavailable_video = config.monitors().iter().filter(|selection| {
-        !video.iter().any(|monitor| monitor.monitor == selection.id && monitor.usable())
-    }).count();
-    diagnostics.streams = streams.clone();
-    diagnostics.capture = monitor_capture.iter().map(|mode| (mode.geometry.id.monitor, mode.counters.clone())).collect();
-    diagnostics.video = video.iter().map(|monitor| (monitor.monitor, monitor.counters.clone())).collect();
-    diagnostics.png = png.clone();
-    diagnostics.session_time_us = worker.session_time();
-    diagnostics.source_evidence = worker.source_evidence();
-    metadata.set_source_evidence(diagnostics.source_evidence.clone());
-    metadata.set_monitor_capture(monitor_capture, monitor_epochs);
-    metadata.set_clock(worker.attempt_clock());
-    metadata.set_png(png);
-    let publication = metadata.finish_recording(
-        AttemptFaults { failed_step, activity_losses: faults.activity_losses, omitted_health, undelivered_frames }, streams, video,
-        || worker.stop_deadline(), || worker.authorize_complete_publication(),
-    ).map_err(package_error);
+    let mut phase = Phase::Journals(metadata, owners, recorded, finish_png);
+    let mut events = worker.milestone(Milestone::CaptureEnded).map(|()| decision.events);
+    let (publication, summary) = loop {
+        // One attempt-local event stream. No callback or handler waits for a reply.
+        let event = events.as_ref().ok().and_then(|inbox| inbox.recv().ok());
+        let (closed, limits, origin, finish_png) = match phase {
+            Phase::Journals(mut metadata, owners, recorded, finish_png) => {
+                let RecordedVideo {
+                    history, video, png, png_withdrawals, images, cursors, input: mut producer_prefix,
+                    required_finalization_failure, undelivered_frames, monitor_capture, monitor_epochs, frames_summary, ..
+                } = recorded;
+                let (limits, inputs, origin) = match event {
+                    Some(MetadataEvent::Journals(reports)) => {
+                        if let Some(prefix) = &producer_prefix && prefix.cutoff != reports.cutoff {
+                            report(&unavailable("The input producer closed at a different boundary from the controller").to_error(FailureComponent::Controller));
+                        }
+                        diagnostics.input_registration = reports.registration;
+                        (reports.limits, reports.inputs, reports.origin)
+                    }
+                    _ => {
+                        // Still close local owners. A missing controller cannot certify a package.
+                        if events.is_ok() { events = Err(worker.report_disconnected()); }
+                        (PackageLimits::default(), Vec::new(), worker.attempt_origin())
+                    }
+                };
+                let mut rows = input_final_rows(worker, inputs, producer_prefix.as_mut(), origin);
+                // Reported before the context journal closes, so that a finalization
+                // failure as the primary cause has its `attempt_failure` health row.
+                if let Some(operation) = required_finalization_failure {
+                    report(&unavailable(operation).to_error(FailureComponent::Video));
+                }
+                let mut streams = BTreeMap::new();
+                if let Some(summary) = frames_summary { streams.insert(StreamId::Frames, summary); }
+                let context_owner = close_journals(worker, owners, &mut rows, &mut streams);
+                if let Some(owner) = context_owner {
+                    close_context(worker, owner, rows, &mut streams, worker.first_attempt_error(), origin);
+                }
+                metadata.set_input_capture(
+                    producer_prefix.as_mut().and_then(|prefix| prefix.capture.take()), diagnostics.input_registration,
+                );
+                metadata.set_image_inventory(images, cursors);
+                diagnostics.capture = monitor_capture.iter().map(|mode| (mode.geometry.id.monitor, mode.counters.clone())).collect();
+                metadata.set_monitor_capture(monitor_capture, monitor_epochs);
+                let closed = Closed { metadata, streams, history, video, png, undelivered_frames };
+                let cutoff = producer_prefix.and_then(|prefix| prefix.cutoff);
+                let repair_requested = worker.started() && !worker.attempt_failed();
+                #[cfg(feature = "dev-log")]
+                crate::devlog::devlog!("stop", "phase=repair_decision requested={} png_ready={} qpc={:?}",
+                    repair_requested && cutoff.is_some(), closed.png.is_some(), clock::qpc().ok());
+                if repair_requested {
+                    if let Some(cutoff) = cutoff {
+                        #[cfg(feature = "dev-log")]
+                        if closed.png.is_some() {
+                            crate::devlog::devlog!("stop", "phase=repair_wait qpc={:?}", clock::qpc().ok());
+                        }
+                        phase = Phase::Repair(closed, limits, origin, png_withdrawals, finish_png);
+                        worker.complete_prefix(cutoff);
+                        continue;
+                    }
+                    report(&unavailable("Missing closing input boundary").to_error(FailureComponent::Controller));
+                }
+                (closed, limits, origin, finish_png)
+            }
+            Phase::Repair(mut closed, mut limits, origin, withdrawals, finish_png) => {
+                let command = match event {
+                    Some(MetadataEvent::Repair(start)) => start,
+                    _ => Err(crate::package::diagnostics::cause::technical_error(
+                        std::io::ErrorKind::BrokenPipe, "The controller closed before final repair")),
+                };
+                let repaired = repair::finish_recording(worker, command, &mut limits, &mut closed.metadata, &mut closed.video,
+                    &mut closed.streams, &mut closed.png, withdrawals, &mut foreground, &mut approval_evidence, &mut live_correction);
+                #[cfg(feature = "dev-log")]
+                crate::devlog::devlog!("stop", "phase=repair_end ok={} qpc={:?}", repaired.is_ok(), clock::qpc().ok());
+                if let Err(error) = repaired {
+                    if let Some(cause) = error.get_ref().and_then(|cause| cause.downcast_ref::<CaptureError>()) {
+                        report(cause);
+                    } else {
+                        report(&io_error("Repair recording against accepted foreground events", error).to_error(FailureComponent::Video));
+                    }
+                }
+                (closed, limits, origin, finish_png)
+            }
+            Phase::Package(closed) => {
+                let Some(MetadataEvent::Package(snapshot)) = event else {
+                    return Err(worker.report_disconnected().with_context(diagnostics));
+                };
+                let Closed { mut metadata, streams, history, video, png, undelivered_frames } = closed;
+                let omitted_health = snapshot.omitted_health;
+                let faults = snapshot.faults;
+                diagnostics.additional_failures.extend(faults.additional);
+                diagnostics.omitted_fault_reports = faults.omitted;
+                let failure = faults.error;
+                let failed_step = failure.as_ref().map(|error| error.operation());
+                let frame_count = video.iter().map(|monitor| monitor.encoded).sum::<u64>();
+                let unavailable_video = config.monitors().iter().filter(|selection| {
+                    !video.iter().any(|monitor| monitor.monitor == selection.id && monitor.usable())
+                }).count();
+                diagnostics.source_evidence = snapshot.source;
+                metadata.set_source_evidence(diagnostics.source_evidence.clone());
+                metadata.set_clock(snapshot.clock);
+                metadata.set_png(png);
+                metadata.set_encoder_negotiation(history);
+                #[cfg(feature = "dev-log")]
+                crate::devlog::devlog!("stop", "phase=prepare_manifest qpc={:?}", crate::platform::windows::clock::qpc().ok());
+                let prepared = metadata.prepare_recording(
+                    AttemptFaults { failed_step, activity_losses: faults.activity_losses, omitted_health, undelivered_frames }, streams, video,
+                    || worker.package_deadline(&snapshot.limits),
+                );
+                let summary = Summary { failure, frame_count, unavailable_video,
+                    video_reports: snapshot.video_reports, input_report: snapshot.input_report };
+                match prepared {
+                    Ok(PreparedRecording::Published(disposition)) => break (Ok(disposition), summary),
+                    Err(error) => break (Err(package_error(error)), summary),
+                    Ok(ready @ PreparedRecording::Complete { .. }) => {
+                        phase = Phase::Complete(ready, summary);
+                        #[cfg(feature = "dev-log")]
+                        crate::devlog::devlog!("stop", "phase=wait_authorization qpc={:?}", clock::qpc().ok());
+                        worker.manifest_ready();
+                        continue;
+                    }
+                }
+            }
+            Phase::Complete(ready, summary) => {
+                let authorization = match event {
+                    Some(MetadataEvent::Complete(result)) => result,
+                    _ => Err(crate::package::diagnostics::cause::technical_error(
+                        std::io::ErrorKind::BrokenPipe, "The controller closed before deciding Complete publication")),
+                };
+                break (ready.publish(|| authorization).map_err(package_error), summary);
+            }
+        };
+        let Closed { mut metadata, streams, history, video, mut png, undelivered_frames } = closed;
+        // The input owner and all image/codec owners have ended. Keep foreground
+        // delivery alive until this final observation boundary, independently of
+        // Context's clipboard/UIA/cursor lifetime.
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=fallback_close qpc={:?} foreground={} evidence={}", crate::platform::windows::clock::qpc().ok(), foreground.is_some(), approval_evidence.is_some());
+        if let Some(observer) = &mut foreground && let Err(error) = observer.finish() {
+            report(&error.to_error(FailureComponent::Context));
+        }
+        #[cfg(feature = "dev-log")]
+        if foreground.is_some() {
+            crate::devlog::devlog!("stop", "phase=fallback_foreground_end qpc={:?}", clock::qpc().ok());
+        }
+        if let Some(owner) = approval_evidence.take() {
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("stop", "phase=fallback_seal qpc={:?}", crate::platform::windows::clock::qpc().ok());
+            let validated = owner.seal().and_then(|sealed| {
+                if let Some(origin) = origin {
+                    sealed.validate_native(origin, || {
+                        let deadline = worker.package_deadline(&limits);
+                        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                            Err(crate::package::diagnostics::cause::technical_error(std::io::ErrorKind::Other, "The foreground evidence finalization deadline expired"))
+                        } else { Ok(()) }
+                    })?;
+                }
+                Ok(())
+            });
+            #[cfg(feature = "dev-log")]
+            crate::devlog::devlog!("stop", "phase=fallback_seal_end ok={} qpc={:?}", validated.is_ok(), clock::qpc().ok());
+            if let Err(error) = validated {
+                report(&io_error("Seal accepted foreground evidence", error).to_error(FailureComponent::Journal));
+            }
+        }
+        // On the failed path final repair was skipped. End the existing live
+        // owner too: its Drop cancels and joins; a logical deadline is not proof
+        // that a codec/file owner has exited. Final orphan cleanup follows below.
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=live_drop_begin qpc={:?}", crate::platform::windows::clock::qpc().ok());
+        drop(live_correction.take());
+        drop(finish_png);
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=orphan_cleanup_begin qpc={:?}", crate::platform::windows::clock::qpc().ok());
+        let cleanup = metadata.remove_unused_stills(streams.get(&StreamId::Stills), &|| {
+            if worker.still_cleanup_deadline(&limits).is_some_and(|limit| std::time::Instant::now() >= limit) {
+                return Err(crate::package::diagnostics::cause::technical_error(std::io::ErrorKind::TimedOut,
+                    "The forced still cleanup deadline expired"));
+            }
+            Ok(())
+        });
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=orphan_cleanup_end qpc={:?} ok={}", clock::qpc().ok(), cleanup.is_ok());
+        if let Err(error) = cleanup {
+            report(&io_error("Clean unreferenced still images", error).to_error(FailureComponent::Stills));
+        } else if let Some(png) = &mut png {
+            png.unreferenced_images = 0;
+        }
+        diagnostics.streams = streams.clone();
+        diagnostics.video = video.iter().map(|monitor| (monitor.monitor, monitor.counters.clone())).collect();
+        diagnostics.png = png.clone();
+        diagnostics.session_time_us = final_session_time(origin);
+        if let Err(error) = events {
+            return Err(error.with_context(diagnostics));
+        }
+        if let Err(error) = worker.milestone(Milestone::CleanupFinished) {
+            return Err(error.with_context(diagnostics));
+        }
+        phase = Phase::Package(Closed { metadata, streams, history, video, png, undelivered_frames });
+    };
+    let Summary { failure, frame_count, unavailable_video, video_reports, input_report } = summary;
+    #[cfg(feature = "dev-log")]
+    crate::devlog::devlog!("stop", "phase=publication_end qpc={:?} ok={} disposition={:?}",
+        clock::qpc().ok(), publication.is_ok(), publication.as_ref().ok());
     if let Some(mut error) = failure {
         let saved = matches!(&publication, Ok(CaptureDisposition::Failed));
         diagnostics.failed_manifest_published = Some(saved);
@@ -341,7 +647,7 @@ fn record_with_disk(worker: &WorkerSession, preflight: DiskPreflight, disk: disk
             return Err(error.with_context(diagnostics));
         }
     };
-    let message = completion_message(worker, outcome, &layout, frame_count, unavailable_video, &diagnostics)?;
+    let message = completion_message(worker, outcome, layout, frame_count, unavailable_video, &diagnostics, &video_reports, input_report.as_ref())?;
     let outcome = match outcome {
         CaptureDisposition::Recorded => SessionOutcome::Complete,
         CaptureDisposition::StoppedBeforeFirstFrame if !worker.started() => SessionOutcome::Cancelled,
@@ -355,16 +661,20 @@ fn report_attempt(worker: &WorkerSession, error: &CaptureError) {
     worker.report_fault(FaultReport::attempt(error));
 }
 
+fn final_session_time(origin: Option<crate::protocol::ClockOrigin>) -> Option<crate::protocol::SessionTimeUs> {
+    origin?.time(clock::qpc().ok()?).ok()
+}
+
 /// The final rows of the input activity losses (INP-13): each loss's health
 /// row joins the final context rows and its blind interval the final input
 /// rows. The first blind interval also marks the admitted input capture.
-fn input_final_rows(worker: &WorkerSession, mut prefix: Option<&mut input::InputPrefix>) -> FinalRows {
+fn input_final_rows(worker: &WorkerSession, inputs: Vec<InputFailure>, mut prefix: Option<&mut input::InputPrefix>, origin: Option<crate::protocol::ClockOrigin>) -> FinalRows {
     let cutoff = prefix.as_ref().and_then(|prefix| prefix.cutoff);
-    let losses: Vec<_> = worker.input_failures().into_iter().map(|input| {
+    let losses = inputs.into_iter().map(|input| {
         worker.update_standard_evidence(|evidence| { evidence.blind_reason.get_or_insert(input.reason); });
-        let end_t_us = cutoff.map(|boundary| boundary.time).or_else(|| worker.session_time()).unwrap_or(input.at);
+        let end_t_us = cutoff.map(|boundary| boundary.time).or_else(|| final_session_time(origin)).unwrap_or(input.at);
         InputLoss { failure: input.failure, at: input.at, first_missing: input.first_missing, end_t_us, reason: input.reason }
-    }).collect();
+    });
     let rows = FinalRows::collect(losses);
     if let Some(blind) = rows.first_blind()
         && let Some(capture) = prefix.as_mut().and_then(|prefix| prefix.capture.as_mut())
@@ -375,21 +685,21 @@ fn input_final_rows(worker: &WorkerSession, mut prefix: Option<&mut input::Input
 }
 
 /// Close the context journal with its final rows: the video failures the
-/// input loop did not write, the `late_health`, the attempt failure and the
+/// input loop did not write, the attempt failure and the
 /// input failures.
 fn close_context(
-    worker: &WorkerSession, owner: JournalOwner, rows: FinalRows, prefix: Option<&input::InputPrefix>,
-    late_health: Vec<HealthRecord>, streams: &mut BTreeMap<StreamId, StreamSummary>,
+    worker: &WorkerSession, owner: JournalOwner, rows: FinalRows,
+    streams: &mut BTreeMap<StreamId, StreamSummary>, failure: Option<CaptureError>,
+    origin: Option<crate::protocol::ClockOrigin>,
 ) {
-    let health = rows.context(ContextReport {
-        video: worker.video_failures_after(0).into_iter()
-            .map(|entry| VideoLoss { failure: entry.failure, monitor: entry.monitor, at: entry.at }).collect(),
-        written_video: prefix.map(|prefix| prefix.video_health.as_slice()),
-        late_health,
-        attempt_failure: worker.fault_outcome().error
-            .and_then(|error| worker.session_time().map(|at| (error.failure(), at))),
-    });
-    match owner.finish_with(health) {
+    let health = rows.context(failure
+        .and_then(|error| final_session_time(origin).map(|at| (error.failure(), at))));
+    #[cfg(feature = "dev-log")]
+    crate::devlog::devlog!("stop", "phase=journal_begin qpc={:?} stream=Context", crate::platform::windows::clock::qpc().ok());
+    let finished = owner.finish_with(health);
+    #[cfg(feature = "dev-log")]
+    crate::devlog::devlog!("stop", "phase=journal_end qpc={:?} stream=Context ok={}", clock::qpc().ok(), finished.is_ok());
+    match finished {
         Ok(summary) => { streams.insert(StreamId::Context, summary); }
         Err(error) => report_attempt(worker, &ProbeError::from(error).to_error(FailureComponent::Journal)),
     }
@@ -408,7 +718,11 @@ fn close_journals(
             context_owner = Some(owner);
             continue;
         }
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=journal_begin qpc={:?} stream={stream:?}", crate::platform::windows::clock::qpc().ok());
         let finished = if stream == StreamId::Input { owner.finish_with(rows.take_input()) } else { owner.finish() };
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=journal_end qpc={:?} stream={stream:?} ok={}", crate::platform::windows::clock::qpc().ok(), finished.is_ok());
         match finished {
             Ok(summary) => { streams.insert(stream, summary); }
             Err(error) => report_attempt(worker, &ProbeError::from(error).to_error(FailureComponent::Journal)),
@@ -417,38 +731,16 @@ fn close_journals(
     context_owner
 }
 
-/// Check the written journals against the admitted producer prefixes, then
-/// complete the admitted prefix at its cutoff.
-fn verify_prefixes(
-    worker: &WorkerSession, prefix: &input::InputPrefix, streams: &BTreeMap<StreamId, StreamSummary>, video: &[MonitorVideo],
-) {
-    let matches_prefix = |id, prefix: &input::ReceiptPrefix| streams.get(&id).is_some_and(|summary| {
-        summary.data_rows == prefix.queued && summary.last_data_receipt == prefix.last_queued
-    });
-    let frame_count = video.iter().map(|monitor| monitor.slots).sum::<u64>();
-    let frames_match = streams.get(&StreamId::Frames).is_some_and(|summary| summary.data_rows == frame_count);
-    if !matches_prefix(StreamId::Input, &prefix.input)
-        || !matches_prefix(StreamId::Context, &prefix.context)
-        || !frames_match
-    {
-        report_attempt(worker, &unavailable("The written journals do not match the admitted producer prefixes").to_error(FailureComponent::Journal));
-    } else if let Some(cutoff) = prefix.cutoff
-        && let Err(error) = worker.complete_prefix(cutoff)
-    {
-        report_attempt(worker, &error.to_error(FailureComponent::Controller));
-    }
-}
-
 /// The Recorder's completion text for a published attempt.
 fn completion_message(
     worker: &WorkerSession, outcome: CaptureDisposition, layout: &AttemptLayout, frame_count: u64, unavailable_video: usize,
-    diagnostics: &DiagnosticContext,
+    diagnostics: &DiagnosticContext, video_reports: &[crate::session::VideoReport], input_report: Option<&ReportOutcome>,
 ) -> Result<String, CaptureError> {
     let root = layout.root().display();
     let mut message = match outcome {
         CaptureDisposition::VideoUnavailable => {
             let mut message = format!("Recording incomplete. Video unavailable on {unavailable_video} selected monitor(s). Saved {frame_count} verified frames.\n{root}");
-            for report in worker.video_reports() {
+            for report in video_reports {
                 message.push_str(&format!("\nMonitor {} · {}", report.monitor.0, report.outcome));
             }
             message
@@ -480,27 +772,39 @@ fn completion_message(
             message.push_str(&format!("\nCapture source: {mode}."));
         }
     }
-    if worker.input_failure().is_some() {
-        message.push_str("\nInput capture was degraded.");
-        if let Some(report) = worker.input_report() {
-            message.push_str(&format!(" {report}"));
-        }
+    if let Some(report) = input_report {
+        message.push_str(&format!("\nInput capture was degraded. {report}"));
     }
     Ok(message)
 }
 
 fn spawn_journal(
-    worker: &WorkerSession, stream: StreamId, path: std::path::PathBuf, limits: JournalLimits,
-) -> Result<(JournalIngress, JournalOwner), CaptureError> {
-    let worker = worker.clone();
-    JournalOwner::spawn(stream, path, limits, move |error| {
-        worker.report_fault(FaultReport::attempt(&CaptureError::journal(journal_operation(error.step), error)));
-    }).map_err(|error| ProbeError::from(error).to_error(FailureComponent::Journal))
+    journals: &mut JournalGroup, worker: &WorkerSession, stream: StreamId, path: std::path::PathBuf,
+    health: Option<crate::package::journal::CaptureHealthReceiver>,
+) -> (JournalIngress, JournalOwner) {
+    let reporter = worker.clone();
+    let on_failure = move |error: &JournalError| {
+        reporter.report_fault(FaultReport::attempt(&CaptureError::journal(journal_operation(error.step), error)));
+    };
+    if let Some(health) = health {
+        debug_assert_eq!(stream, StreamId::Context);
+        journals.add_context(path, health, on_failure)
+    } else {
+        journals.add(stream, path, on_failure)
+    }
 }
 
 fn package_error(error: PackageError) -> CaptureError {
+    if let PackageError::Io { operation, source } = error {
+        let code = source.raw_os_error();
+        let detail = crate::package::diagnostics::cause::IoFailure::from_io(source);
+        let message = match code {
+            Some(code) => format!("{}: {detail} (system code {code}).", operation.message()),
+            None => format!("{}: {detail}.", operation.message()),
+        };
+        return CaptureError::owned(FailureComponent::PackageMetadata, operation.message(), code, message).with_io(detail);
+    }
     let (operation, code) = match &error {
-        PackageError::Io { operation, source } => (operation.message(), source.raw_os_error()),
         PackageError::InconsistentInventory => ("Reconcile the closed recording inventory", None),
         _ => ("Read the recording package", None),
     };
@@ -517,6 +821,10 @@ fn journal_operation(step: JournalStep) -> &'static str {
         JournalStep::Append => "Append the journal row",
         JournalStep::BufferedFlush => "Flush the journal buffer",
         JournalStep::OsFlush => "Flush the journal to disk",
+        JournalStep::Read => "Read the flushed journal prefix",
+        JournalStep::Rewrite => "Rewrite the current journal",
+        JournalStep::Replace => "Replace the corrected journal",
+        JournalStep::Reopen => "Reopen the corrected journal",
         JournalStep::Close => "Close the journal",
     }
 }
@@ -524,14 +832,18 @@ fn journal_operation(step: JournalStep) -> &'static str {
 /// What the capture owners recorded; empty when the attempt failed before they started.
 #[derive(Default)]
 struct RecordedVideo {
+    history: crate::package::metadata::EncoderNegotiation,
     video: Vec<MonitorVideo>,
     png: Option<PngCounters>,
+    png_withdrawals: live_repair::Withdrawals,
     images: Option<Vec<ImageFile>>,
+    cursors: Option<Vec<ImageFile>>,
     input: Option<input::InputPrefix>,
     failure: Option<ProbeError>,
     required_finalization_failure: Option<&'static str>,
     /// Frames rows of monitors whose worker was blocked in a native call (§6.2 row 21).
     undelivered_frames: Vec<UndeliveredFrames>,
+    frames_summary: Option<StreamSummary>,
     /// Each ready monitor's capture mode: its startup mode until its owner
     /// joins, then its last mode.
     monitor_capture: Vec<MonitorCapture>,
@@ -539,79 +851,50 @@ struct RecordedVideo {
     monitor_epochs: Vec<MonitorCapture>,
 }
 
-/// How the input owner ended.
-enum InputRun {
-    /// A monitor did not start, so the input owner did not run.
-    NotStarted,
-    /// The input closed with its admitted prefix; `cutoff` is the boundary
-    /// its recording loop returned.
-    Closed { cutoff: Option<AdmissionBoundary>, prefix: input::InputPrefix },
-    Failed(ProbeError),
-}
-
-impl InputRun {
-    /// Stop came before the input owner started.
-    fn cancelled() -> Self {
-        Self::Closed { cutoff: None, prefix: input::InputPrefix::cancelled() }
-    }
-
-    fn of(result: Result<(Option<AdmissionBoundary>, input::InputPrefix), ProbeError>) -> Self {
-        match result {
-            Ok((cutoff, prefix)) => Self::Closed { cutoff, prefix },
-            Err(error) => Self::Failed(error),
-        }
-    }
-
-    /// The boundary every monitor must close at, once the input closed.
-    fn cutoff(&self) -> Option<Option<AdmissionBoundary>> {
-        match self {
-            Self::Closed { cutoff, .. } => Some(*cutoff),
-            Self::NotStarted | Self::Failed(_) => None,
-        }
-    }
-
-    /// The admitted input prefix. A prefix closed at another boundary than its
-    /// recording loop, a failed input and an input that never ran each set
-    /// `failure` unless it is already set.
-    fn into_prefix(self, failure: &mut Option<ProbeError>) -> Option<input::InputPrefix> {
-        match self {
-            Self::Closed { cutoff, prefix } => {
-                if cutoff != prefix.cutoff {
-                    failure.get_or_insert_with(|| unavailable("The video and input producers closed at different boundaries")
-                        .owned_by(FailureComponent::Controller));
-                }
-                Some(prefix)
-            }
-            Self::NotStarted => {
-                failure.get_or_insert_with(|| unavailable("The input journal owner did not start").owned_by(FailureComponent::Receiver));
-                None
-            }
-            Self::Failed(error) => {
-                failure.get_or_insert(error);
-                None
-            }
-        }
-    }
-}
-
+#[derive(Clone, Copy)]
 pub(super) enum RecordingReport {
     Video(VideoFailure),
     Input(InputFailure),
 }
 
+impl RecordingReport {
+    fn submit(self, worker: &WorkerSession, reports: Option<&pipeline::channel::Sender<Self>>) {
+        use pipeline::channel::Delivery;
+        if let Some(sender) = reports {
+            if !matches!(sender.send_counted(self, |_| ()), Delivery::Closed) {
+                return;
+            }
+        }
+        self.unavailable(worker);
+    }
+
+    fn unavailable(&self, worker: &WorkerSession) {
+        let outcome = ReportOutcome::Unavailable { native_code: None };
+        match self {
+            Self::Video(failure) => worker.set_video_report(failure.monitor, outcome),
+            Self::Input(failure) => worker.set_input_report_for(*failure, outcome),
+        }
+    }
+}
+
 fn record(
     worker: &WorkerSession, layout: &AttemptLayout, input: JournalIngress,
-    context: JournalIngress, frames: video::Frames, stills: JournalIngress,
+    context: JournalIngress, frames: video::Frames, stills: crate::package::journal::StillsCorrections,
+    #[cfg(test)] frame_policy: &context::FramePolicy, media: Vec<(context::MediaPolicy, context::MediaPolicy)>,
+    png_setup: (still_png::Inbox, Vec<still_rows::Rows>, still_png::Worker), foreground: context::ForegroundInbox, buffer: readback::BufferInputs, buffer_input: pipeline::channel::Sender<input::Session>, controls: controller::ControlInbox,
+    topology: display::topology::Topology, buffer_topology: display::topology::BufferTopology,
+    mut disk: disk::Sampler, correction_done: mpsc::Receiver<()>,
+    monitors: controller::MonitorLaunch,
 ) -> Result<RecordedVideo, ProbeError> {
     let cancelled = || Ok(RecordedVideo {
-        images: Some(Vec::new()), input: Some(input::InputPrefix::cancelled()), ..RecordedVideo::default()
+        images: Some(Vec::new()), cursors: Some(Vec::new()), input: Some(input::InputPrefix::cancelled()), ..RecordedVideo::default()
     });
     if worker.stop_requested() {
         return cancelled();
     }
     worker.startup_step(StartupStep::MediaFoundation);
     let _apartment = com_apartment().map_err(|error| error.owned_by(FailureComponent::Video))?;
-    let _media_foundation = mf::Runtime::initialize().map_err(|error| error.owned_by(FailureComponent::Video))?;
+    let media_foundation = std::sync::Arc::new(mf::Runtime::initialize().map_err(|error| error.owned_by(FailureComponent::Video))?);
     worker.startup_step(StartupStep::DisplaysAndEncoders);
     let borderless = wgc::request_borderless();
     if worker.stop_requested() {
@@ -623,73 +906,110 @@ fn record(
     if worker.stop_requested() {
         return cancelled();
     }
-    let frame_policy = &context::FramePolicy::default();
-    let topology = &display::topology::Topology::default();
-    let topology_stop = &AtomicBool::new(false);
-    let recorded = thread::scope(|scope| {
-        topology.spawn(scope, worker, topology_stop).map_err(|error| error.owned_by(FailureComponent::Capture))?;
-        let _stop_topology = TopologyStop(topology_stop);
-        let (png, mut lanes, still_worker) = still_png::Worker::new(worker.config().monitors().len() + 1);
+    let recorded = (|| {
+        let (png, mut lanes, mut still_worker) = png_setup;
+        still_worker.connect_boundaries(&worker.pipeline_notify())?;
+        still_worker.connect_writes(buffer.png_writes.clone());
         let still_rows = lanes.pop().expect("the input still producer has a lane");
         let mut lanes = lanes.into_iter();
-        let still_owner = thread::Builder::new().name("native-png".into())
-            .spawn_scoped(scope, move || still_worker.run(layout, stills, worker))
-            .map_err(|error| io_error("Start the native PNG worker", error).owned_by(FailureComponent::Stills))?;
-        let (reports, reporter) = spawn_reporter(scope, worker, layout);
+        let cursor_port = still_worker.connect_cursor(std::sync::Arc::new(pipeline::Wake::for_messages(worker.buffer_endpoint()?.wake.clone())));
+        let (png_result, still_result) = mpsc::sync_channel(1);
+        let png_layout = layout.clone();
+        let png_session = worker.clone();
+        let png_runtime = media_foundation.clone();
+        let png_work = Box::new(move |launch: controller::media::MediaStart| {
+            let _runtime = png_runtime;
+            let Some(result) = png_session.run_png_owner(launch, |pending| {
+                png_session.bind_correction_input(controller::CorrectionOwner::Png);
+                still_worker.run_with_disk(&png_layout, stills, &png_session, Some(&mut disk),
+                    |finish| png_session.launch_media(pending, finish))
+            }, |output| output.0.2.as_ref().err()) else { return };
+            if png_result.send(result).is_err() { return; }
+            loop {
+                let due = disk.service(&png_session);
+                if !matches!(correction_done.recv_timeout(due.saturating_duration_since(std::time::Instant::now())),
+                    Err(mpsc::RecvTimeoutError::Timeout)) { break; }
+            }
+        });
+        let (reports, reporter_work) = prepare_reporter(worker.clone(), layout.clone());
+        let reports = Some(reports);
         let mut recorded = RecordedVideo::default();
-        let (owners, still_endpoints, startup_error) = spawn_monitors(
-            scope, worker, layout, &frames, frame_policy, topology, borderless, &reports, &png, &mut lanes,
-            &mut recorded.monitor_capture,
+        let started = start_monitors(
+            worker, layout, &frames, #[cfg(test)] frame_policy, media, topology, borderless, &reports, &png, &mut lanes,
+            &mut recorded.monitor_capture, buffer, monitors, png_work, reporter_work, &media_foundation,
         );
-        let input = if startup_error.is_some() {
-            InputRun::NotStarted
-        } else if worker.stop_requested() {
-            InputRun::cancelled()
+        let (completed, still_endpoints) = started?;
+        let input = if worker.stop_requested() {
+            Some(input::InputPrefix::cancelled())
         } else {
             worker.startup_step(StartupStep::InputHelper);
-            InputRun::of(input::with_journal(layout, frame_policy, input, context, worker, topology, &still_endpoints, &still_rows, reports.as_ref(), executable_versions, || {
-                let controller = |error: ProbeError| error.owned_by(FailureComponent::Controller);
-                if let Admission::Closed(cutoff) = worker.admit().map_err(controller)? {
-                    return Ok(cutoff);
+            match input::with_journal(&buffer_input, controls, layout, foreground, input, context,
+                worker, buffer_topology, cursor_port, still_endpoints, still_rows.clone(), reports.clone(),
+                executable_versions) {
+                Ok(prefix) => Some(prefix),
+                Err(error) => {
+                    report_attempt(worker, &error.to_error(FailureComponent::Receiver));
+                    None
                 }
-                worker.ready().map_err(controller)?;
-                worker.verify_startup(|| {
-                    let config = worker.config();
-                    worker.window_coverage(preflight::window_coverage(config));
-                    preflight::validate_processes(config)?;
-                    preflight::validate_foreground(config)
-                });
-                worker.wait_for_stop().map_err(controller)
-            }).map_err(|error| error.owned_by(FailureComponent::Receiver)))
+            }
         };
         drop(reports);
-        worker.request_stop();
-        let worker_error = join_monitors(owners, input.cutoff(), &mut recorded);
-        if let Some(reporter) = reporter {
-            let _ = reporter.join();
-        }
-        if worker.input_failure().is_some() && worker.input_report().is_none() {
-            worker.set_input_report(ReportOutcome::Unavailable { native_code: None });
-        }
-        for failure in worker.video_failures_after(0) {
-            // A failed or prematurely closed report worker cannot claim a path.
-            worker.set_video_report(failure.monitor, ReportOutcome::Unavailable { native_code: None });
-        }
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=monitor_wait qpc={:?} input_prefix={}", crate::platform::windows::clock::qpc().ok(), input.is_some());
+        let worker_error = match completed.recv() {
+            Ok(results) => collect_monitors(results, input.as_ref().map(|prefix| prefix.cutoff), &mut recorded),
+            Err(_) => Some(unavailable("The controller closed before delivering monitor results")),
+        };
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=monitor_return ok={} qpc={:?}", worker_error.is_none(), clock::qpc().ok());
         drop(still_rows);
         drop(lanes);
         drop(png);
-        let still_error = join_png_worker(still_owner, &mut recorded);
-        let mut failure = startup_error.or(worker_error).or(still_error);
-        recorded.input = input.into_prefix(&mut failure);
-        recorded.failure = failure;
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=still_wait qpc={:?}", crate::platform::windows::clock::qpc().ok());
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=lanes_released qpc={:?}", crate::platform::windows::clock::qpc().ok());
+        let still_error = receive_png_result(still_result, &mut recorded);
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("stop", "phase=still_return qpc={:?}", crate::platform::windows::clock::qpc().ok());
+        recorded.input = input;
+        recorded.failure = worker_error.or(still_error);
         Ok(recorded)
-    });
+    })();
     // Every video worker has exited: the merge owner releases the remaining
     // lane rows and closes the frames ingress.
+    #[cfg(feature = "dev-log")]
+    crate::devlog::devlog!("stop", "phase=frames_finish_begin qpc={:?}", crate::platform::windows::clock::qpc().ok());
     let undelivered = frames.finish();
+    #[cfg(feature = "dev-log")]
+    crate::devlog::devlog!("stop", "phase=frames_finish_end qpc={:?}", crate::platform::windows::clock::qpc().ok());
     recorded.map(|mut recorded| {
         match undelivered {
-            Ok(undelivered) => recorded.undelivered_frames = undelivered,
+            Ok(output) => {
+                recorded.undelivered_frames = output.undelivered;
+                match output.stream {
+                    Ok(summary) => recorded.frames_summary = Some(summary),
+                    Err(error) => { recorded.failure.get_or_insert(error.owned_by(FailureComponent::Journal)); }
+                }
+                let mut published = output.video;
+                for monitor in &mut recorded.video {
+                    if let Some(written) = published.iter_mut().find(|written| written.monitor == monitor.monitor) {
+                        monitor.segments = std::mem::take(&mut written.segments);
+                        monitor.unavailable |= written.unavailable;
+                        monitor.slots = written.slots;
+                        monitor.encoded = written.encoded;
+                        monitor.repaired_samples = written.repaired_samples;
+                        monitor.approval_suppressed = written.approval_suppressed;
+                        monitor.counters.indexed_encoded = written.counters.indexed_encoded;
+                        monitor.counters.missing_by_reason = written.counters.missing_by_reason.clone();
+                        monitor.counters.repeated = written.counters.repeated;
+                        monitor.counters.changed_frame_arrived_late = written.counters.changed_frame_arrived_late;
+                        monitor.intervals_without_video = written.intervals_without_video;
+                        monitor.short_intervals_without_video = written.short_intervals_without_video;
+                        monitor.open_interval = None;
+                    }
+                }
+            },
             Err(error) => { recorded.failure.get_or_insert(error.owned_by(FailureComponent::Journal)); }
         }
         recorded
@@ -697,35 +1017,44 @@ fn record(
 }
 
 /// The PNG worker's result: its counters, its published images and its error.
-type PngResult = (PngCounters, Vec<ImageFile>, Result<(), ProbeError>);
+type PngResult = (PngCounters, Vec<ImageFile>, Result<live_repair::Withdrawals, ProbeError>);
 
-/// Join the PNG worker, which owns the still journal, into `recorded`, and
+/// Receive the closed still journal and image inventory into `recorded`, and
 /// return its error. The worker returns an error or exits only on a still
 /// journal failure (§6.2 row 1, F). An encoder exit is reported by the worker
 /// itself as an auxiliary activity loss (row 16) and does not end the worker.
-fn join_png_worker(owner: thread::ScopedJoinHandle<'_, PngResult>, recorded: &mut RecordedVideo) -> Option<ProbeError> {
-    match owner.join() {
-        Ok((counters, images, result)) => {
+fn receive_png_result(result: mpsc::Receiver<(PngResult, Vec<ImageFile>)>, recorded: &mut RecordedVideo) -> Option<ProbeError> {
+    match result.recv() {
+        Ok(((counters, images, result), cursors)) => {
+            recorded.cursors = Some(cursors);
             recorded.png = Some(counters);
             recorded.images = Some(images);
-            result.err().map(|error| error.owned_by(FailureComponent::Stills))
+            match result {
+                Ok(withdrawals) => { recorded.png_withdrawals = withdrawals; None }
+                Err(error) => Some(error.owned_by(FailureComponent::Stills)),
+            }
         }
         Err(_) => Some(unavailable("The still journal worker terminated unexpectedly").owned_by(FailureComponent::Stills)),
     }
 }
 
-/// The owner of one selected monitor's capture and video.
-type MonitorOwner<'scope> = (MonitorId, thread::ScopedJoinHandle<'scope, Result<video::Finished, ProbeError>>);
-
-/// Start the diagnostic report writer. Each selected monitor can report a
+/// Prepare the diagnostic report writer. Each selected monitor can report a
 /// terminal video failure once. Report writes are independent of admission
-/// and capture/video threads. Without the writer there is no report sender.
-fn spawn_reporter<'scope, 'env>(
-    scope: &'scope thread::Scope<'scope, 'env>, worker: &'env WorkerSession, layout: &'env AttemptLayout,
-) -> (Option<mpsc::SyncSender<RecordingReport>>, Option<thread::ScopedJoinHandle<'scope, ()>>) {
-    let (reports, pending_reports) = mpsc::sync_channel::<RecordingReport>(worker.config().monitors().len() + MAX_INPUT_FAILURES);
-    let reporter = thread::Builder::new().name("recording-diagnostic-report".into()).spawn_scoped(scope, move || {
-        for failure in pending_reports {
+/// and capture/video threads. A closed report input yields the existing unavailable outcome.
+fn prepare_reporter(worker: WorkerSession, layout: AttemptLayout)
+    -> (pipeline::channel::Sender<RecordingReport>, Box<dyn FnOnce() + Send>) {
+    let (reports, mut pending_reports) = pipeline::channel::channel::<RecordingReport>(Default::default());
+    let run = Box::new(move || {
+        pending_reports.bind();
+        loop {
+            let failure = match pending_reports.try_recv() {
+                Ok(failure) => failure,
+                Err(error) if error.is_closed() => break,
+                Err(_) => {
+                    pending_reports.wait(None);
+                    continue;
+                }
+            };
             let mut context = DiagnosticContext::for_config(worker.config());
             context.attempt = Some(layout.id().clone());
             match failure {
@@ -742,73 +1071,73 @@ fn spawn_reporter<'scope, 'env>(
                 }
             }
         }
-    }).ok();
-    (reporter.is_some().then_some(reports), reporter)
+    });
+    (reports, run)
 }
 
-/// Start one video owner per selected monitor, then wait until each has
-/// passed capture and encoder preflight. Returns the started owners, the
-/// still endpoints of the ready monitors and the first startup error.
-fn spawn_monitors<'scope, 'env>(
-    scope: &'scope thread::Scope<'scope, 'env>, worker: &'env WorkerSession, layout: &'env AttemptLayout,
-    frames: &'env video::Frames, frame_policy: &'env context::FramePolicy, topology: &'env display::topology::Topology,
-    borderless: bool, reports: &Option<mpsc::SyncSender<RecordingReport>>, png: &still_png::Inbox,
-    lanes: &mut impl Iterator<Item = still_rows::Rows>, monitor_capture: &mut Vec<MonitorCapture>,
-) -> (Vec<MonitorOwner<'scope>>, BTreeMap<MonitorId, stills::Requests>, Option<ProbeError>) {
-    let mut owners = Vec::new();
-    let mut readiness = Vec::new();
-    let mut still_endpoints = BTreeMap::new();
-    let mut startup_error = None;
-    for selected in worker.config().monitors() {
-        if worker.stop_requested() {
-            break;
-        }
-        let (ready, initialized) = mpsc::sync_channel(1);
+/// Prepare the native inputs for the controller's capture and video launch.
+fn start_monitors(
+    worker: &WorkerSession, layout: &AttemptLayout, frames: &video::Frames, #[cfg(test)] frame_policy: &context::FramePolicy,
+    media: Vec<(context::MediaPolicy, context::MediaPolicy)>,
+    topology: display::topology::Topology, borderless: bool, reports: &Option<pipeline::channel::Sender<RecordingReport>>,
+    png: &still_png::Inbox, lanes: &mut impl Iterator<Item = still_rows::Rows>, monitor_capture: &mut Vec<MonitorCapture>,
+    buffer: readback::BufferInputs, monitors: controller::MonitorLaunch,
+    png_work: Box<dyn FnOnce(controller::media::MediaStart) + Send>,
+    reporter: Box<dyn FnOnce() + Send>, media_foundation: &std::sync::Arc<mf::Runtime>,
+) -> Result<(mpsc::Receiver<Vec<controller::media::VideoResult>>, BTreeMap<MonitorId, stills::Requests>), ProbeError> {
+    let (capture_setups, setups) = mpsc::sync_channel(worker.config().monitors().len());
+    let capture_session = worker.clone();
+    #[cfg(test)]
+    let fixture = frame_policy.clone();
+    let capture = Box::new(move || monitor::run_group(&capture_session, #[cfg(test)] &fixture, &topology, borderless, setups, buffer));
+    let (result, completed) = mpsc::sync_channel(1);
+    let mut launch = controller::media::MediaStart { reporter, capture, videos: Vec::new(), result };
+    for ((selected, ready), (capture_policy, policy)) in worker.config().monitors().iter().cloned().zip(monitors.ready).zip(media) {
+        let frames = frames.producer(selected.id)?;
+        let session = worker.clone();
+        let layout = layout.clone();
         let report = reports.clone();
         let png = png.clone();
-        let still_rows = lanes.next().expect("each monitor has a still producer lane");
-        match thread::Builder::new().name(format!("video-monitor-{}", selected.id.0))
-            .spawn_scoped(scope, move || video::run(selected, worker, layout, frames, frame_policy, topology, borderless, ready, report, png, still_rows))
-        {
-            Ok(owner) => {
-                owners.push((selected.id, owner));
-                readiness.push(initialized);
-            }
-            Err(error) => {
-                startup_error = Some(io_error("Start the monitor video owner", error).owned_by(FailureComponent::Video));
-                break;
-            }
-        }
+        let rows = lanes.next().expect("each monitor has a still producer lane");
+        let setup = capture_setups.clone();
+        let runtime = media_foundation.clone();
+        launch.videos.push((selected.id, Box::new(move |history, finish| {
+            let _runtime = runtime;
+            video::run(&selected, &session, &layout, &frames, policy, capture_policy, setup, ready, report, png, finish, rows, history)
+        })));
     }
-    if startup_error.is_none() {
-        for ready in readiness {
-            match ready.recv() {
-                Ok(monitor::Ready { capture, stills }) => {
-                    still_endpoints.insert(capture.geometry.id.monitor, stills);
-                    monitor_capture.push(capture);
-                }
-                Err(_) => {
-                    startup_error = Some(unavailable("A selected monitor did not pass capture and encoder preflight")
-                        .owned_by(FailureComponent::Video));
-                    break;
-                }
-            }
-        }
+    drop(capture_setups);
+    worker.start_package_owner("native-png", FailureComponent::Stills, move || png_work(launch))
+        .map_err(|error| io_error("Start the native PNG worker", error).owned_by(FailureComponent::Stills))?;
+    let ready = monitors.admitted.recv().unwrap_or_default();
+    if ready.len() != worker.config().monitors().len() && !worker.stop_requested() {
+        // The owner reports its native failure. A disconnected readiness sender
+        // can be observed first, so close admission without inventing a primary cause.
+        worker.request_stop();
     }
-    (owners, still_endpoints, startup_error)
+    let mut stills = BTreeMap::new();
+    for monitor::Ready { capture, stills: endpoint } in ready {
+        stills.insert(capture.geometry.id.monitor, endpoint);
+        monitor_capture.push(capture);
+    }
+    Ok((completed, stills))
 }
 
-/// Join every monitor video owner into `recorded`: its video, its capture
+/// Apply the controller-collected monitor results to `recorded`: its video, its capture
 /// modes and the first required finalization failure. Each owner's last
 /// capture mode replaces its startup mode. A monitor must close at the
 /// input's admission boundary, when the input closed. Returns the first owner error.
-fn join_monitors(
-    owners: Vec<MonitorOwner<'_>>, input_cutoff: Option<Option<AdmissionBoundary>>, recorded: &mut RecordedVideo,
+fn collect_monitors(
+    owners: Vec<controller::media::VideoResult>, input_cutoff: Option<Option<AdmissionBoundary>>, recorded: &mut RecordedVideo,
 ) -> Option<ProbeError> {
     let mut worker_error = None;
-    for (id, owner) in owners {
-        match owner.join() {
-            Ok(Ok(result)) => {
+    for (id, outcome, history) in owners {
+        for entry in history.attempts {
+            recorded.history.push(entry.monitor, entry.attempt);
+        }
+        recorded.history.omitted = recorded.history.omitted.saturating_add(history.omitted);
+        match outcome {
+            Ok(result) => {
                 if let Some(mut mode) = result.epochs.last().cloned() {
                     mode.counters = result.capture;
                     if let Some(previous) = recorded.monitor_capture.iter_mut().find(|monitor| monitor.geometry.id.monitor == id) {
@@ -831,20 +1160,10 @@ fn join_monitors(
                     recorded.required_finalization_failure.or(result.required_finalization_failure);
                 recorded.video.push(result.video);
             }
-            Ok(Err(error)) => { worker_error.get_or_insert(error.owned_by(FailureComponent::Video)); }
-            Err(_) => {
-                worker_error.get_or_insert_with(|| unavailable("A monitor video owner terminated unexpectedly")
-                    .owned_by(FailureComponent::Video));
-            }
+            Err(error) => { worker_error.get_or_insert(error.owned_by(FailureComponent::Video)); }
         }
     }
     worker_error
-}
-
-struct TopologyStop<'a>(&'a AtomicBool);
-
-impl Drop for TopologyStop<'_> {
-    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
 }
 
 fn capture_device(adapter: &IDXGIAdapter1) -> Result<ID3D11Device, ProbeError> {
@@ -860,7 +1179,8 @@ fn capture_device(adapter: &IDXGIAdapter1) -> Result<ID3D11Device, ProbeError> {
     let device = device.ok_or_else(|| unavailable("D3D11 did not return a device"))?;
     let context = stage(unsafe { device.GetImmediateContext() }, "Get the D3D11 context")?;
     let multithread: ID3D11Multithread = stage(context.cast(), "Protect the shared D3D11 context")?;
-    // The video encoder uses its own device. Protect contexts used by a native callback.
+    // Hardware MFTs may share this device through the DXGI device manager.
+    // Retain protection even when application GPU work has a single owner.
     // The return value reports the previous protection state.
     let _ = unsafe { multithread.SetMultithreadProtected(true) };
     Ok(device)
@@ -878,5 +1198,12 @@ pub(crate) fn replace_manifest(
     before_replace: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     before_replace()?;
-    move_file(pending, manifest, true)
+    #[cfg(feature = "dev-log")]
+    let is_manifest = manifest.file_name() == Some(std::ffi::OsStr::new("manifest.json"));
+    #[cfg(feature = "dev-log")]
+    if is_manifest { crate::devlog::devlog!("manifest", "phase=replace_begin qpc={:?}", clock::qpc().ok()); }
+    let result = move_file(pending, manifest, true);
+    #[cfg(feature = "dev-log")]
+    if is_manifest { crate::devlog::devlog!("manifest", "phase=replace_end qpc={:?} ok={}", clock::qpc().ok(), result.is_ok()); }
+    result
 }

@@ -1,44 +1,24 @@
-//! Private openings: the frames selected at an input's receipt, held until
-//! its action is approved or abandoned.
-
-use std::{
-    rc::Rc,
-    sync::mpsc::{Receiver, TryRecvError},
-};
+//! Journal reservations and frame selection for recognized input actions.
 
 use crate::{
     capture::observation::{ProvisionalInputKind, ProvisionalInputObservation},
     config::{DeviceCalibration, ResolvedCaptureConfig},
     package::outcome::LossReason,
     protocol::{
-        AdmissionEpoch, DeviceId, EventRef, Evidence, GeometryId, SessionTimeUs,
-        ipc::{ForegroundAtReceipt, elevated::VisitBinding},
+        DeviceId, Evidence, MonitorId, SessionTimeUs,
+        ipc::elevated::VisitBinding,
     },
 };
 
 use super::super::{
-    context::FrameApproval,
-    native::{HeldFrame, NativeFrame, NativeImages, PRIVATE_HOLDS},
-    still_png, still_rows,
-    still_time::{self, Adjustment, Interval, Missing},
+    native::FrameHistory,
+    still_rows,
+    still_time::{self, Adjustment, Interval},
 };
 use super::{
     Step, Stills,
-    scroll::SCROLL_US,
-    slot::{DropReason, Public, Role, Selected, State, Trigger, fallback_row},
+    slot::{DropReason, Public, Role, Selected, State, Trigger},
 };
-
-/// How long a pending entry waits for its action's decision.
-const PRIVATE_US: i64 = 2_000_000;
-
-pub(in crate::platform::windows) struct Permission {
-    pub event: EventRef,
-    pub geometry: GeometryId,
-    pub proof: ForegroundAtReceipt,
-    pub device: Option<DeviceId>,
-    pub at: SessionTimeUs,
-    pub rows: EarlyRows,
-}
 
 /// The still rows reserved for one action: a pre-motion or pre-action trigger
 /// reserves one row whose before and seen halves are `rows` (IMG-2); a next
@@ -63,7 +43,7 @@ enum EarlyRow {
 
 impl EarlyRow {
     fn reserve(lane: &still_rows::Rows, at: SessionTimeUs) -> Self {
-        match lane.reserve(at, None) {
+        match lane.reserve(at) {
             Ok(reservation) => Self::Reserved(reservation),
             Err(reason) => Self::Unavailable(reason),
         }
@@ -84,32 +64,33 @@ impl EarlyRows {
         Self { lane: lane.clone(), paired, rows }
     }
 
-    pub fn approve(&mut self, kind: ProvisionalInputKind, event: EventRef, geometry: Evidence<GeometryId>,
-        admission: AdmissionEpoch, at: SessionTimeUs, missing: DropReason,
-    ) {
-        let trigger = Trigger::from(kind);
-        let roles = if trigger.paired() {
-            [(trigger, Role::Before); 2]
-        } else {
-            [(Trigger::Next, Role::Image), (Trigger::Settled, Role::Image)]
-        };
-        // Both halves of a paired row share its reservation and fallback.
-        for (index, (trigger, role)) in roles.into_iter().enumerate().take(if self.paired { 1 } else { 2 }) {
-            let fallback = fallback_row(trigger, role, at, geometry, admission, Some(event), missing);
-            let lost = match &self.rows[index] {
-                // The ordered still deadline expired the slot before approval.
-                EarlyRow::Reserved(row) => (!row.approve(fallback)).then_some(LossReason::ProducerStall),
-                EarlyRow::Unavailable(reason) => Some(*reason),
-                EarlyRow::HandedOff => None,
-            };
-            if let Some(reason) = lost {
-                self.rows[index] = EarlyRow::Unavailable(reason);
-                if self.paired {
-                    self.rows[1] = EarlyRow::Unavailable(reason);
+    pub fn append_input_links(&self, at: SessionTimeUs, links: &mut crate::package::journal::EventLinks) {
+        // Before and Seen share one operation per display, not per input.
+        let start = links.len();
+        for (index, row) in self.rows.iter().enumerate() {
+            match row {
+                EarlyRow::Reserved(row) => {
+                    if !self.paired || links.len() == start { links.push(row.operation()); }
                 }
-                self.lane.note_loss(at, reason);
+                EarlyRow::Unavailable(reason) => { if !self.paired || index == 0 { self.lane.note_loss(at, *reason); } }
+                EarlyRow::HandedOff => {}
             }
         }
+    }
+
+    /// No frame slot exists. A paired registration carries one complete
+    /// Before/Seen result. Next and Settled retain separate operations.
+    pub fn unrouted(mut self, request: ProvisionalInputObservation, monitor: Option<MonitorId>) {
+        let role = if self.paired { Role::Before } else { Role::Image };
+        let count = trigger_rows(request.kind);
+        let mut ready = Vec::with_capacity(count);
+        for (index, trigger) in [Trigger::from(request.kind), Trigger::Settled].into_iter().take(count).enumerate() {
+            if let Some(row) = self.take(index) {
+                ready.push(row.complete(super::StillRow::unrouted(trigger, role, request.time.recv_t_us, request.geometry,
+                    request.admission, monitor)));
+            }
+        }
+        self.lane.finish_batch(ready);
     }
 
     fn take(&mut self, index: usize) -> Option<still_rows::Reservation> {
@@ -121,259 +102,143 @@ impl EarlyRows {
             }
         }
     }
-
-    fn suppress(self) {
-        for row in self.rows {
-            if let EarlyRow::Reserved(reservation) = row {
-                reservation.suppress();
-            }
-        }
-    }
 }
 
 pub(super) struct Opening {
+    pub(super) raw_click: bool,
     pub(super) request: ProvisionalInputObservation,
     pub(super) visit: Option<VisitBinding>,
-    pub(super) decision: Receiver<Permission>,
+    pub(super) rows: EarlyRows,
+    pub(super) scroll_links: [Option<crate::package::journal::EventKey>; 2],
+    #[cfg(any(test, feature = "dev-log"))]
+    pub(super) dispatched: std::time::Instant,
+    #[cfg(feature = "dev-log")]
+    pub(super) dispatched_session_us: Option<i128>,
 }
 
-pub(super) enum PrivateSelection {
+pub(super) enum ActionSelection {
     Preceding { adjustment: Adjustment, before: Selected, seen: Selected },
     Next(Selected),
     /// No still can be selected for the approved action, with the reason.
     Unavailable(DropReason),
 }
 
-/// One pending opening and the frames selected for it.
-pub(super) struct Private {
-    pub(super) opening: Opening,
-    pub(super) interval: Option<Interval>,
-    pub(super) selection: PrivateSelection,
-    pub(super) scroll_next: Selected,
-    refresh: (u32, u32),
-}
-
-impl Private {
-    /// The frames this pending entry holds.
-    fn held(&self) -> impl Iterator<Item = &Rc<HeldFrame>> {
-        let selection = match &self.selection {
-            PrivateSelection::Preceding { before, seen, .. } => [Some(before), Some(seen)],
-            PrivateSelection::Next(selected) => [Some(selected), None],
-            PrivateSelection::Unavailable(_) => [None, None],
-        };
-        selection.into_iter().flatten().chain([&self.scroll_next]).filter_map(Selected::retained)
-    }
-
-    /// The receipt of this entry's opening.
-    pub(super) fn received(&self) -> SessionTimeUs {
-        self.opening.request.time.recv_t_us
-    }
-}
-
 impl Stills {
-    /// Select the frames of one opening at its receipt and keep it pending
-    /// until its action is approved or abandoned.
-    pub(super) fn open_private(&mut self, opening: Opening, step: Step<'_>, approval: Option<FrameApproval>) {
+    pub(super) fn select_action(&mut self, mut opening: Opening, step: Step<'_>) {
         let request = opening.request;
         let at = request.time.recv_t_us;
+        // The occurrence governs the action. Keep the receipt on journal slots and deadlines.
+        let end = request.time.source_t_us.unwrap_or(at);
         let mode = step.mode;
-        let interval = approval.filter(|_| request.geometry == Evidence::Observed(mode.geometry.id)
-            && request.admission == step.admission).map(|approval| step.interval(&approval));
+        let raw_click = opening.raw_click && request.kind == ProvisionalInputKind::PreAction
+            && request.geometry == Evidence::Observed(mode.geometry.id) && request.admission == step.admission;
+        let choice = step.policy.action_selection(mode.geometry.id, mode.capture_epoch, step.admission, end,
+            request.foreground_at_receipt, opening.visit, raw_click);
+        let interval = choice.map(|(interval, _)| interval);
+        let window = choice.and_then(|(_, window)| window);
+        #[cfg(feature = "dev-log")]
+        if interval.is_none() || request.geometry != Evidence::Observed(mode.geometry.id) || request.admission != step.admission {
+            let point = crate::package::revocation::timeline::Bounds { earliest: end, latest: end };
+            let bans = &step.policy.bans;
+            let (foreground, admission) = bans.open_sources(step.admission, point);
+            crate::devlog::devlog!("still_selection", "selector=opening result=no_matching_interval source_matches={} geometry_matches={} admission_matches={} recv_us={} at_us={} proof={} elevated={} open_foreground={} open_admission={} closed_ban={} raw_click={}",
+                interval.is_some(), request.geometry == Evidence::Observed(mode.geometry.id), request.admission == step.admission,
+                at.0, end.0, request.foreground_at_receipt.is_some(), opening.visit.is_some(), foreground, admission,
+                bans.closed_prohibition(step.admission, point), raw_click);
+        }
+        let interval = interval.filter(|_| request.geometry == Evidence::Observed(mode.geometry.id)
+            && request.admission == step.admission);
         // An unread refresh rate selects no seen boundary (`UnknownRefresh`).
         let refresh = mode.refresh_numerator.zip(mode.refresh_denominator).map_or((0, 0), |(numerator, denominator)| (numerator, denominator.get()));
-        // The Receiver opens a pre-motion envelope only for the first
-        // motion after the IMG-2 idle period.
+        let Evidence::Observed(geometry) = request.geometry else { return };
+        let trigger = Trigger::from(request.kind);
+        if let ProvisionalInputKind::Scroll { axis } = request.kind && let Some(interval) = interval
+            && !self.stage_scroll(&mut opening, axis, interval, end, step.history) {
+            return;
+        }
         let selection = if let Some(interval) = interval {
             match request.kind {
                 ProvisionalInputKind::PreMotion | ProvisionalInputKind::PreAction | ProvisionalInputKind::Scroll { .. } => {
-                    match Adjustment::from_receipt(at, calibration(step.config, request.device, interval)) {
+                    match Adjustment::for_event(request.time, || calibration(step.config, request.device, interval)) {
                         Ok(adjustment) => {
-                            let pair = still_time::preceding(step.images, interval, adjustment, refresh);
-                            let before = self.retain_private(pair.before, still_png::Priority::BeforeSeen, None);
-                            let seen = self.retain_private(pair.seen, still_png::Priority::BeforeSeen, Some(&before));
-                            PrivateSelection::Preceding { adjustment, before, seen }
+                            let (before, seen) = self.choose_pair(step.history, interval, adjustment, refresh, window, at);
+                            ActionSelection::Preceding { adjustment, before, seen }
                         }
-                        Err(_) => PrivateSelection::Unavailable(DropReason::AdjustmentFailed),
+                        Err(_) => ActionSelection::Unavailable(DropReason::AdjustmentFailed),
                     }
                 }
-                ProvisionalInputKind::Next => PrivateSelection::Next(self.private_next(step.images, interval, at)),
+                ProvisionalInputKind::Next => ActionSelection::Next(self.select_next(step.history, interval, end)),
             }
         } else {
-            PrivateSelection::Unavailable(DropReason::NoApprovedInterval)
+            ActionSelection::Unavailable(DropReason::NoApprovedInterval)
         };
-        self.pending.push_back(Private { opening, interval, selection, scroll_next: Selected::Waiting, refresh });
-    }
-
-    /// Make the waiting next selections of pending entries. They are made in
-    /// place, so the private hold cap counts every pending entry.
-    pub(super) fn select_private(&mut self, images: &NativeImages, now: SessionTimeUs) {
-        for index in 0..self.pending.len() {
-            let entry = &self.pending[index];
-            let Some(interval) = entry.interval else { continue };
-            let at = entry.received();
-            let end = SessionTimeUs(at.0.saturating_add(SCROLL_US));
-            let next = matches!(entry.selection, PrivateSelection::Next(Selected::Waiting));
-            let scroll = matches!(entry.opening.request.kind, ProvisionalInputKind::Scroll { .. })
-                && matches!(entry.scroll_next, Selected::Waiting) && now >= end;
-            if next {
-                let selected = self.private_next(images, interval, at);
-                self.pending[index].selection = PrivateSelection::Next(selected);
-            }
-            if scroll {
-                let selected = self.private_next(images, interval, end);
-                self.pending[index].scroll_next = selected;
-            }
-        }
-    }
-
-    /// Publish the pending entries whose action was approved; drop those
-    /// abandoned or older than `PRIVATE_US`.
-    pub(super) fn resolve_private(&mut self, images: &NativeImages, config: &ResolvedCaptureConfig, now: SessionTimeUs) {
-        self.take_decided(
-            |entry| now.0.saturating_sub(entry.received().0) < PRIVATE_US,
-            |stills, entry, permission| stills.publish_private(entry, permission, images, config),
-        );
-    }
-
-    /// Rotate the pending queue once, oldest first: an entry whose action was
-    /// decided goes to `decided`, an undecided entry that `wait` keeps returns
-    /// to the queue, and any other is dropped. Each entry is handled before
-    /// the next one is taken, so the entries not yet taken stay pending.
-    pub(super) fn take_decided(
-        &mut self, wait: impl Fn(&Private) -> bool, mut decided: impl FnMut(&mut Self, Private, Permission),
-    ) {
-        for _ in 0..self.pending.len() {
-            let Some(entry) = self.pending.pop_front() else { break };
-            match entry.opening.decision.try_recv() {
-                Ok(permission) => decided(self, entry, permission),
-                Err(TryRecvError::Empty) if wait(&entry) => self.pending.push_back(entry),
-                Err(_) => {}
-            }
-        }
-    }
-
-    pub(super) fn publish_private(
-        &mut self, mut entry: Private, mut permission: Permission, images: &NativeImages,
-        config: &ResolvedCaptureConfig,
-    ) {
-        let request = entry.opening.request;
-        // The Receiver sends a permission only for the request with its
-        // geometry and foreground proof.
-        // The approval guard stays at run time in case that contract breaks.
-        let matches = request.geometry == Evidence::Observed(permission.geometry)
-            && request.foreground_at_receipt == Some(permission.proof);
-        debug_assert!(matches);
-        if !matches {
-            return;
-        }
-        let at = permission.at;
-        if let Some(interval) = entry.interval {
-            self.reselect_at_approval(&mut entry, interval, &permission, images, config);
-        }
-        let trigger = Trigger::from(request.kind);
-        if let ProvisionalInputKind::Scroll { axis } = request.kind && let Some(interval) = entry.interval
-            && !self.stage_scroll(&mut entry, &permission, axis, interval, images)
-        {
-            permission.rows.suppress();
-            return;
-        }
-        if matches!(trigger, Trigger::PreAction | Trigger::Next) {
-            self.quiet.invalidate(at);
-        }
-        let slots = match entry.selection {
-            PrivateSelection::Preceding { adjustment, before, seen } => [
-                (trigger, Role::Before, Some(adjustment), State::Selected(before)),
-                (trigger, Role::Seen, Some(adjustment), State::Selected(seen)),
+        let slots = match selection {
+            ActionSelection::Preceding { adjustment, before, seen } => [
+                (1, trigger, Role::Seen, Some(adjustment), State::Selected(seen)),
+                (0, trigger, Role::Before, Some(adjustment), State::Selected(before)),
             ],
-            PrivateSelection::Next(selected) => [
-                (trigger, Role::Image, None, State::Selected(selected)),
-                (Trigger::Settled, Role::Image, None, State::Settling),
+            ActionSelection::Next(selected) => {
+                let settled = self.settling_from_next(end, &selected);
+                [
+                    (0, trigger, Role::Image, request.time.source_t_us.map(Adjustment::provider), State::Selected(selected)),
+                    (1, Trigger::Settled, Role::Image, None, settled),
+                ]
+            }
+            ActionSelection::Unavailable(reason) if matches!(trigger, Trigger::Next) => [
+                (0, trigger, Role::Image, None, State::dropped(reason)),
+                (1, Trigger::Settled, Role::Image, None, State::dropped(reason)),
             ],
-            PrivateSelection::Unavailable(reason) if matches!(trigger, Trigger::Next) => [
-                (trigger, Role::Image, None, State::dropped(reason)),
-                (Trigger::Settled, Role::Image, None, State::dropped(reason)),
-            ],
-            PrivateSelection::Unavailable(reason) => [
-                (trigger, Role::Before, None, State::dropped(reason)),
-                (trigger, Role::Seen, None, State::dropped(reason)),
+            ActionSelection::Unavailable(reason) => [
+                (0, trigger, Role::Before, None, State::dropped(reason)),
+                (1, trigger, Role::Seen, None, State::dropped(reason)),
             ],
         };
-        for (index, (trigger, role, adjustment, state)) in slots.into_iter().enumerate() {
-            let Some(reservation) = permission.rows.take(index) else { continue };
-            self.push_public(Public {
-                event: Some(permission.event), interval: entry.interval, adjustment, reservation: Some(reservation),
-                ..Public::new(trigger, role, at, permission.geometry, request.admission, state)
+        for (index, trigger, role, adjustment, state) in slots {
+            self.enqueue_public(Public {
+                interval, adjustment, reservation: opening.rows.take(index),
+                ..Public::new(trigger, role, at, geometry, request.admission, state)
             });
         }
     }
 
-    /// Reselect a pending entry's frames at its approved action time, where
-    /// that differs from the receipt.
-    fn reselect_at_approval(&mut self, entry: &mut Private, interval: Interval, permission: &Permission,
-        images: &NativeImages, config: &ResolvedCaptureConfig,
-    ) {
-        let at = permission.at;
-        let received = entry.received();
-        let refresh = entry.refresh;
-        match &mut entry.selection {
-            PrivateSelection::Preceding { adjustment, before, seen } => {
-                let Ok(adjusted) = Adjustment::from_receipt(at, calibration(config, permission.device, interval)) else {
-                    entry.selection = PrivateSelection::Unavailable(DropReason::AdjustmentFailed);
-                    return;
-                };
-                if adjusted.boundary != adjustment.boundary {
-                    let pair = still_time::preceding(images, interval, adjusted, refresh);
-                    *before = Selected::Waiting;
-                    *seen = Selected::Waiting;
-                    *before = self.retain(pair.before, still_png::Priority::BeforeSeen);
-                    *seen = self.retain(pair.seen, still_png::Priority::BeforeSeen);
-                }
-                *adjustment = adjusted;
-            }
-            PrivateSelection::Next(selected) if at != received => {
-                *selected = self.select_next(images, interval, at);
-            }
-            _ => {}
+    fn choose_pair(&mut self, history: &FrameHistory, interval: Interval, adjustment: Adjustment,
+        refresh: (u32, u32), window: Option<crate::package::revocation::timeline::Bounds>,
+        _receipt: SessionTimeUs) -> (Selected, Selected) {
+        let pair = still_time::preceding_in_window(history, interval, adjustment, refresh, window);
+        #[cfg(feature = "dev-log")]
+        if let Some(window) = window {
+            let describe = |frame: Result<&super::super::native::NativeFrame, still_time::Missing>|
+                frame.map(|f| (_receipt.0.saturating_sub(f.metadata.source_t_us.0), self.copies.contains_key(&f.metadata.id)));
+            crate::devlog::devlog!("still_selection",
+                "selector=preaction_fallback recv_us={} adjusted_us={} last_us={} before_age_us_present={:?} seen_age_us_present={:?}",
+                _receipt.0, adjustment.boundary.0, window.latest.0, describe(pair.before), describe(pair.seen));
         }
+        let before = self.retain(pair.before);
+        let seen = self.retain(pair.seen);
+        (before, seen)
     }
 
-    /// A private selection takes a new hold only while the pending private
-    /// entries hold fewer than `PRIVATE_HOLDS` distinct frames, so one extra
-    /// hold stays available to public requests. `extra` is a selection of the
-    /// entry being built, which is not pending yet.
-    fn retain_private(&mut self, frame: Result<&NativeFrame, Missing>, priority: still_png::Priority,
-        extra: Option<&Selected>,
-    ) -> Selected {
-        let frame = match frame { Ok(frame) => frame, Err(reason) => return Selected::Missing(reason) };
-        while !self.holds.holds(frame.metadata.id) && self.private_holds(extra) >= PRIVATE_HOLDS {
-            if !self.reclaim(priority, true) {
-                return Selected::Capacity;
-            }
-        }
-        self.retain(Ok(frame), priority)
-    }
-
-    fn private_next(&mut self, images: &NativeImages, interval: Interval, end: SessionTimeUs) -> Selected {
-        match still_time::next(images, interval, end) {
-            Ok(None) => Selected::Waiting,
-            Ok(Some(frame)) => self.retain_private(Ok(frame), still_png::Priority::Next, None),
-            Err(reason) => Selected::Missing(reason),
-        }
-    }
-
-    fn private_holds(&self, extra: Option<&Selected>) -> usize {
-        let mut frames: Vec<*const HeldFrame> = Vec::new();
-        for frame in self.pending.iter().flat_map(Private::held).chain(extra.and_then(Selected::retained)) {
-            if !frames.contains(&Rc::as_ptr(frame)) {
-                frames.push(Rc::as_ptr(frame));
-            }
-        }
-        frames.len()
-    }
 }
 
 /// The receipt-delay calibration of an ordinary input device. Input of an
 /// elevated visit has none.
 fn calibration(config: &ResolvedCaptureConfig, device: Option<DeviceId>, interval: Interval) -> Option<DeviceCalibration> {
-    device.filter(|_| interval.elevated_visit.is_none()).and_then(|device| config.calibration(device).observed())
+    device.filter(|_| !interval.elevated).and_then(|device| config.calibration(device).observed())
+}
+
+#[test]
+fn resolved_calibration_cannot_cross_helper_namespaces() {
+    let owner = super::super::WorkerSession::still_fixture(std::env::temp_dir());
+    let base = owner.config();
+    let measured = DeviceCalibration { device: DeviceId(1),
+        receipt_delay_p999_us: crate::protocol::UncertaintyUs(2_500),
+        calibration_revision: std::num::NonZeroU16::MIN };
+    let config = ResolvedCaptureConfig::new(base.output_root().to_owned(), base.monitors().to_vec(),
+        base.profile().clone(), vec![measured]).unwrap();
+    let sample = super::super::readback::fixture_pixels(1);
+    let ordinary = Interval { geometry: sample.metadata.geometry.id, capture: sample.metadata.id.epoch,
+        admission: sample.metadata.admission, elevated: false };
+    assert_eq!(calibration(&config, Some(DeviceId(1)), ordinary), Some(measured));
+    assert_eq!(calibration(&config, Some(DeviceId(2)), ordinary), None);
+    assert_eq!(calibration(&config, Some(DeviceId(1)), Interval { elevated: true, ..ordinary }), None);
 }

@@ -42,6 +42,7 @@ pub(crate) enum RowKind {
     CursorAsset,
     Focus,
     Element,
+    Deleted,
     KeyDown,
     KeyUp,
     PointerDown,
@@ -72,6 +73,39 @@ impl RowKind {
             | Self::Scroll | Self::Pen)
     }
 
+    /// Rebuild the same physical evidence used by PublishedHeld. Modifier
+    /// classification is not part of key compatibility. Never infer a device.
+    pub(super) fn press_identity(self, value: &Value) -> Option<crate::capture::input::HeldIdentity> {
+        use crate::capture::input::{Button, HeldIdentity, Holding, ScanCode, ScanPrefix};
+        let observed = |v: &Value| (v["status"] == "observed").then(|| v["detail"].as_u64()).flatten();
+        let source = if value["source_device"].is_null() { &value["device"] } else { &value["source_device"] };
+        let device = observed(source).map(crate::protocol::DeviceId);
+        let button = |n: u64| Button::ALL.into_iter().find(|&b| u64::from(u8::from(b)) == n);
+        let holding = if matches!(self, RowKind::KeyDown | RowKind::KeyUp) {
+            let vk = u16::try_from(value["vk"].as_u64()?).ok()?;
+            let scan = if value["scan"].is_null() { None } else {
+                let folded = u16::try_from(value["scan"].as_u64()?).ok()?;
+                let prefix = match folded >> 8 {
+                    0 => ScanPrefix::None, 0xe0 => ScanPrefix::E0, 0xe1 => ScanPrefix::E1, _ => return None,
+                };
+                Some(ScanCode { prefix, code: folded as u8 })
+            };
+            Holding::Key { vk, scan, modifier: None }
+        } else {
+            let logical = match value["button"].as_str() {
+                Some("left") => Button::Left, Some("right") => Button::Right,
+                Some("middle") => Button::Middle, Some("x1") => Button::X1, Some("x2") => Button::X2,
+                _ => button(value["button"].as_u64()?)?,
+            };
+            if value["pen_promotion"] == true && let Some(cursor) = observed(&value["cursor_id"]) {
+                Holding::PromotedPenPointer { logical, cursor_id: u8::try_from(cursor).ok()? }
+            } else {
+                Holding::Button { logical, physical: observed(&value["button_physical"]).and_then(button) }
+            }
+        };
+        Some(HeldIdentity { device, holding })
+    }
+
     /// The boundary, loss, health and suppression kinds a `stream` journal may
     /// hold inside a pause interval (gate 4). The gate itself judges a context
     /// `pause`, `resume` and unapproved `foreground` row.
@@ -79,7 +113,7 @@ impl RowKind {
         match stream {
             StreamId::Context => matches!(self, Self::Discontinuity | Self::Gap | Self::Health | Self::RecorderControl
                 | Self::RecorderControlGap | Self::InputSourceLoss),
-            StreamId::Input => matches!(self, Self::Gap | Self::Blind | Self::InputHealth | Self::SuppressedInterval),
+            StreamId::Input => matches!(self, Self::Gap | Self::Blind | Self::InputHealth | Self::SuppressedInterval | Self::Deleted),
             StreamId::Frames | StreamId::Stills => false,
         }
     }

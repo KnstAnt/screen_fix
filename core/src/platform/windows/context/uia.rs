@@ -3,9 +3,8 @@
 
 use std::{
     sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Release}},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+        Arc,
+        atomic::{AtomicU64, Ordering::{Acquire, Release}},
     },
     thread,
     time::{Duration, Instant},
@@ -23,11 +22,10 @@ use crate::{
     protocol::{FocusGeneration, GeometryId, PhysicalPoint, QpcTick, RequestId, ipc::ProcessInstance},
 };
 
-use super::{Visit, hung::Hung, identity::{MetadataScrubber, WindowProcess}};
-use super::super::{ProbeError, clock, io_error};
+use super::{Visit, identity::{MetadataScrubber, WindowProcess}};
+use super::super::{ProbeError, io_error, pipeline::channel};
 
 pub(super) const DEADLINE: Duration = Duration::from_millis(500);
-const QUEUE: usize = 8;
 
 #[derive(Clone, Copy)]
 pub(super) enum Query {
@@ -73,9 +71,7 @@ impl Read {
         Self { request, started: None, completed, status: Err(status), target: TextTarget::PossiblySensitive, element: None, scoped_dpi: None }
     }
 
-    fn outcome(request: Request, started: Option<QpcTick>, reason: ReadUnavailable) -> Self {
-        Self { started, ..Self::unavailable(request, clock::qpc().ok(), reason) }
-    }
+
 }
 
 pub(in crate::platform::windows) struct FocusGuard {
@@ -86,6 +82,13 @@ pub(in crate::platform::windows) struct FocusGuard {
 }
 
 impl FocusGuard {
+    #[cfg(test)]
+    pub fn fixture(generation: FocusGeneration) -> Self {
+        let gate = Gate::default();
+        gate.desired.store(generation.0, Release);
+        Self { generation, expected_revision: 0, desired: gate.desired, revision: gate.revision }
+    }
+
     pub fn current(&self) -> bool {
         self.desired.load(Acquire) == self.generation.0
             && self.revision.load(Acquire) == self.expected_revision
@@ -93,133 +96,95 @@ impl FocusGuard {
 }
 
 #[derive(Default)]
-struct Blocks {
-    processes: Vec<ProcessInstance>,
-    limited: bool,
-}
-
-#[derive(Default)]
 struct Gate {
+    wake: Arc<channel::Wake>,
     desired: Arc<AtomicU64>,
     revision: Arc<AtomicU64>,
-    pointer_id: AtomicU64,
-    blocks: RwLock<Blocks>,
-    /// The client failed to open; every request resolves as unavailable.
-    unopened: AtomicBool,
-    /// When the worker left its queue wait; none while it waits.
-    busy_since: Mutex<Option<Instant>>,
 }
 
 impl Gate {
-    fn blocked(&self, process: ProcessInstance) -> Option<ReadUnavailable> {
-        let Ok(blocks) = self.blocks.read() else { return Some(ReadUnavailable::Unavailable) };
-        if blocks.processes.contains(&process) {
-            Some(ReadUnavailable::Hung)
-        } else {
-            blocks.limited.then_some(ReadUnavailable::Unavailable)
-        }
-    }
-
     fn invalid(&self, request: NativeRequest) -> Option<ReadUnavailable> {
-        if request.generation.0 != self.desired.load(Acquire)
-            || request.focus_revision != self.revision.load(Acquire)
-            || (matches!(request.query, NativeQuery::Pointer { .. }) && request.id.0 != self.pointer_id.load(Acquire))
+        let desired = self.desired.load(Acquire);
+        if desired == 0 || (matches!(request.query, NativeQuery::Focus { .. })
+            && (request.generation.0 != desired || request.focus_revision != self.revision.load(Acquire)))
         {
             Some(ReadUnavailable::Stale)
         } else {
-            let process = match request.query {
-                NativeQuery::Focus { foreground, .. } => foreground.process,
-                NativeQuery::Pointer { window, .. } => window.process,
-            };
-            self.blocked(process)
+            None
         }
     }
 }
 
 pub(super) struct Worker {
-    requests: SyncSender<Request>,
-    results: Receiver<Read>,
+    requests: channel::Sender<Request>,
+    results: channel::Receiver<Read>,
     gate: Arc<Gate>,
-    thread: thread::JoinHandle<()>,
     commits: Arc<CommitQueue>,
+}
+
+#[cfg(feature = "dev-log")]
+fn classify(requests: &channel::Sender<Request>) {
+    requests.classify(&["Focus", "Pointer"], |request| match request.query { Query::Focus(_) => 0, Query::Pointer { .. } => 1 });
 }
 
 impl Worker {
     pub fn start(scrubber: MetadataScrubber) -> Result<Self, ProbeError> {
-        let (requests, queued) = sync_channel::<Request>(QUEUE);
-        let (completed, results) = sync_channel(QUEUE);
         let gate = Arc::new(Gate::default());
+        let (requests, mut queued) = channel::channel::<Request>(gate.wake.clone());
+        #[cfg(feature = "dev-log")]
+        classify(&requests);
+        let (completed, results) = channel::channel(Default::default());
         let commits = Arc::new(CommitQueue::new());
         let worker_commits = Arc::clone(&commits);
         let worker_gate = Arc::clone(&gate);
-        let thread = thread::Builder::new().name("context-uia-mta".into()).spawn(move || {
-            let mut client = Client::open(Arc::clone(&worker_gate.revision)).ok();
-            worker_gate.unopened.store(client.is_none(), Release);
-            let invalid = |request| worker_gate.invalid(request);
-            let set_busy = |busy: bool| if let Ok(mut since) = worker_gate.busy_since.lock() {
-                *since = busy.then(Instant::now);
+        thread::Builder::new().name("context-uia-mta".into()).spawn(crate::devlog::inherit(move || {
+            let Ok(mut client) = Client::open(Arc::clone(&worker_gate.revision), worker_gate.wake.clone()) else {
+                // Closing results also resolves outstanding requests in Queries.
+                return;
             };
+            let invalid = |request| worker_gate.invalid(request);
+            queued.bind();
             loop {
-                set_busy(false);
-                let request = queued.recv_timeout(Duration::from_millis(50));
-                set_busy(true);
-                if let Some(client) = &mut client {
-                    client.remove_stale_subscription(&invalid);
+                let next = queued.try_recv().ok();
+                if next.is_none() {
+                    if queued.is_closed() && queued.is_empty() { break; }
+                    queued.wait(None);
+                    if !queued.is_empty() || queued.is_closed() { continue; }
                 }
-                let request = match request {
-                    Ok(request) => request,
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                };
+                client.remove_stale_subscription(&invalid);
+                let Some(request) = next else { continue; };
                 let native = request.native();
                 if invalid(native).is_some() {
                     continue;
                 }
-                let read = if let Some(client) = &mut client {
-                    Read::observed(request, client.read(native, &scrubber, &invalid))
-                } else {
-                    Read::outcome(request, None, ReadUnavailable::Unavailable)
-                };
-                let returned = completed.try_send(read).is_ok();
-                if let Some(client) = &mut client {
-                    client.finish_read(returned, &invalid, &worker_gate.desired, &worker_gate.revision, &worker_commits);
-                }
+                let read = Read::observed(request, client.read(native, &scrubber, &invalid));
+                let returned = !matches!(completed.send_counted(read, |_| ()), channel::Delivery::Closed);
+                client.finish_read(returned, &invalid, &worker_gate.desired, &worker_gate.revision, &worker_commits);
             }
-        }).map_err(|error| io_error("Start the UI Automation MTA worker", error))?;
-        Ok(Self { requests, results, gate, thread, commits })
+            #[cfg(feature = "dev-log")]
+            crate::devlog::batch(|batch| {
+                for op in queued.operation_counts() { crate::devlog::devlog!(batch; "fifo", "uia_request={op:?}"); }
+            });
+        })).map_err(|error| io_error("Start the UI Automation MTA worker", error))?;
+        Ok(Self { requests, results, gate, commits })
     }
 
     pub fn retain_generation(&self, generation: FocusGeneration) {
-        self.gate.desired.store(generation.0, Release);
-        self.retain_pointer(None);
+        if self.gate.desired.swap(generation.0, std::sync::atomic::Ordering::AcqRel) != generation.0 {
+            self.gate.wake.publish();
+        }
     }
 
     pub fn focus_revision(&self) -> u64 {
         self.gate.revision.load(Acquire)
     }
 
-    pub fn update_hung(&self, hung: &Hung) {
-        if let Ok(mut blocks) = self.gate.blocks.write() {
-            blocks.processes.clear();
-            blocks.processes.extend(hung.processes());
-            blocks.limited = hung.coverage_limited();
-        }
-    }
-
-    pub fn blocked(&self, process: ProcessInstance) -> Option<ReadUnavailable> {
-        self.gate.blocked(process)
-    }
-
-    pub fn retain_pointer(&self, request: Option<RequestId>) {
-        self.gate.pointer_id.store(request.map_or(0, |id| id.0), Release);
-    }
-
     pub fn submit(&self, request: Request) -> bool {
-        self.requests.try_send(request).is_ok()
+        !matches!(self.requests.send_counted(request, |_| ()), channel::Delivery::Closed)
     }
 
-    pub fn results(&self) -> impl Iterator<Item = Read> + '_ {
-        self.results.try_iter().take(QUEUE)
+    pub fn try_result(&mut self) -> Option<Read> {
+        self.results.try_recv().ok()
     }
 
     pub fn focus_guard(&self, generation: FocusGeneration, expected_revision: u64) -> FocusGuard {
@@ -237,24 +202,19 @@ impl Worker {
     }
 
     pub fn running(&self) -> bool {
-        !self.thread.is_finished()
+        !self.results.is_closed()
     }
 
-    /// The worker cannot serve UI Automation: its client did not open, or
-    /// one call has been blocked longer than two transaction timeouts
-    /// (§6.2 row 14). Requests keep resolving per request.
     pub fn failure(&self) -> Option<&'static str> {
-        if self.gate.unopened.load(Acquire) {
-            return Some("UI Automation client open");
-        }
-        let blocked = self.gate.busy_since.lock().ok()?.is_some_and(|since| since.elapsed() >= 2 * DEADLINE);
-        blocked.then_some("UI Automation call blocked")
+        self.results.is_closed().then_some("UI Automation worker")
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         self.gate.desired.store(0, Release);
+        #[cfg(feature = "dev-log")]
+        crate::devlog::devlog!("fifo", "uia_requests={:?} uia_results={:?} uia_commits={:?}", self.requests.counts(), self.results.counts(), self.commits.counts());
     }
 }
 
@@ -275,5 +235,61 @@ impl Request {
         };
         NativeRequest { id: self.id, generation: self.generation, focus_revision: self.focus_revision,
             expires: self.expires, query }
+    }
+}
+
+#[test]
+fn stale_focus_burst_leaves_the_current_request_eligible() {
+    let (requests, mut queued) = channel::channel(Default::default());
+    #[cfg(feature = "dev-log")]
+    classify(&requests);
+    let gate = Gate::default();
+    let expires = Instant::now() + DEADLINE;
+    for id in 1..=channel::CAPACITY as u64 + 1 {
+        let visit = super::tests::visit(id, 1, 1, 1);
+        gate.desired.store(id, Release);
+        requests.send(Request { id: RequestId(id), generation: visit.generation, focus_revision: 0,
+            requested: QpcTick(1), expires, query: Query::Focus(visit) });
+    }
+    #[cfg(feature = "dev-log")]
+    {
+        let counts = queued.counts();
+        let focus = queued.operation_counts()[0];
+        println!("PERF_FIFO uia capacity={} initial={} depth={} peak={} operation={} attempts={} accepted={} received={} replaced={} merged={} closed={} replaced_max_us={:?}",
+            counts.capacity, counts.traffic.initial_depth, counts.depth, counts.observed_peak, focus.kind, focus.attempts,
+            focus.traffic.accepted, focus.received, focus.traffic.replaced, focus.traffic.merged, focus.traffic.rejected_closed,
+            focus.traffic.replaced_max_us);
+        assert_eq!(focus.traffic.replaced, 1);
+    }
+    assert_eq!(queued.depth(), channel::CAPACITY);
+    #[cfg(feature = "dev-log")]
+    assert_eq!(queued.counts().evicted, 1);
+    let mut eligible = Vec::new();
+    while let Ok(request) = queued.try_recv() {
+        let native = request.native();
+        assert_eq!(native.expires, expires);
+        if gate.invalid(native).is_none() {
+            gate.revision.store(native.focus_revision + 1, Release);
+            assert!(gate.invalid(native).is_some());
+            eligible.push(request.id);
+        }
+    }
+    assert_eq!(eligible, [RequestId(channel::CAPACITY as u64 + 1)]);
+}
+
+#[cfg(test)]
+impl Worker {
+    // No COM or desktop. The fixture drives the same two FIFO endpoints by hand.
+    pub(super) fn synthetic_pair() -> (Self, channel::Receiver<Request>, channel::Sender<Read>) {
+        let gate = Arc::new(Gate::default());
+        let (requests, queued) = channel::channel(gate.wake.clone());
+        #[cfg(feature = "dev-log")]
+        classify(&requests);
+        let (completed, results) = channel::channel(Default::default());
+        (Self { requests, results, gate, commits: Arc::new(CommitQueue::new()) }, queued, completed)
+    }
+
+    pub(super) fn synthetic_current(&self, request: Request) -> bool {
+        self.gate.invalid(request.native()).is_none()
     }
 }

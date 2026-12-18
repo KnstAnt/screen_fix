@@ -9,7 +9,6 @@ use std::{
     cell::OnceCell,
     ptr::{null, null_mut},
     sync::{
-        Arc,
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::{Acquire, Relaxed, Release}},
     },
 };
@@ -34,7 +33,7 @@ use windows_sys::Win32::{
 
 use crate::{StaticLease, focus::window_owner, owner::{self, OwnerThread, Startup, StartupError}};
 
-use super::{HookForeground, InputScope, NativeError, last_error};
+use super::{HookForeground, HookScope, NativeError, last_error};
 
 const HOOK_CAPACITY: usize = 4096;
 /// Words per ring slot (see `Entry::encode`).
@@ -57,14 +56,14 @@ pub(super) struct Hooks {
 }
 
 impl Hooks {
-    pub(super) fn start(scope: Option<Arc<dyn InputScope>>) -> Result<Self, NativeError> {
+    pub(super) fn start(scope: Option<HookScope>, progress_wake: std::os::windows::io::OwnedHandle) -> Result<Self, NativeError> {
         let claim = StaticLease::claim(&RINGS_CLAIMED)
             .ok_or_else(|| NativeError::without_code(HelperFailureStage::Startup))?;
         KEYBOARD.reset();
         POINTER.reset();
         PROGRESS_PENDING.store(false, Release);
         let scoped = scope.is_some();
-        match owner::spawn("input-hooks", scoped, || {}, move |ready| hook_loop(ready, scope)) {
+        match owner::spawn("input-hooks", scoped, || {}, move |ready| hook_loop(ready, scope, progress_wake)) {
             Ok((owner, ())) => Ok(Self { owner, claim }),
             Err(StartupError::Spawn(error)) => Err(NativeError::io(HelperFailureStage::Startup, &error)),
             Err(StartupError::Failed(error)) => Err(error),
@@ -131,10 +130,11 @@ impl ClosedHooks {
 thread_local! {
     /// Set once on the hook thread before the hooks are installed. The
     /// callbacks run on that thread and only read it (ARCH-2).
-    static SCOPE: OnceCell<Option<Arc<dyn InputScope>>> = const { OnceCell::new() };
+    static SCOPE: OnceCell<Option<HookScope>> = const { OnceCell::new() };
 }
 
-fn hook_loop(ready: Startup<(), NativeError>, scope: Option<Arc<dyn InputScope>>) -> Result<(), NativeError> {
+fn hook_loop(ready: Startup<(), NativeError>, scope: Option<HookScope>, progress_wake: std::os::windows::io::OwnedHandle) -> Result<(), NativeError> {
+    let notify_progress = !super::periodic_probe();
     // Each hook thread is new, so its cell is still empty here.
     SCOPE.with(|state| { let _ = state.set(scope); });
     let mut message = MSG::default();
@@ -163,6 +163,10 @@ fn hook_loop(ready: Startup<(), NativeError>, scope: Option<Arc<dyn InputScope>>
                 KEYBOARD.progress(qpc);
                 POINTER.progress(qpc);
                 PROGRESS_PENDING.store(false, Release);
+                if notify_progress {
+                    use std::os::windows::io::AsRawHandle;
+                    unsafe { windows_sys::Win32::System::Threading::SetEvent(progress_wake.as_raw_handle()); }
+                }
             }
             _ => {}
         }
@@ -239,11 +243,11 @@ unsafe extern "system" fn pointer_callback(code: i32, message: WPARAM, data: LPA
 fn hook_foreground() -> Option<Option<HookForeground>> {
     SCOPE.with(|scope| {
         let Some(scope) = scope.get().and_then(Option::as_ref) else { return Some(None) };
-        let serial = scope.hook_open()?;
+        let serial = (scope.open)()?;
         let hwnd = unsafe { GetForegroundWindow() };
         let owner = window_owner(hwnd)?;
         let window = WindowId(hwnd as usize as u64);
-        let foreground = scope.foreground();
+        let foreground = scope.foreground;
         if window != foreground.window || owner.pid != foreground.process.pid || owner.thread != foreground.thread {
             return None;
         }
@@ -258,6 +262,19 @@ fn callback_qpc() -> i64 {
     }
     ticks
 }
+
+fn backlog_timeout(timeout: u32, keyboard: &HookRing, pointer: &HookRing) -> u32 {
+    if timeout != 0 && [keyboard, pointer].iter().any(|ring|
+        ring.read.load(Relaxed) != ring.write.load(Acquire)) { 0 } else { timeout }
+}
+
+pub(super) fn poll_timeout(timeout: u32) -> u32 {
+    backlog_timeout(timeout, &KEYBOARD, &POINTER)
+}
+
+#[cfg(test)]
+#[path = "collector_tests.rs"]
+mod collector_tests;
 
 struct HookRing {
     write: AtomicU64,
@@ -500,5 +517,53 @@ impl Entry {
                 (record, proof)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(entry: Entry, producer: Producer) -> (HelperToCore, Option<HookForeground>) {
+        Entry::decode(entry.encode()).record(producer)
+    }
+
+    fn input(sequence: u64, qpc: i64, tick: u32, sample: InputSample) -> HelperToCore {
+        HelperToCore::Input(CollectedInput {
+            receipt: Receipt { sequence: SourceSequence(sequence), qpc: QpcTick(qpc), message_tick_ms: Some(MessageTickMs(tick)) },
+            foreground_at_receipt: None,
+            position_at_receipt: None,
+            swapped_buttons: None,
+            absolute_desktop: None,
+            sample,
+        })
+    }
+
+    #[test]
+    fn entry_round_trip() {
+        let pointer = HookPointer {
+            point: PhysicalPoint { x: -5, y: -1 }, mouse_data: u32::MAX, flags: 1, message: 0x200, extra_information: u64::MAX,
+        };
+        let proof = HookForeground { window: WindowId(u64::MAX), thread: u32::MAX, pid: u32::MAX, serial: 9 };
+        let event = Entry::Event { sequence: 3, qpc: i64::MAX, tick: u32::MAX, sample: Sample::Pointer(pointer), proof: Some(proof) };
+        let (record, decoded) = round_trip(event, Producer::PointerHook);
+        assert_eq!(record, input(3, i64::MAX, u32::MAX, InputSample::HookPointer(pointer)));
+        assert!(decoded == Some(proof));
+
+        let key = HookKey { virtual_key: u32::MAX, scan_code: 0x1E, flags: 0x80, message: 0x101, extra_information: 1 };
+        let event = Entry::Event { sequence: 1, qpc: 0, tick: 0, sample: Sample::Key(key), proof: None };
+        let (record, decoded) = round_trip(event, Producer::KeyboardHook);
+        assert_eq!(record, input(1, 0, 0, InputSample::HookKey(key)));
+        assert!(decoded.is_none());
+
+        let gap = Entry::Gap { first_sequence: 4, first_qpc: -7, last_sequence: 9, last_qpc: -2 };
+        assert_eq!(round_trip(gap, Producer::KeyboardHook).0, HelperToCore::Gap(ProducerGap {
+            producer: Producer::KeyboardHook, cause: GapCause::Overflow,
+            first_sequence: SourceSequence(4), last_sequence: SourceSequence(9),
+            first_qpc: QpcTick(-7), last_qpc: QpcTick(-2),
+        }));
+        let (record, decoded) = round_trip(Entry::Progress(-1), Producer::PointerHook);
+        assert_eq!(record, HelperToCore::Progress(ProducerProgress { producer: Producer::PointerHook, before_qpc: QpcTick(-1) }));
+        assert!(decoded.is_none());
     }
 }

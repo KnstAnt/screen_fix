@@ -437,3 +437,38 @@ fn report(
     let (usage_page, usage) = collection.unzip();
     HidReport { device, usage_page, usage, sub_index, report_id: None, result }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(length: u32, count: u32, bytes: usize) -> Vec<u8> {
+        [&length.to_le_bytes()[..], &count.to_le_bytes(), &vec![7; bytes]].concat()
+    }
+
+    #[test]
+    fn field_helpers() {
+        // The unit exponent is a signed four-bit value.
+        assert_eq!([signed(7, 4), signed(8, 4), signed(15, 4)], [7, -8, -1]);
+        assert_eq!([signed(0x80, 8), signed(u32::MAX, 32)], [-128, -1]);
+        // A 32-bit unsigned maximum reads as u32; a signed or narrower one does not.
+        assert_eq!(limits(0, -1, 32), [0, i64::from(u32::MAX)]);
+        assert_eq!(limits(-1, 1, 32), [-1, 1]);
+        assert_eq!(limits(0, -1, 16), [0, -1]);
+    }
+
+    #[test]
+    fn report_extents() {
+        let two = packet(3, 2, 7);
+        assert_eq!(report_extent(&two), Some((3, &two[HEADER_BYTES..HEADER_BYTES + 6])));
+        assert_eq!(report_extent(&two[..HEADER_BYTES + 5]), None);
+        assert_eq!(report_extent(&two[..HEADER_BYTES - 1]), None);
+        for (length, count) in [(0, 1), (MAX_HID_REPORT_BYTES as u32 + 1, 1), (1, 0), (1, MAX_REPORTS_PER_PACKET as u32 + 1)] {
+            assert_eq!(report_extent(&packet(length, count, 1 << 20)), None);
+        }
+        let full = packet(MAX_HID_REPORT_BYTES as u32, MAX_REPORTS_PER_PACKET as u32, MAX_HID_REPORT_BYTES * MAX_REPORTS_PER_PACKET);
+        assert_eq!(report_extent(&full).map(|(length, bytes)| (length, bytes.len())),
+            Some((MAX_HID_REPORT_BYTES, MAX_HID_REPORT_BYTES * MAX_REPORTS_PER_PACKET)));
+        assert_eq!(report_extent(&full[..full.len() - 1]), None);
+    }
+}
