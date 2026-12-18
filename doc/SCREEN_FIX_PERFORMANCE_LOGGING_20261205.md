@@ -25,7 +25,7 @@ Timing stages are inclusive: `video_next` includes permission work; `history_loo
 | video_register | Test fixture only. Released-file handoff with journal rows, identified by monitor, segment and row count. |
 | video_late | Actual late-decision branch; values are decision lateness beyond decision_due, not execution duration; monitor/admission/slot |
 | video_conversion_evidence | Repeated frame with conversion pressure. Each event has zero duration. Late decisions report queue pressure through video_late. |
-| mft_input, mft_output, codec_park | Native codec calls/output processing and explicit polling sleep; unspecified identity, owner thread supplies context |
+| mft_input, mft_output, codec_park | Native codec calls/output processing and event-driven waiting on the encoder owner wake; unspecified identity, owner thread supplies context |
 | history_lookup, history_sync, history_ingest, history_prove, history_adopt | Full request and its preparation/adoption phases |
 | history_index | prepare_epoch reconciliation work; epoch/snapshot number, monitor unspecified; actual index construction is also included in history_prove |
 | history_footprint, history_publish | Footprint replacement and durable root-manifest replacement |
@@ -58,3 +58,15 @@ Compact aggregation preserves all measured counts/totals/maxima and existing wor
 ## Registration/correction measurement extension (2026-12-06)
 
 See [SCREEN_FIX_STALL_MEASUREMENTS_20261206.md](SCREEN_FIX_STALL_MEASUREMENTS_20261206.md) for phase intervals, queue correlation and the real live-owner workload. The extension adds instrumentation and authored manual tests, not an algorithm fix or an executed performance result.
+
+### R17 video event regression tests
+
+Run `.\tools\test-r17-video-event.ps1` from the workspace root on Windows.
+Add `-Stress` for the joint 4K run. Each run replaces `r17-video-event.log`.
+The slot test supplies synthetic session time to the production frame selector.
+It checks one microsecond before each boundary and at the boundary, then
+delivers a late conversion and checks the repeat. Its added_us is simulated.
+The software MF idle test counts owner calls during a 100 ms idle interval
+and measures wall time from a control signal to observation in a separate run.
+The two-second deadline bounds that test. ASYNC_MF=not_observed means the
+run did not demonstrate all three asynchronous MF events.

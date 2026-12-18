@@ -25,6 +25,7 @@ struct Batch {
 }
 
 struct Stream<'a> {
+    wake: Arc<pipeline::Wake>,
     receive: pipeline::channel::Receiver<video::Observation>,
     end: mpsc::Receiver<()>,
     root: &'a Path,
@@ -97,6 +98,7 @@ impl Stream<'_> {
 }
 
 impl encode::EncodeOwner for Stream<'_> {
+    fn codec_wake(&self) -> Arc<pipeline::Wake> { self.wake.clone() }
     fn observe_admission(&mut self) -> Result<bool, ProbeError> {
         self.collect(false)?;
         Ok(false)
@@ -108,7 +110,7 @@ impl encode::EncodeOwner for Stream<'_> {
         let frame = match self.receive.try_recv() {
             Ok(frame) => frame,
             Err(_) if stopping => return Ok(encode::Next::End),
-            Err(concurrent_queue::PopError::Empty) => return Ok(encode::Next::Wait),
+            Err(concurrent_queue::PopError::Empty) => return Ok(encode::Next::Wait(None)),
             Err(_) => return Err(unavailable("Joint capture disconnected")),
         };
         assert!(!frame.withdrawn);
@@ -144,7 +146,7 @@ impl encode::EncodeOwner for Stream<'_> {
 }
 
 pub(super) fn record(mut live: LiveFixture, receive: pipeline::channel::Receiver<video::Observation>,
-    end: mpsc::Receiver<()>) -> Result<u64, ProbeError> {
+    end: mpsc::Receiver<()>, wake: Arc<pipeline::Wake>) -> Result<u64, ProbeError> {
     let port = live.finish.take().unwrap().bind()?;
     let encoder = encoder::for_repair(SIZE_4K, RATE)?;
     let format = encoder.format;
@@ -180,7 +182,7 @@ pub(super) fn record(mut live: LiveFixture, receive: pipeline::channel::Receiver
         Ok(())
     };
     let (reply, results) = mpsc::channel();
-    let mut run = Stream { receive, end, root: &live.root, port, reply, results, publish: &mut publish,
+    let mut run = Stream { wake, receive, end, root: &live.root, port, reply, results, publish: &mut publish,
         headers: Default::default(), mux: None, clock: slots::Timeline::new(SessionTimeUs(0), RATE)?,
         inputs: VecDeque::new(), current: Vec::new(), closing: VecDeque::new(), submitted: 0,
         output: 0, registered: 0, bytes: 0, lengths: Vec::new() };

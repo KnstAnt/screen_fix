@@ -81,6 +81,10 @@ impl ExecutableVersions {
     }
 }
 
+pub(super) fn same_pointer_visit(a: VisitBinding, b: VisitBinding) -> bool {
+    VisitBinding { focus_generation: b.focus_generation, focus_revision: b.focus_revision, ..a } == b
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Visit {
     pub generation: FocusGeneration,
@@ -92,6 +96,17 @@ pub(super) struct Visit {
 }
 
 impl Visit {
+    /// Pointer dispatch and reuse share the same foreground and grant scope.
+    pub fn same_pointer_target(previous: Option<Self>, current: Option<Self>) -> bool {
+        previous.zip(current).is_some_and(|(a, b)| {
+            a.foreground == b.foreground && match (a.elevated, b.elevated) {
+                (None, None) => true,
+                (Some((a, _)), Some((b, _))) => same_pointer_visit(a, b),
+                _ => false,
+            }
+        })
+    }
+
     pub fn is_elevated(self) -> bool { self.elevated.is_some() }
 
     pub fn elevated_binding(self) -> Option<VisitBinding> { self.elevated.map(|(binding, _)| binding) }
@@ -402,13 +417,17 @@ impl<'a> Context<'a> {
     }
 
     pub fn pause(&mut self, at: QpcTick) -> Result<u64, ProbeError> {
+        self.reset_visit(at, false)
+    }
+
+    pub(super) fn reset_visit(&mut self, at: QpcTick, focus_suspended: bool) -> Result<u64, ProbeError> {
         self.discard_elevated_clipboard(None);
         let generation = self.timeline.reset(at)?;
         // The final drain before the pause wrote every interval up to the cutoff.
         self.suppressions.clear();
         self.location.reset();
         self.ordinary_access.clear();
-        self.queries.focus(generation, None, Instant::now())?;
+        self.queries.set_focus(generation, None, Instant::now(), focus_suspended)?;
         self.elevated = elevated::Observations::default();
         self.ime.focus_changed(None);
         self.last_ime_focus = None;

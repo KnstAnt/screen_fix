@@ -192,8 +192,6 @@ pub(crate) struct InputMatcher {
     #[cfg(test)]
     pub(crate) probe_wait: Option<(i64, i64)>,
     #[cfg(test)]
-    pub(crate) probe_raw_release: bool,
-    #[cfg(test)]
     pub(crate) probe_joint: bool,
     #[cfg(test)]
     probe_wheel_limit: usize,
@@ -359,8 +357,6 @@ impl InputMatcher {
             reference_mode: false,
             #[cfg(test)]
             probe_wait: None,
-            #[cfg(test)]
-            probe_raw_release: false,
             #[cfg(test)]
             probe_joint: false,
             #[cfg(test)]
@@ -775,15 +771,6 @@ impl InputMatcher {
                         && matches!(decision, Decision::Ready(_))
                         && matches!(self.slots[&order].action, Action::Key(_) | Action::Button { .. })
                     {
-                        // Test C: release a lone Raw transition at the supplied
-                        // publication boundary. Leave hook-only handling intact.
-                        #[cfg(test)]
-                        if self.probe_raw_release && members.len() == 1 && raw_side(order)
-                            && self.covers(order, 0, decision)
-                        {
-                            self.unpaired(order);
-                            continue;
-                        }
                         let last = *members.last().unwrap();
                         let unique = members.len() == 2 && members.iter().all(|k|
                             !self.pair_gap(k.time,last.time) && promoted_tip(&self.slots[k]).is_none())

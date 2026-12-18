@@ -12,8 +12,8 @@ thread_local! { static SENDS: RefCell<Option<[u64; 3]>> = const { RefCell::new(N
 pub(in crate::platform::windows::monitor) fn send_outcome(outcome: usize) {
     SENDS.with(|value| { if let Some(counts) = value.borrow_mut().as_mut() { counts[outcome] += 1; } });
 }
-struct StopConsumer(Option<mpsc::Sender<()>>);
-impl Drop for StopConsumer { fn drop(&mut self) { if let Some(sender) = self.0.take() { let _ = sender.send(()); } } }
+struct StopConsumer(Option<mpsc::Sender<()>>, Arc<pipeline::Wake>);
+impl Drop for StopConsumer { fn drop(&mut self) { if let Some(sender) = self.0.take() { let _ = sender.send(()); self.1.publish(); } } }
 
 /// Workload contract: 60 fixed offer windows over a 600-slot feed. Offer at
 /// the first available frame in each window; never replay expired windows in a
@@ -156,12 +156,13 @@ fn run_joint(software: bool) {
         let (consumed, intervals, feed_end) = thread::scope(|scope| {
             // Created inside the scope so panic drops the stop sender before join.
             let (stop, ending) = mpsc::channel();
-            let stop = StopConsumer(Some(stop));
+            let wake = owner.video.target.send.receiver_wake().clone();
+            let stop = StopConsumer(Some(stop), wake.clone());
             let consumer = scope.spawn(move || {
                 timing::fixture_begin();
                 receive.bind();
                 if software {
-                    let count = codec::record(live, receive, ending).unwrap_or_else(|e| panic!("{e}"));
+                    let count = codec::record(live, receive, ending, wake).unwrap_or_else(|e| panic!("{e}"));
                     let intervals = timing::fixture_intervals(Stage::VideoRegister);
                     timing::fixture_end("joint_register", scheduled as usize, 0);
                     return (count, intervals);

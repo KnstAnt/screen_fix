@@ -338,10 +338,10 @@ fn run_native(wheel:bool,sequence:bool,sequence_multi:bool) {
         return;
     };
     let compare_wake = std::env::var_os("SCREEN_FIX_R17_COMPARE_WAKE").is_some();
-    let compare_collector = std::env::var_os("SCREEN_FIX_R17_COLLECTOR").is_some();
-    let feeds: &[&str] = if compare_collector {
+    let collector = std::env::var_os("SCREEN_FIX_R17_COLLECTOR").is_some();
+    let feeds: &[&str] = if collector {
         assert!(!compare_wake && sequence_multi);
-        &["current", "raw", "hooks", "both"]
+        &["shipping"]
     } else if compare_wake { &["idle5", "event"] } else { &["periodic", "event"] };
     for &feed in feeds {
         let binary = if compare_wake { "event" } else { feed };
@@ -401,7 +401,7 @@ fn run_native(wheel:bool,sequence:bool,sequence_multi:bool) {
             batches+=1;
             for (received,r) in &batch {
                 match r {
-                    HelperToCore::Gap(_) if compare_collector => {
+                    HelperToCore::Gap(_) if collector => {
                         eprintln!("PERF_LAST phase=collector_gap feed={feed} packets={packets} batches={batches}");
                     }
                     HelperToCore::Progress(p)=>progress[p.producer.index()]+=1,
@@ -443,7 +443,7 @@ fn run_native(wheel:bool,sequence:bool,sequence_multi:bool) {
         }
         let stop=h.begin_shutdown(None).unwrap();
         while !h.poll_shutdown(&stop,|_|{}).unwrap() {buffer.wait_messages(2).unwrap();}
-        if compare_collector {
+        if collector {
             eprintln!("PERF_LAST phase=collector_ipc feed={feed} packets={packets} batches={batches} progress={progress:?}");
         }
         let [a,b,c]=lanes;

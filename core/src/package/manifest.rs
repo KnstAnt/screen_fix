@@ -90,8 +90,7 @@ pub struct SegmentEncoding {
     pub configured_mean_bitrate: u32,
     #[serde(default)]
     pub capacity: VideoCapacity,
-    /// The slot decision grace G (D-10 A): a slot is decided once a frame
-    /// from a later slot arrives or G after its end.
+    /// Zero for immediate slot decisions. Older recordings retain their original grace.
     #[serde(default)]
     pub slot_decision_grace_us: u64,
     /// Hardware candidates rejected when this format was selected (VID-6).

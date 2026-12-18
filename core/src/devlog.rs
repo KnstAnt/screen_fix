@@ -299,9 +299,15 @@ mod sink {
             let Some((prefix, body)) = line.split_once("] ") else { return };
             if body.starts_with("stop: phase=") || body.starts_with("manifest: phase=")
                 || matches!(body.strip_prefix("approval_repair: ").map(|row| field(row, "action")),
-                    Some("stage_stills" | "closed_history" | "closed_png" | "overflow_compare" | "reuse_staged")) {
+                    Some("stage_video" | "stage_stills" | "closed_history" | "closed_png" | "overflow_compare" | "reuse_staged")) {
                 self.rows += 1;
                 self.bytes += body.len();
+            }
+            if let Some(data) = body.strip_prefix("approval_repair: action=reuse_staged ")
+                && field(data, "same_prefix") == "true"
+            {
+                self.phases.insert("reuse_staged".into(), data.to_owned());
+                return;
             }
             let Some(row) = body.strip_prefix("stop: phase=").or_else(|| {
                 // Initial Incomplete and journal replacements are not final publication.
@@ -379,7 +385,7 @@ mod sink {
             if complete || yes("repair_decision", "requested") { require("repair_end");
                 if yes("repair_decision", "png_ready") { require("repair_wait"); } }
             if complete || yes("repair_end", "ok") {
-                require("live_finish_begin live_finish_end preliminary_begin preliminary_end observer_begin observer_end foreground_finish_begin foreground_released seal_begin seal_end compare_begin compare_end install_begin png_cleanup_begin png_cleanup_end install_end validate_begin validate_end");
+                require("live_finish_begin live_finish_end preliminary_begin preliminary_end observer_begin observer_end foreground_finish_begin foreground_released seal_begin seal_end install_begin png_cleanup_begin png_cleanup_end install_end validate_begin validate_end");
                 if yes("compare_end", "second_pass") { require("second_begin second_end"); }
                 if yes("install_begin", "overflow_cleanup") { require("overflow_cleanup_begin overflow_cleanup_end"); }
             }
@@ -387,7 +393,12 @@ mod sink {
             if has("seal_end") { require("seal_begin foreground_finish_begin foreground_released observer_begin observer_end"); }
             if has("observer_begin") { require("preliminary_begin preliminary_end"); }
             if has("validate_end") { require("validate_begin install_begin install_end"); }
-            if has("install_begin") { require("compare_begin compare_end"); }
+            let reused = has("reuse_staged");
+            if reused {
+                require("preliminary_begin preliminary_end seal_begin seal_end");
+            } else if complete || yes("repair_end", "ok") || has("install_begin") {
+                require("compare_begin compare_end");
+            }
             if has("second_end") { require("second_begin"); }
             if complete || has("authorize_complete") { require("wait_authorization"); }
             if complete || has("wait_authorization") && !timeout { require("authorize_complete"); }
@@ -417,6 +428,10 @@ mod sink {
             }
             let sealed = get("seal_end", "revision");
             let provisional = get("preliminary_end", "revision");
+            if reused && (has("compare_begin") || has("compare_end") || sealed.parse::<u64>().is_err()
+                || provisional != sealed || get("reuse_staged", "revision") != sealed) {
+                gaps.insert("reuse_staged".into());
+            }
             for phase in ["compare_begin", "compare_end"] {
                 if has(phase) && (sealed.parse::<u64>().is_err() || provisional.parse::<u64>().is_err()
                     || sealed != get(phase, "sealed") || provisional != get(phase, "provisional")) {
@@ -450,7 +465,7 @@ mod sink {
             }
             format!("fields={} rows={rows} bytes={bytes} outcome={outcome} requested={} timeout={timeout} repair={} second={} authorization={} replaced={} media_started={} media_released={} start_available={} sent={} gaps={}",
                 if gaps.is_empty() { "present" } else { "incomplete" }, get("controller_return", "requested"),
-                get("repair_end", "ok"), get("compare_end", "second_pass"), get("authorize_complete", "ok"),
+                get("repair_end", "ok"), if reused { "false" } else { get("compare_end", "second_pass") }, get("authorize_complete", "ok"),
                 get("replace_end", "ok"), started.len(), released.len(), get("controller_return", "start_available"),
                 get("result_sent", "sent"), if gaps.is_empty() { "none".into() } else { gaps.into_iter().collect::<Vec<_>>().join(",") })
         }
@@ -502,6 +517,19 @@ mod sink {
         };
         let report = complete(Some("native-png")).summary();
         assert_eq!(field(&report, "gaps"), "none", "{report}");
+        for (marker, expected) in [
+            ("revision=2 same_prefix=true", "none"),
+            ("revision=3 same_prefix=true", "reuse_staged"),
+            ("revision=2", "compare_begin,compare_end"),
+        ] {
+            let mut stop = complete(Some("native-png"));
+            stop.phases.remove("compare_begin");
+            stop.phases.remove("compare_end");
+            stop.observe(&format!("[fixture] approval_repair: action=reuse_staged {marker}"));
+            let report = stop.summary();
+            assert_eq!(field(&report, "gaps"), expected, "{report}");
+            if expected == "none" { assert_eq!(field(&report, "second"), "false"); }
+        }
         for release in [None, Some("capture")] {
             assert_eq!(field(&complete(release).summary(), "gaps"), "media_owners");
         }

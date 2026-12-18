@@ -1,4 +1,4 @@
-param([switch]$Stress, [int]$StageTimeoutSeconds = 900)
+param([switch]$Stress, [int]$StageTimeoutSeconds = 900, [switch]$CompareWake)
 $ErrorActionPreference = 'Stop'
 if ($StageTimeoutSeconds -lt 1) { throw 'StageTimeoutSeconds must be positive.' }
 $project = Split-Path -Parent $PSScriptRoot
@@ -626,7 +626,7 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
             foreach ($case in 'package::journal::tests::capture_health_accepts_ordinary_and_video_reports_after_drains',
                     'package::journal::tests::health_close_keeps_survivors_and_refuses_subsequent_reports',
                     'uia_commits::pressure_tests::deferred_batches_retain_latest_commits_and_each_cause_count_and_receipt_bounds',
-                    'platform::windows::input_helper::resume_during_intake_keeps_the_batch_in_fifo_order',
+                    'platform::windows::input_helper::resume_during_intake_leaves_records_in_ipc',
                     'platform::windows::context::ime::queued_focus_changes_keep_the_latest_request_and_ignore_old_replies',
                     'platform::windows::context::uia::stale_focus_burst_leaves_the_current_request_eligible') {
                 if (@($Lines -cmatch "^test $case \.\.\. (?!ignored)").Count -ne 1) { $gaps.Add("fifo_test/$case") }
@@ -634,7 +634,7 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
             foreach ($channel in 'ime','uia') {
                 if (@($records -cmatch "^PERF_FIFO $channel capacity=10 initial=0 depth=10 peak=10 operation=Focus attempts=11 accepted=11 received=0 replaced=1 merged=0 closed=0 replaced_max_us=Some\(\d+\)$").Count -ne 1) { $gaps.Add("fifo/$channel") }
             }
-            $fifoRows += 'input_batch capacity=2048 intake=Deferred retained=2'
+            $fifoRows += 'input_ipc capacity=2048 unread=2 local=0'
             foreach ($offered in 10,100,10000) {
                 $replaced = $offered - 4
                 $commit = "^PERF_FIFO uia_commit capacity=4 initial=0 depth=0 peak=4 attempts=$offered accepted=$offered received=4 replaced=$replaced merged=0 closed=0 received_max_us=Some\(\d+\) replaced_max_us=Some\(\d+\)$"
@@ -680,7 +680,7 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
         else {
             $expectedCount = $Matches['rows']
             $expectedBytes = $Matches['bytes']
-            $stopRows = @($records -cmatch '\] (?:(?:stop|manifest): phase=|approval_repair: action=(?:stage_stills|closed_history|closed_png|overflow_compare|reuse_staged) )')
+            $stopRows = @($records -cmatch '\] (?:(?:stop|manifest): phase=|approval_repair: action=(?:stage_video|stage_stills|closed_history|closed_png|overflow_compare|reuse_staged) )')
             $byteCount = 0L
             foreach ($row in $stopRows) {
                 $byteCount += [Text.Encoding]::UTF8.GetByteCount(($row -creplace '^.*?\] ', ''))
@@ -713,7 +713,7 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
                 $end[0] -cnotmatch ' source_bytes=\d+ ')) { $gaps.Add('stop/history') }
             if (@($within -cmatch "approval_repair: action=closed_png revision=$revision provenance=").Count -ne 1) { $gaps.Add("stop/$pass/provenance") }
             $stills = @($within -cmatch 'approval_repair: action=stage_stills ')
-            if ($stills.Count -ne 1 -or $stills[0] -cnotmatch 'elapsed_us=(\d+) temporary_files=1 bytes=Some\(\d+\) links=LinkChanges \{ rows: (\d+), changed_rows: (\d+), file_removed: (\d+), seen_removed: (\d+), seen_materialized: (\d+) \} read_permission_us=(\d+) write_links_us=(\d+) input_bytes=Some\(\d+\)$') {
+            if ($stills.Count -ne 1 -or $stills[0] -cnotmatch 'elapsed_us=(\d+) temporary_files=[01] bytes=Some\(\d+\) links=LinkChanges \{ rows: (\d+), changed_rows: (\d+), file_removed: (\d+), seen_removed: (\d+), seen_materialized: (\d+) \} read_permission_us=(\d+) write_links_us=(\d+) input_bytes=Some\(\d+\)$') {
                 $gaps.Add("stop/$pass/links")
             } else {
                 $parts = [decimal]$Matches[7] + [decimal]$Matches[8]
@@ -725,6 +725,14 @@ function Get-StageAssessment([string]$Name, [string[]]$Lines, $Code, [bool]$Time
             if ($line -cmatch ' revision=\d+ provenance=absent$') { continue }
             if ($line -cnotmatch ' revision=\d+ provenance=present rows=(\d+) bytes=(\d+) selected=(\d+) requests=(\d+) selection_us=\d+ permission_and_mark_us=\d+$' -or
                     [decimal]$Matches[4] -gt [decimal]$Matches[3] -or [decimal]$Matches[3] -gt [decimal]$Matches[1]) { $gaps.Add('stop/provenance_fields') }
+        }
+        if ($records -cmatch 'approval_repair: action=reuse_staged .* same_prefix=true$') {
+            $reuse = @($records -cmatch 'approval_repair: action=reuse_staged ')
+            if ($passes -ne 1 -or $reuse.Count -ne 1 -or $records -cmatch 'stop: phase=compare_begin ' -or
+                $reuse[0] -cnotmatch ' revision=(\d+) same_prefix=true$' -or $Matches[1] -cne $revision -or
+                @($records -cmatch "stop: phase=seal_end .* revision=$revision source_bytes=Some\(\d+\)$").Count -ne 1) {
+                $gaps.Add('stop/unchanged_prefix')
+            }
         }
         if ($records -cmatch 'stop: phase=compare_begin ') {
             $decisions = @($records -cmatch 'stop: phase=compare_end ')
@@ -1670,6 +1678,12 @@ Push-Location $project
 try {
     Write-RunLog ("START {0:o} PowerShell={1}" -f (Get-Date), $PSVersionTable.PSVersion)
     Test-StageAssessment
+    if ($CompareWake) {
+        # Rebuild both ends of the versioned IPC before running the live comparison.
+        & cargo.exe build --release --features dev-log -p screen-fix -p screen-fix-input-helper
+        if ($LASTEXITCODE -ne 0) { throw "Recorder/helper build failed ($LASTEXITCODE)" }
+        & (Join-Path $PSScriptRoot 'test-r17-joint.ps1') -CompareWake -Log (Join-Path $run 'input-wake.log')
+    }
     try {
         $cpu = @(Get-CimInstance Win32_Processor | ForEach-Object { $_.Name })
         $gpu = @(Get-CimInstance Win32_VideoController | ForEach-Object { "$($_.Name) driver=$($_.DriverVersion)" })
@@ -1759,7 +1773,7 @@ try {
             $id = "$crate/$name"
             if (-not $ignoredPlanned.Add($id)) { $blocked.Add("duplicate_ignored/$id") }
             Write-RunLog "DISCOVERED_TEST group=$target test=$name"
-            if (-not $Stress -and ($name.EndsWith('::large_frame_stress_matrix') -or $name.EndsWith('::gpu_stage_stress_matrix') -or $name.EndsWith('::gpu_map_comparison') -or $name.EndsWith('::gpu_nv12_map_comparison') -or $name.EndsWith('::gpu_nv12_copy_comparison') -or $name.EndsWith('::mf_nv12_input_comparison') -or $name.EndsWith('::mf_nv12_handoff_and_reuse') -or $name.EndsWith('::mf_nv12_pending_comparison') -or $name.EndsWith('::mf_nv12_recording_comparison') -or $name.EndsWith('::history_performance_stress_matrix') -or $name.EndsWith('::registration_dependency_stress_matrix') -or $name.EndsWith('::png_live_correction_stress_matrix') -or $name.EndsWith('::joint_capture_registration_stress') -or $name.EndsWith('::joint_capture_registration_4k_stress'))) {
+            if (-not $Stress -and ($name.EndsWith('::r17_scroll_248_4k') -or $name.EndsWith('::large_frame_stress_matrix') -or $name.EndsWith('::gpu_stage_stress_matrix') -or $name.EndsWith('::gpu_map_comparison') -or $name.EndsWith('::gpu_nv12_map_comparison') -or $name.EndsWith('::gpu_nv12_copy_comparison') -or $name.EndsWith('::mf_nv12_input_comparison') -or $name.EndsWith('::mf_nv12_handoff_and_reuse') -or $name.EndsWith('::mf_nv12_pending_comparison') -or $name.EndsWith('::mf_nv12_recording_comparison') -or $name.EndsWith('::history_performance_stress_matrix') -or $name.EndsWith('::registration_dependency_stress_matrix') -or $name.EndsWith('::png_live_correction_stress_matrix') -or $name.EndsWith('::joint_capture_registration_stress') -or $name.EndsWith('::joint_capture_registration_4k_stress'))) {
                 $skipped.Add($name)
                 Write-RunLog "SKIP $name (enable -Stress; minutes, about 1 GiB RAM and substantial disk writes)"
                 continue

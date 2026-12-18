@@ -12,6 +12,8 @@ The final `transport=Counts` describes FIFO messages, including its peak and evi
 
 ## R17 Stop and PNG correction
 
+When the sealed history matches the preliminary prefix, `action=reuse_staged revision=… same_prefix=true` identifies the single pass. Its revision matches both preliminary and sealed revisions. The summary reports `second=false` without compare phases. Otherwise the comparison remains required on successful repair, including reuse after comparison without the same-prefix marker. Count both `stage_video` and `stage_stills` in Stop rows and bytes.
+
 The dev-log writer compares thread IDs and roles from actual `media_owner_started` and `media_owner_released` events in `stop_summary`. A mismatch or an empty owner set on Complete produces `media_owners` in `gaps`. Eviction, disconnect, residual depth or unequal submitted and received counts produce `transport`. Failed log lines produce `io`. These gaps can coexist. They describe the completeness of diagnostics. The controller owns the recording outcome.
 
 In `approval_repair action=png_passes`, `provenance_opens` and `evidence_opens` count successful opens by the two persistent PNG readers over their lifetime. Full ordering and sealed verification are outside those counters. Use `prefix_hits`, `prefix_captures`, `prefix_fallbacks` and `prefix_us` with [the measurement definitions](SCREEN_FIX_PERFORMANCE_TESTS_20261205.md#r17-live-png-prefix-verification). A fallback group uses full ordering. A read error propagates.
@@ -333,6 +335,19 @@ This rebuilds both programs with dev-log and starts the interactive comparison b
 The combined run writes input-wake.log in the run directory. Both passes launch the same helper with event-driven producer progress. idle5 models the former 5 ms idle wait with no media wakeups. event waits on the buffer event. The passes use different physical input. Compare sample counts and p50, p95, p99 and maxima for raw_ipc, hook_ipc and matcher readiness. These start at native receipt. CLK-4 T8 injection-to-receipt timing and journal writes are separate measurements. A live comparison cannot establish event identity across passes.
 
 The fifo input_ipc line reports received records, deferred passes and full passes. A full pass alone does not establish loss. The Resume fixture verifies that unread records remain in IPC. The helper finish test checks a full ring and a single wake without a retry loop. r17_scroll_248 covers a long burst, the exact end, late input certification and the 500 ms quiet boundary. The 4K variant uses the full 22-buffer pool with -Stress.
+
+### R17 native input collector
+
+Run from the workspace root on Windows.
+
+```powershell
+.\tools\test-r17-joint.ps1 -Collector -Log .\collector.log
+.\tools\test-r17-joint.ps1 -Collector -Native -Log .\collector-native.log
+```
+
+The first command exercises the production read loop with synthetic portions, scoped retention, Stop, errors, empty decoded portions, hook tails, overflow, IPC shutdown, Resume and SequenceMulti. In collector_raw, first_at_rows is the number of decoded rows at first delivery. The 32-row simulated buffer is a fixture size. In collector_hook, passes counts turns on a private ring. Neither metric measures elapsed time.
+
+The second command builds the standard helper and runs one 12-second shipping pass. Move the mouse, tap Shift and click on a safe surface, then repeat while scrolling. Avoid sensitive input. The test records raw_ipc, hook_ipc and shipping_ready from native receipt to IPC consumption or matcher readiness. Check collector_ipc, producer progress, sample counts, transition groups and Gate results. A collector_gap invalidates the run. The separate CompareWake command remains available.
 
 ### R17 Frames admission
 

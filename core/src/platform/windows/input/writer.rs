@@ -17,6 +17,7 @@ use crate::{
 };
 
 use super::{ProbeError, clock, unavailable};
+use super::super::live_repair::{CLEANUP_INTERVAL, cleanup_before};
 
 /// Receipt order is local to the producer. Only the writer assigns row numbers.
 #[derive(Default)]
@@ -60,6 +61,10 @@ pub(super) struct ContextWriter {
 }
 
 impl ContextWriter {
+    pub(super) fn revoke(&mut self, ranges: Vec<crate::package::journal::InputRange>, deadline: Option<std::time::Instant>) {
+        self.journal.revoke_input(ranges, deadline);
+    }
+
     pub(super) fn new(journal: JournalIngress) -> Self {
         Self { prefix: ReceiptPrefix::default(), next_index: 0, journal }
     }
@@ -180,25 +185,27 @@ impl ContextWriter {
 
 /// The input stream, published by the gate in receipt order.
 pub(super) struct InputWriter {
-    next_minute: i64,
+    next_cleanup: i64,
     prefix: ReceiptPrefix,
     journal: JournalIngress,
 }
 
 impl InputWriter {
-    const MINUTE: i64 = 60_000_000;
+    const INTERVAL_US: i64 = CLEANUP_INTERVAL.as_micros() as i64;
 
-    fn mature_before(next_minute: &mut i64, now: SessionTimeUs) -> Option<SessionTimeUs> {
-        if now.0 < *next_minute { return None; }
-        *next_minute = now.0.saturating_add(Self::MINUTE - now.0 % Self::MINUTE);
-        Some(SessionTimeUs(now.0 - Self::MINUTE))
+    fn mature_before(next_cleanup: &mut i64, now: SessionTimeUs) -> Option<SessionTimeUs> {
+        if now.0 < *next_cleanup { return None; }
+        *next_cleanup = now.0.saturating_add(Self::INTERVAL_US - now.0 % Self::INTERVAL_US);
+        Some(cleanup_before(now))
     }
 
-    pub(super) fn minute(&mut self, now: SessionTimeUs,
+    pub(super) fn cleanup(&mut self, now: SessionTimeUs, context: &mut ContextWriter,
         cuts: impl FnOnce() -> Result<Vec<crate::package::journal::InputRange>, crate::protocol::ClockRangeError>,
     ) -> Result<(), ProbeError> {
-        let Some(before) = Self::mature_before(&mut self.next_minute, now) else { return Ok(()) };
-        self.journal.input_minute(before, cuts()?)?;
+        let Some(before) = Self::mature_before(&mut self.next_cleanup, now) else { return Ok(()) };
+        let ranges = cuts()?;
+        self.journal.input_minute(before, ranges.clone())?;
+        context.journal.input_minute(before, ranges)?;
         Ok(())
     }
 
@@ -207,7 +214,7 @@ impl InputWriter {
     }
 
     pub(super) fn new(journal: JournalIngress) -> Self {
-        Self { next_minute: Self::MINUTE, prefix: ReceiptPrefix::default(), journal }
+        Self { next_cleanup: Self::INTERVAL_US, prefix: ReceiptPrefix::default(), journal }
     }
 
     /// The latest receipt the stream published.
@@ -357,11 +364,59 @@ mod tests {
 
     #[test]
     fn r17_id_only_minute_schedule() {
-        let mut next = InputWriter::MINUTE;
-        for (now, before) in [(59_999_999,None),(60_000_000,Some(0)),(60_000_001,None),
-            (119_999_999,None),(120_000_000,Some(60_000_000)),(240_000_010,Some(180_000_010))] {
+        let mut next = InputWriter::INTERVAL_US;
+        for (now, before) in [(9_999_999,None),(10_000_000,Some(-50_000_000)),(10_000_001,None),
+            (20_000_000,Some(-40_000_000)), (59_999_999,Some(-1)),(60_000_000,Some(0)),
+            (69_999_999,None),(70_000_000,Some(10_000_000)),(70_000_001,None),
+            (80_000_000,Some(20_000_000)),(115_000_010,Some(55_000_010)),(115_000_011,None),
+            (120_000_000,Some(60_000_000))] {
             assert_eq!(InputWriter::mature_before(&mut next, SessionTimeUs(now)), before.map(SessionTimeUs));
         }
+    }
+
+    #[test]
+    fn r17_cleanup_input_context_ten_second_publication() {
+        use crate::{package::journal::JournalGroup, protocol::StreamId};
+        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+        let dir = std::env::temp_dir().join(format!("screen-fix-cleanup-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let paths = [dir.join("input.jsonl"), dir.join("context.jsonl")];
+        let mut group = JournalGroup::default();
+        let (input, a) = group.add(StreamId::Input, paths[0].clone(), |e| panic!("{e}"));
+        let (context, b) = group.add(StreamId::Context, paths[1].clone(), |e| panic!("{e}"));
+        let mut input = InputWriter::new(input);
+        let mut context = ContextWriter::new(context);
+        let times = [9_999_999, 10_000_000, 10_000_001, 20_000_000];
+        for t in times {
+            let at = SessionTimeUs(t);
+            input.journal.try_submit(at, serde_json::json!({"sample":t})).unwrap();
+            context.journal.try_submit(at, serde_json::json!({"kind":"display","sample":t})).unwrap();
+            let _ = group.service();
+        }
+        let verify = |count: usize| {
+            for path in &paths {
+                let text = fs::read_to_string(path).unwrap();
+                assert_eq!(text.lines().count(), count);
+                for (i, line) in text.lines().enumerate() {
+                    let row: Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(row["sample"], times[i]);
+                    assert_eq!(row["seq"], i as u64 + 1);
+                }
+            }
+        };
+        for (now, count) in [(20_000_000,0), (60_000_000,0), (69_999_999,0),
+            (70_000_000,1), (70_000_001,1), (79_999_999,1), (80_000_000,3)] {
+            assert!(input.cleanup(SessionTimeUs(now), &mut context, || Ok(Vec::new())).is_ok());
+            let _ = group.service();
+            verify(count);
+        }
+        input.journal.seal(SessionTimeUs(80_000_000)).unwrap();
+        context.journal.seal(SessionTimeUs(80_000_000)).unwrap();
+        drop((a, b));
+        group.finish();
+        verify(4);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

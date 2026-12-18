@@ -1,16 +1,12 @@
-//! Three policies applied to identical receipts. This fixture supplies visit
-//! coverage and a non-text target, as in pointer_837_tests. Output stops at
-//! the decorated Input payload and the actual Stills opening, before disk I/O.
+//! Compare Gate and Stills output with the retained matching baselines.
 use super::*;
 use crate::{capture::input::{InputMatcher, InputStep},protocol::{PhysicalPoint,SourceSequence}};
-use std::time::{Duration,Instant};
 
 const T: i64 = 100_000;
 const W: i64 = 20_000;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Path { Current, Pair, Raw, Joint }
-const PATHS: [Path;3] = [Path::Current,Path::Pair,Path::Raw];
+enum Path { Current, Pair, Joint }
 
 #[derive(Clone,Default,Debug,PartialEq)]
 struct Output {
@@ -25,35 +21,21 @@ struct Output {
 #[derive(Default,Debug)]
 struct Trace {
     output: Output,
-    // Modeled time relative to T. Wall measurements are separate.
+    // Modeled time relative to T.
     raw_staged: Vec<i64>,
     decided: Vec<i64>,
     published: Vec<i64>,
-    wall_stage: Option<u128>,
-    wall_row: Option<u128>,
-}
-
-fn compare(case: &str, path: Path, a: &Trace, b: &Trace) {
-    let (a,b)=(&a.output,&b.output);
-    eprintln!("PERF_LAST phase=raw_equiv case={case} mode={path:?} equivalent={} rows_eq={} held_eq={} openings_eq={} admission_eq={} gate3={} rows={} preaction={}",
-        a==b,a.rows==b.rows,a.held==b.held,a.openings==b.openings,a.denied==b.denied,
-        b.pairs_ok,b.rows.len(),b.openings.iter().filter(|o| o.1==ProvisionalInputKind::PreAction).count());
-}
-
-fn run(path: Path, events: &[(i64,InputSample)], gate_us: i64, ban: Option<(i64,i64)>, paced: bool) -> Trace {
-    simulate(path,events,gate_us,ban,paced,false)
 }
 
 fn simulate(path: Path, events: &[(i64,InputSample)], gate_us: i64, ban: Option<(i64,i64)>,
-    paced: bool, periodic: bool) -> Trace {
+    periodic: bool) -> Trace {
     let mut m=if path==Path::Joint {InputMatcher::new()}else{InputMatcher::reference()};
-    if matches!(path,Path::Pair|Path::Raw) {m.probe_wait=Some((W,0));}
-    m.probe_raw_release=path==Path::Raw;
-    simulate_matcher(m,path,events,gate_us,ban,paced,periodic)
+    if path==Path::Pair {m.probe_wait=Some((W,0));}
+    simulate_matcher(m,path,events,gate_us,ban,periodic)
 }
 
 fn simulate_matcher(mut m: InputMatcher, path:Path, events:&[(i64,InputSample)], gate_us:i64,
-    ban:Option<(i64,i64)>, paced:bool, periodic:bool)->Trace {
+    ban:Option<(i64,i64)>, periodic:bool)->Trace {
     let proof=ForegroundAtReceipt {window:WindowId(1),focus:None,
         process:ProcessInstance {pid:NonZeroU32::MIN,creation_filetime:1}};
     let target=GeometryId {monitor:MonitorId(1),epoch:GeometryEpoch(1)};
@@ -82,13 +64,7 @@ fn simulate_matcher(mut m: InputMatcher, path:Path, events:&[(i64,InputSample)],
     let mut seen=vec![false;events.len()];
     let mut pending=Vec::<HeldInput>::new();
     let mut next=0;
-    let start=Instant::now();
     for now in ticks {
-        if paced && trace.wall_row.is_none() {
-            if let Some(wait)=Duration::from_micros(now as u64).checked_sub(start.elapsed()) {
-                std::thread::sleep(wait);
-            }
-        }
         let before=next;
         while next<events.len() && events[next].0<=now {
             let (dt,sample)=&events[next];
@@ -105,7 +81,6 @@ fn simulate_matcher(mut m: InputMatcher, path:Path, events:&[(i64,InputSample)],
                 requests.stage(change,None,&[]);
                 if raw {
                     trace.raw_staged.push(now);
-                    trace.wall_stage.get_or_insert(start.elapsed().as_micros());
                 }
             }).unwrap();
             next+=1;
@@ -118,9 +93,6 @@ fn simulate_matcher(mut m: InputMatcher, path:Path, events:&[(i64,InputSample)],
                 else if (T+now)%period==0 {m.progress(p,SessionTimeUs(T+now));}
             } else {m.progress(p,bound);}
         }
-        // A/B freeze matching as soon as possible. C keeps the Raw slot
-        // open for enrichment until the simulated context becomes available.
-        if path==Path::Raw && now<gate_us {continue;}
         while let Some(step)=m.ready(bound) {
             let InputStep::Record(row)=step else {panic!("unexpected step")};
             for slot in row.records() {
@@ -146,7 +118,6 @@ fn simulate_matcher(mut m: InputMatcher, path:Path, events:&[(i64,InputSample)],
             }
             emit_fixture(input, proof, T+now, &mut gate, &mut requests, &mut owner, &mut trace.output);
             trace.published.push(now);
-            trace.wall_row.get_or_insert(start.elapsed().as_micros());
         }
     }
     assert!(pending.is_empty() && seen.into_iter().all(|v|v));
@@ -161,213 +132,6 @@ fn pair(c: Control, down: bool, raw: i64, hook: i64) -> [(i64,InputSample);2] {
 }
 
 #[test]
-fn r17_raw_three_equivalence() {
-    for c in [Control::Mouse,Control::Key,Control::Shift,Control::Ctrl] {
-        for reverse in [false,true] {
-            let mut events=Vec::new();
-            for (i,d) in [true,true,false,true,false].into_iter().enumerate() {
-                let t=i as i64*40_000;
-                let (r,h)=if reverse {(t+100,t)} else {(t,t+100)};
-                events.extend(pair(c,d,r,h));
-            }
-            // Deferred approval allows every Hook to arrive before publication.
-            let baseline=run(Path::Current,&events,200_000,None,false);
-            assert!(baseline.output.pairs_ok);
-            assert_eq!(baseline.output.rows.len(),5);
-            assert_eq!(baseline.output.openings.iter().filter(|x|x.1==ProvisionalInputKind::PreAction).count(),2);
-            for mode in PATHS {
-                let result=run(mode,&events,200_000,None,false);
-                assert_eq!(baseline.output,result.output,"{c:?} {mode:?} reverse={reverse}");
-                assert_eq!(result.raw_staged,baseline.raw_staged);
-            }
-            let early=run(Path::Pair,&events,0,None,false);
-            assert_eq!(baseline.output,early.output);
-            let first=run(Path::Raw,&events,0,None,false);
-            compare(&format!("{c:?}_reverse_{reverse}"),Path::Raw,&baseline,&first);
-            if reverse {assert_eq!(baseline.output,first.output);}
-            else {assert_ne!(baseline.output.rows,first.output.rows);}
-        }
-    }
-}
-
-#[test]
-fn r17_raw_three_publish_boundary() {
-    for c in [Control::Mouse,Control::Key] {
-        for delay in [1,100,694,2000,8000,W,W+1] {
-            let mut events=pair(c,true,0,delay).to_vec();
-            events.extend(pair(c,false,50_100,50_000));
-            for ready in [0,delay-1,delay,delay+1] {
-                let baseline=run(Path::Current,&events,ready,None,false);
-                let early=run(Path::Pair,&events,ready,None,false);
-                let raw=run(Path::Raw,&events,ready,None,false);
-                assert_eq!(early.output,baseline.output);
-                assert_eq!(raw.raw_staged,[0,50_100]);
-                let same=raw.output==baseline.output;
-                assert_eq!(same,ready>=delay || delay>W,"{c:?} delay={delay} ready={ready}");
-                assert_eq!(raw.published[0],ready);
-            }
-        }
-    }
-}
-
-#[test]
-fn r17_raw_three_approval_boundary() {
-    for c in [Control::Mouse,Control::Key] {
-        let mut events=pair(c,true,0,100).to_vec();
-        events.extend(pair(c,false,40_100,40_000));
-        for (lo,hi) in [(0,101),(100,101),(101,102)] {
-            let ban=Some((lo,hi));
-            for ready in [0,101] {
-                let baseline=run(Path::Current,&events,ready,ban,false);
-                let early=run(Path::Pair,&events,ready,ban,false);
-                let raw=run(Path::Raw,&events,ready,ban,false);
-                assert_eq!(baseline.output,early.output);
-                compare(&format!("ban_{c:?}_{lo}_ready_{ready}"),Path::Raw,&baseline,&raw);
-                if ready>=100 {assert_eq!(raw.output,baseline.output);}
-                if lo==100 && ready==0 {
-                    assert!(baseline.output.openings.iter().all(|x|x.1!=ProvisionalInputKind::PreAction));
-                    assert_eq!(raw.output.rows[0].0,SessionTimeUs(T));
-                    assert!(baseline.output.rows.iter().all(|r|r.0!=SessionTimeUs(T)));
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn r17_raw_three_late_competitor() {
-    for c in [Control::Mouse,Control::Key] {
-        for other_device in [false,true] {
-            let mut events=pair(c,true,0,100).to_vec();
-            let (mut second,mut up)= (packets(c,true).0,packets(c,false).0);
-            if other_device {
-                for sample in [&mut second,&mut up] {
-                    match sample {
-                        InputSample::RawKey(k)=>k.device=Some(DeviceId(7)),
-                        InputSample::RawPointer(p)=>p.device=Some(DeviceId(7)),
-                        _=>unreachable!(),
-                    }
-                }
-            }
-            events.push((3000,second));
-            events.extend(pair(c,false,40_100,40_000));
-            if other_device {
-                events.push((80_000,packets(c,false).1));
-                events.push((80_100,up));
-            }
-            for ready in [101,3100] {
-                let reference=run(Path::Current,&events,ready,None,false);
-                for mode in [Path::Pair,Path::Raw] {
-                    let result=run(mode,&events,ready,None,false);
-                    compare(&format!("rival_{c:?}_{other_device}_ready_{ready}"),mode,&reference,&result);
-                    assert_eq!(reference.output==result.output,mode==Path::Raw && ready>=3000);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn r17_raw_three_missing_source() {
-    for c in [Control::Mouse,Control::Key] {
-        for raw in [false,true] {
-            let single=|d| {let (r,h)=packets(c,d); if raw {r} else {h}};
-            let events=[(0,single(true)),(40_000,single(false))];
-            let reference=run(Path::Current,&events,0,None,false);
-            for mode in PATHS {
-                let result=run(mode,&events,0,None,false);
-                compare(&format!("singleton_{c:?}_raw_{raw}"),mode,&reference,&result);
-                assert_eq!(reference.output,result.output);
-                assert_eq!(result.published[0],if mode==Path::Raw && raw {0} else {W});
-            }
-        }
-    }
-}
-
-#[test]
-fn r17_raw_three_latency() {
-    for c in [Control::Mouse,Control::Key] {
-        let mut events=pair(c,true,0,100).to_vec();
-        events.extend(pair(c,false,1100,1000));
-        for ready in [0,500,9000,25_000] {
-            let baseline=run(Path::Current,&events,ready,None,false);
-            for mode in PATHS {
-                let value=run(mode,&events,ready,None,false);
-                let bound=match mode {Path::Current=>W+100,Path::Pair|Path::Joint=>100,Path::Raw=>ready};
-                assert_eq!(value.raw_staged[0],0);
-                assert_eq!(value.decided[0],bound);
-                assert_eq!(value.published[0],bound.max(ready));
-                assert_eq!(baseline.output==value.output,mode!=Path::Raw || ready>=100);
-                eprintln!("PERF_LAST phase=raw_latency control={c:?} mode={mode:?} gate_us={ready} raw_stage_us={} decision_us={} row_us={} equivalent={}",
-                    value.raw_staged[0],value.decided[0],value.published[0],baseline.output==value.output);
-            }
-        }
-    }
-}
-
-// One synthetic down per replay. Keep the closing gate check out of the
-// measured interval. Scheduling jitter is reported, never asserted.
-#[test]
-fn r17_raw_three_elapsed() {
-    for c in [Control::Mouse,Control::Key] {
-        let events=pair(c,true,0,100);
-        for ready in [0,2000] {
-            for mode in PATHS {
-                let mut stages=Vec::new();
-                let mut rows=Vec::new();
-                for _ in 0..11 {
-                    let result=run(mode,&events,ready,None,true);
-                    stages.push(result.wall_stage.unwrap());
-                    rows.push(result.wall_row.unwrap());
-                }
-                stages.sort_unstable();
-                rows.sort_unstable();
-                eprintln!("PERF_LAST phase=raw_elapsed scope=synthetic_gate control={c:?} mode={mode:?} gate_us={ready} n=11 stage_p50_us={} row_p50_us={} row_max_us={}",
-                    stages[5],rows[5],rows[10]);
-            }
-        }
-    }
-}
-
-// Same Raw lead across different phases of the existing producer progress
-// schedule. In particular, test an owner bound strictly between Raw and Hook.
-#[test]
-fn r17_raw_three_periodic() {
-    for c in [Control::Mouse,Control::Key] {
-        for mode in PATHS {
-            let mut changed=0;
-            let mut times=Vec::new();
-            for offset in [0,7900,11900,12499,12500,19900,24999,31999,33000,44000,49999,199999] {
-                let mut events=pair(c,true,offset,offset+100).to_vec();
-                events.extend(pair(c,false,offset+40_100,offset+40_000));
-                let reference=simulate(Path::Current,&events,0,None,false,true);
-                let result=simulate(mode,&events,0,None,false,true);
-                assert_eq!(reference.raw_staged,result.raw_staged);
-                let different=reference.output!=result.output;
-                if different { changed+=1; }
-                let first=T+offset+100;
-                let floor=|last:i64| ((last/12000+1)*12000).max((last/12500+1)*12500);
-                let latency=result.published[0]-offset;
-                let expected=match mode {
-                    Path::Current=>floor(first+W),
-                    Path::Pair|Path::Joint=>floor(first),
-                    // If the Hook is already queued but not certified, the
-                    // matcher waits for its own producer's exclusive bound.
-                    Path::Raw=>if floor(T+offset)<first {floor(T+offset)} else {floor(first)},
-                };
-                assert_eq!(latency,expected-T-offset,"{c:?} {mode:?} offset={offset}");
-                assert_eq!(different,mode==Path::Raw && floor(T+offset)<first);
-                times.push(latency);
-            }
-            assert_eq!(changed,usize::from(mode==Path::Raw));
-            times.sort_unstable();
-            eprintln!("PERF_LAST phase=raw_periodic control={c:?} mode={mode:?} n={} changed={changed} modeled_p50_us={} modeled_max_us={}",
-                times.len(),times[5],times[11]);
-        }
-    }
-}
-
-#[test]
 fn r17_joint_gate_repeat_and_scope() {
     for c in [Control::Mouse,Control::Key,Control::Shift,Control::Ctrl] {
         for reverse in [false,true] {
@@ -378,9 +142,9 @@ fn r17_joint_gate_repeat_and_scope() {
                 events.extend(pair(c,d,r,h));
             }
             for ready in [0,5_000,200_000] {
-                let a=simulate(Path::Current,&events,ready,None,false,true);
-                let b=simulate(Path::Pair,&events,ready,None,false,true);
-                let j=simulate(Path::Joint,&events,ready,None,false,true);
+                let a=simulate(Path::Current,&events,ready,None,true);
+                let b=simulate(Path::Pair,&events,ready,None,true);
+                let j=simulate(Path::Joint,&events,ready,None,true);
                 assert_eq!(a.output,b.output);
                 assert_eq!(a.output,j.output);
                 assert!(j.output.pairs_ok);
@@ -392,8 +156,8 @@ fn r17_joint_gate_repeat_and_scope() {
         let mut events=pair(c,true,0,100).to_vec();
         events.extend(pair(c,false,40_100,40_000));
         for ban in [(0,101),(100,101),(101,102)] {
-            let a=simulate(Path::Current,&events,0,Some(ban),false,true);
-            let j=simulate(Path::Joint,&events,0,Some(ban),false,true);
+            let a=simulate(Path::Current,&events,0,Some(ban),true);
+            let j=simulate(Path::Joint,&events,0,Some(ban),true);
             assert_eq!(a.output,j.output);
             if ban.0<=100 {assert!(j.output.openings.iter().all(|o|o.1!=ProvisionalInputKind::PreAction));}
         }
@@ -670,7 +434,7 @@ fn r17_joint_wheel_ctrl_and_approval() {
             events.extend(pair(Control::Mouse,false,26_000,26_100));
             events.extend(pair(Control::Ctrl,false,35_000,35_100));
             for ban in [None,Some((1999,2000)),Some((2000,2001)),Some((2100,2101)),Some((2101,2102))] {
-                let run=|m|simulate_matcher(m,Path::Joint,&events,0,ban,false,false);
+                let run=|m|simulate_matcher(m,Path::Joint,&events,0,ban,false);
                 let base=run(InputMatcher::wheel_baseline());
                 let denied=matches!(ban,Some((2000,2001))|Some((2100,2101)));
                 assert!(base.output.pairs_ok);

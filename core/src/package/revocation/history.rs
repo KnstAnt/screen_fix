@@ -1,5 +1,5 @@
 //! Closed admission coverage for staging and final evidence comparison.
-//! Fragmented periods are read from the ordered foreground evidence.
+//! Oversized periods stream from the ordered foreground evidence.
 use crate::package::diagnostics::cause::technical_error;
 
 use std::{fs, io, path::Path};
@@ -8,18 +8,13 @@ use super::{domains::{Domain, Domains}, journal::{Provisional, SourceOrder, incr
     raw::Raw, rows::PngReader, reconcile::ObservationKind, timeline::{Bounds, Eligibility, Span}};
 use crate::protocol::SessionTimeUs;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ClosedCoverage { Ordered, Empty, Whole, Partial, Gap }
+// Share one existing sort chunk across all closed epochs. Never answer
+// from truncated coverage. Oversized epochs use the ordered source.
+type ClosedCoverage = Option<Vec<Span>>;
 
-impl ClosedCoverage {
-    fn observe(&mut self, partial: &mut Option<Span>, domain: Domain, can_store_span: bool, run: Span) {
-        (*self, *partial) = match (*self, *partial) {
-            (Self::Empty, _) if run == domain.span => (Self::Whole, None),
-            (Self::Empty, _) if can_store_span => (Self::Partial, Some(run)),
-            (Self::Partial, Some(prefix)) if prefix.start == domain.span.start && run.end == domain.span.end =>
-                (Self::Gap, Span::new(prefix.end, run.start)),
-            _ => (Self::Ordered, None),
-        };
+fn observe(runs: &mut ClosedCoverage, run: Span, budget: usize) {
+    if let Some(spans) = runs {
+        if spans.len() < budget { spans.push(run); } else { *runs = None; }
     }
 }
 
@@ -27,7 +22,6 @@ pub(crate) struct History {
     domains: Domains,
     revision: u64,
     coverage: Vec<ClosedCoverage>,
-    partial: Option<Span>,
     restaged: bool,
 }
 impl History {
@@ -39,28 +33,23 @@ impl History {
         fs::create_dir_all(directory)?;
         let mut previous = 0;
         let mut coverage = Vec::new();
-        let mut partial = None;
+        let mut budget = super::journal::CHUNK_RECORDS;
         for position in 0..domains.count() {
             check()?;
             let domain = domains.at(position)?;
             if domain.epoch <= previous { return Err(super::rows::invalid()); }
             previous = domain.epoch;
-            let partial_available = partial.is_none();
-            let (kind, span) = source.with_resolved(domain.epoch, &directory.join(format!("epoch-{}", domain.epoch)), check,
-                |ordered| {
-                    let mut kind = ClosedCoverage::Empty;
-                    let mut partial = None;
-                    ordered.emit_allowed_checked(domain.epoch, domain.span, |run| {
-                        kind.observe(&mut partial, domain, partial_available, run);
-                        Ok(())
-                    }, check)?;
-                    Ok((kind, partial))
-                })?;
-            if span.is_some() { partial = span; }
-            coverage.push(kind);
+            let mut runs = Some(Vec::new());
+            source.with_resolved(domain.epoch, &directory.join(format!("epoch-{}", domain.epoch)), check,
+                |ordered| ordered.emit_allowed_checked(domain.epoch, domain.span, |run| {
+                    observe(&mut runs, run, budget);
+                    Ok(())
+                }, check))?;
+            budget -= runs.as_ref().map_or(0, Vec::len);
+            coverage.push(runs);
         }
         check()?;
-        Ok(Self { domains, revision: source.revision(), coverage, partial, restaged: false })
+        Ok(Self { domains, revision: source.revision(), coverage, restaged: false })
     }
     /// Compare every sealed run and classify changed coverage in the same pass.
     pub(crate) fn apply_sealed(&mut self, original: &SourceOrder, source: &SourceOrder, work: &Path,
@@ -68,34 +57,33 @@ impl History {
         if self.revision != original.revision() || self.revision > source.revision() || self.restaged { return Err(super::rows::invalid()); }
         let mut position = 0;
         let mut changed = false;
+        let mut budget = super::journal::CHUNK_RECORDS - self.coverage.iter().flatten().map(Vec::len).sum::<usize>();
         let count = super::domains::visit_closed(context, clock, check, |domain| {
             if self.domains.at(position)? != domain { return Err(super::rows::invalid()); }
             position += 1;
             source.with_resolved(domain.epoch, work, check, |ordered| {
-                let old_kind = self.coverage[(position - 1) as usize];
-                let owns_span = matches!(old_kind, ClosedCoverage::Partial | ClosedCoverage::Gap);
-                let can_store_span = self.partial.is_none() || owns_span;
-                let mut kind = ClosedCoverage::Empty;
-                let mut partial: Option<Span> = None;
-                let mut observe = |run| kind.observe(&mut partial, domain, can_store_span, run);
-                let same = if old_kind == ClosedCoverage::Ordered {
-                    original.with_resolved(domain.epoch, &work.with_extension("original"), check, |prior| {
-                        ordered.same_allowed(&prior, domain.epoch, domain.span, &mut observe, check)
-                    })?
-                } else {
-                    let mut prior = self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.into_iter().flatten();
+                let slot = &mut self.coverage[(position - 1) as usize];
+                let available = budget + slot.as_ref().map_or(0, Vec::len);
+                let mut runs = Some(Vec::new());
+                let mut collect = |run| observe(&mut runs, run, available);
+                let same = if let Some(old) = slot {
+                    let mut prior = old.iter().copied();
                     let mut same = true;
                     ordered.emit_allowed_checked(domain.epoch, domain.span, |run| {
-                        observe(run);
+                        collect(run);
                         same &= prior.next() == Some(run);
                         Ok(())
                     }, check)?;
                     same && prior.next().is_none()
+                } else {
+                    original.with_resolved(domain.epoch, &work.with_extension("original"), check, |prior| {
+                        ordered.same_allowed(&prior, domain.epoch, domain.span, &mut collect, check)
+                    })?
                 };
                 if same { return Ok(()); }
                 if self.revision == source.revision() { return Err(super::rows::invalid()); }
-                if owns_span || partial.is_some() { self.partial = partial; }
-                self.coverage[(position - 1) as usize] = kind;
+                budget = available - runs.as_ref().map_or(0, Vec::len);
+                *slot = runs;
                 changed = true;
                 Ok(())
             })
@@ -129,28 +117,19 @@ impl History {
         check()?;
         Ok(true)
     }
-    fn inline_runs(&self, domain: Domain) -> io::Result<Option<[Option<Span>; 2]>> {
-        let kind = self.coverage.get(self.domains.position(domain.epoch)?).ok_or_else(super::rows::invalid)?;
-        Ok(Some(match kind {
-            ClosedCoverage::Empty => [None, None],
-            ClosedCoverage::Whole => [Some(domain.span), None],
-            ClosedCoverage::Partial => [Some(self.partial.ok_or_else(super::rows::invalid)?), None],
-            ClosedCoverage::Gap => {
-                let gap = self.partial.ok_or_else(super::rows::invalid)?;
-                [Span::new(domain.span.start, gap.start), Span::new(gap.end, domain.span.end)]
-            }
-            ClosedCoverage::Ordered => return Ok(None),
-        }))
+    fn inline_runs(&self, domain: Domain) -> io::Result<Option<&[Span]>> {
+        Ok(self.coverage.get(self.domains.position(domain.epoch)?).ok_or_else(super::rows::invalid)?.as_deref())
     }
     pub(crate) fn inline_capture(&self, domain: Domain, bounds: Bounds) -> io::Result<Option<bool>> {
         let request = Permission::Capture(bounds);
         if !request.valid() { return Err(technical_error(io::ErrorKind::Other, "Invalid correction permission request")); }
         if !request.inside(domain.span) { return Ok(Some(false)); }
         let Some(inline) = self.inline_runs(domain)? else { return Ok(None); };
-        Ok(Some(inline.into_iter().flatten().any(|run| request.inside(run))))
+        let index = inline.partition_point(|run| run.start <= request.start());
+        Ok(Some(index != 0 && request.inside(inline[index - 1])))
     }
     /// Select only complete allowed runs containing this physical segment's requests.
-    pub(crate) fn permission_batch(&self, domain: Domain, requests: Vec<Permission>,
+    pub(crate) fn permission_batch(&self, domain: Domain, mut requests: Vec<Permission>,
         check: &dyn Fn() -> io::Result<()>, ordered_batch: impl FnOnce(Vec<Permission>) -> io::Result<PermissionBatch>) -> io::Result<PermissionBatch> {
         let Some(inline) = self.inline_runs(domain)? else {
             return ordered_batch(requests);
@@ -159,10 +138,13 @@ impl History {
             check()?;
             if !request.valid() { return Err(technical_error(io::ErrorKind::InvalidData, "Invalid correction permission request")); }
         }
+        requests.sort_unstable_by_key(|request| request.start());
+        let mut seeds = requests.into_iter().peekable();
         let mut runs = Vec::new();
-        for run in inline.into_iter().flatten() {
+        for &run in inline {
+            if seeds.peek().is_none() { break; }
             check()?;
-            if requests.iter().any(|request| request.inside(run)) { runs.push(run); }
+            if PermissionBatch::consume_run(&mut seeds, run) { runs.push(run); }
         }
         Ok(PermissionBatch { domain, runs })
     }
@@ -178,7 +160,7 @@ impl History {
         let domain = self.domain(epoch, source)?;
         if !request.valid() { return Err(technical_error(io::ErrorKind::Other, "Invalid correction permission request")); }
         if !request.inside(domain.span) { return Ok(false); }
-        Ok(self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.into_iter().flatten().any(|run| request.inside(run)))
+        Ok(self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.iter().copied().any(|run| request.inside(run)))
     }
 
     /// Classify only the intersection with this history's finite admission.
@@ -191,7 +173,7 @@ impl History {
         let domain = self.domain(epoch, source)?;
         let Some(window) = domain.span.intersect(window) else { return Ok(()); };
         let mut cursor = window.start;
-        for allowed in self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.into_iter().flatten().filter_map(|run| run.intersect(window)) {
+        for allowed in self.inline_runs(domain)?.ok_or_else(super::rows::invalid)?.iter().copied().filter_map(|run| run.intersect(window)) {
             check()?;
             if let Some(gap) = Span::new(cursor, allowed.start) { emit(gap, false)?; }
             emit(allowed, true)?;
@@ -400,3 +382,23 @@ impl PermissionBatch {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CaptureRequest { pub epoch: u64, pub source: SelectedSourceKind, pub bounds: Bounds }
+
+#[test]
+fn r17_stop_fragment_overflow_uses_ordered_source() {
+    let run = Span::new(SessionTimeUs(1), SessionTimeUs(2)).unwrap();
+    let mut runs = Some(Vec::new());
+    observe(&mut runs, run, 1);
+    assert_eq!(runs.as_deref(), Some(&[run][..]));
+    observe(&mut runs, run, 1);
+    observe(&mut runs, run, 1);
+    assert!(runs.is_none());
+    let domain = Domain { epoch: 1, source: SelectedSourceKind::Ordinary, span: run };
+    let history = History { domains: Domains::Closed(vec![domain]), revision: 1,
+        coverage: vec![runs], restaged: false };
+    let request = Permission::Display(run);
+    let batch = history.permission_batch(domain, vec![request], &|| Ok(()), |seeds| {
+        assert_eq!(seeds.len(), 1);
+        Ok(PermissionBatch { domain, runs: vec![run] })
+    }).unwrap();
+    assert!(batch.permits(1, domain.source, request).unwrap());
+}

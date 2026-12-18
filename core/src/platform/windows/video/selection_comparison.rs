@@ -248,7 +248,7 @@ fn distribution(mut times: Vec<u128>) -> String {
 }
 
 #[test]
-fn r17_selection_elapsed_and_grace() {
+fn r17_selection_elapsed_and_slot_end() {
     for lag in [0u64, 20, 100] {
         trial(|t| {
             let mut times = Vec::new();
@@ -269,15 +269,12 @@ fn r17_selection_elapsed_and_grace() {
         });
     }
     trial(|t| {
-        t.feed(&[10_000]);
-        let end = 33_333;
-        let due = end + 99_999;
-        for now in [end, due-1, due] {
-            t.collect(0, end, now);
-            let wait = t.s.future.is_none() && !t.s.missing && now < due;
-            assert_eq!(wait, now != due);
-            assert!(t.s.candidate.is_some());
-        }
+        t.feed(&[10_000, 32_000]);
+        assert_eq!(t.slot(0, 33_333, 33_333), Some((32_000, false)));
+        assert!(t.s.future.is_none());
+        t.feed(&[33_332]);
+        assert_eq!(t.slot(33_333, 66_666, 66_666), Some((32_000, true)));
+        assert_eq!(t.counters.arrived_after_decision, 1);
     });
 }
 

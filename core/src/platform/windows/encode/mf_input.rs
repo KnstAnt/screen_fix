@@ -4,6 +4,7 @@ mod handoff;
 mod pending;
 pub(in crate::platform::windows) use pending::{run_native, write_sample};
 use super::*;
+use std::thread;
 use super::super::{com_apartment, encoder, pixels};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
@@ -174,6 +175,7 @@ impl Probe {
 }
 
 struct Run<T> {
+    wake: Arc<channel::Wake>,
     probe: Probe,
     check: T,
     sent: usize,
@@ -183,6 +185,8 @@ struct Run<T> {
 }
 
 impl<T: EncodeOwner> EncodeOwner for Run<T> {
+    fn codec_wake(&self) -> Arc<channel::Wake> { self.wake.clone() }
+    fn owner_deadline(&mut self) -> Option<Instant> { self.probe.gate.as_ref().and_then(pending::Gate::deadline) }
     fn mf_probe(&mut self) -> Option<&mut Probe> { Some(&mut self.probe) }
     fn fixture_busy(&mut self, pts: i64) { self.probe.gate.as_mut().unwrap().blocked(pts); }
     fn observe_admission(&mut self) -> Result<bool, ProbeError> {
@@ -197,7 +201,7 @@ impl<T: EncodeOwner> EncodeOwner for Run<T> {
         if self.probe.gate.as_ref().map_or_else(|| self.probe.shared.as_ref().is_some_and(|s| !s.forced), |g| g.paced()) {
             let origin = self.origin.get_or_insert_with(Instant::now);
             if origin.elapsed() < Duration::from_nanos(ticks(i) as u64 * 100) {
-                return Ok(Next::Wait);
+                return Ok(Next::Wait(Some(*origin + Duration::from_nanos(ticks(i) as u64 * 100))));
             }
         }
         if !self.probe.repeat {
@@ -290,12 +294,12 @@ fn run_case(size: [u32; 2], round: usize, repeat: bool, shared: Option<SharedInp
     let count = length as usize;
     let probe = Probe { gate, shared, width, contract: info, round, repeat, rows: Vec::with_capacity(count + 1),
         held: None, expected: None, withdrawn: false, count };
-    let mut run = Run { probe, check, sent: 0, received: 0,
+    let mut run = Run { wake: Arc::default(), probe, check, sent: 0, received: 0,
         source, origin: None };
     if run.probe.gate.is_some() {
         pending::execute(&encoder.transform, &mut run)?;
         encoder.finish()?;
-        pending::finish(&mut run.probe, run.received)?;
+        pending::finish(&mut run.probe, run.received, &run.wake)?;
         return Ok(run.probe.rows);
     }
     let submitted = record(&encoder.transform, None, &mut run)?;
@@ -344,7 +348,7 @@ fn run_case(size: [u32; 2], round: usize, repeat: bool, shared: Option<SharedInp
             }
             return Err(unavailable("MF sample release deadline"));
         }
-        thread::sleep(POLL);
+        if !run.wake.take() { run.wake.wait(Some(start + PROGRESS_TIMEOUT)); }
     }
     assert_eq!(probe.rows.iter().filter(|r| r.process.is_some()).count(), count);
     if let Some((forced, wrapped, direct, fallback, reused)) = summary {

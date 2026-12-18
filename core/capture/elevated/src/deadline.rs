@@ -109,8 +109,9 @@ impl<'a> Deadline<'a> {
         let scope_wait = self.scope.map(|(grant, visit)| {
             let index = handles.len() as u32;
             handles.push(grant.event.raw());
-            handles.push(visit.event.raw());
-            WAIT_OBJECT_0 + index..WAIT_OBJECT_0 + index + 2
+            // Pointer reads share the grant cancellation handle.
+            if !std::ptr::eq(grant, visit) { handles.push(visit.event.raw()); }
+            WAIT_OBJECT_0 + index..WAIT_OBJECT_0 + handles.len() as u32
         });
         let first = handles.len() as u32;
         handles.extend(completed.iter().map(|event| event.raw()));

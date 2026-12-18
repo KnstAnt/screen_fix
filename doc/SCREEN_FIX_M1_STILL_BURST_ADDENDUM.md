@@ -4,6 +4,8 @@ Each selected monitor has four native history textures and 22 interchangeable pa
 
 Use §7 for physical capacity and §8 for Windows acceptance.
 
+**R17 scroll retention, 17 December 2026.** Apply normal history retirement during an active scroll. Cap the retirement threshold at the earliest pending burst end. Next and quiet replay both use sources strictly after that end. Preserve the existing input lookback, permitted predecessor, selected work, quiet candidate, pending save and outstanding PNG protections. An unknown input prefix cannot advance cleanup. The cap only restricts normal retirement. Rotation, pressure and prohibition rules still apply. The test for #248 uses synthetic history with the recorded source and trigger times.
+
 Under CLK-2/6 keep recv_t_us and reliable source_t_us or null. Order by (recv_t_us, seq). For PNG selection use reliable occurrence time directly. Only without it apply the applicable receiver rule once, including IMG-2 keyboard T8 or mouse T20 p99.9 subtraction from receipt. PRIV-2 compares the cutoff with frame capture and input receipt. Use mapped tick_ms minus 16 ms only for its specified pause cutoff. No added delivery interval, second correction or required third timestamp.
 
 ## 1. Requirement and authority
@@ -68,7 +70,7 @@ Capture follows [R12 §6](SCREEN_FIX_ARCHITECTURE_R12.md) independently of logic
 
 CPU applies the temporal selectors to received frames using their original timestamps. Preserve the predecessor at a time boundary and the existing handling of delayed events. Never substitute a newer frame for a lost one. Apply §7.3 to CPU-owned images. Capture never classifies candidates or requests permission to send. Destination storage is subject to R12 §39.
 
-During Settled tracking, retain the first frame of the quiet run and the entire suffix after the last examined frame, including a pending comparison. Release obsolete pixels independently of this wait, preserving all other uses and the predecessor before the processed input boundary minus calibration delay and one display period. Keep frame metadata.
+During Settled tracking, retain each distinct candidate through its existing FrameId and preserve the suffix after the earliest outstanding comparison. Shared references use the same pixels, PNG ticket or completed result. Unconfirmed interest alone never authorizes publication. The existing capacity and priority rules apply unchanged. Release obsolete pixels independently of this wait, preserving all other uses and the predecessor before the processed input boundary minus calibration delay and one display period. Keep frame metadata.
 
 ### 7.3 Overflow: unconfirmed images are discarded first
 

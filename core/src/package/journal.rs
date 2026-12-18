@@ -440,7 +440,7 @@ impl EventRefs {
 
 enum Entry {
     Data(QueuedRow, Vec<OrdinaryLoss>, Option<EventLinks>),
-    Boundary(SessionTimeUs, Vec<OrdinaryLoss>, Vec<(Box<[u8]>, RowTally)>),
+    Boundary(SessionTimeUs, Vec<OrdinaryLoss>, Vec<QueuedRow>),
     Gaps(SessionTimeUs, Vec<OrdinaryLoss>),
     Health(SessionTimeUs, Vec<OrdinaryLoss>, Box<[u8]>),
     Flush(Flush, SessionTimeUs, Vec<OrdinaryLoss>, Option<Box<dyn FnOnce() + Send>>),
@@ -513,7 +513,7 @@ pub(crate) struct InputRange {
     pub end: SessionTimeUs,
 }
 
-// Only the Input journal owner holds unpublished rows. The stream sequence
+// Each Input or Context writer owns its unpublished suffix. The stream sequence
 // and EventKey are resolved at admission, independently of physical writes.
 #[derive(Default)]
 struct InputMinute {
@@ -564,7 +564,7 @@ impl JournalIngress {
     }
 
     pub(crate) fn revoke_input(&mut self, ranges: Vec<InputRange>, deadline: Option<Instant>) {
-        debug_assert_eq!(self.stream, StreamId::Input);
+        debug_assert!(matches!(self.stream, StreamId::Input | StreamId::Context));
         self.correction = Some((ranges, deadline));
     }
 
@@ -594,13 +594,12 @@ impl JournalIngress {
         let mut encoded = Vec::new();
         let mut bytes = 0;
         for value in rows {
-            let tally = RowTally::of(&value);
-            let row = self.encode(receipt, value)?;
-            if encoded.len() == MAX_BOUNDARY_ROWS || row.len() > MAX_BOUNDARY_BYTES - bytes {
+            let row = self.prepare(receipt, value)?;
+            if encoded.len() == MAX_BOUNDARY_ROWS || row.object.len() > MAX_BOUNDARY_BYTES - bytes {
                 return Err(self.error(JournalStep::Encode, None));
             }
-            bytes += row.len();
-            encoded.push((row, tally));
+            bytes += row.object.len();
+            encoded.push(row);
         }
         if encoded.is_empty() { return Ok(()); }
         self.totals.offered = self.totals.offered.saturating_add(encoded.len() as u64);
@@ -940,7 +939,10 @@ impl JournalGroup {
         self.streams.push(Box::new(move |rotated, events, still_rows| {
             let step = (|| -> Result<StreamPoll, JournalError> {
                 if let Some(path) = path.take() {
-                    file = Some(JournalFile::create(stream, path)?);
+                    let mut journal = JournalFile::create(stream, path)?;
+                    // The native evidence writer uses add_source and stays directly readable.
+                    if stream == StreamId::Context { journal.begin_context_minute(); }
+                    file = Some(journal);
                 }
                 if !awaiting_finals {
                     // Corrections already queued belong before the next append.
@@ -976,7 +978,7 @@ impl JournalGroup {
                                     health.receive();
                                     health.write_through(journal, Some(through))?;
                                 }
-                                if stream == StreamId::Input {
+                                if journal.input.is_some() {
                                     let (mut cuts, deadline) = correction.unwrap_or_default();
                                     journal.write_input(None, &mut cuts, deadline)?;
                                 }
@@ -1280,7 +1282,7 @@ impl JournalFile {
                 if self.input.is_some() {
                     self.register_input(row.receipt, row.object, true)?;
                     self.summary.data_rows += 1;
-                    self.counts.count_row(&row.tally);
+                    if self.stream != StreamId::Context { self.counts.count_row(&row.tally); }
                 } else {
                     self.data(row.receipt, &row.object, &row.tally)?;
                 }
@@ -1299,9 +1301,9 @@ impl JournalFile {
             Entry::Boundary(receipt, gaps, rows) => {
                 for gap in gaps { self.gap(receipt, gap)?; }
                 health.write_through(self, Some(receipt))?;
-                for (mut row, tally) in rows {
-                    health.resume_counts(self, &mut row)?;
-                    self.data(receipt, &row, &tally)?;
+                for mut row in rows {
+                    health.resume_counts(self, &mut row.object)?;
+                    self.data(receipt, &row.object, &row.tally)?;
                 }
             }
             Entry::Gaps(admission, gaps) => {
@@ -1379,7 +1381,7 @@ impl JournalFile {
         }
         self.summary.data_rows += 1;
         self.summary.last_data_receipt = Some(receipt);
-        self.counts.count_row(tally);
+        if self.stream != StreamId::Context || self.input.is_none() { self.counts.count_row(tally); }
         Ok(())
     }
 
@@ -1420,13 +1422,21 @@ impl JournalFile {
         self.append(Some(receipt), &row)
     }
 
+    // Keep the entire Context FIFO in receipt order, including rows before the first UIA result.
+    fn begin_context_minute(&mut self) {
+        self.input.get_or_insert_with(|| Box::new(InputMinute {
+            last: self.summary.last_receipt, last_data: self.summary.last_data_receipt,
+            ..Default::default()
+        }));
+    }
+
     fn register_input(&mut self, at: SessionTimeUs, bytes: Box<[u8]>, data: bool) -> Result<(), JournalError> {
         if self.summary.last_receipt.is_some_and(|last| at < last) {
             return Err(self.error(JournalStep::Order, None));
         }
         self.summary.rows = self.summary.rows.checked_add(1).ok_or_else(|| self.error(JournalStep::Append, None))?;
         self.summary.last_receipt = Some(at);
-        self.input.as_mut().expect("Input owner").rows.push_back((at, bytes, data));
+        self.input.as_mut().expect("minute buffer").rows.push_back((at, bytes, data));
         Ok(())
     }
 
@@ -1434,9 +1444,10 @@ impl JournalFile {
     fn write_input(&mut self, before: Option<SessionTimeUs>, cuts: &mut [InputRange], deadline: Option<Instant>)
         -> Result<(), JournalError>
     {
+        if self.input.is_none() { return Ok(()); }
         // Merge cut metadata on the journal thread. Input events stay in FIFO order.
         cuts.sort_unstable_by_key(|cut| cut.start);
-        let mut input = self.input.take().expect("Input owner");
+        let mut input = self.input.take().expect("minute buffer");
         #[cfg(feature = "dev-log")]
         let (started, queued, mut stripped) = (Instant::now(), input.rows.len(), 0usize);
         let mut cursor = 0;
@@ -1448,6 +1459,32 @@ impl JournalFile {
             let (at, bytes, data) = input.rows.pop_front().unwrap();
             let mut row: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| self.error(JournalStep::Encode, Some(e.into())))?;
+            if self.stream == StreamId::Context {
+                // A read can precede its journal receipt. Do not advance the Input cut cursor here.
+                let kind = row["kind"].as_str();
+                let withdrawn = matches!(kind, Some("focus" | "element")) && cuts.iter().any(|cut| {
+                    (!cut.keys_only || kind == Some("focus")) && row["admission_epoch"] == cut.epoch.0
+                        && row["started_t_us"].as_i64().unwrap_or(at.0) < cut.end.0
+                        && row["completed_t_us"].as_i64().unwrap_or(at.0) >= cut.start.0
+                });
+                if withdrawn {
+                    #[cfg(feature = "dev-log")]
+                    { stripped += 1; }
+                    row = serde_json::json!({"kind":kind, "recv_t_us":at.0, "admission_epoch":row["admission_epoch"],
+                        "approved":false, "source_t_us":null, "source_uncertainty_us":null,
+                        "tick_ms":null, "tick_uncertainty_us":null, "late":null});
+                    let masked = serde_json::to_vec(&row).map_err(|e| self.error(JournalStep::Encode, Some(e.into())))?;
+                    self.write_object(seq, &masked)?;
+                } else {
+                    self.write_object(seq, &bytes)?;
+                }
+                input.last = Some(at);
+                if data {
+                    input.last_data = Some(at);
+                    self.counts.count_row(&RowTally::of(&row));
+                }
+                continue;
+            }
             while cuts.get(cursor).is_some_and(|range| range.end <= at) { cursor += 1; }
             if input.remove_payload(&mut row, at, &cuts[cursor..]) {
                 writeln!(self.file, "{{\"seq\":{seq}}}").map_err(|e| self.error(JournalStep::Append, Some(e)))?;
@@ -1465,8 +1502,13 @@ impl JournalFile {
             }
         }
         #[cfg(feature = "dev-log")]
-        crate::devlog::devlog!("journal", "input_minute final={} written={} id_only={} remaining={} elapsed_us={}",
-            before.is_none(), queued - input.rows.len(), stripped, input.rows.len(), started.elapsed().as_micros());
+        if self.stream == StreamId::Context {
+            crate::devlog::devlog!("journal", "context_minute final={} written={} withdrawn={} remaining={} elapsed_us={}",
+                before.is_none(), queued - input.rows.len(), stripped, input.rows.len(), started.elapsed().as_micros());
+        } else {
+            crate::devlog::devlog!("journal", "input_minute final={} written={} id_only={} remaining={} elapsed_us={}",
+                before.is_none(), queued - input.rows.len(), stripped, input.rows.len(), started.elapsed().as_micros());
+        }
         if before.is_some() {
             self.input = Some(input);
         } else {
@@ -1523,6 +1565,7 @@ impl JournalFile {
 
 #[cfg(test)]
 mod tests {
+    mod ctx10 { include!("ctx10_minute_tests.rs"); }
     use std::{error::Error, fs, num::NonZeroU64};
 
     use super::*;
@@ -1669,7 +1712,7 @@ mod tests {
         rotation.send(());
         let _ = group.service();
         for (path, ingress, _) in &streams {
-            let expected = if ingress.stream == StreamId::Input { 0 } else { 3 };
+            let expected = if ingress.stream == StreamId::Stills { 3 } else { 0 };
             assert_eq!(fs::read_to_string(path)?.lines().count(), expected);
         }
         assert_eq!(observations.try_recv()?, 0);
@@ -1834,18 +1877,22 @@ mod tests {
         let report = |monitor, time| crate::package::finalize::video_failure_health(failure, MonitorId(monitor), at(time));
         send.try_send((report(1, 11), None)).unwrap();
         send.try_send((report(2, 9), None)).unwrap();
+        writer.begin_context_minute();
         writer.data(at(10), br#"{"recv_t_us":10}"#, &RowTally::Plain)?;
         let mut disk = Instant::now();
         let mut buffered = disk - BUFFER_INTERVAL;
         writer.service_deadlines(&mut buffered, &mut disk, Some(&mut health))?;
-        assert_eq!(fs::read_to_string(&path)?.lines().count(), 2);
+        assert_eq!(writer.written_rows(), 2);
+        assert!(fs::read(&path)?.is_empty());
         assert_eq!(writer.synced_rows(), None);
         send.try_send((report(3, 10), None)).unwrap();
         disk = Instant::now() - DISK_INTERVAL;
         writer.service_deadlines(&mut buffered, &mut disk, Some(&mut health))?;
-        assert_eq!(writer.synced_rows(), Some(3));
+        assert_eq!(writer.written_rows(), 3);
+        assert_eq!(writer.synced_rows(), Some(0));
         assert_eq!(health.ordinary.len(), 1);
         assert_eq!(health.ordinary.front().unwrap().detected, at(11));
+        writer.write_input(None, &mut [], None)?;
         health.finish(&mut writer)?;
         assert!(matches!(send.try_send((report(4, 12), None)), Err(mpsc::TrySendError::Disconnected(_))));
         assert_eq!(writer.finish()?.health_rows, 3);
@@ -1863,22 +1910,22 @@ mod tests {
         let (done, events) = mpsc::channel();
         ingress.submit_boundary(at(10), [serde_json::json!({"kind":"pause","cutoff_t_us":10,"reasons":["user"]})])?;
         ingress.pause();
-        ingress.request_pause_flush(at(10), move || {
-            let row: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-            done.send(row["cutoff_t_us"].as_i64().unwrap()).unwrap();
-        })?;
+        ingress.request_pause_flush(at(10), move || { done.send(()).unwrap(); })?;
         ingress.request_flush(Flush::Os, at(11))?;
         assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
         let _ = group.service(); // Pause row only.
         let prior = flushes.try_recv()?;
         assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
         let _ = group.service();
-        assert_eq!(events.try_recv()?, 10);
+        events.try_recv()?;
+        assert!(fs::read(&path)?.is_empty());
         assert!(flushes.try_recv()? > prior);
         drop(ingress);
         drop(owner.final_rows.take());
         group.finish();
         assert!(owner.finish()?.os_flushes >= 2);
+        let row: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+        assert_eq!(row["cutoff_t_us"], 10);
         assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
         Ok(())
     }
@@ -1891,6 +1938,8 @@ mod tests {
             |_| {}, |journal| {
                 if journal.summary.rows == 0 {
                     journal.file = BufWriter::new(File::open(&journal.path).unwrap());
+                    // Force a real buffered write on the read-only fixture handle.
+                    journal.file.write_all(b"x").unwrap();
                 }
             }, None);
         let _ = group.service();
@@ -1921,12 +1970,18 @@ mod tests {
         }
         ingress.request_flush(Flush::Os, at(10))?;
         let _ = group.service();
+        assert!(fs::read(&path)?.is_empty());
+        ingress.input_minute(at(11), vec![])?;
+        let _ = group.service();
         let row: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
         assert_eq!(row["detected_t_us"], 10);
         // An older detection arrives after the explicit flush. No new Context packet follows.
         let late = crate::package::finalize::video_failure_health(failure, MonitorId(3), at(9));
         health.try_send((late, None)).unwrap();
         rotation.send(());
+        let _ = group.service();
+        assert_eq!(fs::read_to_string(&path)?.lines().count(), 1);
+        ingress.input_minute(at(11), vec![])?;
         let _ = group.service();
         let rotated = fs::read_to_string(&path)?;
         let rows = rotated.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>()?;

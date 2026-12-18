@@ -8,7 +8,7 @@ pub use occurrences::Progress;
 pub(super) use occurrences::dirty_pending;
 
 /// Inclusive capture sequence ranges, ordered independently for each monitor and epoch.
-/// The timestamp belongs to the minute sweep. PNG keeps the accepted identity
+/// The timestamp belongs to the cleanup pass. PNG keeps the accepted identity
 /// after that timestamp is cleared, through the final transfer to repair.
 #[derive(Debug, Default)]
 pub(in crate::platform::windows) struct Withdrawals {
@@ -77,7 +77,7 @@ pub(super) fn withdraw(owner: &Handle, origin: Option<ClockOrigin>, id: FrameId,
         Some(now) => now,
         None => Handle::observation_at(origin)?.ok_or_else(invalid)?,
     };
-    if captured.0 < now.0.saturating_sub(CLEANUP_PERIOD.as_micros() as i64) {
+    if captured.0 < cleanup_before(now).0 {
         return Ok(false);
     }
     owner.0.frames_commands.send(super::super::video::JournalCommand::Withdrawal { id, captured });

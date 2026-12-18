@@ -8,8 +8,6 @@ name = "screen-fix-input-helper"
 path = "src/main.rs"
 
 [features]
-probe-raw-portions = ["screen-fix-native-observation/probe-raw-portions"]
-probe-hook-backlog = ["screen-fix-native-observation/probe-hook-backlog"]
 joint-input-probe = ["screen-fix-native-observation/joint-input-probe"]
 elevated-release = []
 

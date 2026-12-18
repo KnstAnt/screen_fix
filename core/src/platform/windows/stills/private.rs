@@ -83,12 +83,14 @@ impl EarlyRows {
     pub fn unrouted(mut self, request: ProvisionalInputObservation, monitor: Option<MonitorId>) {
         let role = if self.paired { Role::Before } else { Role::Image };
         let count = trigger_rows(request.kind);
+        let mut ready = Vec::with_capacity(count);
         for (index, trigger) in [Trigger::from(request.kind), Trigger::Settled].into_iter().take(count).enumerate() {
             if let Some(row) = self.take(index) {
-                row.finish(super::StillRow::unrouted(trigger, role, request.time.recv_t_us, request.geometry,
-                    request.admission, monitor));
+                ready.push(row.complete(super::StillRow::unrouted(trigger, role, request.time.recv_t_us, request.geometry,
+                    request.admission, monitor)));
             }
         }
+        self.lane.finish_batch(ready);
     }
 
     fn take(&mut self, index: usize) -> Option<still_rows::Reservation> {
@@ -154,7 +156,6 @@ impl Stills {
             && !self.stage_scroll(&mut opening, axis, interval, end, step.history) {
             return;
         }
-        if matches!(trigger, Trigger::PreAction | Trigger::Next) { self.quiet.invalidate(end); }
         let selection = if let Some(interval) = interval {
             match request.kind {
                 ProvisionalInputKind::PreMotion | ProvisionalInputKind::PreAction | ProvisionalInputKind::Scroll { .. } => {
@@ -176,10 +177,13 @@ impl Stills {
                 (1, trigger, Role::Seen, Some(adjustment), State::Selected(seen)),
                 (0, trigger, Role::Before, Some(adjustment), State::Selected(before)),
             ],
-            ActionSelection::Next(selected) => [
-                (0, trigger, Role::Image, request.time.source_t_us.map(Adjustment::provider), State::Selected(selected)),
-                (1, Trigger::Settled, Role::Image, None, State::Settling),
-            ],
+            ActionSelection::Next(selected) => {
+                let settled = self.settling_from_next(end, &selected);
+                [
+                    (0, trigger, Role::Image, request.time.source_t_us.map(Adjustment::provider), State::Selected(selected)),
+                    (1, Trigger::Settled, Role::Image, None, settled),
+                ]
+            }
             ActionSelection::Unavailable(reason) if matches!(trigger, Trigger::Next) => [
                 (0, trigger, Role::Image, None, State::dropped(reason)),
                 (1, Trigger::Settled, Role::Image, None, State::dropped(reason)),

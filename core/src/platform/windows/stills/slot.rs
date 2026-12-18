@@ -232,7 +232,7 @@ pub(super) struct FrameEvidence {
 }
 
 pub(super) enum State {
-    Settling,
+    Settling(super::settle::Quiet),
     Selected(Selected),
     Work(FrameId),
     Done(SlotOutcome),
@@ -268,7 +268,7 @@ impl Public {
 
     /// Whether this slot still waits for its frame to be selected.
     pub(super) fn unselected(&self) -> bool {
-        matches!(self.state, State::Settling | State::Selected(Selected::Waiting | Selected::AwaitNext(_)))
+        matches!(self.state, State::Settling(_) | State::Selected(Selected::Waiting | Selected::AwaitNext(_)))
     }
 
     pub(super) fn record_frame(&mut self, meta: &FrameMetadata) {
@@ -594,7 +594,7 @@ pub(super) mod tests {
     const GEOMETRY: GeometryId = GeometryId { monitor: MonitorId(1), epoch: GeometryEpoch(2) };
 
     fn slot() -> Public {
-        Public::new(Trigger::PreAction, Role::Before, SessionTimeUs(1000), GEOMETRY, AdmissionEpoch(3), State::Settling)
+        Public::new(Trigger::PreAction, Role::Before, SessionTimeUs(1000), GEOMETRY, AdmissionEpoch(3), State::Selected(Selected::Waiting))
     }
 
     fn frame(sequence: u64) -> FrameEvidence {

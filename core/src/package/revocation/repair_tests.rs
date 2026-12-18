@@ -65,6 +65,7 @@ fn accepted_history_equivalence_uses_domains_and_runs_not_revision() {
             "admission_epoch":1,"recv_t_us":end+10,"cutoff_t_us":end,"capture_source":"ordinary"}).to_string()+"\n").unwrap();
         let domains = Domains::build(&context, &clock(1,end), &|| Ok(())).unwrap();
         let owner = Owner::<Observation>::start(root.join("evidence.jsonl"), |_| {}).unwrap();
+        let empty = owner.snapshot(crate::package::journal::Flush::Buffered, &|| Ok(())).unwrap();
         for &(at, allowed) in events {
             let bounds = Bounds::new(SessionTimeUs(at), SessionTimeUs(at)).unwrap();
             assert!(owner.recorder().append(Observation { evidence: Evidence {
@@ -77,7 +78,11 @@ fn accepted_history_equivalence_uses_domains_and_runs_not_revision() {
                 observation: if allowed { ObservationKind::Snapshot { ordinary_permission: Some(bounds) } }
                     else { ObservationKind::Foreground } }));
         }
-        let sources = owner.seal().unwrap().sources(&root.join("sources")).unwrap();
+        let prefix = owner.snapshot(crate::package::journal::Flush::Buffered, &|| Ok(())).unwrap();
+        let seal = owner.seal().unwrap();
+        assert_eq!(seal.matches_prefix(&empty).unwrap(), events.is_empty());
+        assert!(seal.matches_prefix(&prefix).unwrap());
+        let sources = seal.sources(&root.join("sources")).unwrap();
         (History::closed(domains, &sources, &root.join("index"), &|| Ok(())).unwrap(), sources)
     }
     let dir = Directory::new();
@@ -169,4 +174,21 @@ fn accepted_history_equivalence_uses_domains_and_runs_not_revision() {
     println!("PERF_STOP damaged provisional={} sealed={} expected=error actual={} elapsed_us={}",
         prior.revision(), inside.revision(), if damaged.is_err() { "error" } else { "success" }, began.elapsed().as_micros());
     assert!(damaged.is_err());
+}
+
+#[test]
+fn r17_stop_seal_reuse_requires_the_same_complete_prefix() {
+    use super::{journal::Owner, reconcile::Observation};
+    let dir = Directory::new();
+    let path = dir.0.join("prefix.jsonl");
+    let owner = Owner::<Observation>::start(path.clone(), |_| {}).unwrap();
+    let other = Owner::<Observation>::start(dir.0.join("other.jsonl"), |_| {}).unwrap();
+    let prefix = owner.snapshot(crate::package::journal::Flush::Buffered, &|| Ok(())).unwrap();
+    let seal = owner.seal().unwrap();
+    assert!(seal.matches_prefix(&prefix).unwrap());
+    assert!(!other.seal().unwrap().matches_prefix(&prefix).unwrap());
+    fs::write(&path, b"x").unwrap();
+    assert!(!seal.matches_prefix(&prefix).unwrap());
+    fs::remove_file(path).unwrap();
+    assert!(seal.matches_prefix(&prefix).is_err());
 }

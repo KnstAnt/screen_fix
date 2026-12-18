@@ -1,10 +1,10 @@
 //! Only synthetic inputs. Compare decisions, ordered delivery, then the
 //! existing non-text Gate/Stills replay on the same source records.
 use super::*;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode { Multi, Progress, Separate, Timeline, Sequence, SequenceMulti }
-const MODES: [Mode; 3] = [Mode::Multi, Mode::Progress, Mode::Separate];
 const POLICIES: [Mode; 3] = [Mode::Multi, Mode::Separate, Mode::Timeline];
 const DT: i64 = 18_850;
 const END: i64 = 90_000;
@@ -31,24 +31,23 @@ struct Group {
 
 struct ResultSet {
     groups: Vec<Group>,
-    decided: Vec<i64>,
     issued: Vec<i64>,
     output: Output,
     wall_first: Option<u128>,
 }
 
 fn replay(mode: Mode, events: &[(i64, InputSample)], turns: &[Turn], paced: bool) -> ResultSet {
-    let (groups, decided, issued, steps, wall_first) = trace(mode, events, turns, paced);
+    let (groups, issued, steps, wall_first) = trace(mode, events, turns, paced);
     let output = replay_native(steps, T + END);
     assert!(output.pairs_ok);
     assert!(output.rows.windows(2).all(|p| p[0].0 <= p[1].0));
-    ResultSet { groups, decided, issued, output, wall_first }
+    ResultSet { groups, issued, output, wall_first }
 }
 
 // Loss experiments stop before Gate. A missing Raw can leave a hook-only
 // row without the visit evidence supplied by the non-text replay fixture.
 fn trace(mode: Mode, events: &[(i64, InputSample)], turns: &[Turn], paced: bool)
-    -> (Vec<Group>, Vec<i64>, Vec<i64>, Vec<InputStep>, Option<u128>)
+    -> (Vec<Group>, Vec<i64>, Vec<InputStep>, Option<u128>)
 {
     let mut m = match mode {
         Mode::SequenceMulti | Mode::Sequence => InputMatcher::new(),
@@ -58,7 +57,6 @@ fn trace(mode: Mode, events: &[(i64, InputSample)], turns: &[Turn], paced: bool)
     let mut next = 0;
     let mut decisions = vec![None; events.len()];
     let mut issued = Vec::new();
-    let mut decided = Vec::new();
     let mut groups = Vec::new();
     let mut steps = Vec::new();
     let mut previous = -T;
@@ -112,7 +110,6 @@ fn trace(mode: Mode, events: &[(i64, InputSample)], turns: &[Turn], paced: bool)
             assert!(decision <= t.now && decision >= at);
             let ids = row.records().map(|r| r.packet.receipt.sequence.0).collect();
             groups.push(Group { at, correlation: row.correlation, ids });
-            decided.push(decision - at);
             issued.push(t.now - at);
             steps.push(step);
         }
@@ -126,26 +123,7 @@ fn trace(mode: Mode, events: &[(i64, InputSample)], turns: &[Turn], paced: bool)
     ids.sort_unstable();
     assert_eq!(ids, (1..=events.len() as u64).collect::<Vec<_>>(), "lost or reused input");
     assert!(groups.windows(2).all(|p| p[0].at <= p[1].at));
-    (groups, decided, issued, steps, wall_first)
-}
-
-fn compare(case: &str, events: &[(i64, InputSample)], turns: &[Turn]) -> [ResultSet; 3] {
-    assert!(events.windows(2).all(|p| p[0].0 <= p[1].0));
-    let results = MODES.map(|mode| replay(mode, events, turns, false));
-    let base = &results[0];
-    for (mode, r) in MODES.into_iter().zip(&results) {
-        assert_eq!(r.output.held, base.output.held, "{case} {mode:?}");
-        let openings_eq = r.output.openings == base.output.openings;
-        let pre = r.output.openings.iter().filter(|o| o.1 == ProvisionalInputKind::PreAction).count();
-        assert!(r.groups.iter().map(|g| g.at).eq(base.groups.iter().map(|g| g.at)));
-        let extra = r.issued.iter().zip(&base.issued).map(|(x,y)| x-y).max().unwrap().max(0);
-        let origins: Vec<_> = r.output.rows.iter().take(r.groups.len())
-            .map(|(_, row)| row["origin"].as_str().unwrap()).collect();
-        eprintln!("PERF_LAST phase=origin_schedule modeled=true case={case} mode={mode:?} groups_eq={} gate_eq={} held_eq=true openings_eq={openings_eq} pre={pre} gate3=true origin={origins:?} decision_us={:?} issue_us={:?} max_added_us={extra}",
-            r.groups == base.groups, r.output == base.output, r.decided, r.issued);
-        assert_eq!(extra, 0, "{case} {mode:?}");
-    }
-    results
+    (groups, issued, steps, wall_first)
 }
 
 fn equivalent(a: &ResultSet, b: &ResultSet) {
@@ -177,156 +155,6 @@ fn repeated(c: Control, dt: i64, hook_offset: i64, blocked: bool) -> Vec<(i64, I
     events.extend(pair(c, false, 50_000, 50_100));
     events.sort_by_key(|e| e.0);
     events
-}
-
-#[test]
-fn r17_joint_origin_logged_interval_and_wheel() {
-    // Raw receipts 11,366,433 and 11,385,283 us in the native log.
-    // The log does not provide hook QPC or the complete IPC schedule.
-    for offset in [-50i64, 0, 50] {
-        let turns = [turn(1101), Turn { floor: DT+101, ..turn(19_693) },
-            turn(20_001), turn(DT+W+offset.max(0)), turn(DT+W+offset.max(0)+1), turn(50_101)];
-        let ordinary = compare(&format!("ordinary_{offset}"), &repeated(Control::Key, DT, offset, false), &turns);
-        for r in &ordinary {
-            equivalent(&ordinary[0], r);
-            check_repeat(r, 0, true);
-            assert_eq!(r.issued, [1101, 843, 101]);
-        }
-        let events = repeated(Control::Key, DT, offset, true);
-        let [base, progress, separate] = compare(&format!("wheel_{offset}"), &events, &turns);
-        equivalent(&base, &progress);
-        check_repeat(&base, 1, false);
-        check_repeat(&separate, 1, true);
-        assert_eq!(base.issued[1], DT+W+offset.max(0)+1);
-        assert_eq!(separate.decided, [20_601, 1101, 843, 101]);
-        assert_eq!(separate.issued, [20_601, 20_001, 1151, 101]);
-        assert_ne!(base.output, separate.output);
-        assert_eq!(base.output.openings, separate.output.openings);
-        // Same markers in one receiver poll. The second policy can only
-        // help when no earlier unresolved item blocks ordered delivery.
-        let mut batch = turns;
-        batch[0].batch_end = false;
-        let [a,b,c] = compare(&format!("one_poll_{offset}"), &repeated(Control::Key,DT,offset,false), &batch);
-        check_repeat(&a, 0, false);
-        equivalent(&ordinary[0], &b);
-        equivalent(&b, &c);
-        assert_eq!(b.issued, ordinary[0].issued);
-        let [x,y,z] = compare(&format!("one_poll_wheel_{offset}"), &events, &batch);
-        equivalent(&base, &x);
-        equivalent(&x, &y);
-        equivalent(&separate, &z);
-        assert_eq!(x.output.openings, z.output.openings);
-        assert_eq!(z.issued, separate.issued);
-    }
-}
-
-#[test]
-fn r17_joint_origin_window_batch_and_progress() {
-    // Identical per-source receipts, different producer cadence and poll cuts.
-    for c in [Control::Key, Control::Mouse] {
-        for dt in [18_079, DT, 19_476, W, W+1] {
-            let events = repeated(c, dt, 0, false);
-            let first = turn(101);
-            let last = [turn(dt+101), turn(dt+W+1), turn(50_101)];
-            let [a,b,d] = compare(&format!("{c:?}_{dt}_poll"), &events,
-                &[Turn { batch_end: false, ..first }, last[0], last[1], last[2]]);
-            check_repeat(&a, 0, dt > W);
-            check_repeat(&b, 0, true);
-            equivalent(&b, &d);
-            assert_eq!(b.issued, [101;3]);
-            assert_eq!(b.issued, d.issued);
-            // Without a matched hook an ambiguous mouse down has no
-            // confirmed display and cannot dispatch a Stills opening.
-            let has_pre = |r: &ResultSet| r.output.openings.iter()
-                .any(|o| o.1 == ProvisionalInputKind::PreAction);
-            assert!(has_pre(&b));
-            assert_eq!(has_pre(&a), c == Control::Key || dt > W);
-            let sparse = compare(&format!("{c:?}_{dt}_sparse"), &events, &last);
-            for r in &sparse {
-                equivalent(&a, r);
-                assert_eq!(a.issued, r.issued);
-            }
-            assert_eq!(sparse[2].output == d.output, dt > W);
-        }
-    }
-}
-
-#[test]
-fn r17_joint_origin_strict_bounds_and_pending_rival() {
-    let events = repeated(Control::Key, DT, 0, true);
-    // Equal to the first receipt is insufficient. A known second pair
-    // remains a competitor even when only the first is below the bound.
-    for (name, first) in [
-        ("owner_equal", Turn { floor: 0, ..turn(1101) }),
-        ("admission_equal", Turn { admission: 0, ..turn(1101) }),
-    ] {
-        let turns = [first, Turn { floor: 1, ..turn(DT+101) },
-            turn(19_501), turn(DT+W), turn(DT+W+1), turn(50_101)];
-        let [a,b,c] = compare(name, &events, &turns);
-        equivalent(&a, &b);
-        equivalent(&a, &c);
-        check_repeat(&c, 1, false);
-        assert_eq!(c.issued[1], DT+W+1);
-        assert_eq!(c.decided, c.issued);
-        // Only one microsecond more coverage, still before the rival.
-        let mut earlier = turns;
-        earlier[0] = Turn { floor: 1, admission: 1, ..first };
-        let [x,y,z] = compare(&format!("{name}_plus_one"), &events, &earlier);
-        equivalent(&x, &y);
-        check_repeat(&z, 1, true);
-        assert_eq!(x.output.openings, z.output.openings);
-        assert_eq!(z.decided[1], 1101);
-        assert_eq!(z.issued[1], 19_501);
-    }
-}
-
-#[test]
-fn r17_joint_origin_missing_hook_identity() {
-    // Which Hook was lost matters. Never promote a lone Raw or let an
-    // already queued competitor disappear from the compatibility graph.
-    for missing in [0,1] {
-        let mut events = repeated(Control::Key, DT, 0, true);
-        events.remove(3 + 2*missing);
-        let [a,b,c] = compare(&format!("lost_hook_{missing}"), &events,
-            &[turn(1101),turn(DT+101),turn(19_501),turn(DT+W+1),turn(50_101)]);
-        equivalent(&a, &b);
-        check_repeat(&a, 1, false);
-        assert_eq!(a.output.openings, c.output.openings);
-        if missing == 0 {
-            equivalent(&a, &c);
-        } else {
-            assert_eq!(c.groups[1].ids, [3,4]);
-            assert_eq!(c.groups[1].correlation, Correlation::Matched);
-            assert_eq!(c.groups[2].ids, [5]);
-            assert_eq!(c.groups[2].correlation, Correlation::Unmatched);
-            assert_eq!(c.output.rows[1].1["origin"], json!("hardware"));
-            assert_eq!(c.output.rows[2].1["origin"], json!("unknown"));
-        }
-    }
-}
-
-#[test]
-fn r17_joint_origin_ordered_latency() {
-    // A matched key or button can be decided while a wheel is pending,
-    // but neither policy may deliver it ahead of that wheel.
-    for control in [Control::Key, Control::Mouse] {
-        for reverse in [false,true] {
-            let mut events = wheel().to_vec();
-            let (rt,ht) = if reverse { (100,0) } else { (0,100) };
-            events.extend(pair(control,true,rt,ht));
-            events.extend(pair(control,false,50_000,50_100));
-            events.sort_by_key(|e| e.0);
-            let [a,b,c] = compare(&format!("barrier_{control:?}_{reverse}"), &events,
-                &[turn(100),turn(101),turn(19_500),turn(19_501),turn(50_101)]);
-            equivalent(&a, &b);
-            equivalent(&a, &c);
-            assert_eq!(a.issued, [20_101,19_501-rt,101]);
-            assert_eq!(a.issued, b.issued);
-            assert_eq!(a.issued, c.issued);
-            assert_eq!(b.decided[1], 19_501-rt);
-            assert_eq!(c.decided[1], 101-rt);
-        }
-    }
 }
 
 // Wall time to ready() for the first key. Keep IPC, Gate replay and disk
@@ -490,74 +318,6 @@ fn loss_feeds() -> [(&'static str,Vec<Turn>);4] {
     [("sparse",dense[2..].to_vec()),("dense",dense),("batch",batch),("wheel",wheel_feed)]
 }
 
-#[test]
-fn r17_joint_origin_timeline_loss_identity() {
-    for (feed,turns) in loss_feeds() {
-        let blocked = feed == "wheel";
-        let orphan = if blocked { 3u64 } else { 1 };
-        let mut errors = [0usize;3];
-        let mut observations = 0;
-        for control in [Control::Key, Control::Mouse] {
-            for lost_raw in [false,true] {
-                for skew in [-100i64,0,100] {
-                    let events = loss_events(control,lost_raw,skew,blocked);
-                    let results = POLICIES.map(|mode| trace(mode,&events,&turns,false));
-                    observations += 1;
-                    for (i,mode) in POLICIES.into_iter().enumerate() {
-                        let (groups,decided,issued,_,_) = &results[i];
-                        let rows = &groups[usize::from(blocked)..];
-                        let wrong = rows.iter().filter(|g| g.correlation == Correlation::Matched
-                            && g.ids.contains(&orphan)).count();
-                        let premature = skew < 0 && match mode {
-                            Mode::Multi => feed == "dense",
-                            Mode::Separate => feed != "sparse",
-                            Mode::Timeline => true,
-                            Mode::Progress | Mode::Sequence | Mode::SequenceMulti => unreachable!(),
-                        };
-                        assert_eq!(wrong,usize::from(premature),"{feed} {mode:?} {control:?} lost_raw={lost_raw} skew={skew}");
-                        errors[i] += wrong;
-                        if premature {
-                            let pair = rows.iter().find(|g| g.correlation == Correlation::Matched).unwrap();
-                            assert_eq!(pair.ids, if lost_raw { [orphan+1,orphan] } else { [orphan,orphan+1] });
-                            assert_eq!(rows.len(),2);
-                            assert_eq!(rows[1].correlation,Correlation::Unmatched);
-                        } else {
-                            assert!(rows.iter().all(|g| g.correlation == Correlation::Ambiguous));
-                        }
-                        // Follow every surviving Raw receipt across regrouping.
-                        // A faster incorrect pair counts only as a failure.
-                        let mut raw_times = Vec::new();
-                        for (index,(at,sample)) in events.iter().enumerate() {
-                            if *at < 0 || !sample.producer().raw_input() { continue; }
-                            let id = index as u64 + 1;
-                            let locate = |gs: &[Group]| gs.iter().position(|g| g.ids.first() == Some(&id)).unwrap();
-                            let k = locate(groups);
-                            let old = locate(&results[0].0);
-                            assert_eq!(groups[k].at,*at);
-                            assert!(decided[k] <= issued[k]);
-                            let wrong_row = premature && groups[k].correlation == Correlation::Matched;
-                            let decision_at = if wrong_row {
-                                if feed == "sparse" { DT+101 } else { DT-99 }
-                            } else { DT+W+101 };
-                            let issue_at = if blocked && wrong_row { 19_501 } else { decision_at };
-                            assert_eq!(decided[k],decision_at - *at);
-                            assert_eq!(issued[k],issue_at - *at);
-                            if groups[k] == results[0].0[old] {
-                                assert!(issued[k] <= results[0].2[old]);
-                            }
-                            raw_times.push((id,decided[k],issued[k]));
-                        }
-                        assert_eq!(raw_times.len(),if lost_raw {1} else {2});
-                        eprintln!("PERF_LAST phase=origin_loss feed={feed} mode={mode:?} control={control:?} lost_raw={lost_raw} skew_us={skew} wrong={wrong} raw_id_decision_issue_us={raw_times:?} modeled=true");
-                    }
-                }
-            }
-        }
-        assert_eq!(observations,12);
-        eprintln!("PERF_LAST phase=origin_loss_summary feed={feed} cases={observations} multi_wrong={} separate_wrong={} timeline_wrong={}",errors[0],errors[1],errors[2]);
-    }
-}
-
 // Real elapsed matcher time, relative to the first surviving scheduled Raw.
 // Same paced input for each policy. Exclude IPC, Gate, disk and later rows.
 #[test]
@@ -574,7 +334,7 @@ fn r17_joint_origin_loss_elapsed() {
                     for round in 0..6 {
                         for j in 0..modes.len() {
                             let i = (j+round)%modes.len();
-                            let (groups,_,_,_,wall) = trace(modes[i],&events,&turns,true);
+                            let (groups,_,_,wall) = trace(modes[i],&events,&turns,true);
                             failures[i] += usize::from(groups.iter().any(|g|
                                 g.correlation == Correlation::Matched && g.ids.contains(&orphan)));
                             elapsed[i].push(wall.expect("first surviving Raw missing"));
@@ -607,7 +367,7 @@ fn sequence_losses(mode: Mode) {
                 for skew in [-100i64,0,100] {
                     let events = loss_events(control,lost_raw,skew,blocked);
                     let orphan = if blocked {3u64} else {1};
-                    let (groups,_,issued,_,_) = trace(mode,&events,&turns,false);
+                    let (groups,issued,_,_) = trace(mode,&events,&turns,false);
                     let rows = &groups[usize::from(blocked)..];
                     let matched = rows.iter().filter(|g| g.correlation == Correlation::Matched);
                     let wrong = matched.clone().filter(|g| g.ids.contains(&orphan)).count();
@@ -691,7 +451,7 @@ fn r17_joint_origin_sequence_repeat_and_capacity() {
         events.extend(pair(Control::Mouse,i%2==0,i*100,i*100+10));
     }
     let started = Instant::now();
-    let (rows,_,issued,_,_) = trace(Mode::SequenceMulti,&events,&[turn(51_200)],false);
+    let (rows,issued,_,_) = trace(Mode::SequenceMulti,&events,&[turn(51_200)],false);
     let elapsed = started.elapsed().as_micros();
     assert_eq!(rows.len(),512);
     for (i,row) in rows.iter().enumerate() {
@@ -714,8 +474,8 @@ fn r17_joint_origin_sequence_multi_split_175() {
                 let cuts = [turn(45), turn(1638), turn(W+176)];
                 let (old,..) = trace(Mode::Sequence,&events,&cuts,false);
                 assert_eq!(old.len(),2);
-                let (base,_,base_us,..) = trace(Mode::Multi,&events,&cuts,false);
-                let (rows,_,issued,..) = trace(Mode::SequenceMulti,&events,&cuts,false);
+                let (base,base_us,..) = trace(Mode::Multi,&events,&cuts,false);
+                let (rows,issued,..) = trace(Mode::SequenceMulti,&events,&cuts,false);
                 assert_eq!(rows,base);
                 assert_eq!(rows.len(),1);
                 assert_eq!(rows[0].correlation,Correlation::Matched);
@@ -723,8 +483,8 @@ fn r17_joint_origin_sequence_multi_split_175() {
                 assert_eq!(rows[0].at + issued[0],1638);
                 eprintln!("PERF_LAST phase=sequence_multi_split control={c:?} hook_first={reverse} down={down} gap_us=175 old_rows=2 rows=1 issue_us={issued:?} added_us=0");
                 for part in events.chunks(1) {
-                    let (a,_,t,..) = trace(Mode::Multi,part,&cuts,false);
-                    let (b,_,u,..) = trace(Mode::SequenceMulti,part,&cuts,false);
+                    let (a,t,..) = trace(Mode::Multi,part,&cuts,false);
+                    let (b,u,..) = trace(Mode::SequenceMulti,part,&cuts,false);
                     assert_eq!((a,t),(b,u));
                 }
             }

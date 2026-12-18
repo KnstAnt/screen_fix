@@ -170,7 +170,7 @@ impl SourceEvidence {
 /// Read-only view of a v6 attempt.
 pub struct PackageReader {
     layout: AttemptLayout,
-    media_stage: Option<(PathBuf, BTreeMap<MonitorId, SegmentId>)>,
+    media_stage: Option<(PathBuf, BTreeMap<MonitorId, SegmentId>, super::revocation::rows::JournalPaths)>,
     manifest: AttemptManifest,
 }
 
@@ -229,9 +229,9 @@ impl PackageReader {
 
     /// Only these correction outputs are staged. All closed, unchanged assets
     /// retain their canonical owner and still pass the ordinary reader checks.
-    pub(crate) fn with_media_stage(mut self, directory: &Path, canonical: &[super::manifest::MonitorVideo]) -> Self {
+    pub(crate) fn with_media_stage(mut self, directory: &Path, journals: &super::revocation::rows::JournalPaths, canonical: &[super::manifest::MonitorVideo]) -> Self {
         let limits = canonical.iter().filter_map(|monitor| Some((monitor.monitor, monitor.last_segment_id()?))).collect();
-        self.media_stage = Some((directory.to_owned(), limits));
+        self.media_stage = Some((directory.to_owned(), limits, journals.clone()));
         self
     }
 
@@ -268,9 +268,10 @@ impl PackageReader {
 
     /// Resolve a descriptor already found in this attempt's inventory.
     fn listed_path(&self, kind: ArtifactKind) -> PathBuf {
-        if let Some((stage, canonical)) = &self.media_stage {
+        if let Some((stage, canonical, journals)) = &self.media_stage {
             let staged = match kind {
-                ArtifactKind::Journal(StreamId::Frames | StreamId::Stills) => true,
+                ArtifactKind::Journal(StreamId::Frames) => return journals.frames.clone(),
+                ArtifactKind::Journal(StreamId::Stills) => return journals.stills.clone(),
                 ArtifactKind::VideoSegment { monitor, segment } => canonical.get(&monitor).is_none_or(|last| segment > *last),
                 _ => false,
             };

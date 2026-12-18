@@ -595,7 +595,7 @@ impl Pump<'_> {
                 self.context.event(event, timing)?;
             }
         }
-        self.input_minute(receipt, observed_at)?;
+        self.cleanup_journals(receipt, observed_at)?;
         // The focused window's placement, from this poll's or an elevated read's bounds.
         if let Some(unselected) = self.native_context.take_unselected_change() {
             session.focused_window_unselected(unselected);
@@ -793,10 +793,10 @@ impl Pump<'_> {
         }
     }
 
-    // A displaced minute request cannot lose a revocation. Each snapshot
+    // A displaced cleanup request cannot lose a revocation. Each snapshot
     // includes prior cuts and Stop carries the complete set in the reserved tail.
-    fn input_minute(&mut self, receipt: Receipt, at: QpcTick) -> Result<(), ProbeError> {
-        self.input.minute(receipt.clock.time(at)?, || {
+    fn cleanup_journals(&mut self, receipt: Receipt, at: QpcTick) -> Result<(), ProbeError> {
+        self.input.cleanup(receipt.clock.time(at)?, &mut self.context, || {
             let mut cuts = self.source.coverage.input_cuts(receipt.clock)?;
             cuts.extend_from_slice(&self.native_context.input_cuts);
             Ok(cuts)
@@ -940,7 +940,7 @@ impl Pump<'_> {
         self.tick_source(None);
         if !self.boundaries.pending(closed) { return Ok(false); }
         if session.closing() { return Ok(true); }
-        self.input_minute(receipt, at)?;
+        self.cleanup_journals(receipt, at)?;
         let discarded = self.native_context.discard_paused_notifications(closed.qpc, at);
         paused.discarded_context = paused.discarded_context.saturating_add(discarded);
         self.context.record_suppressed(SuppressionClass::Pause, discarded);
@@ -1195,7 +1195,9 @@ impl Pump<'_> {
             let limits = session.capture_drain_limits(boundaries.latest_limits());
             let mut cuts = source.coverage.take_input_cuts(receipt.clock)?;
             cuts.append(&mut native_context.input_cuts);
-            input.revoke(cuts, limits.finalization.into_iter().chain(limits.forced).min());
+            let deadline = limits.finalization.into_iter().chain(limits.forced).min();
+            context.revoke(cuts.clone(), deadline);
+            input.revoke(cuts, deadline);
             input.seal(cutoff.time)?;
             context.seal(stopped.time)?;
         } else if input.published().is_some() || context.last_receipt().is_some() {

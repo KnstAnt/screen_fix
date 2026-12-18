@@ -104,8 +104,9 @@ struct Gate {
 
 impl Gate {
     fn invalid(&self, request: NativeRequest) -> Option<ReadUnavailable> {
-        if request.generation.0 != self.desired.load(Acquire)
-            || request.focus_revision != self.revision.load(Acquire)
+        let desired = self.desired.load(Acquire);
+        if desired == 0 || (matches!(request.query, NativeQuery::Focus { .. })
+            && (request.generation.0 != desired || request.focus_revision != self.revision.load(Acquire)))
         {
             Some(ReadUnavailable::Stale)
         } else {
@@ -274,4 +275,21 @@ fn stale_focus_burst_leaves_the_current_request_eligible() {
         }
     }
     assert_eq!(eligible, [RequestId(channel::CAPACITY as u64 + 1)]);
+}
+
+#[cfg(test)]
+impl Worker {
+    // No COM or desktop. The fixture drives the same two FIFO endpoints by hand.
+    pub(super) fn synthetic_pair() -> (Self, channel::Receiver<Request>, channel::Sender<Read>) {
+        let gate = Arc::new(Gate::default());
+        let (requests, queued) = channel::channel(gate.wake.clone());
+        #[cfg(feature = "dev-log")]
+        classify(&requests);
+        let (completed, results) = channel::channel(Default::default());
+        (Self { requests, results, gate, commits: Arc::new(CommitQueue::new()) }, queued, completed)
+    }
+
+    pub(super) fn synthetic_current(&self, request: Request) -> bool {
+        self.gate.invalid(request.native()).is_none()
+    }
 }

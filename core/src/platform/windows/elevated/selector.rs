@@ -468,8 +468,14 @@ impl<'a> Selector<'a> {
         }
     }
 
-    pub(in crate::platform::windows) fn observe_focus_loss(&mut self, before: QpcTick) {
+    // Loss of Host::current can also mean witness or desktop loss.
+    pub(in crate::platform::windows) fn observe_visit_loss(&mut self, before: QpcTick) {
         self.interrupt(before);
+        self.focus_deadline.get_or_insert(Instant::now() + READINESS);
+    }
+
+    pub(in crate::platform::windows) fn observe_focus_loss(&mut self, before: QpcTick) {
+        self.interrupt_scope(before, true);
         self.focus_deadline.get_or_insert(Instant::now() + READINESS);
     }
 
@@ -544,7 +550,6 @@ impl<'a> Selector<'a> {
     pub(in crate::platform::windows) fn poll_stop(&mut self, closing: &mut ClosingHost) -> Result<bool> {
         let session = self.session_status;
         let frames = self.frames;
-        let restrict = |visit, before| restrict_visit(frames, session, &self.coverage, visit, before);
         for _ in 0..WORK_PER_POLL {
             if closing.stopped { break; }
             let status = closing.host.next_status()?;
@@ -555,7 +560,8 @@ impl<'a> Selector<'a> {
                 {
                     return Err(Failure::Protocol);
                 }
-                apply_status_restriction(status, now, self.ingress.as_ref(), &mut self.closed_before, restrict);
+                apply_status_restriction(status, now, self.ingress.as_ref(), &mut self.closed_before,
+                    |visit, before| restrict_scope(frames, session, &self.coverage, visit, before, focus_only(status)));
                 if let Some(report) = closing_resync(status, now, self.ingress.as_ref().map(Ingress::visit)) {
                     self.loss = Some(report);
                 }
@@ -842,7 +848,7 @@ impl<'a> Selector<'a> {
             let Some(host) = self.host.as_mut() else { break; };
             let Some(status) = host.next_status()? else { break; };
             let now = clock::qpc().map_err(|_| Failure::Supervisor)?;
-            let restrict = |visit, before| restrict_visit(frames, session, &self.coverage, visit, before);
+            let restrict = |visit, before| restrict_scope(frames, session, &self.coverage, visit, before, focus_only(&status));
             apply_status_restriction(&status, now, self.ingress.as_ref(), &mut self.closed_before, restrict);
             // Closing grants revoke the replacement directly, without an InputClosed change.
             if host.awaiting_close()
@@ -881,7 +887,7 @@ impl<'a> Selector<'a> {
                 }
             }
             Change::InputOpened { binding, focus, completed, snapshot, coverage, registration } => {
-                self.queue.clear();
+                self.queue.reopen(binding);
                 self.opened = Some(OpenVisit { binding, completed, held: snapshot, focus, coverage, registration });
                 self.ingress = Some(Ingress::new(binding, focus, completed, coverage.before_qpc));
                 self.closed_before = None;
@@ -890,7 +896,7 @@ impl<'a> Selector<'a> {
             }
             Change::InputClosed { binding, before, loss } => {
                 withdraw(binding, loss.is_none().then_some(Invalidation::Focus(before)));
-                self.retire_queue();
+                if loss.is_none() { self.suspend_queue(binding); } else { self.retire_queue(); }
                 self.opened = None;
                 keep_earlier(&mut self.interrupted, before);
                 keep_earlier(&mut self.closed_before, before);
@@ -968,7 +974,11 @@ impl<'a> Selector<'a> {
             if same_visit && self.opened.is_none() {
                 cut_at_notice(&observation, &mut self.closed_before, restrict);
             }
-            if same_visit && self.opened.is_some()
+            let point = matches!(&observation, Observation::Item { evidence: ContextEvidence::PointerUia { read, .. }, .. }
+                if self.ingress.as_ref().is_some_and(|ingress|
+                    crate::platform::windows::context::same_pointer_visit(read.binding.visit, ingress.visit()))
+                    && read.completed_qpc.is_none_or(|stamp| stamp <= arrived));
+            if (point || (same_visit && self.opened.is_some()))
                 && !matches!(observation, Observation::Progress { .. } | Observation::Item { evidence: ContextEvidence::Held(_), .. })
             {
                 self.queue.push(arrived, ContextDelivery::Observation(observation));
@@ -1048,14 +1058,26 @@ impl<'a> Selector<'a> {
         Ok(Progress { now, controller, pump })
     }
 
+    fn suspend_queue(&mut self, binding: VisitBinding) {
+        let (frames, session) = (self.frames, self.session_status);
+        self.queue.close_scope(&mut self.closed_before,
+            |visit, before| restrict_visit(frames, session, &self.coverage, visit, before), Some(binding));
+    }
+
     fn interrupt(&mut self, before: QpcTick) {
-        self.retire_queue();
+        self.interrupt_scope(before, false);
+    }
+
+    fn interrupt_scope(&mut self, before: QpcTick, focus_only: bool) {
+        if focus_only && let Some(binding) = self.ingress.as_ref().map(Ingress::visit) {
+            self.suspend_queue(binding);
+        } else { self.retire_queue(); }
         if self.opened.take().is_some() {
             keep_earlier(&mut self.interrupted, before);
         }
         if let Some(ingress) = &self.ingress {
             keep_earlier(&mut self.closed_before, before);
-            restrict_visit(self.frames, self.session_status, &self.coverage, ingress.visit(), before);
+            restrict_scope(self.frames, self.session_status, &self.coverage, ingress.visit(), before, focus_only);
         }
     }
 }
@@ -1068,7 +1090,16 @@ impl Drop for Selector<'_> {
 }
 
 fn restrict_visit(frames: &FramePolicy, session: &WorkerSession, coverage: &VisitCoverage, visit: VisitBinding, before: QpcTick) {
-    coverage.restrict_input(visit, before);
+    restrict_scope(frames, session, coverage, visit, before, false);
+}
+
+fn focus_only(status: &Status) -> bool {
+    matches!(status, Status::FocusSuspended { .. } | Status::Invalidated { reason: Revocation::Focus, .. })
+}
+
+fn restrict_scope(frames: &FramePolicy, session: &WorkerSession, coverage: &VisitCoverage, visit: VisitBinding,
+    before: QpcTick, keys_only: bool) {
+    if keys_only { coverage.restrict_focus_input(visit, before); } else { coverage.restrict_input(visit, before); }
     frames.restrict_elevated(visit, before);
     if let Some(time) = frames.origin().and_then(|clock| clock.time(before).ok()) {
         coverage.restrict(session, visit, time);

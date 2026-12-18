@@ -51,6 +51,10 @@ impl Gate {
         if self.held.is_some() { self.since = Some(Instant::now()); }
     }
 
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.since.map(|at| at + Duration::from_millis(80))
+    }
+
     pub(super) fn observe(&mut self) {
         if let Some((pts, _)) = self.waiting {
             match self.case {
@@ -61,7 +65,7 @@ impl Gate {
             }
         }
         // No dependency on another submission, output, or pending picture.
-        if self.since.is_some_and(|t| t.elapsed() >= Duration::from_millis(80)) {
+        if self.deadline().is_some_and(|at| Instant::now() >= at) {
             self.held = None;
             self.since = None;
         }
@@ -110,11 +114,11 @@ pub(super) fn execute<T: EncodeOwner>(transform: &IMFTransform, run: &mut Run<T>
     Ok(())
 }
 
-pub(super) fn finish(probe: &mut Probe, received: usize) -> Result<(), ProbeError> {
+pub(super) fn finish(probe: &mut Probe, received: usize, wake: &channel::Wake) -> Result<(), ProbeError> {
     let start = Instant::now();
     while probe.busy() || probe.rows.iter().any(|r| r.stamp.get().is_none()) {
         if start.elapsed() >= PROGRESS_TIMEOUT { return Err(unavailable("M6 release deadline")); }
-        thread::sleep(POLL);
+        if !wake.take() { wake.wait(Some(start + PROGRESS_TIMEOUT)); }
     }
     let g = probe.gate.as_mut().unwrap();
     let shared = probe.shared.as_ref().unwrap();
@@ -260,6 +264,7 @@ fn mf_nv12_pending_comparison() {
 // M7 supplies only the fixture schedule. Input preparation, lease exclusion,
 // callback retirement and ProcessInput run without the M1-M6 input probe.
 struct NativeRun<T, F> {
+    wake: Arc<channel::Wake>,
     check: T,
     next: F,
     current: Option<Input>,
@@ -274,6 +279,8 @@ struct NativeRun<T, F> {
 }
 
 impl<T: EncodeOwner, F: FnMut() -> (Input, Instant)> EncodeOwner for NativeRun<T,F> {
+    fn codec_wake(&self) -> Arc<channel::Wake> { self.wake.clone() }
+    fn owner_deadline(&mut self) -> Option<Instant> { self.gate.deadline() }
     fn observe_admission(&mut self) -> Result<bool, ProbeError> {
         self.gate.observe();
         Ok(false)
@@ -335,7 +342,7 @@ pub(in crate::platform::windows) fn run_native(size: [u32;2], case: &'static str
     let (_, check) = encoder::fixture_output_check(encoder.format, Input::Memory(Arc::<[u8]>::from([])));
     let mixed = case == "M7";
     let rotation = if mixed { Some(Rotation::open(size)?) } else { None };
-    let mut run = NativeRun { check, next, current: None, ready: None,
+    let mut run = NativeRun { wake: Arc::default(), check, next, current: None, ready: None,
         gate: Gate { case, rotation, ..Default::default() }, sent: 0, received: 0, withdrawn: false,
         fresh_us: Vec::new(), repeated: 0, watches: Vec::new() };
     use crate::platform::windows::video_diagnostics::{self as diag, Stage};
@@ -357,7 +364,7 @@ pub(in crate::platform::windows) fn run_native(size: [u32;2], case: &'static str
     let start = Instant::now();
     while run.watches.iter().any(|w| w.strong_count() != 0) {
         if start.elapsed() >= PROGRESS_TIMEOUT { return Err(unavailable("M7 native frame release deadline")); }
-        thread::sleep(POLL);
+        if !run.wake.take() { run.wake.wait(Some(start + PROGRESS_TIMEOUT)); }
     }
     assert_eq!(submitted, run.received);
     assert_eq!(submitted, if mixed { 20 } else { 30 });

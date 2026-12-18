@@ -82,7 +82,7 @@ impl Pump<'_> {
         }
         let live = self.source.current_visit();
         if !live && let Some(visit) = self.source.open_visit() {
-            self.source.observe_focus_loss(self.source.certified_before().unwrap_or(visit.completed));
+            self.source.observe_visit_loss(self.source.certified_before().unwrap_or(visit.completed));
         }
         let Some(opened) = self.source.open_visit().filter(|visit| live && visit.binding.epoch == epoch) else {
             self.leave_visit();
@@ -118,7 +118,7 @@ impl Pump<'_> {
             Ok(_) => {
                 self.leave_visit();
                 if !self.source.current_visit() {
-                    self.source.observe_focus_loss(self.source.certified_before().unwrap_or(opened.completed));
+                    self.source.observe_visit_loss(self.source.certified_before().unwrap_or(opened.completed));
                 }
                 return Ok(());
             }
@@ -138,7 +138,7 @@ impl Pump<'_> {
         if !self.visit_live(receipt) {
             self.leave_visit();
             if !self.source.current_visit() {
-                self.source.observe_focus_loss(certificate.map_or(opened.completed, |value| value.before));
+                self.source.observe_visit_loss(certificate.map_or(opened.completed, |value| value.before));
             }
             return Ok(());
         }
@@ -283,7 +283,7 @@ impl Pump<'_> {
         self.receiver.interrupt_certified(cutoff, through, boundary);
         self.receiver.publish(&mut self.native_context, &mut self.input, receipt, through, true)?;
         self.receiver.finish_still_prefix(through, false);
-        self.native_context.pause(interrupted)?;
+        self.native_context.reset_visit(interrupted, matches!(reason, SourceBlindReason::FocusSuspended))?;
         if let Some(timing) = ContextWriter::timing(receipt, observed_at)? {
             for event in self.native_context.paused_cursor_rows(interrupted, receipt.clock) {
                 self.context.event(event, timing)?;

@@ -1,7 +1,6 @@
 use std::{
     mem::ManuallyDrop,
     sync::{Arc, Weak},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -12,7 +11,7 @@ use windows::{
 
 pub(super) mod nv12;
 
-use super::{ProbeError, mf, stage, unavailable};
+use super::{ProbeError, mf, pipeline::channel, stage, unavailable};
 
 #[cfg(all(test, feature = "dev-log"))]
 pub(super) mod mf_input;
@@ -27,9 +26,6 @@ const PROGRESS_TIMEOUT_MESSAGE: &str = "The H.264 encoder failed to make progres
 const MAX_INPUT_REQUESTS: u32 = 64;
 /// The largest output buffer the caller allocates for a synchronous encoder.
 const MAX_OUTPUT_BUFFER_BYTES: u32 = 32 * 1024 * 1024;
-/// The wait between polls of an idle encoder.
-const POLL: Duration = Duration::from_millis(1);
-
 #[derive(Clone)]
 pub(super) enum Input {
     Texture(Arc<ID3D11Texture2D>),
@@ -48,7 +44,8 @@ pub(super) struct Picture {
 
 pub(super) enum Next {
     Frame(Picture),
-    Wait,
+    Wait(Option<Instant>),
+    Advance,
     DrainPrefix,
     End,
 }
@@ -68,7 +65,8 @@ pub(super) trait EncodeOwner {
     fn input_id(&self, pts: i64) -> [u64; 3] { [0, 0, pts as u64] }
     /// Returns true after a system suspend: time asleep is not encoder time.
     fn observe_admission(&mut self) -> Result<bool, ProbeError>;
-    fn wait_for_work(&self, timeout: Duration) { thread::sleep(timeout); }
+    fn codec_wake(&self) -> Arc<channel::Wake> { Arc::default() }
+    fn owner_deadline(&mut self) -> Option<Instant> { None }
     fn next_frame(&mut self) -> Result<Next, ProbeError>;
     /// Recheck the selected input while the codec still has no ownership of it.
     /// Repair and qualification encode immutable inputs.
@@ -133,6 +131,12 @@ struct Stream {
 }
 
 impl Stream {
+    fn deadline(&self, slot: Option<Instant>, owner: Option<Instant>) -> Option<Instant> {
+        let progress = (self.draining || self.outstanding != 0).then(|| self.activity + PROGRESS_TIMEOUT);
+        let pending = self.pending.as_ref().map(|(_, since)| *since + PROGRESS_TIMEOUT);
+        slot.into_iter().chain(progress).chain(pending).chain(owner).min()
+    }
+
     /// Restart the progress timeout, also for the waiting picture.
     fn resume(&mut self) {
         self.activity = Instant::now();
@@ -186,11 +190,60 @@ impl Drop for ResourcePeaks {
     }
 }
 
-fn wait_for_codec(owner: &impl EncodeOwner) {
+// One outstanding BeginGetEvent, one reply. Only the encoder owner rearms
+// after consuming the reply. No COM objects cross the application FIFO.
+#[implement(IMFAsyncCallback)]
+struct EncoderEvent {
+    reply: channel::Sender<win_core::Result<u32>>,
+}
+
+impl IMFAsyncCallback_Impl for EncoderEvent_Impl {
+    fn GetParameters(&self, _: *mut u32, _: *mut u32) -> win_core::Result<()> {
+        Err(windows::Win32::Foundation::E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, result: Ref<'_, IMFAsyncResult>) -> win_core::Result<()> {
+        let read = || -> win_core::Result<u32> {
+            let result = result.ok()?;
+            let source: IMFMediaEventGenerator = unsafe { result.GetState()? }.cast()?;
+            let event = unsafe { source.EndGetEvent(result)? };
+            unsafe { event.GetStatus()? }.ok()?;
+            unsafe { event.GetType() }
+        };
+        self.reply.send(read());
+        Ok(())
+    }
+}
+
+struct Events {
+    source: IMFMediaEventGenerator,
+    callback: IMFAsyncCallback,
+    reply: channel::Receiver<win_core::Result<u32>>,
+    armed: bool,
+}
+
+impl Events {
+    fn arm(&mut self) -> Result<(), ProbeError> {
+        if !self.armed {
+            stage(unsafe { self.source.BeginGetEvent(&self.callback, &self.source) }, "Request H.264 encoder event")?;
+            self.armed = true;
+        }
+        Ok(())
+    }
+}
+
+fn wait_for_codec(owner: &mut impl EncodeOwner, stream: &Stream, wake: &channel::Wake,
+    slot: Option<Instant>, events: &mut Option<Events>) -> Result<(), ProbeError> {
+    if let Some(events) = events
+        && (stream.draining || stream.outstanding != 0 || (stream.pending.is_some() && stream.requested == 0)) {
+        events.arm()?;
+    }
+    let deadline = stream.deadline(slot, owner.owner_deadline());
     #[cfg(feature = "dev-log")]
     let _timing = crate::platform::windows::video_diagnostics::owner_span(
         crate::platform::windows::video_diagnostics::Stage::CodecPark, [0; 3]);
-    owner.wait_for_work(POLL);
+    if !wake.take() { wake.wait(deadline); }
+    Ok(())
 }
 
 pub(super) fn record(
@@ -202,11 +255,15 @@ pub(super) fn record(
     let asynchronous = unsafe { encoder.GetAttributes() }.ok()
         .and_then(|attributes| unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.ok())
         .is_some_and(|enabled| enabled != 0);
-    let events = if asynchronous {
-        Some(stage(encoder.cast::<IMFMediaEventGenerator>(), "Get encoder events")?)
-    } else {
-        None
-    };
+    let wake = owner.codec_wake();
+    wake.bind();
+    let mut events = if asynchronous {
+        let (send, reply) = channel::channel_with_capacity(wake.clone(), 1);
+        Some(Events {
+            source: stage(encoder.cast(), "Get encoder events")?,
+            callback: EncoderEvent { reply: send }.into(), reply, armed: false,
+        })
+    } else { None };
     let codec: ICodecAPI = stage(encoder.cast(), "Get the H.264 encoder controls")?;
     let info = stage(unsafe { encoder.GetOutputStreamInfo(0) }, "Read the H.264 output buffer contract")?;
     let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
@@ -222,6 +279,9 @@ pub(super) fn record(
             pending: None,
         };
         let mut imports = Vec::new();
+        let mut sync_output = false;
+        #[cfg(test)]
+        let (mut need_input, mut have_output, mut drains, mut turns) = (0u64, 0u64, 0u64, 0u64);
         let active = Arc::new(());
         #[cfg(feature = "dev-log")]
         let mut last_input = Weak::<nv12::Frame>::new();
@@ -230,6 +290,8 @@ pub(super) fn record(
         loop {
             #[cfg(feature = "dev-log")]
             crate::platform::windows::video_diagnostics::owner_poll();
+            #[cfg(test)]
+            { turns += 1; }
             if owner.observe_admission()? {
                 stream.resume();
             }
@@ -238,14 +300,17 @@ pub(super) fn record(
             {
                 return Err(unavailable(PROGRESS_TIMEOUT_MESSAGE));
             }
-            if let Some(events) = &events {
-                match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                    Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => {}
-                    result => {
-                        let event = stage(result, "Get an encoder event")?;
-                        let status = stage(unsafe { event.GetStatus() }, "Read the encoder event status")?;
-                        stage(status.ok(), "H.264 encoder processing failed")?;
-                        let kind = stage(unsafe { event.GetType() }, "Read the encoder event type")?;
+            let mut slot_deadline = None;
+            if let Some(events) = &mut events {
+                if events.armed && let Ok(result) = events.reply.try_recv() {
+                        events.armed = false;
+                        let kind = stage(result, "Read H.264 encoder event")?;
+                        #[cfg(test)]
+                        {
+                            need_input += u64::from(kind == METransformNeedInput.0 as u32);
+                            have_output += u64::from(kind == METransformHaveOutput.0 as u32);
+                            drains += u64::from(kind == METransformDrainComplete.0 as u32);
+                        }
                         if kind == METransformNeedInput.0 as u32 && !stream.draining {
                             stream.requested = stream.requested.checked_add(1)
                                 .filter(|value| *value <= MAX_INPUT_REQUESTS)
@@ -263,9 +328,8 @@ pub(super) fn record(
                             stream.restart_after_prefix(owner, encoder)?;
                             continue;
                         }
-                    }
                 }
-            } else {
+            } else if stream.draining || sync_output {
                 #[cfg(all(test, feature = "dev-log"))]
                 let busy = owner.mf_probe().is_some_and(|p| p.busy());
                 let output = read_output(encoder, &mut output_buffer, &mut peaks)?;
@@ -286,19 +350,16 @@ pub(super) fn record(
                         stream.restart_after_prefix(owner, encoder)?;
                         continue;
                     }
-                    Output::Empty if stream.outstanding != 0 => {
-                        // The encoder holds pictures but has none ready: wait
-                        // for it instead of polling it in a tight loop.
-                        wait_for_codec(owner);
-                        continue;
-                    }
-                    Output::Empty | Output::NeedInput => {}
+                    Output::NeedInput => sync_output = false,
+                    // Successful output without a picture can carry stream events.
+                    Output::Empty => continue,
                 }
             }
             if !stream.draining && stream.pending.is_none() {
                 match owner.next_frame()? {
                     Next::Frame(picture) => stream.pending = Some((picture, Instant::now())),
-                    Next::Wait => {}
+                    Next::Wait(until) => slot_deadline = until,
+                    Next::Advance => continue,
                     Next::DrainPrefix => {
                         stream.prefix_drain = true;
                         stream.drain(encoder)?;
@@ -323,7 +384,7 @@ pub(super) fn record(
                 owner.fixture_busy(*_pts);
                 #[cfg(feature = "dev-log")]
                 blocked_since.get_or_insert_with(Instant::now);
-                wait_for_codec(owner);
+                wait_for_codec(owner, &stream, &wake, slot_deadline, &mut events)?;
                 continue;
             }
             #[cfg(feature = "dev-log")]
@@ -345,7 +406,7 @@ pub(super) fn record(
                 let timing = if let Input::Nv12(frame) = &input {
                     Some((Arc::downgrade(frame), frame.ready))
                 } else { None };
-                let sample = input_sample(input, pts, duration, device, &mut imports, &active, &mut peaks,
+                let sample = input_sample(input, pts, duration, device, &mut imports, &active, &wake, &mut peaks,
                     #[cfg(all(test, feature = "dev-log"))] prepared)?;
                 #[cfg(all(test, feature = "dev-log"))]
                 if let Some(probe) = owner.mf_probe() { probe.attached(&sample, Arc::strong_count(&active) - 1); }
@@ -381,9 +442,18 @@ pub(super) fn record(
                 { peaks.outstanding = peaks.outstanding.max(stream.outstanding); }
                 stream.requested = stream.requested.saturating_sub(1);
                 stream.activity = Instant::now();
+                sync_output = events.is_none();
                 continue;
             }
-            wait_for_codec(owner);
+            wait_for_codec(owner, &stream, &wake, slot_deadline, &mut events)?;
+        }
+        #[cfg(test)]
+        {
+            eprintln!("PERF_LAST phase=codec_events async={asynchronous} submitted={} turns={turns} need_input={need_input} have_output={have_output} drain_complete={drains}", stream.submitted);
+            if asynchronous && stream.submitted != 0 {
+                assert!(need_input >= stream.submitted as u64);
+                assert!(drains > 0);
+            }
         }
         Ok(stream.submitted)
     })();
@@ -396,7 +466,7 @@ pub(super) fn record(
 
 fn input_sample(
     input: Input, pts: i64, duration: i64, device: Option<&ID3D11Device>,
-    imports: &mut Vec<(Weak<ID3D11Texture2D>, ID3D11Texture2D)>, active: &Arc<()>, _peaks: &mut ResourcePeaks,
+    imports: &mut Vec<(Weak<ID3D11Texture2D>, ID3D11Texture2D)>, active: &Arc<()>, wake: &Arc<channel::Wake>, _peaks: &mut ResourcePeaks,
     #[cfg(all(test, feature = "dev-log"))] prepared: Option<mf_input::Prepared>,
 ) -> Result<IMFSample, ProbeError> {
     #[cfg(all(test, feature = "dev-log"))]
@@ -443,6 +513,7 @@ fn input_sample(
     let release: IMFAsyncCallback = ReleaseInput {
         _lease: SampleLease { _input: input, _active: Arc::clone(active),
             _submission: submission },
+        _released: Released(wake.clone()),
         #[cfg(all(test, feature = "dev-log"))] stamp,
     }.into();
     stage(unsafe { tracked.SetAllocator(&release, None) }, "Register the NV12 sample release callback")?;
@@ -455,20 +526,24 @@ pub(super) fn check_delayed_sample_release() {
     let bytes: Arc<[u8]> = vec![0_u8; 16 * 16 * 3 / 2].into();
     let retained = Arc::downgrade(&bytes);
     let active = Arc::new(());
+    let wake = Arc::<channel::Wake>::default();
+    wake.bind();
     let sample = input_sample(Input::Memory(bytes), 0, 333_333, None, &mut Vec::new(),
-        &active, &mut ResourcePeaks::default(), #[cfg(feature = "dev-log")] None).unwrap_or_else(|e| panic!("{e}"));
+        &active, &wake, &mut ResourcePeaks::default(), #[cfg(feature = "dev-log")] None).unwrap_or_else(|e| panic!("{e}"));
     let delayed = sample.clone();
     drop(sample);
     assert_eq!(Arc::strong_count(&active), 2);
     assert!(retained.upgrade().is_some());
     let start = Instant::now();
     drop(delayed);
-    // The allocator callback may run asynchronously. A failure to retire
-    // within the test budget must not force release of a native reference.
-    while Arc::strong_count(&active) != 1 || retained.strong_count() != 0 {
-        assert!(start.elapsed() < PROGRESS_TIMEOUT, "tracked sample was not released");
-        thread::sleep(POLL);
+    // The wake itself must arrive after the lease is dropped. A timeout
+    // followed by a successful count check would mask a missing notification.
+    while !wake.take() {
+        assert!(start.elapsed() < PROGRESS_TIMEOUT, "missing MF release wake");
+        wake.wait(Some(start + PROGRESS_TIMEOUT));
     }
+    assert_eq!(Arc::strong_count(&active), 1);
+    assert_eq!(retained.strong_count(), 0);
     println!("PERF_LAST phase=mf_sample_release retained=true active=0 release_us={}", start.elapsed().as_micros());
 }
 
@@ -516,9 +591,17 @@ pub(super) fn write_buffer(
     stage(unsafe { buffer.SetCurrentLength(length) }, "Set the encoder buffer size")
 }
 
+// Fields drop in declaration order. Wake after both the sample count and
+// the NV12 submission lease are released, never from inside Invoke.
+struct Released(Arc<channel::Wake>);
+impl Drop for Released {
+    fn drop(&mut self) { self.0.publish(); }
+}
+
 #[implement(IMFAsyncCallback)]
 struct ReleaseInput {
     _lease: SampleLease,
+    _released: Released,
     #[cfg(all(test, feature = "dev-log"))] stamp: Option<mf_input::Stamp>,
 }
 
@@ -599,3 +682,111 @@ fn read_output(
 
         })
     }
+
+#[cfg(test)]
+mod event_wait_tests {
+    use super::*;
+
+    #[test]
+    fn r17_codec_idle_slot_and_stop_deadlines() {
+        let start = Instant::now();
+        let mut stream = Stream { activity: start, submitted: 0, draining: false, prefix_drain: false,
+            requested: 0, outstanding: 0, pending: None };
+        assert_eq!(stream.deadline(None, None), None);
+        for fps in [15, 30, 60] {
+            let slot = start + Duration::from_micros(1_000_000 / fps);
+            let stop = start + Duration::from_millis(5);
+            assert_eq!(stream.deadline(Some(slot), None), Some(slot));
+            assert_eq!(stream.deadline(Some(slot), Some(stop)), Some(stop));
+        }
+        stream.requested = 1;
+        assert_eq!(stream.deadline(None, None), None);
+        stream.outstanding = 1;
+        assert_eq!(stream.deadline(None, None), Some(start + PROGRESS_TIMEOUT));
+        stream.outstanding = 0;
+        stream.draining = true;
+        assert_eq!(stream.deadline(None, None), Some(start + PROGRESS_TIMEOUT));
+    }
+
+    #[test]
+    fn r17_codec_pending_picture_keeps_original_deadline() {
+        let start = Instant::now();
+        let picture = Picture { input: Input::Memory(Arc::from(vec![0u8; 6])), pts: 0, duration: 1, force_idr: false };
+        let stream = Stream { activity: start + Duration::from_secs(1), submitted: 1, draining: false,
+            prefix_drain: false, requested: 0, outstanding: 1, pending: Some((picture, start)) };
+        assert_eq!(stream.deadline(None, None), Some(start + PROGRESS_TIMEOUT));
+    }
+
+    // Use the real software transform and record loop. With no submitted
+    // pictures there are no MF completions to disguise an idle poll.
+    struct Idle {
+        wake: Arc<channel::Wake>,
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        control: std::sync::mpsc::Receiver<Instant>,
+        end: Option<Instant>,
+        passes: usize,
+        reaction: Option<Duration>,
+    }
+
+    impl EncodeOwner for Idle {
+        fn codec_wake(&self) -> Arc<channel::Wake> { self.wake.clone() }
+        fn observe_admission(&mut self) -> Result<bool, ProbeError> { Ok(false) }
+        fn next_frame(&mut self) -> Result<Next, ProbeError> {
+            self.passes += 1;
+            if self.end.is_none() && self.entered.is_none() { self.end = Some(Instant::now() + Duration::from_millis(100)); }
+            if let Some(tx) = self.entered.take() {
+                self.end = Some(Instant::now() + Duration::from_secs(2));
+                tx.send(()).unwrap();
+            }
+            if let Ok(at) = self.control.try_recv() {
+                self.reaction = Some(at.elapsed());
+                return Ok(Next::End);
+            }
+            let end = self.end.unwrap();
+            if Instant::now() >= end { return Ok(Next::End); }
+            Ok(Next::Wait(Some(end)))
+        }
+        fn prefix_drained(&mut self) -> Result<(), ProbeError> { unreachable!() }
+        fn output(&mut self, _: &IMFTransform, _: &IMFSample) -> Result<usize, ProbeError> { unreachable!() }
+    }
+
+    #[test]
+    #[ignore = "Windows Media Foundation software encoder and real wake"]
+    fn r17_codec_idle_native_control() {
+        let _apt = super::super::com_apartment().unwrap_or_else(|e| panic!("{e}"));
+        let _mf = mf::Runtime::initialize().unwrap_or_else(|e| panic!("{e}"));
+        for control in [false, true] {
+            let encoder = super::super::encoder::for_repair([1920, 1080], 15).unwrap_or_else(|e| panic!("{e}"));
+            let wake = Arc::<channel::Wake>::default();
+            let (start, started) = std::sync::mpsc::channel();
+            let (send, receive) = std::sync::mpsc::channel();
+            let mut idle = Idle { wake: wake.clone(), entered: control.then_some(start), control: receive,
+                end: None, passes: 0, reaction: None };
+            let elapsed = std::thread::scope(|scope| {
+                if control {
+                    scope.spawn(move || {
+                        if started.recv_timeout(PROGRESS_TIMEOUT).is_ok() {
+                            std::thread::sleep(Duration::from_millis(80));
+                            send.send(Instant::now()).unwrap();
+                            wake.publish();
+                        }
+                    });
+                }
+                let began = Instant::now();
+                let count = record(&encoder.transform, None, &mut idle).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(count, 0);
+                began.elapsed()
+            });
+            let ended = Instant::now();
+            encoder.finish().unwrap_or_else(|e| panic!("{e}"));
+            eprintln!("PERF_LAST phase=codec_idle scope=wall control={control} passes={} elapsed_us={} reaction_us={:?}",
+                idle.passes, elapsed.as_micros(), idle.reaction.map(|t| t.as_micros()));
+            assert!((2..=8).contains(&idle.passes), "unexpected idle service count");
+            if control {
+                assert!(idle.reaction.is_some() && ended < idle.end.unwrap(), "control missed the wait");
+            } else {
+                assert!(elapsed >= Duration::from_millis(100));
+            }
+        }
+    }
+}

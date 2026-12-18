@@ -85,6 +85,7 @@ pub(super) struct Queries {
     remote_edit: Option<(ReadBinding, QpcTick)>,
     remote: bool,
     classification: Classification,
+    scope: Option<Visit>,
     pointer: Option<Request>,
     pointer_sent: bool,
     pointer_blocked: Option<ReadUnavailable>,
@@ -101,7 +102,7 @@ impl Queries {
             worker: Worker::start(scrubber)?,
             generation: FocusGeneration(0), revision: 0, next_id: 0, focus: None, focus_sent: false, focus_retried: false, remote_focus: None, remote_edit: None, remote: false,
             classification: Classification::Resolved(TextTarget::PossiblySensitive, None),
-            pointer: None, pointer_sent: false, pointer_blocked: None, pointer_backend: PointerBackend::Unavailable, remote_pointer: None,
+            scope: None, pointer: None, pointer_sent: false, pointer_blocked: None, pointer_backend: PointerBackend::Unavailable, remote_pointer: None,
             cached_pointer: None, deferred_reads: Default::default(), denied_target: false,
         })
     }
@@ -181,17 +182,26 @@ impl Queries {
     }
 
     pub fn focus(&mut self, generation: FocusGeneration, visit: Option<Visit>, now: Instant) -> Result<(), ProbeError> {
+        self.set_focus(generation, visit, now, false)
+    }
+
+    pub(super) fn set_focus(&mut self, generation: FocusGeneration, visit: Option<Visit>, now: Instant,
+        suspended: bool) -> Result<(), ProbeError> {
         self.generation = generation;
         self.revision = self.worker.focus_revision();
-        self.worker.retain_generation(generation);
+        self.worker.retain_generation(if suspended || visit.is_some() { generation } else { FocusGeneration(0) });
         self.focus_sent = false;
         self.focus_retried = false;
         self.remote_focus = None;
         self.remote_edit = None;
         self.remote = visit.is_some_and(|visit| visit.elevated.is_some());
-        self.cached_pointer = None;
-        self.pointer = None;
-        self.remote_pointer = None;
+        let same_target = Visit::same_pointer_target(self.scope, visit);
+        if !suspended { self.scope = visit; }
+        if !suspended && !same_target {
+            self.cached_pointer = None;
+            self.pointer = None;
+            self.remote_pointer = None;
+        }
         self.classification = if visit.is_some() {
             Classification::Pending
         } else {
@@ -216,7 +226,7 @@ impl Queries {
         &mut self, point: PhysicalPoint, geometry: GeometryId, visit: Visit, window: WindowProcess, root: WindowProcess,
         backend: PointerBackend, blocked: Option<ReadUnavailable>, clock: ClockOrigin, at: QpcTick, action_at: Option<QpcTick>,
     ) -> Result<Option<PointerLink>, ProbeError> {
-        if self.changed() || self.generation != visit.generation {
+        if self.generation != visit.generation {
             return Ok(None);
         }
         if !matches!(backend, PointerBackend::Unavailable)
@@ -235,7 +245,7 @@ impl Queries {
         }
         if let Some(pending) = self.pointer {
             // Input owns the rest deadline. Reuse an in-flight read only
-            // for the same target, under the current focus generation.
+            // for the same target, within the same visit.
             let same = matches!(pending.query, Query::Pointer {
                 point: p, geometry: g, window: w, root: r, ..
             } if p == point && g == geometry && w == window && r == root);
@@ -245,11 +255,8 @@ impl Queries {
                 reason: (!same).then_some("pointer_query_busy"),
             }));
         }
-        let mut request = self.request(Query::Pointer { point, window, root, geometry, action_at },
+        let request = self.request(Query::Pointer { point, window, root, geometry, action_at },
             at, Instant::now() + uia::DEADLINE)?;
-        if self.remote && matches!(backend, PointerBackend::Ordinary) {
-            request.focus_revision = self.worker.focus_revision();
-        }
         self.pointer_blocked = blocked;
         self.pointer_backend = backend;
         self.pointer = Some(request);
@@ -454,14 +461,10 @@ impl Queries {
     fn finish(&mut self, mut read: Read, clock: ClockOrigin, extras: Option<&FocusExtras>, rows: &mut Vec<Value>) {
         let local_pointer = matches!(read.request.query, Query::Pointer { .. })
             && matches!(self.pointer_backend, PointerBackend::Ordinary);
-        if read.request.generation != self.generation || self.changed()
-            || (!self.remote && read.request.focus_revision != self.revision)
+        if matches!(read.request.query, Query::Focus(_)) && (read.request.generation != self.generation
+            || self.changed() || (!self.remote && read.request.focus_revision != self.revision))
         {
             return;
-        }
-        if self.remote && local_pointer && read.request.focus_revision != self.worker.focus_revision() {
-            read.status = Err(ReadUnavailable::Stale);
-            read.element = None;
         }
         if (!self.remote || local_pointer) && let Some(status) = self.request_blocked(read.request.query) {
             read.status = Err(status);
@@ -612,3 +615,7 @@ fn remote_read(request: Request, read: &ReadEvidence<UiaEvidence>, at: QpcTick) 
     };
     Some(Read { request, started, completed, status, target, element, scoped_dpi })
 }
+
+#[cfg(test)]
+#[path = "pointer_split_tests.rs"]
+mod pointer_split_tests;

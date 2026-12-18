@@ -122,7 +122,7 @@ impl Progress {
     }
 
     pub(in crate::platform::windows) fn expire(&mut self, now: SessionTimeUs) {
-        let cutoff = SessionTimeUs(now.0.saturating_sub(CLEANUP_PERIOD.as_micros() as i64));
+        let cutoff = cleanup_before(now);
         for (_, captured) in self.active.ranges.values_mut() {
             if captured.is_some_and(|at| at < cutoff) { *captured = None; }
         }

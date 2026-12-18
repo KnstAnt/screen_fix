@@ -11,7 +11,7 @@ The pointer_rest trigger time is the Input decision time. Its element link can i
 
 ## R17 journal semantics · 14 December 2026
 
-The schema and reader versions stay unchanged. Discard evicted Input, Done and Append messages silently. Do not generate a gap, counter, synthetic completion or failure from the eviction. Keep real source gaps and actual write failures. A sealed revision describes the records written. It cannot prove delivery of every offered message. An accepted withdrawal remains effective for both file and seen_file, even when the row is first published after a minute sweep.
+The schema and reader versions stay unchanged. Discard evicted Input, Done and Append messages silently. Do not generate a gap, counter, synthetic completion or failure from the eviction. Keep real source gaps and actual write failures. A sealed revision describes the records written. It cannot prove delivery of every offered message. An accepted withdrawal remains effective for both file and seen_file, even when the row is first published after a periodic sweep.
 
 ## M1 writer clarification · 13 December 2026
 
@@ -311,6 +311,8 @@ In `exe`, `product` and `version_string`, the values of `USERPROFILE`, `COMPUTER
 
 `element` (PDF): `trigger` (`pointer_down` or `pointer_rest`), `pos` (a point), `uia` (PDF); `window`, `geometry`, `action_t_us`, `post_action`, `action_to_completion_us`, `dpi`, `dpi_awareness`, `approved`, `request_id`, `generation`, `requested_t_us`, `started_t_us`, `completed_t_us` (ext). Outside approval: `{kind: "element", approved: false}`.
 
+A withdrawn UIA read keeps only the common envelope, kind and `approved: false`. Its request ID and UIA payload are removed. A surviving Input event keeps its original `element.request_id` even when the corresponding Context result is absent or withdrawn. Readers must allow an unresolved link. Multiple events may reference the same read. Never retarget a link by time or by focus generation.
+
 `uia` is an element object, a `UiaOutcome` string, or `null` for a ready read without an element. The object holds `control` (control type name or `null`), `framework`, `editable`, `password`, `name`, `rect` (PDF) and `control_type_id`, `automation_id`, `class`, `ancestor_names` (ext).
 
 ### 5.4 Other context rows
@@ -383,7 +385,7 @@ One row per decided, non-paused slot per selected monitor, without `kind`. The s
 | `encoded` | PDF | Whether the slot has an encoded sample. |
 | `segment`, `frame_in_segment` | PDF | Scalar mapping for unaffected encoded rows; absent with `media_fragments`. |
 | `repeated` | PDF | Absent without a frame. |
-| `change` | PDF | Change score; only on rows that newly select a frame and have a score. |
+| `change` | PDF | Include the available change score on new selections only. Absence does not imply zero. A late thumbnail result does not delay or rewrite the slot. |
 | `geometry_version` | PDF | Geometry epoch of the frame; absent without a frame. |
 | `slot`, `slot_decided_t_us`, `published_t_us`, `admission_epoch` | ext | Always present. |
 | `reason` | ext | Missing-slot reason, on rows without an encoded sample. |

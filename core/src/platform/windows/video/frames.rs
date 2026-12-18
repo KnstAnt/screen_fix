@@ -162,7 +162,7 @@ impl Frames {
         }
         let (corrections, prepared) = super::super::pipeline::channel::channel(wake.clone());
         let merge = Merge { row_budget: row_budget(requested_fps), withdrawals: Default::default(),
-            cleanup_at: Instant::now() + super::super::live_repair::CLEANUP_PERIOD, bans: Some(policy.connect_bans(wake.clone())), power: Default::default(), published_prefix: None,
+            cleanup_at: Instant::now() + super::super::live_repair::CLEANUP_INTERVAL, bans: Some(policy.connect_bans(wake.clone())), power: Default::default(), published_prefix: None,
             worker: worker.clone(), path, file: None, corrections: prepared, lanes: merged, openings, flushes, wake,
             buffered: Instant::now(), disk: Instant::now(),
             opened: None, recording: false, limits: Default::default(), stall: Duration::from_micros(mark_stall_us(requested_fps)),
@@ -542,10 +542,10 @@ impl Merge {
             }
         }
         if Instant::now() >= self.cleanup_at {
-            let period = super::super::live_repair::CLEANUP_PERIOD;
+            let period = super::super::live_repair::CLEANUP_INTERVAL;
             if let Some(origin) = self.worker.attempt_origin() {
                 let now = origin.time(clock::qpc()?)?;
-                self.withdrawals.expire(SessionTimeUs(now.0.saturating_sub(period.as_micros() as i64)));
+                self.withdrawals.expire(super::super::live_repair::cleanup_before(now));
             }
             self.cleanup_at = Instant::now() + period;
         }
@@ -844,7 +844,7 @@ mod packet_contract_tests {
                 drain: 0, cutoff: None, released: None, abandoned: false, watch: None });
         }
         let merge = Merge { row_budget: row_budget(30), withdrawals: Default::default(),
-            cleanup_at: Instant::now() + crate::platform::windows::live_repair::CLEANUP_PERIOD, bans: None, power: Default::default(), published_prefix: None, corrections: channel::channel(Default::default()).1, worker: WorkerSession::still_fixture(directory.0.clone()), file: Some(JournalFile::create(StreamId::Frames, path.clone())?),
+            cleanup_at: Instant::now() + crate::platform::windows::live_repair::CLEANUP_INTERVAL, bans: None, power: Default::default(), published_prefix: None, corrections: channel::channel(Default::default()).1, worker: WorkerSession::still_fixture(directory.0.clone()), file: Some(JournalFile::create(StreamId::Frames, path.clone())?),
             path, buffered: Instant::now(), disk: Instant::now(), lanes, openings, flushes, 
             wake, recording: false, limits: Default::default(), opened: Some(AdmissionBoundary {
                 epoch: AdmissionEpoch(1), qpc: QpcTick(0), time: SessionTimeUs(0) }),

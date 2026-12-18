@@ -1120,7 +1120,6 @@ impl Receiver {
             InputStep::Gap(gap) if gap.producer == Producer::OptionalHid => {
                 // Optional HID loss keeps keyboard and pointer state.
                 self.overflow = true;
-                self.provisional.note_gap(gap);
                 self.note_gap_loss(gap);
                 self.gate.reset_optional_hid();
             }
@@ -1128,7 +1127,7 @@ impl Receiver {
                 self.overflow = true;
                 self.hook_health.reset_streaks();
                 self.flush_motion();
-                self.apply_gap(gap.first(), gap.last(), HeldBoundary::InputGap, [Some(gap)]);
+                self.apply_gap(gap.first(), gap.last(), HeldBoundary::InputGap);
                 self.note_gap_loss(gap);
             }
             InputStep::Undecidable { records, since } => {
@@ -1172,27 +1171,12 @@ impl Receiver {
 
     fn invalidate(&mut self, at: SessionTimeUs, through: SessionTimeUs, reason: HeldBoundary) {
         self.flush_motion();
-        self.apply_gap(at, through, reason, []);
+        self.apply_gap(at, through, reason);
     }
 
-    /// Invalidate held state over a loss from `at` through `through`. The
-    /// caller records the loss evidence of `gaps`.
-    fn apply_gap(
-        &mut self, at: SessionTimeUs, through: SessionTimeUs, reason: HeldBoundary,
-        gaps: impl IntoIterator<Item = Option<InputGap>>,
-    ) {
+    fn apply_gap(&mut self, at: SessionTimeUs, through: SessionTimeUs, reason: HeldBoundary) {
         self.controls.note_loss(through);
         self.release_controls(at, true);
-        self.close_gap(at, through, reason, gaps);
-    }
-
-    fn close_gap(
-        &mut self, at: SessionTimeUs, through: SessionTimeUs, reason: HeldBoundary,
-        gaps: impl IntoIterator<Item = Option<InputGap>>,
-    ) {
-        for gap in gaps.into_iter().flatten() {
-            self.provisional.note_gap(gap);
-        }
         self.controls.close_interval(through);
         self.physical.invalidate();
         self.gate.boundary(at, reason, Selection::All, &mut self.provisional);

@@ -14,18 +14,19 @@ impl Stills {
         if let Some(start) = &self.start { offer(SessionTimeUs(start.at.0.saturating_add(SETTLED_US))); }
         for slot in &self.public {
             match slot.state {
-                State::Settling => offer(SessionTimeUs(slot.at.0.saturating_add(SETTLED_US))),
+                State::Settling(ref quiet) => {
+                    offer(SessionTimeUs(slot.at.0.saturating_add(SETTLED_US)));
+                    if let Some(candidate) = quiet.candidate {
+                        let at = candidate.eligible_at();
+                        if at > session { offer(at); }
+                    }
+                }
                 State::Selected(Selected::Waiting | Selected::AwaitNext(_)) => offer(SessionTimeUs(slot.at.0.saturating_add(NEXT_US))),
                 _ => {}
             }
         }
         for burst in &self.scrolls {
             offer(if burst.end > session { burst.end } else { SessionTimeUs(burst.end.0.saturating_add(super::scroll::PREFIX_US)) });
-        }
-        // Once eligible, certification/publication events drive further service.
-        if let Some(candidate) = self.quiet.candidate() {
-            let at = SessionTimeUs(candidate.since.0.saturating_add(super::settle::QUIET_US));
-            if at > session { offer(at); }
         }
         offer(self.observer.at);
         if let Some(save) = self.deferred_save.as_ref() {

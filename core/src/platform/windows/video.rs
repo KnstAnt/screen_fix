@@ -8,7 +8,6 @@ mod selection_comparison;
 pub(super) use frames::publish_fixture_rotation;
 mod segment;
 
-#[cfg(test)]
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -239,7 +238,7 @@ struct RecordedSlot {
 
 struct Selection<'a> {
     receive: &'a mut channel::Receiver<Observation>,
-    wake: &'a channel::Wake,
+    wake: &'a Arc<channel::Wake>,
     /// First frame of a later slot or admission.
     future: Option<Observation>,
     /// The newest eligible frame of the undecided slot.
@@ -334,7 +333,7 @@ struct VideoWithdrawals {
 }
 impl VideoWithdrawals {
     fn new(receive: channel::Receiver<Withdrawal>) -> Self {
-        Self { receive, active: Default::default(), cleanup_at: Instant::now() + super::live_repair::CLEANUP_PERIOD }
+        Self { receive, active: Default::default(), cleanup_at: Instant::now() + super::live_repair::CLEANUP_INTERVAL }
     }
 }
 
@@ -438,6 +437,8 @@ impl VideoLoss<'_> {
 }
 
 struct Video<'a> {
+    #[cfg(test)]
+    fixture_now: Option<SessionTimeUs>,
     power: &'a mut super::controller::MonitorPower,
     input_prefix: &'a mut super::pipeline::InputPrefix,
     finish: &'a super::mp4::handoff::VideoPort,
@@ -476,8 +477,6 @@ struct Video<'a> {
     rejected_encoders: Vec<RejectedEncoder>,
     /// Derived from the timeline's effective fps.
     capacity: VideoCapacity,
-    /// The slot decision grace G, in microseconds.
-    grace: i64,
     /// The suspends seen by the encoder loop.
     suspends: SuspendWatch,
 }
@@ -514,14 +513,6 @@ enum EpochAdmission {
     Open(SessionTimeUs),
     /// The epoch closed at this boundary.
     Closed(AdmissionBoundary),
-}
-
-/// The slot decision grace G (D-10 A): one capture pacing interval plus the
-/// conversion bound, capped at two slot intervals.
-fn decision_grace(worker: &WorkerSession, fps: u32) -> i64 {
-    let micros = |duration: Duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX);
-    let two_slots = 2 * 1_000_000 / i64::from(fps);
-    micros(monitor::capture_interval(worker)).saturating_add(micros(monitor::CONVERSION_DEADLINE).min(two_slots))
 }
 
 /// One health row per hardware encoder candidate rejected by a selection (V4).
@@ -566,7 +557,7 @@ fn capture_probe(
 
 fn record(
     monitor: &SelectedMonitor, layout: &AttemptLayout, frames: &Frames, lane: &Lane,
-    mut policy: super::context::MediaPolicy, mut capture_geometry: CaptureGeometry, wake: &channel::Wake,
+    mut policy: super::context::MediaPolicy, mut capture_geometry: CaptureGeometry, wake: &Arc<channel::Wake>,
     mut receive: channel::Receiver<Observation>, mut changes: channel::Receiver<monitor::FormatRequest>, withdrawals: channel::Receiver<Withdrawal>,
     mut prefix: super::pipeline::InputPrefix, mut marks: slots::CaptureMarks, encoder: encoder::Encoder, mut geometry: Geometry,
     summary: &mut MonitorVideo, loss: VideoLoss<'_>, evidence: &slots::Evidence,
@@ -599,13 +590,13 @@ fn record(
         let timeline = slots::Timeline::new(origin, fps)?.with_first(progress.next);
         let initial = power.receive();
         let mut state = Video {
+            #[cfg(test)] fixture_now: None,
             power: &mut power, input_prefix: &mut prefix, finish, id, worker, layout, frames, lane, policy: &mut policy, capture_geometry: &mut capture_geometry, changes: &mut changes, change: None, change_ready: false,
             marks: &mut marks, evidence, loss, timeline,
             opening: start.boundary, cutoff: None,
             selection: Selection {
                 receive: &mut receive, wake, future: future.take(), candidate: None, previous: None, missing: false,
             },
-            grace: decision_grace(worker, fps),
             suspends: SuspendWatch::new(initial),
             outstanding: VecDeque::with_capacity(4), headers: h264::Headers::default(), current: None,
             force_pending: false, summary: &mut *summary, geometry: geometry.clone(),
@@ -807,7 +798,11 @@ impl encode::EncodeOwner for Video<'_> {
         [self.id.0 as u64, self.opening.epoch.0, slot]
     }
 
-    fn wait_for_work(&self, timeout: Duration) { self.selection.wait(Some(Instant::now() + timeout)); }
+    fn codec_wake(&self) -> Arc<channel::Wake> { self.selection.wake.clone() }
+
+    fn owner_deadline(&mut self) -> Option<Instant> {
+        self.cutoff.and_then(|_| self.segment_deadline())
+    }
 
     fn observe_admission(&mut self) -> Result<bool, ProbeError> {
         self.intake()?;
@@ -904,11 +899,6 @@ impl encode::EncodeOwner for Video<'_> {
         if let Some(error) = source_error.into_inner() {
             return Err(self.policy.live.as_ref().ok_or_else(|| unavailable("Missing live source authority"))?.failure(error));
         }
-        // Decide when a later slot's frame arrived or the grace elapsed (D-10 A).
-        let decision_due = SessionTimeUs(end.0.saturating_add(self.grace));
-        if cutoff.is_none() && self.selection.future.is_none() && !self.selection.missing && at < decision_due {
-            return Ok(encode::Next::Wait);
-        }
         let fresh = self.selection.candidate.take();
         let repeated = fresh.is_none();
         let captured = fresh.as_ref().map(|frame| frame.metadata.recv_t_us);
@@ -923,13 +913,10 @@ impl encode::EncodeOwner for Video<'_> {
             (repeated && source.is_some()).then(|| self.evidence.late(slot.index)));
         row.limit_coverage(end);
         self.progress.next = self.progress.next.checked_add(1).ok_or_else(|| unavailable("The video slot count overflowed"))?;
-        // Capture eligibility does not authorize displaying that picture through
-        // a known foreground gap. Keep its provenance/selection for later allowed
-        // slots, but close the encoded prefix and suppress this entire slot.
-        self.classify(&mut row, decision, display_allowed, geometry.is_some(), decision_due, expiry, repeated);
+        self.classify(&mut row, decision, display_allowed, geometry.is_some(), expiry, repeated);
         if row.reason.is_some() {
             self.stage_slot(row)?;
-            return Ok(encode::Next::Wait);
+            return Ok(encode::Next::Advance);
         }
         self.submit_slot(row, slot, cutoff)
     
@@ -1019,7 +1006,7 @@ impl encode::EncodeOwner for Video<'_> {
                     configured_peak_bitrate: format.bitrate(),
                     configured_mean_bitrate: format.mean_bitrate(),
                     capacity: capacity_for(format.fps),
-                    slot_decision_grace_us: self.grace.unsigned_abs(),
+                    slot_decision_grace_us: 0,
                     rejected_encoders: self.rejected_encoders.clone(),
                 };
                 self.current = Some(Segment::open(id, row.pts_us, pts, encoding, mp4::Recording::open(&media, &path)?));
@@ -1086,6 +1073,8 @@ impl Video<'_> {
             self.cutoff = Some(boundary);
             return Ok(EpochAdmission::Closed(boundary));
         }
+        #[cfg(test)]
+        if let Some(at) = self.fixture_now { return Ok(EpochAdmission::Open(at)); }
         let now = clock::qpc()?;
         if now < self.opening.qpc { return Err(unavailable("QPC moved backward before the opening boundary")); }
         Ok(EpochAdmission::Open(self.clock.time(now)?))
@@ -1107,7 +1096,8 @@ impl Video<'_> {
         let decision = match self.admission(ADMISSION_UNCLOSED)? {
             EpochAdmission::Open(now) => {
                 if now < slot.end {
-                    return Ok(ControlFlow::Break(encode::Next::Wait));
+                    let remaining = Duration::from_micros(slot.end.0.saturating_sub(now.0).unsigned_abs());
+                    return Ok(ControlFlow::Break(encode::Next::Wait(Some(Instant::now() + remaining))));
                 }
                 SlotDecision { slot, at: now, end: slot.end, cutoff: None }
             }
@@ -1124,20 +1114,22 @@ impl Video<'_> {
     /// Record why a decided slot has no encoded picture, if it has none.
     fn classify(
         &mut self, row: &mut slots::Row, decision: SlotDecision, approved: bool, geometry_known: bool,
-        decision_due: SessionTimeUs, expiry: SessionTimeUs, repeated: bool,
+        expiry: SessionTimeUs, repeated: bool,
     ) {
         let SlotDecision { slot, at, cutoff, .. } = decision;
         if !approved {
+            // An admitted picture can repeat only within this uninterrupted run.
+            self.selection.previous = None;
             self.summary.approval_suppressed += 1;
             row.withdraw(slots::Missing::ApprovalSuppressed);
         } else if !geometry_known || (self.selection.missing && cutoff.is_none()) {
             row.miss(slots::Missing::CaptureUnavailable);
-        } else if !self.elevated && decision_due.0 < at.0.saturating_sub(slot.end.0 - slot.start.0)
+        } else if !self.elevated && slot.end.0 < at.0.saturating_sub(slot.end.0 - slot.start.0)
             || self.elevated && at > expiry
         {
 
         #[cfg(feature = "dev-log")]
-        crate::platform::windows::video_diagnostics::owner_record(crate::platform::windows::video_diagnostics::Stage::VideoLate, Duration::from_micros(at.0.saturating_sub(decision_due.0).max(0) as u64), [self.id.0 as u64, self.opening.epoch.0, slot.index]);
+        crate::platform::windows::video_diagnostics::owner_record(crate::platform::windows::video_diagnostics::Stage::VideoLate, Duration::from_micros(at.0.saturating_sub(slot.end.0).max(0) as u64), [self.id.0 as u64, self.opening.epoch.0, slot.index]);
             row.miss(slots::Missing::QueuePressure);
         } else if repeated && let Some(pressure) = self.evidence.pressure(slot.index) {
             #[cfg(feature = "dev-log")]
@@ -1346,14 +1338,14 @@ impl Video<'_> {
                 row.late = Some(self.evidence.late(row.slot));
             }
             if !row.encoded { row.published_t_us = Some(self.clock.time(clock::qpc()?)?); }
-            row.decision_grace_us = Some(self.grace.unsigned_abs());
+            row.decision_grace_us = Some(0);
             let (epoch, encoded, reason, pts) = (row.admission_epoch, row.encoded, row.reason, row.pts_us);
             let (repeated, late) = (row.repeated == Some(true), row.late == Some(true));
             rows.push(row);
             publication.published_through += 1;
             self.summary.slots += 1;
             let present = reason.is_none_or(|reason| !matches!(reason, slots::Missing::MonitorMissing | slots::Missing::ApprovalSuppressed));
-            self.summary.note_interval(epoch, present, encoded, pts, self.grace);
+            self.summary.note_interval(epoch, present, encoded, pts, 0);
             let counts = &mut self.summary.counters;
             if let Some(reason) = reason {
                 *counts.missing_by_reason.entry(reason).or_default() += 1;
@@ -1431,8 +1423,8 @@ impl Video<'_> {
         }
         if Instant::now() >= self.withdrawals.cleanup_at {
             let now = self.clock.time(clock::qpc()?)?;
-            let period = super::live_repair::CLEANUP_PERIOD;
-            self.withdrawals.active.expire(SessionTimeUs(now.0.saturating_sub(period.as_micros() as i64)));
+            let period = super::live_repair::CLEANUP_INTERVAL;
+            self.withdrawals.active.expire(super::live_repair::cleanup_before(now));
             self.withdrawals.cleanup_at = Instant::now() + period;
         }
         Ok(())
@@ -1610,6 +1602,22 @@ mod ordinary_closing_tests {
     }
 
     fn retained_picture(during_staging: bool, harmless: bool, elevated: bool) {
+        picture_fixture(during_staging, harmless, elevated, None);
+    }
+
+    #[test]
+    fn r17_cleanup_preserves_video_rotation() {
+        assert_eq!(ROTATION_US, 60_000_000);
+    }
+
+    #[test]
+    fn r17_video_event_open_slot_without_successor() {
+        for fps in [15, 30, 60] {
+            picture_fixture(false, false, false, Some(fps));
+        }
+    }
+
+    fn picture_fixture(during_staging: bool, harmless: bool, elevated: bool, open_fps: Option<u32>) {
         use super::super::encode::EncodeOwner;
         use crate::capture::frame::{CaptureColor, FrameExtent, MonitorGeometry};
         use crate::protocol::{CaptureEpoch, FrameId, GeometryEpoch, GeometryId, PhysicalRect};
@@ -1623,7 +1631,11 @@ mod ordinary_closing_tests {
         let mut prefix = worker.pipeline_notify().connect_video_prefix(id).unwrap();
         let close_at = |time| worker.fixture_boundary(Receipt { clock, qpc: QpcTick(time),
             boundary: AdmissionBoundary { time: SessionTimeUs(time), qpc: QpcTick(time), ..opening }, tick_anchor: None }, true);
-        close_at(66_666);
+        if open_fps.is_some() {
+            worker.fixture_boundary(Receipt { clock, qpc: opening.qpc, boundary: opening, tick_anchor: None }, false);
+        } else {
+            close_at(66_666);
+        }
         let policy = FramePolicy::default();
         let foreground = WindowProcess { window: WindowId(1), thread: NonZeroU32::MIN,
             process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 } };
@@ -1657,9 +1669,10 @@ mod ordinary_closing_tests {
         let (_change, mut changes) = channel::channel(Default::default());
         let (probe, _probes) = channel::channel(Default::default());
         let loss = VideoLoss { worker: &worker, id, probes: &probe, reports: None };
-        let capacity = capacity_for(30);
+        let fps = open_fps.unwrap_or(30);
+        let capacity = capacity_for(fps);
         let evidence = slots::Evidence::new(capacity.staged_slots);
-        let timeline = slots::Timeline::new(SessionTimeUs(0), 30).map_err(|error| error.to_error(FailureComponent::Video)).unwrap();
+        let timeline = slots::Timeline::new(SessionTimeUs(0), fps).map_err(|error| error.to_error(FailureComponent::Video)).unwrap();
         let prior_slot = timeline.slot(0).map_err(|error| error.to_error(FailureComponent::Video)).unwrap();
         let prior = slots::Row::pending(id, opening.epoch, prior_slot, SessionTimeUs(0), SessionTimeUs(0),
             Some(slots::Source { metadata: &previous.metadata, change: None, repeated: false }), None);
@@ -1668,7 +1681,7 @@ mod ordinary_closing_tests {
         publication.begin_epoch(0, opening, &lane.mark);
         publication.staged.insert(0, prior.clone());
         let mut progress = Progress { next: 1, ..Progress::default() };
-        let mut summary: MonitorVideo = serde_json::from_value(serde_json::json!({"monitor":1,"fps":30,"degraded":false,
+        let mut summary: MonitorVideo = serde_json::from_value(serde_json::json!({"monitor":1,"fps":fps,"degraded":false,
             "slots":0,"encoded":0,"approval_suppressed":0,"unavailable":false,"segments":[]})).unwrap();
         let geometry_video = Geometry { display_id:"fixture".into(), desktop_rect:[0,0,2,2],source_size:[2,2],video_size:[2,2],content_rect:None,video_scale:None };
         let (withdraw, withdrawal_input) = channel::channel(Default::default());
@@ -1678,7 +1691,7 @@ mod ordinary_closing_tests {
         let mut updates = policy.connect_media(Default::default());
         let mut power = worker.power().monitor(id, true).unwrap();
         let initial = power.receive();
-        let mut state = Video { power: &mut power, policy: &mut updates, input_prefix: &mut prefix, finish: &finish, id, worker: &worker, layout: &layout, frames: &frames, lane,
+        let mut state = Video { fixture_now: None, power: &mut power, policy: &mut updates, input_prefix: &mut prefix, finish: &finish, id, worker: &worker, layout: &layout, frames: &frames, lane,
             capture_geometry: &mut capture_geometry, changes: &mut changes, change: None, change_ready: false, marks: &mut slots::CaptureMarks { receive: channel::channel(Default::default()).1, future: None }, evidence: &evidence, loss,
             timeline, opening, cutoff: None, selection: Selection { receive: &mut receive, wake: &wake, future: None, candidate: None, previous: Some(previous), missing: false },
             outstanding: VecDeque::from([RecordedSlot { slot: prior.slot, pts: 0, duration: prior_slot.duration(None).map_err(|error| error.to_error(FailureComponent::Video)).unwrap(), forced: true }]),
@@ -1686,7 +1699,51 @@ mod ordinary_closing_tests {
             publication: &mut publication, progress: &mut progress, clock,
             preserve_rotation_part: true, approval_break: false,
             withdrawals: &mut withdrawals, elevated, geometry: geometry_video, encoding: None, rejected_encoders: Vec::new(),
-            capacity, grace: 66_666, suspends: SuspendWatch::new(initial) };
+            capacity, suspends: SuspendWatch::new(initial) };
+        if open_fps.is_some() {
+            let slot = timeline.slot(1).unwrap_or_else(|e| panic!("{e}"));
+            let second = timeline.slot(2).unwrap_or_else(|e| panic!("{e}"));
+            let mut frame = state.selection.previous.clone().unwrap();
+            let newest = SessionTimeUs(slot.end.0 - 3);
+            for (seq, at) in [(2, slot.start), (3, newest)] {
+                frame.metadata.id.sequence = crate::protocol::FrameSequence(seq);
+                frame.metadata.source_t_us = at;
+                frame.metadata.recv_t_us = at;
+                frame.available = SessionTimeUs(at.0 + 1);
+                _send.send(frame.clone());
+            }
+            state.fixture_now = Some(SessionTimeUs(slot.end.0 - 1));
+            assert!(matches!(state.next_frame(), Ok(encode::Next::Wait(Some(_)))));
+            assert_eq!(state.progress.next, 1);
+            state.fixture_now = Some(slot.end);
+            let encode::Next::Frame(picture) = state.next_frame().unwrap_or_else(|e| panic!("{e}"))
+                else { panic!("slot waited for a future frame at {fps} fps") };
+            assert_eq!(picture.pts, slot.pts().unwrap_or_else(|e| panic!("{e}")));
+            let row = &state.publication.staged[&1];
+            assert_eq!(row.source_t_us, Some(newest));
+            assert_eq!(row.repeated, Some(false));
+            assert_eq!(row.slot_decided_t_us, slot.end);
+            assert!(state.selection.future.is_none());
+
+            // A conversion from the closed slot arrives after its decision.
+            frame.metadata.id.sequence = crate::protocol::FrameSequence(4);
+            frame.metadata.source_t_us = SessionTimeUs(slot.end.0 - 1);
+            frame.metadata.recv_t_us = frame.metadata.source_t_us;
+            frame.available = SessionTimeUs(slot.end.0 + 1);
+            _send.send(frame);
+            state.fixture_now = Some(second.end);
+            let encode::Next::Frame(repeat) = state.next_frame().unwrap_or_else(|e| panic!("{e}"))
+                else { panic!("empty slot waited for a successor at {fps} fps") };
+            assert_eq!(repeat.pts, second.pts().unwrap_or_else(|e| panic!("{e}")));
+            let row = &state.publication.staged[&2];
+            assert_eq!(row.repeated, Some(true));
+            assert_eq!(row.source_t_us, Some(newest));
+            assert_eq!(row.slot_decided_t_us, second.end);
+            assert_eq!(state.summary.counters.arrived_after_decision, 1);
+            eprintln!("PERF_LAST phase=video_event_slot scope=synthetic fps={fps} fresh=1 repeated=1 late=1 added_us={}",
+                row.slot_decided_t_us.0 - second.end.0);
+            return;
+        }
         if harmless {
             if elevated { assert_ne!(generation, Some(publish_visit(2))); }
             else { policy.observe_foreground_proof(Some(foreground), 1); }
@@ -1695,12 +1752,13 @@ mod ordinary_closing_tests {
             assert_eq!(state.publication.staged[&state.outstanding.back().unwrap().slot].source_t_us, Some(SessionTimeUs(0)));
             return;
         }
+        let mut fresh = state.selection.previous.clone().unwrap();
         policy.foreground_unavailable_at(Some(SessionTimeUs(35_000)));
         assert!(matches!(state.next_frame().map_err(|error| error.to_error(FailureComponent::Video)).unwrap(), encode::Next::DrainPrefix));
         state.prefix_drained().map_err(|error| error.to_error(FailureComponent::Video)).unwrap();
         assert!(state.outstanding.is_empty());
         assert!(!state.force_pending && !state.preserve_rotation_part && !state.approval_break);
-        assert!(matches!(state.next_frame().map_err(|error| error.to_error(FailureComponent::Video)).unwrap(), encode::Next::Wait));
+        assert!(matches!(state.next_frame().map_err(|error| error.to_error(FailureComponent::Video)).unwrap(), encode::Next::Advance));
         let mut rows = Vec::new();
         while let Ok(packet) = resolved.try_recv() { rows.extend(packet.rows); }
         let mut rows = rows.into_iter();
@@ -1709,40 +1767,54 @@ mod ordinary_closing_tests {
         let gap = rows.next().unwrap();
         assert_eq!(gap.reason, Some(slots::Missing::ApprovalSuppressed));
         assert!(!gap.encoded && gap.frame_id.is_none());
-        assert!(state.selection.previous.is_some(), "source eligibility survives a display gap");
+        assert!(state.selection.previous.is_none());
         close_at(100_000);
         policy.publish(Some(foreground), SessionTimeUs(65_000), opening, false);
+        assert!(matches!(state.next_frame().unwrap_or_else(|e| panic!("{e}")), encode::Next::Advance));
+        let empty = resolved.try_recv().unwrap();
+        assert_eq!(empty.rows[0].reason, Some(slots::Missing::BeforeFirstFrame));
+        assert!(empty.rows[0].frame_id.is_none());
+        let slot = timeline.slot(3).unwrap_or_else(|e| panic!("{e}"));
+        close_at(slot.end.0);
+        let at = SessionTimeUs(slot.start.0 + 1);
+        fresh.metadata.id.sequence = crate::protocol::FrameSequence(2);
+        fresh.metadata.source_t_us = at;
+        fresh.metadata.recv_t_us = at;
+        fresh.available = SessionTimeUs(at.0 + 1);
         if during_staging {
+            state.selection.previous = Some(fresh);
             let frame = &state.selection.previous.as_ref().unwrap().metadata;
-            let slot = timeline.slot(2).unwrap_or_else(|e| panic!("{e}"));
             let row = slots::Row::pending(id, opening.epoch, slot, slot.end, slot.end,
-                Some(slots::Source { metadata: frame, change: None, repeated: true }), None);
+                Some(slots::Source { metadata: frame, change: None, repeated: false }), None);
             withdraw.send(Withdrawal { id: frame.id, captured: frame.source_t_us });
             let encode::Next::Frame(picture) = state.submit_slot(row, slot, None).unwrap_or_else(|e| panic!("{e}"))
                 else { panic!("expected retained encoder input") };
-            state.withdrawals.active.expire(SessionTimeUs(1));
+            state.withdrawals.active.expire(SessionTimeUs(at.0 + 1));
             assert!(state.withdraw_pending(picture.pts).unwrap_or_else(|e| panic!("{e}")));
             assert!(state.outstanding.is_empty());
             assert_eq!(resolved.try_recv().unwrap().rows[0].reason, Some(slots::Missing::ApprovalSuppressed));
             return;
         }
-        let encode::Next::Frame(picture) = state.next_frame().map_err(|error| error.to_error(FailureComponent::Video)).unwrap() else { panic!("allowed repeat must resume") };
+        _send.send(fresh);
+        let encode::Next::Frame(picture) = state.next_frame().map_err(|error| error.to_error(FailureComponent::Video)).unwrap() else { panic!("fresh picture must resume") };
         assert!(picture.force_idr, "the new permitted run must start independently");
         assert_eq!(state.outstanding.len(), 1);
-        assert_eq!(state.publication.staged[&state.outstanding.front().unwrap().slot].source_t_us, Some(SessionTimeUs(0)));
+        let resumed = &state.publication.staged[&state.outstanding.front().unwrap().slot];
+        assert_eq!(resumed.source_t_us, Some(at));
+        assert_eq!(resumed.repeated, Some(false));
         assert!(!state.withdraw_pending(picture.pts).unwrap_or_else(|e| panic!("{e}")));
         let source = state.publication.staged[&state.outstanding.back().unwrap().slot].frame_id.unwrap();
         withdraw.send(Withdrawal { id: crate::protocol::FrameId { sequence: crate::protocol::FrameSequence(source.sequence.0 + 1), ..source },
-            captured: SessionTimeUs(0) });
+            captured: at });
         assert!(!state.withdraw_pending(picture.pts).unwrap_or_else(|e| panic!("{e}")));
         assert!(!state.approval_break, "an unrelated withdrawal must preserve the open prefix");
-        withdraw.send(Withdrawal { id: source, captured: SessionTimeUs(0) });
+        withdraw.send(Withdrawal { id: source, captured: at });
         state.receive_withdrawals().unwrap_or_else(|e| panic!("{e}"));
-        state.withdrawals.active.expire(SessionTimeUs(1));
+        state.withdrawals.active.expire(SessionTimeUs(at.0 + 1));
         assert!(state.selection.previous.as_ref().unwrap().withdrawn);
         assert!(state.withdraw_pending(picture.pts).unwrap_or_else(|e| panic!("{e}")));
         assert!(state.approval_break && !state.force_pending && state.outstanding.is_empty());
-        let lost = resolved.try_recv().expect("withdrawn repeat");
+        let lost = resolved.try_recv().expect("withdrawn picture");
         assert_eq!(lost.rows.len(), 1);
         assert_eq!(lost.rows[0].reason, Some(slots::Missing::ApprovalSuppressed));
         assert!(lost.rows[0].frame_id.is_none());

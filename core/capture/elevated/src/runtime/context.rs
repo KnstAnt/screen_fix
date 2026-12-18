@@ -467,7 +467,7 @@ impl Worker {
         }
         let expected_revision = uia.revision.load(Acquire);
         let invalid = |_: uia::Request| {
-            let current = self.live(&job.pending) && uia.revision.load(Acquire) == expected_revision
+            let current = self.live(&job.pending) && (expected.is_none() || uia.revision.load(Acquire) == expected_revision)
                 && secondary.as_ref().is_none_or(|target| target.recheck(&self.grant.session().peer).is_ok())
                 && expected.is_none_or(|expected| FocusSnapshot::read(window).is_some_and(|now| now.focus == expected));
             (!current).then_some(ReadUnavailable::Stale)
@@ -498,7 +498,7 @@ impl Worker {
         }), Proof {
             target: secondary.clone(), focus: expected,
             point: match job.query { Query::Pointer { point, .. } => Some(point), _ => None },
-            automation: Some((Arc::clone(&uia.revision), expected_revision)),
+            automation: expected.map(|_| (Arc::clone(&uia.revision), expected_revision)),
         }, Some(positions))?;
         if editable && returned && let Some(focus) = focus {
             let subscription = Subscription { bound: job.pending.bound.clone(), read, focus: focus.focus, revision: expected_revision };

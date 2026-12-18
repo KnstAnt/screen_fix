@@ -60,6 +60,10 @@ pub(super) struct BoundFocus {
 }
 
 impl BoundFocus {
+    fn pointer(&self, stop: &Arc<Cancellation>) -> Self {
+        Self { native: None, abort: Arc::clone(stop), ..self.clone() }
+    }
+
     fn new(visit: VisitBinding, native: Option<FocusAtReceipt>, serial: u64) -> Result<Self> {
         Ok(Self { visit, native, serial, abort: Arc::new(Cancellation::new()?) })
     }
@@ -264,9 +268,18 @@ impl Grant {
 
     pub(super) fn stop_event(&self) -> &Handle { self.stop.handle() }
 
+    pub(super) fn pointer_scope(&self, focus: &BoundFocus) -> BoundFocus {
+        focus.pointer(&self.stop)
+    }
+
     pub(super) fn qualify_egress(&self, focus: &BoundFocus, held: bool) -> bool {
-        let visit = focus.visit;
+        let mut visit = focus.visit;
         let abort = &focus.abort;
+        if Arc::ptr_eq(abort, &self.stop) {
+            // A suspended grant cannot deliver a point or report a new target failure.
+            if self.phase.load() != Phase::Active { return false; }
+            visit.focus_revision = self.hook_revision.load(Acquire);
+        }
         if self.stopped() || abort.check().is_err() { return false; }
         let checked = self.read_open_focus(held, focus.native);
         if matches!(checked, Err(Failure::TargetChanged | Failure::TokenIdentity(_) | Failure::ProcessIdentity))
@@ -693,5 +706,40 @@ pub(super) mod report_order_tests {
         assert!(progress.witness_lost());
         progress.rebind(visit);
         assert!(progress.earliest.is_none());
+    }
+
+    #[test]
+    fn r17_ctx10_elevated_focus_and_grant() {
+        // Model the two scopes with the existing cancellation primitive.
+        // No live UAC, activation, lease renewal or IPC is simulated here.
+        let original = binding();
+        for end in ["focus","grant","epoch","foreground","witness","pause","stop"] {
+            let focus = BoundFocus::new(original,None,1).unwrap();
+            let pending = focus.clone();
+            let grant = Arc::new(Cancellation::new().unwrap());
+            let pointer = focus.pointer(&grant);
+            let mut next = original;
+            next.focus_generation = FocusGeneration(2);
+            next.focus_revision += 1;
+            match end {
+                "grant" => next.grant = NonZeroU64::new(2).unwrap(),
+                "epoch" => next.epoch = AdmissionEpoch(2),
+                "foreground" => next.foreground.window = WindowId(2),
+                "witness" => next.witness_revision += 1,
+                "pause" | "stop" => grant.cancel(),
+                _ => {}
+            }
+            assert!(pending.abort.check().is_ok());
+            // suspend_focus cancels this shared bound in the current helper.
+            focus.abort.cancel();
+            let current = pending.abort.check().is_ok();
+            let candidate = pointer.abort.check().is_ok() && next == (VisitBinding {
+                focus_generation: next.focus_generation, focus_revision: next.focus_revision, ..pending.visit
+            });
+            assert!(!current);
+            assert_eq!(candidate,end=="focus");
+            assert_eq!(pending.visit,original);
+            eprintln!("PERF_LAST phase=ctx10_elevated scope=modeled end={end} current={current} split={candidate}");
+        }
     }
 }

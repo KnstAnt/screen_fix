@@ -248,14 +248,16 @@ fn r17_motion_stream_transition_latency() {
             let h = if period == 8000 { vec![BASE,BASE+8000,BASE+16000,BASE+24000] }
                 else { vec![BASE+3100] };
             let r: Vec<_> = (0..4).map(|i| (if period == 8000 { BASE+24100 } else { BASE+i*period },1)).collect();
+            let baseline = [0,1,2,3].map(|step| {
+                let t = BASE+step*period+500;
+                let reference = replay(Current, &[], &[], Some((t,key))).press_bound.unwrap();
+                assert_eq!(reference, t+100+1);
+                (t, reference)
+            });
             for mode in MODES {
                 let mut worst = 0;
-                for step in 0..4 {
-                    let t = BASE+step*period+500;
-                    let press = Some((t,key));
-                    let reference = replay(Current, &[], &[], press).press_bound.unwrap();
-                    assert_eq!(reference, t+100+1);
-                    let ready = replay(mode, &r, &h, press).press_bound.unwrap();
+                for (step, &(t,reference)) in baseline.iter().enumerate() {
+                    let ready = replay(mode, &r, &h, Some((t,key))).press_bound.unwrap();
                     assert_eq!(ready, reference, "{case} {mode:?} key={key} step={step}");
                     worst = worst.max(ready-t);
                 }

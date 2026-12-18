@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     capture::{
-        input::{Action, WheelAxis, HeldInput, InputGap, PendingInput, PointerEvidence, ProvisionalInputChange},
+        input::{Action, WheelAxis, HeldInput, PendingInput, PointerEvidence, ProvisionalInputChange},
         observation::{ProvisionalInputKind, ProvisionalInputObservation},
     },
     package::outcome::LossReason,
@@ -97,18 +97,6 @@ impl ProvisionalRequests {
             endpoint.input_progress(certified, input_live);
         }
         self.rows.advance(certified);
-    }
-
-    fn mark_action(&self, at: SessionTimeUs, monitor: Option<MonitorId>, kind: ProvisionalInputKind) {
-        if kind == ProvisionalInputKind::PreMotion { return; }
-        if let Some(id) = monitor {
-            if let Some(endpoint) = self.endpoints.get(&id) { endpoint.action(at); }
-            return;
-        }
-        // Unknown routing cannot certify quiet on any selected monitor.
-        for endpoint in self.endpoints.values() {
-            endpoint.action(at);
-        }
     }
 
     pub(super) fn activity(&self, at: SessionTimeUs) {
@@ -204,7 +192,6 @@ impl ProvisionalRequests {
             if let Some(id) = id { self.resolve(id); }
             return None;
         }
-        self.mark_action(time.source_t_us.unwrap_or(at), monitor, kind);
         let Some(mut entry) = id.and_then(|id| self.pending.remove(&id)) else {
             for _ in 0..stills::trigger_rows(kind) {
                 self.rows.note_loss(at, LossReason::RetentionUnavailable);
@@ -240,13 +227,9 @@ impl ProvisionalRequests {
         // Only the admitted action reaches completion. Hooks have no raw receipt proof.
         request.foreground_at_receipt = Some(proof);
         request.device = device;
-        let primary = monitor;
         let targets = std::iter::once((monitor, geometry, rows))
             .chain(entry.additional.into_iter().map(|(monitor, target, rows)| (Some(monitor), target, rows)));
         for (monitor, target, rows) in targets {
-            if monitor != primary {
-                self.mark_action(time.source_t_us.unwrap_or(at), monitor, kind);
-            }
             request.geometry = target;
             let Evidence::Observed(id) = target else {
                 if !entry.source_ready { continue; }
@@ -322,12 +305,6 @@ impl ProvisionalRequests {
         #[cfg(feature = "dev-log")]
         if _entry.is_some_and(|e| e.envelope.kind == ProvisionalInputKind::PreMotion && e.rows.is_some()) {
             self.motion_log.retired += 1;
-        }
-    }
-
-    pub(super) fn note_gap(&mut self, gap: InputGap) {
-        for endpoint in self.endpoints.values() {
-            endpoint.action(gap.last());
         }
     }
 

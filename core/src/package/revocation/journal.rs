@@ -421,6 +421,13 @@ impl Provisional<Observation> {
     }
 }
 impl<T: JournalRecord> Sealed<T> {
+    /// The owner appends only. After a successful seal, the same writer
+    /// and complete prefix identify the exact input already processed.
+    pub(crate) fn matches_prefix(&self, prefix: &Provisional<T>) -> io::Result<bool> {
+        self.check()?;
+        Ok(Arc::ptr_eq(&self.failed, &prefix.records.failed) && self.path == prefix.records.path
+            && self.revision == prefix.revision() && std::fs::metadata(&self.path)?.len() == prefix.bytes)
+    }
     #[cfg(feature = "dev-log")]
     pub(crate) fn source_bytes(&self) -> Option<u64> { std::fs::metadata(&self.path).ok().map(|m| m.len()) }
     pub fn revision(&self) -> u64 { self.revision }

@@ -52,8 +52,6 @@ A click-through, non-activating native indicator shows recording status on the f
 
 For developer verification of save-linked stills (M1-08), build the desktop with `cargo build -p screen-fix --features fixture-save`. While recording, the main window then shows **Confirm fixture save** and **Confirm final fixture save**. Each calls the trusted in-process `SessionHandle::confirm_fixture_save` seam for the approved executable, routed by the approved window geometry, and shows the returned save ID or error. The feature is off by default, and builds without it contain no save producer.
 
-Core tests use `cargo test -p screen-fix-core`. The package flag is required because the workspace default member is the desktop crate. The tests are a minimal set: golden byte tests of journal rows, `validate_gates` on a synthetic attempt and `FramePolicy` unit tests. There are no fixture packages.
-
 To exit during startup or recording, close the main window to request Stop. The window closes automatically after Stop and any resulting error report, including for incomplete attempts. You can close a displayed incomplete result directly. Choose **Acknowledge incomplete recording** only to enable another attempt in the same session. An indicator failure stops recording and reports the UI failure without discarding the backend result. Diagnostic reports use the selected output directory.
 
 Stop allows up to 10 seconds for normal finalization. If the deadline expires before the owner is authorized to publish the complete manifest, the recorder reports a timeout and the attempt stays incomplete. If authorization was obtained in time, the recorder shows **Final publication pending** while Windows finishes the atomic replacement. The same attempt stays active and holds the recording lease. The final result reflects the Windows response, with a native error in diagnostics if publication fails. An already recorded required-source failure remains the primary reason if Stop later times out. The retained failed-attempt path and verified-frame count require confirmed manifest publication. Windows shutdown and suspend retain their shorter waits.
@@ -61,6 +59,70 @@ Stop allows up to 10 seconds for normal finalization. If the deadline expires be
 The [persistent controller](doc/SCREEN_FIX_M1_SPEC_ADDENDUM.md#controller-and-hotkeys) in core/src/platform/windows/controller.rs handles native hotkeys while idle and during attempts. It takes the ready configuration at Start. The selected ordinary or elevated source supplies Input. One capture thread services the monitor pools, the CPU buffer owner selects stills, each video thread encodes one monitor, and the PNG worker receives packed pixels. The journal owner joins delivered results. The controller owns the final Complete decision.
 
 Executable version resources are an optional snapshot of approved files read by the startup coordinator before capture starts. Window records label this provenance as `approved_file_at_startup`; it does not prove the version of a loaded process image. During capture, alternative executable path spellings are resolved by one separate owner with 64 bounded pending requests. Unknown approval remains private. An asynchronous positive result admits only receipts at or after its QPC confirmation boundary. Resolution failure or a pending wait exceeding two seconds is diagnosed; no replacement owner is started while the old one still holds a native call. Executable selection uses the existing setup worker, so path resolution does not block the desktop UI.
+
+## Running tests
+
+Run these commands from the workspace root in PowerShell on Windows with the MSVC Rust toolchain. Plain `cargo test` selects the desktop crate. Use `--workspace` for the whole project. Both runs below skip tests marked `#[ignore]`.
+
+```powershell
+cargo test --workspace --release --no-fail-fast -- --test-threads=1
+cargo test --workspace --release --no-fail-fast --features screen-fix-core/dev-log,screen-fix/dev-log -- --test-threads=1
+```
+
+For Stop repair and video reopening, run the following synthetic checks. On an unchanged recording look for `same_prefix=true`, `rewritten=false` on `stage_video` and `temporary_files=0` on `stage_stills`. A newly accepted foreground event still triggers comparison.
+
+~~~powershell
+cargo test -p screen-fix-core --release --lib --features dev-log -- r17_stop_ package::revocation::repair_tests platform::windows::repair::tests ordinary_closing_tests --nocapture --test-threads=1
+~~~
+
+For Settled, run the following command on Windows. The eight comparisons call the production selector. Legacy reproduces the former shared reset in the test driver. Next uses the new behavior directly. Three additional tests cover delayed openings, batched scores and a pending comparison. CPU pressure uses the real pool with simulated PNG completion.
+
+```powershell
+cargo test -p screen-fix-core --release --lib --features dev-log -- r17_settled_compare r17_settled_gap r17_stills_packet_ r17_scroll_248_retention stills::settle::tests stills::deadlines::tests r17_click_237_reported_gap --nocapture --test-threads=1
+```
+
+For the 10-second cleanup schedule and inclusive 60-second revocation window, run the following synthetic tests. They cover publication before and after the age boundary, Context without UIA, Pause, Resume, Stop, withdrawals and the independent video rotation period.
+
+~~~powershell
+cargo test -p screen-fix-core --release --lib --features dev-log -- r17_cleanup_ r17_id_only_minute_schedule package::journal::tests r17_stills_minute r17_settled_gap_minute_policy_retention withdrawal_age_limit_applies_before_the_first_sweep accepted_withdrawal_must_survive_sweep --nocapture --test-threads=1
+~~~
+
+For a focused check, pick the relevant command. The first covers journal writes, CaptureHealth, Stills completion packets, the minute buffer and Settled corrections. The next two exercise native observation and the elevated helper.
+
+```powershell
+cargo test -p screen-fix-core --release --lib --features dev-log -- package::journal::tests still_rows::tests r17_stills_packet_ r17_settled_gap --nocapture --test-threads=1
+cargo test -p screen-fix-native-observation --release --lib --features context -- --nocapture --test-threads=1
+cargo test -p screen-fix-elevated --release --lib -- --nocapture --test-threads=1
+```
+
+For synthetic input matching or collector checks, run the corresponding script command. Each saves its own log.
+
+```powershell
+.\tools\test-r17-joint.ps1 -Log .\joint.log
+.\tools\test-r17-joint.ps1 -Collector -Log .\collector.log
+```
+
+### Interactive and stress runs
+
+Use a test desktop without sensitive content. The native SequenceMulti comparison observes real input through the helper and IPC. Follow the prompts for two 12-second passes using clicks, Shift and scrolling.
+
+```powershell
+.\tools\test-r17-joint.ps1 -SequenceMulti -Native -Log .\joint-native.log
+```
+
+The event pipeline script runs both workspace configurations, builds the recorder and runs selected ignored fixtures. It requires an interactive Windows desktop, D3D11 and Media Foundation. Some fixtures require user actions. Choose one command. The stress run includes the regular stages and adds GPU, PNG, video and long-history workloads with substantial memory and disk usage. Check the timestamped `event-pipeline-*.log` in the workspace root for failed or blocked stages.
+
+```powershell
+.\tools\test-event-pipeline.ps1
+.\tools\test-event-pipeline.ps1 -Stress
+```
+
+To list ignored fixtures without running them, use the same features as the pipeline.
+
+```powershell
+cargo test -p screen-fix-core --release --lib --features dev-log -- --ignored --list
+cargo test -p screen-fix-native-observation --release --lib --features context -- --ignored --list
+```
 
 ## Output and inspection
 
@@ -121,3 +183,12 @@ The [Windows technical specification](<doc/Intercall Recorder technical spec v1 
 The included source revisions were reviewed statically. Windows compilation, execution, signing, installation and hardware validation remain unverified.
 
 See [architecture](doc/SCREEN_FIX_ARCHITECTURE.md) for Stop, repair and verification.
+
+### CTX-10 and Stills packet regression (Windows)
+
+Run from the workspace root. The synthetic replay covers clicks 232 and 603, scoped withdrawal, the original Input link, FIFO publication and Stop. It does not exercise a live UIA provider.
+
+```powershell
+cargo test -p screen-fix-core --release --lib --features dev-log -- r17_ctx10_ package::journal::tests r17_stills_packet_ r17_settled_gap_ --nocapture --test-threads=1
+cargo test -p screen-fix-elevated --release --lib -- --nocapture --test-threads=1
+```

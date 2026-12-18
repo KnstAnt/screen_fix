@@ -191,6 +191,7 @@ struct DeliveredInput {
     start: QpcTick,
     end: QpcTick,
     cut: Option<QpcTick>,
+    focus_cut: Option<QpcTick>,
 }
 
 impl VisitCoverage {
@@ -205,12 +206,18 @@ impl VisitCoverage {
             // The new opening owns its first tick even if the old proof extended past it.
             last.end = last.end.min(start);
         }
-        history.push(DeliveredInput { visit, start, end, cut: None });
+        history.push(DeliveredInput { visit, start, end, cut: None, focus_cut: None });
     }
 
     pub(in crate::platform::windows) fn restrict_input(&self, visit: VisitBinding, before: QpcTick) {
         if let Some(span) = self.input.borrow_mut().iter_mut().rev().find(|span| span.visit == visit) {
             keep_earlier(&mut span.cut, before);
+        }
+    }
+
+    pub(in crate::platform::windows) fn restrict_focus_input(&self, visit: VisitBinding, before: QpcTick) {
+        if let Some(span) = self.input.borrow_mut().iter_mut().rev().find(|span| span.visit == visit) {
+            keep_earlier(&mut span.focus_cut, before);
         }
     }
 
@@ -227,16 +234,19 @@ impl VisitCoverage {
     {
         let mut cuts = Vec::new();
         for span in self.input.borrow().iter() {
-            let Some(cut) = span.cut else { continue };
-            let first = cut.max(span.start);
-            if first >= span.end { continue; }
-            // Each stored receipt k covers [k,k+1) us. Include the bucket
-            // of the last covered tick, not the bucket of the exclusive end.
-            let last = clock.time(QpcTick(span.end.0 - 1))?;
-            let end = last.0.checked_add(1).ok_or(crate::protocol::ClockRangeError::OutOfRange)?;
-            cuts.push(crate::package::journal::InputRange {
-                keys_only: false, epoch: span.visit.epoch, start: clock.time(first)?, end: SessionTimeUs(end),
-            });
+            for (bound, keys_only) in [(span.cut, false), (span.focus_cut, true)] {
+                let Some(cut) = bound else { continue };
+                if keys_only && span.cut.is_some_and(|full| full <= cut) { continue; }
+                let first = cut.max(span.start);
+                if first >= span.end { continue; }
+                // Each stored receipt k covers [k,k+1) us. Include the bucket
+                // of the last covered tick, not the bucket of the exclusive end.
+                let last = clock.time(QpcTick(span.end.0 - 1))?;
+                let end = last.0.checked_add(1).ok_or(crate::protocol::ClockRangeError::OutOfRange)?;
+                cuts.push(crate::package::journal::InputRange {
+                    keys_only, epoch: span.visit.epoch, start: clock.time(first)?, end: SessionTimeUs(end),
+                });
+            }
         }
         Ok(cuts)
     }
@@ -868,6 +878,49 @@ mod ordinary_proof_tests {
         facts.receive_source_history(super::super::ControllerUpdates::drain(&mut receive).unwrap().milestones.unwrap());
         assert_eq!(facts.source.evidence.failure, Some(primary));
         assert_eq!(facts.source.evidence.cleanup_failure.unwrap().stage, SourceStage::Cleanup);
+    }
+
+    #[test]
+    fn r17_ctx10_elevated_cut_scope() {
+        use std::num::{NonZeroU32, NonZeroU64};
+        use crate::protocol::{FocusGeneration, WindowId, ipc::{ProcessInstance, elevated::WindowInstance}};
+        let visit = VisitBinding {
+            epoch: AdmissionEpoch(1), source_generation: NonZeroU64::MIN, grant: NonZeroU64::MIN, witness_revision: 0,
+            foreground: WindowInstance {
+                window: WindowId(1), process: ProcessInstance { pid: NonZeroU32::MIN, creation_filetime: 1 }, thread: NonZeroU32::MIN,
+            },
+            focus_generation: FocusGeneration(1), focus_revision: 1, resync_revision: NonZeroU64::MIN,
+        };
+        let clock = crate::protocol::ClockOrigin {
+            origin_qpc: QpcTick(0),
+            qpc_frequency: crate::protocol::QpcFrequency(NonZeroU64::new(10_000_000).unwrap()),
+        };
+        // Same geometry, epoch and timestamps. Only the cause is different.
+        for only_focus in [false,true] {
+            let mut coverage = VisitCoverage::default();
+            coverage.delivered_input(visit,QpcTick(10),QpcTick(251));
+            if only_focus { coverage.restrict_focus_input(visit,QpcTick(127)); }
+            else { coverage.restrict_input(visit,QpcTick(127)); }
+            let cuts = coverage.input_cuts(clock).ok().unwrap();
+            assert_eq!(cuts.len(),1);
+            let current = cuts[0];
+            assert_eq!((current.start.0,current.end.0),(12,26));
+            assert_eq!(current.keys_only, only_focus);
+            for t in [11,12,25,26] {
+                let inside = current.start.0<=t && t<current.end.0;
+                let remove_pointer = inside && !current.keys_only;
+                assert_eq!(remove_pointer,!only_focus && matches!(t,12|25));
+                assert_eq!(inside,matches!(t,12|25));
+            }
+        }
+        let mut coverage = VisitCoverage::default();
+        coverage.delivered_input(visit, QpcTick(10), QpcTick(251));
+        coverage.restrict_focus_input(visit, QpcTick(127));
+        coverage.restrict_input(visit, QpcTick(200));
+        let cuts = coverage.input_cuts(clock).ok().unwrap();
+        assert_eq!(cuts.len(), 2);
+        assert!(cuts.iter().any(|c| c.keys_only && c.start.0 == 12));
+        assert!(cuts.iter().any(|c| !c.keys_only && c.start.0 == 20));
     }
 
     #[test]

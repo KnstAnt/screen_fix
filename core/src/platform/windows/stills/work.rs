@@ -52,6 +52,8 @@ enum WorkStage {
 }
 
 impl FrameWork {
+    pub(super) fn source_time(&self) -> SessionTimeUs { self.metadata.source_t_us }
+
     fn pending(metadata: std::sync::Arc<crate::capture::frame::FrameMetadata>) -> Self {
         Self { publication: None, selected: false, consumer_at: metadata.source_t_us, metadata,
             #[cfg(feature = "dev-log")]
@@ -205,7 +207,7 @@ impl Stills {
     }
 
     pub fn retire(&mut self, id: FrameId) {
-        if self.quiet.candidate().is_some_and(|run| run.frame == id) { return; }
+        if self.public.iter().any(|slot| slot.state.candidate().is_some_and(|c| c.frame == id)) { return; }
         if self.copies.get(&id).is_some_and(|work| !work.selected && !matches!(work.stage, WorkStage::Encoding(..))) {
             self.copies.remove(&id);
         }
@@ -319,6 +321,9 @@ impl Stills {
                 consumer_at = Some(consumer_at.map_or(at, |old| old.max(at)));
             };
             for slot in &self.public {
+                if let Some(candidate) = slot.state.candidate() && candidate.frame == *id {
+                    rank(still_png::Priority::Settled, candidate.since);
+                }
                 let same = match &slot.state {
                     State::Work(frame) | State::Selected(Selected::Retained(frame)) => frame == id,
                     _ => false,
@@ -337,9 +342,6 @@ impl Stills {
                     selected = true;
                     rank(still_png::Priority::Next, scroll.end);
                 }
-            }
-            if let Some(quiet) = self.quiet.candidate() && quiet.frame == *id {
-                rank(still_png::Priority::Settled, quiet.since);
             }
             if selected && !work.selected {
                 #[cfg(any(test, feature = "dev-log"))]
@@ -410,11 +412,9 @@ impl Stills {
     /// live use, a pending capture, or the result of a published job here.
     pub(super) fn release_history(&mut self, step: super::Step<'_>, input_before: Option<SessionTimeUs>) {
         let history = step.history;
-        let run = self.quiet.candidate();
-        let before = input_before.filter(|_| self.start.is_none() && self.scrolls.is_empty()
+        let before = input_before.filter(|_| self.start.is_none()
             && self.deferred_save.is_none() && self.saves.is_empty()
-            && !self.public.iter().any(|slot| slot.unselected()
-                && !(matches!(slot.state, State::Settling) && run.is_some())))
+            && !self.public.iter().any(|slot| slot.unselected() && slot.state.candidate().is_none()))
             .and_then(|at| {
                 let (n, d) = step.mode.refresh_numerator.zip(step.mode.refresh_denominator)?;
                 if n == 0 { return None; }
@@ -422,6 +422,10 @@ impl Stills {
                 let lookback = delay.saturating_add((1_000_000 * u64::from(d.get())).div_ceil(u64::from(n)));
                 at.0.checked_sub(i64::try_from(lookback).ok()?).map(SessionTimeUs)
             });
+        // Next and quiet replay both start strictly after the burst end.
+        // Keep that suffix even while input certification lags behind. The
+        // ordinary lookback and the selected-frame guards still apply.
+        let before = before.map(|limit| self.scrolls.iter().fold(limit, |at, burst| at.min(burst.end)));
         // A newer record inside a known foreground ban cannot supersede
         // the predecessor needed by a delayed click. Keep only its actual ID.
         let predecessor = before.and_then(|threshold| {
@@ -433,7 +437,7 @@ impl Stills {
                 .map(|r| r.metadata.id)
         });
         self.copies.retain(|id, work| {
-            if work.selected || run.is_some_and(|candidate| candidate.holds(*id))
+            if work.selected || self.public.iter().any(|slot| slot.state.candidate().is_some_and(|c| c.holds(*id)))
                 || matches!(work.stage, WorkStage::Encoding(..)) { return true; }
             if history.records.front().is_none_or(|first| first.metadata.id.epoch != id.epoch || first.metadata.id.sequence.0 > id.sequence.0) { return false; }
             if !matches!(work.stage, WorkStage::Ready(_)) { return true; }
@@ -463,16 +467,18 @@ impl Stills {
         if let Some(ticket) = self.start.as_ref().and_then(|start| start.reservation.as_ref()) {
             before = before.min(ticket.at);
         }
+        let mut ready = Vec::new();
         self.public.retain_mut(|slot| {
             let State::Done(outcome) = &slot.state else {
                 if let Some(ticket) = &slot.reservation { before = before.min(ticket.at); }
                 return true;
             };
             if let Some(ticket) = slot.reservation.take() {
-                ticket.finish(slot.row(outcome, log));
+                ready.push(ticket.complete(slot.row(outcome, log)));
             }
             false
         });
+        self.rows.finish_batch(ready);
         before
     }
 }
@@ -745,6 +751,100 @@ mod tests {
         assert!(stills.copies[&id].outcome().is_some());
         assert!(stills.copies[&next].owns_ram_in(next.epoch));
         assert_eq!(pool.used(), 20);
+    }
+
+    #[test]
+    fn r17_scroll_248_retention_and_certification() {
+        scroll_history(false);
+    }
+
+    #[test]
+    #[ignore = "allocates the 22-buffer 4K CPU stock"]
+    fn r17_scroll_248_4k() {
+        scroll_history(true);
+    }
+
+    fn scroll_history(large: bool) {
+        use super::super::{Step, scroll::Scroll, scheduling_tests::command_fixture};
+        use super::super::super::{context::FramePolicy, controller::WorkerSession, native::NativeFrame};
+        use crate::capture::frame::FrameExtent;
+        let worker = WorkerSession::still_fixture(std::env::temp_dir());
+        let extent = if large { FrameExtent::new(3840, 2160) } else { FrameExtent::new(8, 6) }.unwrap();
+        let pool = readback::CpuBuffers::new(readback::image_bytes(extent).unwrap())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let budget = std::rc::Rc::new(readback::Budget::default());
+        let (mut mode, mut history) = command_fixture();
+        mode.refresh_numerator = Some(60);
+        mode.refresh_denominator = Some(std::num::NonZeroU32::MIN);
+        let (_, mut rows, _png) = still_png::Worker::new(1);
+        let (_, mut stills) = Stills::new(rows.remove(0), Default::default());
+        let owner = FramePolicy::default();
+        let policy = owner.still_snapshot();
+        let end = SessionTimeUs(12_220_389);
+        let mut peak = 0;
+        // Last pre-motion source and scroll end from #248. Earlier frames
+        // are synthetic. Extend the burst as ticks arrive.
+        for n in 0..=23_u64 {
+            let at = SessionTimeUs(12_017_265 - (23 - n as i64) * 40_000);
+            let mut pixels = readback::fixture_pixels_at(254 + n, &pool, &budget, extent);
+            pixels.metadata.source_t_us = at;
+            pixels.metadata.recv_t_us = at;
+            let admission = pixels.metadata.admission;
+            if n == 0 {
+                let mut burst = Scroll::fixture(&pixels.metadata);
+                burst.next = Selected::Waiting;
+                stills.scrolls.push(burst);
+            }
+            stills.scrolls[0].end = end.min(SessionTimeUs(at.0 + 300_000));
+            history.records.push_back(NativeFrame::record(pixels.metadata.clone().into()));
+            let id = add(&mut stills, pixels, false, still_png::Priority::Idle);
+            peak = peak.max(pool.used());
+            stills.release_history(Step { history: &history, mode: &mode, policy: &policy,
+                config: worker.config(), admission, now: at }, Some(at));
+            assert!(matches!(stills.copies[&id].stage, WorkStage::Ready(_)));
+        }
+        let source = &history.records.back().unwrap().metadata;
+        assert_eq!(source.id.sequence.0, 277);
+        assert!(peak < readback::BURST_IMAGES);
+        let admission = source.admission;
+        let id = source.id;
+        let step = Step { history: &history, mode: &mode, policy: &policy, config: worker.config(),
+            admission, now: SessionTimeUs(12_048_436) };
+        stills.release_history(step, Some(SessionTimeUs(12_048_436)));
+        assert!(stills.copies.contains_key(&id));
+        let interval = super::super::Interval { geometry: source.geometry.id, admission,
+            capture: id.epoch, elevated: false };
+        let pair = super::super::super::still_time::preceding(&history, interval,
+            super::super::super::still_time::Adjustment::provider(SessionTimeUs(12_048_436)), (60, 1));
+        for selected in [pair.before, pair.seen] { assert_eq!(selected.unwrap().metadata.id, id); }
+        for offset in 0..3 {
+            let mut pixels = readback::fixture_pixels_at(278 + offset, &pool, &budget, extent);
+            let at = SessionTimeUs(end.0 + offset as i64);
+            pixels.metadata.source_t_us = at;
+            pixels.metadata.recv_t_us = at;
+            let mut frame = NativeFrame::record(pixels.metadata.clone().into());
+            frame.sampled_revision = Some(1);
+            frame.change = Some(0.0);
+            history.records.push_back(frame);
+            add(&mut stills, pixels, false, still_png::Priority::Idle);
+        }
+        let first = history.records[25].metadata.id;
+        let now = SessionTimeUs(end.0 + 500_001);
+        let step = || Step { history: &history, mode: &mode, policy: &policy,
+            config: worker.config(), admission, now };
+        stills.scroll_step(&history, now, Some(end));
+        stills.refresh_confirmation();
+        stills.release_history(step(), Some(end));
+        assert!(stills.public.is_empty());
+        assert!(stills.copies.contains_key(&first));
+        stills.scroll_step(&history, now, Some(now));
+        stills.settle_step(step(), Some(interval), Some(now));
+        assert!(matches!(stills.public[0].state, State::Selected(Selected::Retained(frame)) if frame == first));
+        assert!(matches!(stills.public[1].state, State::Settling(_)));
+        stills.settle_step(step(), Some(interval), Some(SessionTimeUs(now.0 + 1)));
+        assert!(matches!(stills.public[1].state, State::Selected(Selected::Retained(frame)) if frame == first));
+        eprintln!("PERF_LAST phase=scroll_248 large={large} peak={peak} kept={} next={} settled={}",
+            id.sequence.0, first.sequence.0, first.sequence.0);
     }
 
     #[test]
@@ -1066,3 +1166,107 @@ mod tests {
 #[cfg(test)]
 #[path = "burst_acceptance.rs"]
 mod burst_acceptance;
+
+#[cfg(test)]
+mod packet_tests {
+    use super::*;
+    use super::super::{PUBLIC_SLOTS, slot::Public, still_rows::StillJournal};
+
+    // Keep registrations flowing, then leave the writer idle for exactly one
+    // CPU pass. Both modes use the same shared frame outcome and actual FIFO.
+    fn burst(n: usize, single: bool) -> Vec<i64> {
+        let (mut lanes, mut journal) = StillJournal::new(1, Default::default());
+        let (_, mut owner) = Stills::new(lanes.remove(0), Default::default());
+        let meta = readback::fixture_pixels(7).metadata;
+        let id = meta.id;
+        for i in 0..n {
+            owner.receipt = SessionTimeUs(100 + i as i64);
+            let mut slot = Public::new(Trigger::Settled, Role::Image, owner.receipt,
+                meta.geometry.id, meta.admission, State::Selected(Selected::Retained(id)));
+            slot.settled_confirmed_t_us = Some(SessionTimeUs(850_000));
+            owner.push_public(slot);
+            journal.register_test_rows();
+        }
+        owner.remember(meta.into());
+        owner.copies.get_mut(&id).unwrap().stage = WorkStage::Done {
+            outcome: SlotOutcome::Saved { image: Some("images/shared.png".into()), deduplicated: false },
+            withdrawn: false,
+        };
+        owner.attach_shared_work(&Default::default());
+        owner.advance_slots();
+        if single {
+            while let Some(mut slot) = owner.public.pop_front() {
+                let State::Done(outcome) = &slot.state else { panic!("unfinished shared slot") };
+                let ticket = slot.reservation.take().unwrap();
+                ticket.finish(slot.row(outcome, &mut owner.drop_log));
+            }
+        } else {
+            owner.finish_rows();
+            assert!(owner.public.is_empty());
+            assert_eq!(owner.rows.updates().counts().depth, 1);
+            owner.finish_rows();
+            assert_eq!(owner.rows.updates().counts().depth, 1);
+        }
+        journal.take_test_rows().into_iter().map(|row| {
+            assert_eq!(row["file"], "images/shared.png");
+            assert_eq!(row["frame_obs_id"], 7);
+            assert_eq!(row["settled_confirmed_t_us"], 850_000);
+            row["trigger_t_us"].as_i64().unwrap()
+        }).collect()
+    }
+
+    #[test]
+    fn r17_stills_packet_six_groups() {
+        let mut lost = 0;
+        for n in [25, 13, 32, 17, 15, 11] {
+            let old = burst(n, true);
+            let packet = burst(n, false);
+            assert_eq!(packet, (100..100+n as i64).collect::<Vec<_>>());
+            assert_eq!(old.as_slice(), &packet[n-10..]);
+            lost += n-old.len();
+            eprintln!("PERF_LAST phase=stills_packet offered={n} single={} packet={}", old.len(), packet.len());
+        }
+        assert_eq!(lost, 53);
+    }
+
+    #[test]
+    fn r17_stills_packet_limits() {
+        for n in [1, 9, 10, 11, PUBLIC_SLOTS] {
+            assert_eq!(burst(n, false), (100..100+n as i64).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn r17_stills_packet_mixed_and_drain() {
+        for stopping in [false, true] {
+            let (mut lanes, mut journal) = StillJournal::new(1, Default::default());
+            let (_, mut owner) = Stills::new(lanes.remove(0), Default::default());
+            let meta = readback::fixture_pixels(1).metadata;
+            for i in 0..24 {
+                owner.receipt = SessionTimeUs(100+i);
+                let trigger = [Trigger::Next, Trigger::Settled, Trigger::Observe][i as usize % 3];
+                let state = if i == 1 { State::settling(SessionTimeUs(101)) } else { State::dropped(DropReason::CaptureFailed) };
+                owner.push_public(Public::new(trigger, Role::Image, owner.receipt,
+                    meta.geometry.id, meta.admission, state));
+                journal.register_test_rows();
+            }
+            assert_eq!(owner.finish_rows(), SessionTimeUs(101));
+            assert_eq!(owner.rows.updates().counts().depth, 1);
+            assert_eq!(owner.public.len(), 1);
+            owner.expire_drain(stopping);
+            owner.finish_rows();
+            assert_eq!(owner.rows.updates().counts().depth, 2);
+            let rows = journal.take_test_rows();
+            assert_eq!(rows.len(), 24);
+            for (i,row) in rows.iter().enumerate() {
+                assert_eq!(row["trigger_t_us"], 100+i as u64);
+                assert_eq!(row["trigger"], ["next","settled","observe"][i%3]);
+            }
+            assert_eq!(rows[1]["reason"], if stopping { "stop_drain_deadline" } else { "pause_drain_deadline" });
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "settled_comparison.rs"]
+mod settled_comparison;

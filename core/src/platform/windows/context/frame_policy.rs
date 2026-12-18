@@ -343,12 +343,13 @@ impl State {
         }
         let owners = || media.iter().map(|(_, owner)| owner);
         if !changed || owners().any(|owner| owner.next.is_none()) { return; }
-        // Keep the 60 s maturity period, the next minute pass, and one
+        // Keep the 60 s maturity period, the next cleanup pass, and one
         // missed pass. No time-based inference when an older ban was pruned.
         let Some(next_source) = owners().filter_map(|owner| owner.next.map(|(_, at)| at)).min() else { return };
         let sweep_floor = sweeping.then(|| {
-            let period = super::super::live_repair::CLEANUP_PERIOD.as_micros() as i64;
-            SessionTimeUs(next_source.0.saturating_sub(3 * period + super::super::stills::SETTLED_QUIET_US))
+            use super::super::live_repair::{REVOCATION_WINDOW, CLEANUP_INTERVAL};
+            let retained = (REVOCATION_WINDOW + 2 * CLEANUP_INTERVAL).as_micros() as i64;
+            SessionTimeUs(next_source.0.saturating_sub(retained + super::super::stills::SETTLED_QUIET_US))
         });
         let mut trim = |runs: &mut Vec<Prohibition>, scope: Option<u64>| {
             let future = owners().filter_map(|owner| owner.next)
@@ -1050,7 +1051,7 @@ mod tests {
         policy.fixture_foreground_change(SessionTimeUs(100));
         let _ = policy.publish(Some(window(1, 7)), SessionTimeUs(101), BOUNDARY, false);
         let point = Bounds { earliest: SessionTimeUs(100), latest: SessionTimeUs(100) };
-        for (now, kept) in [(120_000_000, true), (180_500_100, true), (180_500_101, false)] {
+        for (now, kept) in [(60_000_000, true), (80_500_100, true), (80_500_101, false)] {
             video.media_progress(BOUNDARY.epoch, SessionTimeUs(now), vec![]);
             policy.still_progress(id, BOUNDARY.epoch, SessionTimeUs(now), |_| {});
             assert_eq!(png.latest().prohibited(BOUNDARY.epoch, point), kept);

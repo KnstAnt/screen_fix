@@ -471,7 +471,7 @@ impl encode::EncodeOwner for Check {
         let index = self.sent;
         let pts = self.ticks(index);
         if self.pace_origin.elapsed() < Duration::from_nanos(pts as u64 * 100) {
-            return Ok(encode::Next::Wait);
+            return Ok(encode::Next::Wait(Some(self.pace_origin + Duration::from_nanos(pts as u64 * 100))));
         }
         self.sent += 1;
         Ok(encode::Next::Frame(encode::Picture { input: self.input.clone(), pts,

@@ -125,7 +125,7 @@ not require unconditional re-decoding of every unchanged completed segment.
 
 ## 8. Reuse, bounded state and remaining costs
 
-- Closed history classifies simple coverage inline. Fragmented coverage is streamed in bounded batches for the current operation.
+- Closed history retains up to one sort chunk of allowed intervals across epochs during repair. An epoch that exceeds the remaining budget uses the existing ordered stream in full. An unchanged journal keeps its current path through staging, validation and installation.
 - Closed segment repair reads interleaved Frames in journal order, selects the current monitor and segment, and validates mapping identities. The main Frames pass retains whole-stream sequence and descriptor checks.
 - Each selected monitor has four native history textures and 22 interchangeable packed CPU buffers for its active extent. Retain up to 20 distinct images, leaving two places for arrivals. On resize release idle old storage immediately. Old allocations still in use may temporarily take the total above 22. Release each on last use without waiting for PNG.
 

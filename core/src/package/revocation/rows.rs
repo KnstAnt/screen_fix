@@ -140,6 +140,44 @@ impl<R: Read + Seek> Rows<R> {
         Ok(Some(value))
     }
 }
+#[derive(Clone)]
+pub(crate) struct JournalPaths {
+    pub frames: std::path::PathBuf,
+    pub stills: std::path::PathBuf,
+}
+
+/// Closed input stays authoritative until a row actually changes.
+pub(crate) struct Rewrite<'a> {
+    input: &'a Path,
+    output: std::path::PathBuf,
+    writer: Option<Writer>,
+}
+impl<'a> Rewrite<'a> {
+    pub fn new(input: &'a Path, output: std::path::PathBuf) -> Self {
+        Self { input, output, writer: None }
+    }
+    pub fn row(&mut self, row: &Value, offset: u64, changed: bool) -> io::Result<()> {
+        if changed && self.writer.is_none() {
+            let mut writer = Writer::create(&self.output)?;
+            if io::copy(&mut File::open(self.input)?.take(offset), &mut writer.0)? != offset {
+                return Err(invalid());
+            }
+            self.writer = Some(writer);
+        }
+        if let Some(writer) = &mut self.writer { writer.row(row)?; }
+        Ok(())
+    }
+    pub fn finish(self, check: &dyn Fn() -> io::Result<()>) -> io::Result<std::path::PathBuf> {
+        if let Some(writer) = self.writer {
+            writer.finish(check)?;
+            Ok(self.output)
+        } else {
+            check()?;
+            Ok(self.input.to_owned())
+        }
+    }
+}
+
 pub(crate) struct Writer(BufWriter<File>);
 impl Writer {
     pub fn create(path: &Path) -> io::Result<Self> { Ok(Self(BufWriter::new(File::create_new(path)?))) }

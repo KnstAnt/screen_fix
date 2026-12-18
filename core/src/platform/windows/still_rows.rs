@@ -21,7 +21,8 @@ use super::{ProbeError, live_repair::ImageProgress, pipeline::{Wake, channel}, s
 #[cfg(test)]
 use super::unavailable;
 
-const MINUTE: i64 = super::live_repair::CLEANUP_PERIOD.as_micros() as i64;
+#[cfg(test)]
+const MINUTE: i64 = 60_000_000;
 
 #[derive(Clone, Copy)]
 struct Omitted {
@@ -63,8 +64,12 @@ impl Merge {
     }
 }
 
+// Only row data crosses the FIFO. Keeping Reservations here would retain
+// the channel's own sender and prevent closure during Stop.
+pub(super) type Completion = (SessionTimeUs, EventKey, u8, StillRow);
+
 pub(super) enum Update {
-    Done(SessionTimeUs, EventKey, u8, StillRow),
+    Done(Vec<Completion>),
     Pause(Option<AdmissionBoundary>),
     Withdrawal(super::video::Withdrawal),
     Sweep(SessionTimeUs),
@@ -82,8 +87,12 @@ pub(super) struct Reservation {
 impl Reservation {
     pub fn operation(&self) -> EventKey { self.operation.clone() }
 
+    pub fn complete(self, row: StillRow) -> Completion {
+        (self.at, self.operation, self.half, row)
+    }
+
     pub fn finish(self, row: StillRow) {
-        self.result.send(Update::Done(self.at, self.operation, self.half, row));
+        self.result.send(Update::Done(vec![(self.at, self.operation, self.half, row)]));
     }
 }
 
@@ -133,6 +142,10 @@ struct Producer {
 pub(super) struct Rows(Arc<Producer>);
 
 impl Rows {
+    pub fn finish_batch(&self, ready: Vec<Completion>) {
+        if !ready.is_empty() { self.0.halves.send(Update::Done(ready)); }
+    }
+
     pub fn updates(&self) -> channel::Sender<Update> { self.0.halves.clone() }
 
     pub fn reserve(&self, at: SessionTimeUs) -> Result<Reservation, LossReason> {
@@ -174,6 +187,11 @@ impl StillJournal {
     pub fn new(count: usize, wake: Arc<Wake>) -> (Vec<Rows>, Self) {
         let (rows, merge) = Merge::new(count, wake);
         (rows, Self { merge, flushed: None })
+    }
+
+    #[cfg(test)]
+    pub(super) fn register_test_rows(&mut self) {
+        self.merge.receive_registrations(&mut EventRefs::default());
     }
 
     #[cfg(test)]
@@ -220,8 +238,8 @@ impl StillJournal {
 
     #[cfg(feature = "dev-log")]
     pub fn report_transport(&self) {
-        crate::devlog::devlog!("stills", "registrations={:?} loss_batches={:?} pending_rows={}",
-            self.merge.receive.counts(), self.merge.losses.counts(), self.merge.ordered.len());
+        crate::devlog::devlog!("stills", "registrations={:?} updates={:?} loss_batches={:?} pending_rows={}",
+            self.merge.receive.counts(), self.merge.halves.counts(), self.merge.losses.counts(), self.merge.ordered.len());
     }
 
 }
@@ -292,7 +310,7 @@ impl Merge {
         self.receive_registrations(events);
         for _ in 0..channel::CAPACITY {
             let Ok(update) = self.halves.try_recv() else { break };
-            let (at, id, index, mut row) = match update {
+            let ready = match update {
                 Update::Pause(pause) => { self.pause = pause; continue; }
                 Update::Withdrawal(info) => {
                     if let Some(progress) = live.as_deref_mut() {
@@ -308,16 +326,18 @@ impl Merge {
                     }
                     continue;
                 }
-                Update::Done(at, id, index, row) => (at, id, index, row),
+                Update::Done(ready) => ready,
             };
             if !self.receive.is_empty() { self.receive_registrations(events); }
-            if let Some(slot) = self.ordered.range_mut((at, 0)..=(at, u64::MAX)).map(|(_, slot)| slot)
-                .find(|slot| Arc::ptr_eq(&slot.registration.operation, &id)) {
-                if let Some(progress) = live.as_deref() {
-                    if let Some(bans) = &progress.bans { row.apply_bans(bans.current()); }
-                    row.apply_withdrawal(progress);
+            for (at, id, index, mut row) in ready {
+                if let Some(slot) = self.ordered.range_mut((at, 0)..=(at, u64::MAX)).map(|(_, slot)| slot)
+                    .find(|slot| Arc::ptr_eq(&slot.registration.operation, &id)) {
+                    if let Some(progress) = live.as_deref() {
+                        if let Some(bans) = &progress.bans { row.apply_bans(bans.current()); }
+                        row.apply_withdrawal(progress);
+                    }
+                    slot.halves[usize::from(index)] = Some(row);
                 }
-                slot.halves[usize::from(index)] = Some(row);
             }
         }
         sweep
@@ -358,7 +378,7 @@ impl Merge {
         }
         let sweep = self.receive_inputs_with(live.as_deref_mut(), events);
         if !finishing && sweep.is_none() { return Ok(()); }
-        let before = if finishing { None } else { sweep.map(|now| SessionTimeUs(now.0.saturating_sub(MINUTE))) };
+        let before = if finishing { None } else { sweep.map(super::live_repair::cleanup_before) };
         let bans = live.as_deref().and_then(|progress| progress.bans.as_ref()).map(|b| b.current());
         #[cfg(feature = "dev-log")]
         let (initial, started) = (self.ordered.len(), std::time::Instant::now());
@@ -504,6 +524,63 @@ mod tests {
     }
 
     #[test]
+    fn r17_stills_packet_equal_receipts_pause_resume_stop() {
+        let mut f = Minute::new();
+        let mut ready = Vec::new();
+        for n in 1..=16 {
+            let at = SessionTimeUs(100);
+            let [before, seen] = f.rows[0].reserve_pair(at).unwrap();
+            ready.push(seen.complete(super::super::stills::elevated_row(n+100)));
+            ready.push(before.complete(super::super::stills::elevated_row(n)));
+            let _ = f.group.service();
+        }
+        // Reverse operation order. Registration order still determines seq.
+        ready.reverse();
+        f.rows[0].finish_batch(ready);
+        let cut = AdmissionBoundary { epoch: AdmissionEpoch(1), qpc: QpcTick(101), time: SessionTimeUs(101) };
+        f.update(Update::Pause(Some(cut)));
+        f.update(Update::Pause(None));
+        f.sweep(100);
+        assert!(f.read().is_empty());
+        f.sweep(101);
+        assert_eq!(f.read().len(), 16);
+        let mut tail = Vec::new();
+        for n in 0..12 {
+            tail.push(f.rows[1].reserve(SessionTimeUs(200+n)).unwrap().complete(saved_row()));
+            let _ = f.group.service();
+        }
+        f.rows[1].finish_batch(tail);
+        // No service between the last packet and Stop.
+        let (rows, _) = f.stop();
+        assert_eq!(rows.len(), 28);
+        for (i,row) in rows.iter().enumerate() {
+            let n = i as u64 + 1;
+            assert_eq!(row["seq"], n);
+            if i < 16 {
+                assert_eq!(row["frame_obs_id"], n);
+                assert_eq!(row["seen_obs_id"], n+100);
+            } else {
+                assert_eq!(row["recv_t_us"], 200+i as u64-16);
+            }
+        }
+    }
+
+    #[test]
+    fn r17_cleanup_stills_ten_second_publication() {
+        let mut f = Minute::new();
+        for t in [9_999_999, 10_000_000, 10_000_001, 20_000_000] {
+            f.rows[0].reserve(SessionTimeUs(t)).unwrap().finish(saved_row());
+        }
+        for (now, count) in [(20_000_000,0), (60_000_000,0), (70_000_000,1), (80_000_000,3)] {
+            f.update(Update::Sweep(SessionTimeUs(now)));
+            assert_eq!(f.read().len(), count);
+        }
+        let (rows, summary) = f.stop();
+        assert_eq!(summary.rows, 4);
+        assert_eq!(rows[3]["recv_t_us"], 20_000_000);
+    }
+
+    #[test]
     fn r17_stills_minute_order_equal_times_and_exact_age() {
         let mut f = Minute::new();
         let later = f.rows[1].reserve(SessionTimeUs(1001)).unwrap();
@@ -638,7 +715,7 @@ mod tests {
 
     #[test]
     fn r17_stills_minute_stop_before_first_sweep() {
-        let mut f = Minute::new();
+        let f = Minute::new();
         f.rows[0].reserve(SessionTimeUs(1000)).unwrap().finish(super::super::stills::settled_fixture(false));
         let [before, seen] = f.rows[1].reserve_pair(SessionTimeUs(2000)).unwrap();
         drop(before);
@@ -654,21 +731,22 @@ mod tests {
     fn r17_stills_minute_long_history() {
         let mut f = Minute::new();
         let mut elapsed = std::time::Duration::ZERO;
+        let interval = 10_000_000;
         for batch in 0..24_i64 {
             for i in (0..512).rev() {
-                let t = batch * MINUTE + i;
+                let t = batch * interval + i;
                 f.rows[0].reserve(SessionTimeUs(t)).unwrap().finish(saved_row());
                 if i % 4 == 0 { let _ = f.group.service(); }
             }
             let start = std::time::Instant::now();
-            f.sweep(batch * MINUTE + 512);
+            f.update(Update::Sweep(SessionTimeUs((batch + 1) * interval)));
             elapsed += start.elapsed();
         }
         let (rows, summary) = f.stop();
-        assert_eq!(summary.settled_through, 12288);
+        assert_eq!(summary.settled_through, 18 * 512); // Last six batches drain at Stop.
         assert_eq!(rows.len(), 12288);
         for (i, row) in rows.iter().enumerate() {
-            assert_eq!(row["recv_t_us"], i as i64 / 512 * MINUTE + i as i64 % 512);
+            assert_eq!(row["recv_t_us"], i as i64 / 512 * interval + i as i64 % 512);
             assert_eq!(row["seq"], i as u64 + 1);
         }
         eprintln!("PERF_LAST phase=stills_minute batches=24 rows=12288 sweep_us={}", elapsed.as_micros());
@@ -698,8 +776,10 @@ mod tests {
         let (rows, mut merge) = Merge::new(1, Arc::default());
         let head = rows[0].reserve(SessionTimeUs(1)).unwrap();
         let [before, seen] = rows[0].reserve_pair(SessionTimeUs(2)).unwrap();
-        before.finish(super::super::stills::elevated_row(3));
-        seen.finish(super::super::stills::elevated_row_at(4, SessionTimeUs(899)));
+        rows[0].finish_batch(vec![
+            before.complete(super::super::stills::elevated_row(3)),
+            seen.complete(super::super::stills::elevated_row_at(4, SessionTimeUs(899))),
+        ]);
         merge.receive_inputs();
         let key = (SessionTimeUs(2), 2);
         assert!(merge.ordered[&key].halves.iter().all(Option::is_some));

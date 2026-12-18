@@ -848,7 +848,7 @@ impl Gate {
         let draft = match first.action {
             Action::Key(key) => self.key_row(&input, key, proof, focus, visit, ime, context, output, receipt)?,
             Action::Button { logical, down, .. } =>
-                Some(self.button_row(&input, logical, down, proof, focus, approved_promotion.is_some(), context, receipt)?),
+                Some(self.button_row(&input, logical, down, focus, approved_promotion.is_some(), context, receipt)?),
             Action::Motion(_) => self.motion_row(&input, proof, visit, requests),
             Action::Wheel { axis, value } => {
                 let pointer = input.normalized.pointer;
@@ -1046,9 +1046,9 @@ impl Gate {
         }))
     }
 
-    /// The row of a pointer button, with the element under a current down.
+    /// The row of a pointer button, with the element at the original down point.
     fn button_row(
-        &self, input: &HeldInput, logical: Button, down: bool, proof: ForegroundAtReceipt, focus: ReceiptFocus,
+        &self, input: &HeldInput, logical: Button, down: bool, focus: ReceiptFocus,
         promoted_link: bool, context: &mut Context<'_>, receipt: Receipt,
     ) -> Result<RowDraft, ProbeError> {
         let normal = &input.normalized;
@@ -1056,7 +1056,7 @@ impl Gate {
         let pointer = normal.pointer;
         let mut element = None;
         let points = pointer.as_ref().map(|pointer| pointer.points);
-        if down && context.is_current(proof, focus.generation()) && let Some(points) = points
+        if down && Visit::same_pointer_target(focus.visit(), context.visit()) && let Some(points) = points
             && let (Evidence::Observed(point), Evidence::Observed(geometry)) = (points.event_position, points.geometry)
         {
             element = context.pointer_query(point, geometry, receipt.clock, receipt.qpc, Some(first.packet.receipt.qpc))?;

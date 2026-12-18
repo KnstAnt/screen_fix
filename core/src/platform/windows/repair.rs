@@ -5,7 +5,7 @@ use crate::package::diagnostics::cause::technical_error;
 use std::{borrow::Cow, fs, io, path::Path};
 use serde::{Deserialize, Serialize};
 use crate::{package::{ArtifactKind, metadata::{MediaFragment, MonitorVideo, SegmentSummary, SelectedSourceKind},
-    revocation::{domains::Domain, history::{CaptureRequest, History, PermissionBatch}, journal::{Ordered, SourceOrder}, rows::Rows, timeline::{Bounds, Span}}},
+    revocation::{domains::Domain, history::{CaptureRequest, History, PermissionBatch}, journal::{Ordered, SourceOrder}, rows::{Rows, JournalPaths, Rewrite}, timeline::{Bounds, Span}}},
     protocol::{AdmissionEpoch, FrameId, GeometryEpoch, MonitorId, SegmentId, SessionTimeUs, StreamId, UncertaintyUs}};
 use crate::package::{journal::StreamSummary, revocation::rows::SummaryTally};
 use super::{controller::WorkerSession, repair_video::{self, Piece, Pictures}, mp4};
@@ -140,17 +140,36 @@ impl ClosedSegment {
     }
 }
 
+#[cfg(feature = "dev-log")]
+#[derive(Default)]
+struct VideoStageStats {
+    groups: u64,
+    changed: u64,
+    lookahead: std::time::Duration,
+    container: std::time::Duration,
+    codec: std::time::Duration,
+}
+
 /// Read ahead only through the last picture of this monitor's physical segment.
 /// Other monitors may be interleaved. The primary cursor keeps writing in seq order.
 fn closed_group(input_media: &Path, stage: &Path, monitor: &mut MonitorVideo, original: SegmentSummary,
     first: Frame, lookahead: Rows, history: &History,
     ordered_batch: &mut impl FnMut(Domain, Vec<Permission>) -> io::Result<PermissionBatch>, worker: &WorkerSession, next_id: &mut u32,
-    withdrawn: &dyn Fn(FrameId) -> io::Result<bool>, canonical: bool, codec: &super::live_repair::Owner) -> io::Result<ClosedGroup> {
+    withdrawn: &dyn Fn(FrameId) -> io::Result<bool>, canonical: bool, codec: &super::live_repair::Owner,
+    #[cfg(feature = "dev-log")] stats: &mut VideoStageStats) -> io::Result<ClosedGroup> {
     let check = || worker.check_media_repair();
     if original.monitor != monitor.monitor { return Err(invalid()); }
+    #[cfg(feature = "dev-log")]
+    let began = std::time::Instant::now();
     let frames = read_segment_frames(first, lookahead, &original, &check)?;
+    #[cfg(feature = "dev-log")]
+    { stats.lookahead += began.elapsed(); }
     let kind = ArtifactKind::VideoSegment { monitor: original.monitor, segment: original.segment };
+    #[cfg(feature = "dev-log")]
+    let began = std::time::Instant::now();
     let container = repair_video::container_bounds(&segment_input(input_media, &original), frames.len(), &check)?;
+    #[cfg(feature = "dev-log")]
+    { stats.container += began.elapsed(); }
     // The closed withdrawal set is immutable for the whole staging pass.
     // Previously withdrawn pictures require no capture or display evidence.
     let mut domain = None;
@@ -176,11 +195,19 @@ fn closed_group(input_media: &Path, stage: &Path, monitor: &mut MonitorVideo, or
     let permissions = domain.map(|domain| history.permission_batch(domain, requests, &check, |seeds| ordered_batch(domain, seeds))).transpose()?;
     let length = frames.len();
     let (result, completed) = std::sync::mpsc::sync_channel(1);
+    #[cfg(feature = "dev-log")]
+    let began = std::time::Instant::now();
     codec.closed_segment(ClosedSegment {
         root: input_media.to_owned(), stage: stage.to_owned(), original: original.clone(),
         frames, container, permissions, withdrawn: excluded, next_id: *next_id, result,
     })?;
     let (last_id, SegmentRepair { segments, mapping }) = completed.recv().map_err(|_| invalid())??;
+    #[cfg(feature = "dev-log")]
+    {
+        stats.codec += began.elapsed();
+        stats.groups += 1;
+        if segments.is_some() { stats.changed += 1; }
+    }
     *next_id = last_id;
     let segment = original.segment;
     let count = original.frame_count;
@@ -235,10 +262,23 @@ fn capture_window<T>(rows: &mut Rows, history: &History,
     Ok(window)
 }
 
-fn stage_video(root: &Path, stage: &Path, video: &mut [MonitorVideo], history: &mut History,
+fn stage_video(root: &Path, stage: &Path, journal: &mut std::path::PathBuf, video: &mut [MonitorVideo], history: &mut History,
     ordered_batch: &mut impl FnMut(Domain, Vec<Permission>) -> io::Result<PermissionBatch>,
     worker: &WorkerSession, reserved: &[MonitorVideo], attempt_root: &Path, withdrawn: &dyn Fn(FrameId) -> io::Result<bool>, original_summary: StreamSummary, codec: &super::live_repair::Owner) -> io::Result<StreamSummary> {
-    use crate::package::revocation::rows::Writer;
+    #[cfg(feature = "dev-log")]
+    let (started, mut stats) = (std::time::Instant::now(), VideoStageStats::default());
+    #[cfg(feature = "dev-log")]
+    let (mut window_calls, mut window_time, mut segment_calls, mut segment_time) =
+        (0_u64, std::time::Duration::ZERO, 0_u64, std::time::Duration::ZERO);
+    // Only the Ordered path invokes this callback. Include resolving the order on epoch changes.
+    #[cfg(feature = "dev-log")]
+    let mut timed = |count: &mut u64, elapsed: &mut std::time::Duration, domain, seeds| {
+        let began = std::time::Instant::now();
+        let result = ordered_batch(domain, seeds);
+        *elapsed += began.elapsed();
+        *count += 1;
+        result
+    };
     let _apartment = super::com_apartment().map_err(|error| io::Error::other(error.to_error(super::FailureComponent::Video)))?;
     let _runtime = super::mf::Runtime::initialize().map_err(|error| io::Error::other(error.to_error(super::FailureComponent::Video)))?;
     let check = || worker.check_media_repair();
@@ -256,13 +296,15 @@ fn stage_video(root: &Path, stage: &Path, video: &mut [MonitorVideo], history: &
         }
         if lanes.insert(monitor.monitor, (index, ClosedMonitor { remaining, next_id, canonical_last, active: None })).is_some() { return Err(invalid()); }
     }
-    let input = path(root, ArtifactKind::Journal(StreamId::Frames));
-    let end = crate::package::journal::ReadablePrefix { rows: original_summary.rows, bytes: fs::metadata(&input)?.len() };
-    let mut rows = Rows::prefix(&input, end.rows, end.bytes)?;
-    let mut writer = Writer::create(&path(stage, ArtifactKind::Journal(StreamId::Frames)))?;
+    let input = journal.as_path();
+    let end = crate::package::journal::ReadablePrefix { rows: original_summary.rows, bytes: fs::metadata(input)?.len() };
+    let mut rows = Rows::prefix(input, end.rows, end.bytes)?;
+    let mut writer = Rewrite::new(input, path(stage, ArtifactKind::Journal(StreamId::Frames)));
     let mut tally = SummaryTally::default();
     let mut offset = 0u64;
     loop {
+        #[cfg(feature = "dev-log")]
+        let ordered_batch = &mut |domain, seeds| timed(&mut window_calls, &mut window_time, domain, seeds);
         let window = capture_window(&mut rows, history, ordered_batch, &check, |row| {
             if row.get("encoded").is_none() && row["kind"].as_str().is_some() {
                 return Ok((None, [None; 2]));
@@ -284,27 +326,34 @@ fn stage_video(root: &Path, stage: &Path, video: &mut [MonitorVideo], history: &
         for (mut row, length, frame, allowed) in window {
             offset = offset.checked_add(length).ok_or_else(invalid)?;
             let Some(frame) = frame else {
-                writer.row(&row)?;
+                writer.row(&row, offset - length, false)?;
                 tally.record(StreamId::Frames, row)?;
                 continue;
             };
-            if frame.encoded {
+            let changed = if frame.encoded {
                 let segment = frame.segment.ok_or_else(invalid)?;
                 let (index, lane) = lanes.get_mut(&frame.monitor).ok_or_else(invalid)?;
                 if lane.active.is_none() {
                     let original = lane.remaining.remove(&segment).ok_or_else(invalid)?;
-                    let lookahead = Rows::resume_prefix(&input, frame.seq, offset, end)?;
+                    let lookahead = Rows::resume_prefix(input, frame.seq, offset, end)?;
                     let canonical = lane.canonical_last.is_some_and(|last| segment <= last);
                     let input_media = if canonical { attempt_root } else { root };
+                    #[cfg(feature = "dev-log")]
+                    let ordered_batch = &mut |domain, seeds| timed(&mut segment_calls, &mut segment_time, domain, seeds);
                     lane.active = Some(closed_group(input_media, stage, &mut video[*index], original, frame, lookahead,
-                        history, ordered_batch, worker, &mut lane.next_id, withdrawn, canonical, codec)?);
+                        history, ordered_batch, worker, &mut lane.next_id, withdrawn, canonical, codec,
+                        #[cfg(feature = "dev-log")] &mut stats)?);
                 }
-                if lane.active.as_mut().ok_or_else(invalid)?.apply(&mut row, segment)? { lane.active = None; }
+                let group = lane.active.as_mut().ok_or_else(invalid)?;
+                let changed = group.mapping.is_some();
+                if group.apply(&mut row, segment)? { lane.active = None; }
+                changed
             } else if frame.frame_id.is_some() && !allowed[0] {
                 withdraw_frame(&mut row)?;
-            }
+                true
+            } else { false };
             count_frame(&row, video)?;
-            writer.row(&row)?;
+            writer.row(&row, offset - length, changed)?;
             tally.record(StreamId::Frames, row)?;
         }
     }
@@ -326,7 +375,18 @@ fn stage_video(root: &Path, stage: &Path, video: &mut [MonitorVideo], history: &
         monitor.repaired_samples = Some(monitor.segments.iter().try_fold(0_u64, |sum, segment|
             sum.checked_add(segment.frame_count).ok_or_else(invalid))?);
     }
-    writer.finish(&check)?;
+    let output = writer.finish(&check)?;
+    #[cfg(feature = "dev-log")]
+    let rewritten = *journal != output;
+    *journal = output;
+    #[cfg(feature = "dev-log")]
+    {
+        let elapsed = started.elapsed();
+        let measured = stats.lookahead + stats.container + stats.codec + window_time + segment_time;
+        crate::devlog::devlog!("approval_repair", "action=stage_video elapsed_us={} groups={} changed={} lookahead_us={} container_us={} window_order_calls={window_calls} window_order_us={} segment_order_calls={segment_calls} segment_order_us={} codec_roundtrip_us={} other_us={} rewritten={rewritten}",
+            elapsed.as_micros(), stats.groups, stats.changed, stats.lookahead.as_micros(), stats.container.as_micros(),
+            window_time.as_micros(), segment_time.as_micros(), stats.codec.as_micros(), elapsed.saturating_sub(measured).as_micros());
+    }
     tally.finish(original_summary)
 }
 
@@ -743,22 +803,22 @@ fn tail_requests(row: &serde_json::Value, uses: &StillUses, through: u64)
 }
 
 fn apply_tail(row: &mut serde_json::Value, uses: StillUses, allowed: [bool; 2], quiet: bool,
-    record: &mut impl FnMut(&str, bool) -> io::Result<()>) -> io::Result<()> {
+    record: &mut impl FnMut(&str, bool) -> io::Result<()>) -> io::Result<bool> {
     if quiet && allowed[0] && !allowed[1] {
         // The capture itself remains authorized for other uses.
         drop_interrupted(row);
-        return Ok(());
+        return Ok(true);
     }
     apply_still_permissions(row, uses, allowed[0], !quiet && allowed[1], record)
 }
 
-fn stage_stills(root: &Path, stage: &Path, withdrawn: &dyn Fn(FrameId) -> io::Result<bool>, history: &History,
-    ordered_batch: &mut impl FnMut(Domain, Vec<Permission>) -> io::Result<PermissionBatch>, worker: &WorkerSession, decisions: &mut ImageDecisions<'_>, original_summary: StreamSummary)
+fn stage_stills(journal: &mut std::path::PathBuf, stage: &Path, withdrawn: &dyn Fn(FrameId) -> io::Result<bool>, history: &History,
+    ordered_batch: &mut impl FnMut(Domain, Vec<Permission>) -> io::Result<PermissionBatch>, check: &dyn Fn() -> io::Result<()>,
+    decisions: &mut ImageDecisions<'_>, original_summary: StreamSummary)
     -> io::Result<StreamSummary> {
-    use crate::package::revocation::rows::Writer;
-    let check = || worker.check_media_repair();
-    let mut rows = Rows::open(&path(root, ArtifactKind::Journal(StreamId::Stills)))?;
-    let mut writer = Writer::create(&path(stage, ArtifactKind::Journal(StreamId::Stills)))?;
+    let mut rows = Rows::open(journal)?;
+    let mut offset = 0u64;
+    let mut writer = Rewrite::new(journal, path(stage, ArtifactKind::Journal(StreamId::Stills)));
     #[cfg(feature = "dev-log")]
     let (mut links, began) = (LinkChanges::default(), std::time::Instant::now());
     let mut tally = SummaryTally::default();
@@ -767,7 +827,7 @@ fn stage_stills(root: &Path, stage: &Path, withdrawn: &dyn Fn(FrameId) -> io::Re
     loop {
         #[cfg(feature = "dev-log")]
         let check_begin = std::time::Instant::now();
-        let window = capture_window(&mut rows, history, ordered_batch, &check, |row| {
+        let window = capture_window(&mut rows, history, ordered_batch, check, |row| {
             let uses = still_uses(row, &|_| true, &mut |id| withdrawn(id))?;
             let through = original_summary.settled_through;
             let requests = match &uses {
@@ -780,31 +840,34 @@ fn stage_stills(root: &Path, stage: &Path, withdrawn: &dyn Fn(FrameId) -> io::Re
         #[cfg(feature = "dev-log")]
         { permission += check_begin.elapsed(); }
         if window.is_empty() { break; }
-        for (mut row, _, (uses, quiet), allowed) in window {
+        for (mut row, length, (uses, quiet), allowed) in window {
             #[cfg(feature = "dev-log")]
             let before_links = LinkChanges::presence(&row);
             let mut flags = std::collections::BTreeMap::new();
-            if let Some(uses) = uses {
+            let changed = if let Some(uses) = uses {
                 apply_tail(&mut row, uses, allowed, quiet, &mut |file, allowed| {
                     *flags.entry(file.to_owned()).or_default() |= image_flag(allowed);
                     Ok(())
-                })?;
-            }
-            writer.row(&row)?;
+                })?
+            } else { false };
+            writer.row(&row, offset, changed)?;
+            offset = offset.checked_add(length).ok_or_else(invalid)?;
             #[cfg(feature = "dev-log")]
             links.observe(before_links, &row);
             decisions.record_row(&row, flags)?;
             tally.record(StreamId::Stills, row)?;
         }
     }
-    writer.finish(&check)?;
+    let output = writer.finish(check)?;
+    #[cfg(feature = "dev-log")]
+    let rewritten = *journal != output;
+    *journal = output;
     #[cfg(feature = "dev-log")]
     {
         let elapsed = began.elapsed();
-        crate::devlog::devlog!("approval_repair", "action=stage_stills elapsed_us={} temporary_files=1 bytes={:?} links={links:?} read_permission_us={} write_links_us={} input_bytes={:?}",
-            elapsed.as_micros(), fs::metadata(path(stage, ArtifactKind::Journal(StreamId::Stills))).ok().map(|m| m.len()),
-            permission.as_micros(), elapsed.saturating_sub(permission).as_micros(),
-            fs::metadata(path(root, ArtifactKind::Journal(StreamId::Stills))).ok().map(|m| m.len()));
+        crate::devlog::devlog!("approval_repair", "action=stage_stills elapsed_us={} temporary_files={} bytes={:?} links={links:?} read_permission_us={} write_links_us={} input_bytes=Some({offset})",
+            elapsed.as_micros(), u8::from(rewritten), fs::metadata(journal.as_path()).ok().map(|m| m.len()),
+            permission.as_micros(), elapsed.saturating_sub(permission).as_micros());
     }
     tally.finish(original_summary)
 }
@@ -863,24 +926,28 @@ fn correct_selected_still_row(row: &mut serde_json::Value, selected: impl Fn(&st
     Ok(())
 }
 fn apply_still_permissions(row: &mut serde_json::Value, uses: StillUses, before_allowed: bool, seen_allowed: bool,
-    record: &mut impl FnMut(&str, bool) -> io::Result<()>) -> io::Result<()> {
+    record: &mut impl FnMut(&str, bool) -> io::Result<()>) -> io::Result<bool> {
     use serde_json::json;
     let StillUses { before_file, seen_file, .. } = uses;
+    let mut changed = false;
     if before_file.is_some() && !before_allowed {
+        changed = true;
         record(&format!("raw/{}", before_file.as_deref().ok_or_else(invalid)?), false)?;
         drop_before(row, "approval_revoked");
     }
     if seen_file.is_some() && !seen_allowed {
+        changed = true;
         record(&format!("raw/{}", seen_file.as_deref().ok_or_else(invalid)?), false)?;
         row.as_object_mut().ok_or_else(invalid)?.remove("seen_file");
         row["seen_frame"] = serde_json::Value::Null; row["seen_obs_id"] = serde_json::Value::Null;
         row["seen_outcome"] = json!({"kind":"dropped", "reason":"approval_revoked"});
     } else if seen_allowed && !before_allowed {
+        changed |= !row["seen_file"].is_string();
         row["seen_file"] = json!(seen_file);
     }
     if before_allowed { record(&format!("raw/{}", before_file.ok_or_else(invalid)?), true)?; }
     if seen_allowed { record(&format!("raw/{}", seen_file.ok_or_else(invalid)?), true)?; }
-    Ok(())
+    Ok(changed)
 }
 
 /// A confirmed withdrawal changes just its half, including the implicit
@@ -955,14 +1022,19 @@ pub(super) fn correct_current_stills(mut writer: crate::package::journal::Journa
     Ok(writer)
 }
 
+fn journal_paths(root: &Path) -> JournalPaths {
+    JournalPaths { frames: path(root, ArtifactKind::Journal(StreamId::Frames)),
+        stills: path(root, ArtifactKind::Journal(StreamId::Stills)) }
+}
 struct Staged<'a> {
+    journals: JournalPaths,
     root: std::path::PathBuf,
     video: Vec<MonitorVideo>,
     streams: std::collections::BTreeMap<StreamId, crate::package::journal::StreamSummary>,
     images: Vec<crate::package::metadata::ImageFile>,
     image_decisions: ImageDecisions<'a>,
 }
-fn stage_revision<'a, 'image>(root: &Path, directory: &Path, mut staged_video: Vec<MonitorVideo>,
+fn stage_revision<'a, 'image>(root: &Path, directory: &Path, mut paths: JournalPaths, mut staged_video: Vec<MonitorVideo>,
     mut staged_streams: std::collections::BTreeMap<StreamId, crate::package::journal::StreamSummary>,
     metadata: &crate::package::metadata::MetadataOwner, history: &mut History, source_order: &SourceOrder, worker: &WorkerSession,
     source_images: impl Iterator<Item = Cow<'image, crate::package::metadata::ImageFile>>, reserved: &[MonitorVideo], mut image_decisions: ImageDecisions<'a>,
@@ -971,8 +1043,8 @@ fn stage_revision<'a, 'image>(root: &Path, directory: &Path, mut staged_video: V
     check()?;
     for child in ["raw/video", "work"] { fs::create_dir_all(directory.join(child))?; }
     // The PNG and live-repair owners are closed. Native image provenance and
-    // withdrawal evidence stay in the attempt; corrected media/rows come from
-    // the current stage, including on a second pass after the accepted tail.
+    // withdrawal evidence stay in the attempt. Each pass inherits the last
+    // validated path of each journal until it changes that journal.
     let evidence_root = metadata.layout().root();
     let work = directory.join("work");
     let journals = (|| -> io::Result<_> {
@@ -987,9 +1059,9 @@ fn stage_revision<'a, 'image>(root: &Path, directory: &Path, mut staged_video: V
             let (_, ordered) = current.as_ref().ok_or_else(invalid)?;
             PermissionBatch::build(domain, Some(ordered), requests, &check)
         };
-        let frames = stage_video(root, directory, &mut staged_video, history, &mut ordered_batch, worker, reserved, evidence_root, withdrawn,
+        let frames = stage_video(root, directory, &mut paths.frames, &mut staged_video, history, &mut ordered_batch, worker, reserved, evidence_root, withdrawn,
             staged_streams.get(&StreamId::Frames).ok_or_else(invalid)?.clone(), codec)?;
-        let stills = stage_stills(root, directory, withdrawn, history, &mut ordered_batch, worker, &mut image_decisions,
+        let stills = stage_stills(&mut paths.stills, directory, withdrawn, history, &mut ordered_batch, &check, &mut image_decisions,
             staged_streams.get(&StreamId::Stills).ok_or_else(invalid)?.clone())?;
         Ok((frames, stills))
     })();
@@ -1001,9 +1073,9 @@ fn stage_revision<'a, 'image>(root: &Path, directory: &Path, mut staged_video: V
     // the closed attempt. Only the corrected journals and video use this stage.
     staged_streams.insert(StreamId::Frames, frames);
     staged_streams.insert(StreamId::Stills, stills);
-    metadata.validate_repair(directory, &staged_streams, &staged_video, &images, reserved, &check)?;
+    metadata.validate_repair(directory, &paths, &staged_streams, &staged_video, &images, reserved, &check)?;
     check()?;
-    Ok(Staged { root: directory.to_owned(), video: staged_video, streams: staged_streams, images, image_decisions })
+    Ok(Staged { journals: paths, root: directory.to_owned(), video: staged_video, streams: staged_streams, images, image_decisions })
 }
 
 /// One worker owns staging, accepted-tail reconciliation and final installation. The public
@@ -1051,7 +1123,7 @@ pub(super) fn finish_recording(worker: &WorkerSession, start: io::Result<super::
             &work.join("provisional-index"), source_images, &withdrawn, &check)?;
         #[cfg(feature = "dev-log")]
         let first_prepare = first_start.elapsed();
-        let provisional = stage_revision(&root, &work.join("provisional"), video.clone(), streams.clone(), metadata,
+        let provisional = stage_revision(&root, &work.join("provisional"), journal_paths(&root), video.clone(), streams.clone(), metadata,
             &mut provisional_history, &original, worker, source_images.iter().map(Cow::Borrowed), video, images, &withdrawn, &codec)?;
         #[cfg(feature = "dev-log")]
         crate::devlog::devlog!("stop", "phase=preliminary_end qpc={:?} revision={} source_bytes={} prepare_us={} stage_us={} images_in={} images_out={}",
@@ -1076,41 +1148,45 @@ pub(super) fn finish_recording(worker: &WorkerSession, start: io::Result<super::
         check()?;
         // Both passes use the same closed context journal and Stop clock. Only
         // foreground evidence could change while preliminary repair ran.
-        let (final_stage, before) = seal.with_source(clock.origin, &work.join("final-source"), &check, |source| {
-            #[cfg(feature = "dev-log")]
-            crate::devlog::devlog!("stop", "phase=compare_begin qpc={:?} provisional={} sealed={revision}", crate::platform::windows::clock::qpc().ok(), prefix.revision());
-            #[cfg(feature = "dev-log")]
-            let compare_start = std::time::Instant::now();
-            let changed = provisional_history.apply_sealed(&original, &source, &work.join("verify-epoch"), &context, clock, &check)?;
-            #[cfg(feature = "dev-log")]
-            crate::devlog::devlog!("stop", "phase=compare_end qpc={:?} provisional={} sealed={revision} second_pass={changed} compare_us={}", crate::platform::windows::clock::qpc().ok(), prefix.revision(), compare_start.elapsed().as_micros());
-            metadata.reconcile_closed_media(video, &check)?;
-            let (stage, stills_root) = if changed {
+        metadata.reconcile_closed_media(video, &check)?;
+        let (final_stage, before_stills) = if seal.matches_prefix(&prefix)? {
+            crate::devlog::devlog!("approval_repair", "action=reuse_staged revision={revision} same_prefix=true");
+            (provisional, journal_paths(&root).stills)
+        } else {
+            seal.with_source(clock.origin, &work.join("final-source"), &check, |source| {
                 #[cfg(feature = "dev-log")]
-                crate::devlog::devlog!("stop", "phase=second_begin qpc={:?}", crate::platform::windows::clock::qpc().ok());
+                crate::devlog::devlog!("stop", "phase=compare_begin qpc={:?} provisional={} sealed={revision}", crate::platform::windows::clock::qpc().ok(), prefix.revision());
                 #[cfg(feature = "dev-log")]
-                let (second_start, images_in) = (std::time::Instant::now(), provisional.images.len());
-                drop(provisional.image_decisions);
-                let images = closed_png_decisions(&root, &work, &provisional_history, &source, source_images, &withdrawn, &check)?;
+                let compare_start = std::time::Instant::now();
+                let changed = provisional_history.apply_sealed(&original, &source, &work.join("verify-epoch"), &context, clock, &check)?;
                 #[cfg(feature = "dev-log")]
-                let second_prepare = second_start.elapsed();
-                let stage = stage_revision(&provisional.root, &work.join("final"), provisional.video,
-                    provisional.streams, metadata, &mut provisional_history, &source, worker,
-                    provisional.images.into_iter().map(Cow::Owned), video, images, &withdrawn, &codec)?;
-                #[cfg(feature = "dev-log")]
-                crate::devlog::devlog!("stop", "phase=second_end qpc={:?} revision={revision} prepare_us={} stage_us={} images_in={images_in} images_out={}",
-                    crate::platform::windows::clock::qpc().ok(), second_prepare.as_micros(),
-                    second_start.elapsed().saturating_sub(second_prepare).as_micros(), stage.images.len());
-                (stage, provisional.root)
-            } else {
-                crate::devlog::devlog!("approval_repair", "action=reuse_staged revision={revision}");
-                (provisional, root.clone())
-            };
-            // Keep the actual input journal open across replacement, only on overflow.
-            let before = stage.image_decisions.overflow.then(|| Rows::open(&path(&stills_root,
-                ArtifactKind::Journal(StreamId::Stills)))).transpose()?;
-            Ok((stage, before))
-        })?;
+                crate::devlog::devlog!("stop", "phase=compare_end qpc={:?} provisional={} sealed={revision} second_pass={changed} compare_us={}", crate::platform::windows::clock::qpc().ok(), prefix.revision(), compare_start.elapsed().as_micros());
+                let (stage, before_stills) = if changed {
+                    #[cfg(feature = "dev-log")]
+                    crate::devlog::devlog!("stop", "phase=second_begin qpc={:?}", crate::platform::windows::clock::qpc().ok());
+                    #[cfg(feature = "dev-log")]
+                    let (second_start, images_in) = (std::time::Instant::now(), provisional.images.len());
+                    drop(provisional.image_decisions);
+                    let images = closed_png_decisions(&root, &work, &provisional_history, &source, source_images, &withdrawn, &check)?;
+                    #[cfg(feature = "dev-log")]
+                    let second_prepare = second_start.elapsed();
+                    let stage = stage_revision(&provisional.root, &work.join("final"), provisional.journals.clone(), provisional.video,
+                        provisional.streams, metadata, &mut provisional_history, &source, worker,
+                        provisional.images.into_iter().map(Cow::Owned), video, images, &withdrawn, &codec)?;
+                    #[cfg(feature = "dev-log")]
+                    crate::devlog::devlog!("stop", "phase=second_end qpc={:?} revision={revision} prepare_us={} stage_us={} images_in={images_in} images_out={}",
+                        crate::platform::windows::clock::qpc().ok(), second_prepare.as_micros(),
+                        second_start.elapsed().saturating_sub(second_prepare).as_micros(), stage.images.len());
+                    (stage, provisional.journals.stills)
+                } else {
+                    crate::devlog::devlog!("approval_repair", "action=reuse_staged revision={revision}");
+                    (provisional, journal_paths(&root).stills)
+                };
+                Ok((stage, before_stills))
+            })?
+        };
+        // Keep the actual input journal open across replacement, only on overflow.
+        let before = final_stage.image_decisions.overflow.then(|| Rows::open(&before_stills)).transpose()?;
         Ok((final_stage, before.map(|rows| (rows, provisional_history)), seal))
     })?;
     codec.close_jobs();
@@ -1147,7 +1223,7 @@ pub(super) fn finish_recording(worker: &WorkerSession, start: io::Result<super::
     metadata.reconcile_closed_media(video, &check)?;
     #[cfg(feature = "dev-log")]
     crate::devlog::devlog!("stop", "phase=validate_begin qpc={:?}", crate::platform::windows::clock::qpc().ok());
-    metadata.validate_repair(&root, streams, video, metadata.repair_images()?, video, &check)?;
+    metadata.validate_repair(&root, &journal_paths(&root), streams, video, metadata.repair_images()?, video, &check)?;
     check()?;
     seal.check()?;
     #[cfg(feature = "dev-log")]
@@ -1206,8 +1282,9 @@ fn install(root: &Path, staged: &Staged<'_>, originals: &[MonitorVideo],
             super::move_file(&path(&staged.root, kind), &path(root, kind), false)?;
         }
     }
-    for stream in [StreamId::Frames, StreamId::Stills] {
-        super::replace_manifest(&path(&staged.root, ArtifactKind::Journal(stream)), &path(root, ArtifactKind::Journal(stream)), check)?;
+    let original = journal_paths(root);
+    for (source, target) in [(&staged.journals.frames, original.frames), (&staged.journals.stills, original.stills)] {
+        if source != &target { super::replace_manifest(source, &target, check)?; }
     }
     // Required cleanup precedes publication; failures cannot be reclassified
     // as success. Auxiliary remnants outside the frozen inventories keep their
@@ -1740,7 +1817,7 @@ pub(super) fn fixture_install_withdrawal(root: &Path, summary: SegmentSummary, b
     let media = path(root, ArtifactKind::VideoSegment { monitor: summary.monitor, segment: summary.segment });
     let mut original = super::video::empty_summary(summary.monitor, 10, false);
     original.segments.push(summary);
-    let staged = Staged { root: stage, video: Vec::new(), streams: Default::default(), images: Vec::new(), image_decisions: decisions };
+    let staged = Staged { journals: journal_paths(&stage), root: stage, video: Vec::new(), streams: Default::default(), images: Vec::new(), image_decisions: decisions };
     install(root, &staged, &[original], &|| Ok(())).unwrap();
     let installed = |path| serde_json::from_slice::<serde_json::Value>(&fs::read(path).unwrap()).unwrap();
     let row = installed(frames);
@@ -1820,7 +1897,103 @@ mod tests {
         assert_eq!(run(2).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
     #[test]
-    fn fragmented_closed_media_reads_ordered_evidence_without_creating_an_index() {
+    fn r17_stop_lazy_journals_preserve_prefix_and_second_pass() {
+        let dir = Directory::new();
+        let input = dir.0.join("original");
+        let bytes = b"{ \"seq\":1 }\r\n{\"seq\":2}\n{\"seq\":3}\n";
+        fs::write(&input, bytes).unwrap();
+        let pass = |source: &Path, name: &str, change: u64| {
+            let output = dir.0.join(name);
+            let mut rows = Rows::open(source).unwrap();
+            let mut writer = Rewrite::new(source, output.clone());
+            let mut offset = 0;
+            while let Some(mut row) = rows.next(&|| Ok(())).unwrap() {
+                let changed = row["seq"].as_u64() == Some(change);
+                if changed { row["corrected"] = true.into(); }
+                writer.row(&row, offset, changed).unwrap();
+                offset += rows.last_size();
+            }
+            let selected = writer.finish(&|| Ok(())).unwrap();
+            assert_eq!(output.exists(), change != 0);
+            selected
+        };
+        assert_eq!(pass(&input, "unchanged", 0), input);
+        for seq in 1..=3 {
+            let first = pass(&input, &format!("first-{seq}"), seq);
+            if seq > 1 { assert!(fs::read(&first).unwrap().starts_with(b"{ \"seq\":1 }\r\n")); }
+            assert_eq!(pass(&first, "reuse", 0), first);
+            let second = pass(&first, &format!("second-{seq}"), 3);
+            let mut rows = Rows::open(&second).unwrap();
+            for i in 1..=3 {
+                let row = rows.next(&|| Ok(())).unwrap().unwrap();
+                assert_eq!(row["corrected"] == true, i == seq || i == 3);
+            }
+            assert!(rows.next(&|| Ok(())).unwrap().is_none());
+        }
+        assert_eq!(fs::read(&input).unwrap(), bytes);
+        let mut truncated = Rewrite::new(&input, dir.0.join("truncated"));
+        assert!(truncated.row(&serde_json::Value::Null, bytes.len() as u64 + 1, true).is_err());
+    }
+
+    #[test]
+    fn r17_stop_stills_rewrite_only_on_actual_withdrawal() {
+        let dir = Directory::new();
+        let coverage = history(&dir.0);
+        let source = dir.0.join("original.jsonl");
+        let file = format!("images/{}.png", "a".repeat(64));
+        let frame = |n| serde_json::json!({"id":{"monitor":0,"epoch":1,"sequence":n},
+            "capture_source":"ordinary","approval_generation":1,"recv_t_us":n,"source_t_us":n});
+        let row = serde_json::json!({"kind":"still","seq":1,"recv_t_us":30,"admission_epoch":1,
+            "file":file,"frame":frame(1),"seen_frame":frame(2),"seen_outcome":{"kind":"saved"}});
+        fs::write(&source, format!("{row}\n")).unwrap();
+        let mut selected = source.clone();
+        let mut summary = StreamSummary::default();
+        summary.rows = 1;
+        summary.last_receipt = Some(SessionTimeUs(30));
+        for (pass, revoke) in [(0, false), (1, true), (2, false)] {
+            let stage = dir.0.join(pass.to_string());
+            fs::create_dir_all(stage.join("raw")).unwrap();
+            let previous = selected.clone();
+            summary = stage_stills(&mut selected, &stage, &|id| Ok(revoke && id.sequence.0 == 1), &coverage,
+                &mut |_, _| panic!("unexpected evidence replay"), &|| Ok(()), &mut ImageDecisions::new(&[]), summary).unwrap();
+            assert_eq!(journal_paths(&stage).stills.exists(), revoke);
+            assert_eq!(selected != previous, revoke);
+            let result = Rows::open(&selected).unwrap().next(&|| Ok(())).unwrap().unwrap();
+            if pass == 0 { assert_eq!(result, row); }
+            else {
+                assert!(result["file"].is_null());
+                assert_eq!(result["seen_file"], file);
+            }
+        }
+        assert_eq!(fs::read_to_string(source).unwrap(), format!("{row}\n"));
+    }
+
+    #[test]
+    fn r17_stop_mixed_install_keeps_unchanged_journal() {
+        for frames_changed in [false, true] {
+            let dir = Directory::new();
+            let root = &dir.0;
+            let stage = root.join("provisional");
+            fs::create_dir_all(root.join("raw")).unwrap();
+            fs::create_dir_all(stage.join("raw")).unwrap();
+            let original = journal_paths(root);
+            let replacement = journal_paths(&stage);
+            let mut journals = original.clone();
+            for file in [&original.frames, &original.stills] { fs::write(file, "old\n").unwrap(); }
+            if frames_changed { journals.frames = replacement.frames; }
+            else { journals.stills = replacement.stills; }
+            fs::write(if frames_changed { &journals.frames } else { &journals.stills }, "new\n").unwrap();
+            let staged = Staged { journals, root: stage, video: Vec::new(), streams: Default::default(),
+                images: Vec::new(), image_decisions: ImageDecisions::new(&[]) };
+            install(root, &staged, &[], &|| Ok(())).unwrap();
+            for (file, changed) in [(original.frames, frames_changed), (original.stills, !frames_changed)] {
+                assert_eq!(fs::read_to_string(file).unwrap(), if changed { "new\n" } else { "old\n" });
+            }
+        }
+    }
+
+    #[test]
+    fn r17_stop_fragmented_closed_media_reuses_runs_without_an_index() {
         let dir = Directory::new();
         fs::create_dir(dir.0.join("raw")).unwrap();
         let (domains, source) = image_fixture_events(&dir.0,
@@ -1832,13 +2005,14 @@ mod tests {
         let display = |lo, hi| Permission::Display(Span::new(SessionTimeUs(lo), SessionTimeUs(hi)).unwrap());
         let capture = |at| Permission::Capture(Bounds::new(SessionTimeUs(at), SessionTimeUs(at)).unwrap());
         let work = index.join("video-resolved");
-        let batch = history.permission_batch(domain, vec![capture(25000), display(26000, 27000), capture(35000)],
-            &|| Ok(()), |seeds| source.with_resolved(1, &work, &|| Ok(()), |ordered|
-                PermissionBatch::build(domain, Some(ordered), seeds, &|| Ok(())))).unwrap();
-        assert!(!batch.permits(1, domain.source, capture(5000)).unwrap());
-        assert!(batch.permits(1, domain.source, display(20000, 30000)).unwrap());
-        assert!(!batch.permits(1, domain.source, capture(30000)).unwrap());
-        assert!(!batch.permits(1, domain.source, display(25000, 35000)).unwrap());
+        for _ in 0..5 {
+            let batch = history.permission_batch(domain, vec![capture(25000), display(26000, 27000), capture(35000)],
+                &|| Ok(()), |_| panic!("unexpected evidence replay")).unwrap();
+            assert!(!batch.permits(1, domain.source, capture(5000)).unwrap());
+            assert!(batch.permits(1, domain.source, display(20000, 30000)).unwrap());
+            assert!(!batch.permits(1, domain.source, capture(30000)).unwrap());
+            assert!(!batch.permits(1, domain.source, display(25000, 35000)).unwrap());
+        }
         assert!(!work.exists());
         let file = format!("raw/images/{}.png", "a".repeat(64));
         let times = [35000, 25000, 15000];
@@ -1985,8 +2159,9 @@ mod tests {
                 queries.push((bounds.earliest.0, bounds.latest.0));
                 bounds.latest.0 < start || bounds.earliest.0 >= end
             });
-            apply_tail(&mut row, uses, answers, true, &mut |_, kept| { decisions.push(kept); Ok(()) }).unwrap();
+            let changed = apply_tail(&mut row, uses, answers, true, &mut |_, kept| { decisions.push(kept); Ok(()) }).unwrap();
             let stable = end <= 100 || start >= 500_100;
+            assert_eq!(changed, !stable);
             let saved = row["kind"] == "still" && row["file"].is_string();
             let confirmed = saved && row["settled_confirmed_t_us"].is_number();
             if answers[0] && !answers[1] {
@@ -2384,7 +2559,7 @@ mod tests {
             fs::write(path(&root, ArtifactKind::Journal(stream)), b"old\n").unwrap();
             fs::write(path(&stage, ArtifactKind::Journal(stream)), b"new\n").unwrap();
         }
-        let staged = Staged { root: stage, video: Vec::new(), streams: Default::default(), images: Vec::new(), image_decisions: decisions };
+        let staged = Staged { journals: journal_paths(&stage), root: stage, video: Vec::new(), streams: Default::default(), images: Vec::new(), image_decisions: decisions };
         assert!(install(&root, &staged, &[], &|| Err(io::Error::other("shutdown"))).is_err());
         assert!(root.join(&revoked).exists(), "cancel before installation preserves original");
         install(&root, &staged, &[], &|| Ok(())).unwrap();

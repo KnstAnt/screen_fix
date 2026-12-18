@@ -108,8 +108,8 @@ impl Stills {
             choice if choice.needs_next(history) => self.select_next(history, scroll.interval, scroll.end),
             selected => selected,
         };
-        self.quiet.invalidate(scroll.end);
-        for slot in scroll.observations([State::Selected(next), State::Settling]) {
+        let settled = self.settling_from_next(scroll.end, &next);
+        for slot in scroll.observations([State::Selected(next), settled]) {
             self.push_public(slot);
         }
     }
@@ -130,7 +130,6 @@ impl Stills {
         if let Some(index) = existing {
             let old = std::mem::replace(&mut self.scrolls[index], burst);
             if at < old.end {
-                self.quiet.invalidate(at);
                 return false;
             }
             self.finish_scroll(old, history);
@@ -139,11 +138,13 @@ impl Stills {
         } else {
             // Terminal rows need journal reservations, but no still job slots.
             let reason = DropReason::ScrollBurstCapacity;
+            let mut ready = Vec::with_capacity(2);
             for mut slot in burst.dropped_observations(reason) {
                 if let Some(reservation) = self.rows.reserve_public(self.receipt, slot.link.take()) {
-                    reservation.finish(slot.row(&SlotOutcome::dropped(reason), &mut self.drop_log));
+                    ready.push(reservation.complete(slot.row(&SlotOutcome::dropped(reason), &mut self.drop_log)));
                 }
             }
+            self.rows.finish_batch(ready);
         }
         true
     }

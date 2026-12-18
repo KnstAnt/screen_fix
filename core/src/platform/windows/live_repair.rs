@@ -23,7 +23,12 @@ use crate::{package::{metadata::{MonitorVideo, SelectedSourceKind},
 use crate::{package::revocation::timeline::Span, session::AdmissionBoundary};
 use super::{controller::WorkerSession, repair, video::Withdrawal};
 
-pub(super) const CLEANUP_PERIOD: Duration = Duration::from_secs(60);
+pub(super) const REVOCATION_WINDOW: Duration = Duration::from_secs(60);
+pub(super) const CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
+
+pub(super) fn cleanup_before(now: SessionTimeUs) -> SessionTimeUs {
+    SessionTimeUs(now.0.saturating_sub(REVOCATION_WINDOW.as_micros() as i64))
+}
 
 /// Finite proof dependencies, aggregated without retaining per-image state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,7 +509,7 @@ impl Handle {
         mut withdrawals: super::pipeline::channel::Receiver<Withdrawal>) -> io::Result<Withdrawals> {
     #[cfg(feature = "dev-log")]
     let _diagnostics = crate::platform::windows::video_diagnostics::OwnerSession::start();
-        let mut cleanup_at = Instant::now() + CLEANUP_PERIOD;
+        let mut cleanup_at = Instant::now() + CLEANUP_INTERVAL;
         let mut epochs = Epochs::default();
         let mut bundle_progress = bundles::Progress::default();
         let mut waiting = WaitFor::default();
@@ -531,10 +536,10 @@ impl Handle {
             let origin = self.0.worker.correction_origin(&mut video_origin);
             if Instant::now() >= cleanup_at {
                 if let Some(now) = Self::observation_at(origin)? {
-                    let cutoff = SessionTimeUs(now.0.saturating_sub(CLEANUP_PERIOD.as_micros() as i64));
+                    let cutoff = cleanup_before(now);
                     bundle_progress.expire(cutoff);
                 }
-                cleanup_at = Instant::now() + CLEANUP_PERIOD;
+                cleanup_at = Instant::now() + CLEANUP_INTERVAL;
             }
             #[cfg(feature = "dev-log")]
             let generation = epochs.revision;

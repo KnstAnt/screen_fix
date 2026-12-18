@@ -341,7 +341,7 @@ mod click237 {
             }
         }
         if matches!(prior, Prior::ReportedGap) {
-            // Exercise the held-state part of Receiver::close_gap before resync.
+            // Exercise the held-state part of Receiver::apply_gap before resync.
             // There are no earlier public holds to close in this fixture.
             let at = SessionTimeUs(2_200_000);
             matcher.gap(crate::capture::input::InputGap::logical(Producer::RawInput,
@@ -349,7 +349,7 @@ mod click237 {
             let bound = SessionTimeUs(at.0 + 1);
             for p in Producer::ALL { matcher.progress(p, bound); }
             let Some(InputStep::Gap(gap)) = matcher.ready(bound) else { panic!("missing producer gap") };
-            requests.note_gap(gap);
+            assert_eq!(gap.producer, Producer::RawInput);
             physical.invalidate();
             assert!(!gate.held.buttons_down());
         }

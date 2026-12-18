@@ -93,16 +93,22 @@ impl ContextQueue {
     /// Drop every staged delivery. An unmaterialized notice still ends its
     /// visit's coverage, and `cutoff`, before its first possible receipt.
     pub(super) fn retire(&mut self, cutoff: &mut Option<QpcTick>, restrict: impl Fn(VisitBinding, QpcTick)) {
+        self.close_scope(cutoff, restrict, None);
+    }
+
+    pub(super) fn close_scope(&mut self, cutoff: &mut Option<QpcTick>, restrict: impl Fn(VisitBinding, QpcTick),
+        keep: Option<VisitBinding>) {
         if let Some(notice) = self.notices().min_by_key(|notice| notice.first_qpc) {
             keep_earlier(cutoff, notice.first_qpc);
             restrict(notice.visit, notice.first_qpc);
         }
-        self.items.clear();
+        if let Some(binding) = keep { self.reopen(binding); } else { self.items.clear(); }
     }
 
-    /// Drop every staged delivery of a visit that opened anew.
-    pub(super) fn clear(&mut self) {
-        self.items.clear();
+    pub(super) fn reopen(&mut self, binding: VisitBinding) {
+        self.items.retain(|(_, delivery)| matches!(delivery,
+            ContextDelivery::Observation(Observation::Item { evidence: ContextEvidence::PointerUia { read, .. }, .. })
+                if crate::platform::windows::context::same_pointer_visit(read.binding.visit, binding)));
     }
 }
 

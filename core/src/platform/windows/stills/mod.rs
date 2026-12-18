@@ -47,7 +47,6 @@ pub(super) use slot::tests::{elevated_row, elevated_row_at, saved_row, settled_f
 use private::Opening;
 pub(super) use scroll::SCROLL_US;
 use scroll::{MAX_SCROLLS, Scroll};
-use settle::Quiet;
 pub(in crate::platform::windows) const SETTLED_QUIET_US: i64 = settle::QUIET_US;
 use slot::{DropLog, Public, Selected, SlotOutcome, State};
 
@@ -99,7 +98,6 @@ struct Signals {
     input_before: i64,
     // Input can resolve still registrations without certifying source coverage.
     rows_before: i64,
-    last_action: i64,
 }
 
 #[derive(Clone)]
@@ -111,15 +109,6 @@ pub(super) struct Requests {
 }
 
 impl Requests {
-    fn update(&self, select: impl FnOnce(&mut Signals) -> &mut i64, at: SessionTimeUs) {
-        let mut latest = self.latest.get();
-        let value = select(&mut latest);
-        if at.0 <= *value { return; }
-        *value = at.0;
-        self.latest.set(latest);
-        self.progress.send(latest);
-    }
-
     pub fn recognized(&self, request: ProvisionalInputObservation, visit: Option<VisitBinding>, rows: EarlyRows,
         scroll_links: [Option<crate::package::journal::EventKey>; 2], raw_click: bool) {
         self.commands.send(Command::Opening(Opening { request, visit, raw_click, rows, scroll_links, #[cfg(any(test, feature = "dev-log"))] dispatched: Instant::now(),
@@ -137,12 +126,12 @@ impl Requests {
         self.progress.send(latest);
     }
 
-    pub fn action(&self, at: SessionTimeUs) {
-        self.update(|marks| &mut marks.last_action, at);
-    }
-
     pub fn activity(&self, at: SessionTimeUs) {
-        self.update(|marks| &mut marks.last_activity, at);
+        let mut latest = self.latest.get();
+        if at.0 <= latest.last_activity { return; }
+        latest.last_activity = at.0;
+        self.latest.set(latest);
+        self.progress.send(latest);
     }
 
     pub fn confirmed_save(&self, save: Save) -> bool {
@@ -205,13 +194,11 @@ pub(super) struct Stills {
     deferred_save: Option<Save>,
     signals: Signals,
     marks: channel::Receiver<Signals>,
-    seen_action: SessionTimeUs,
     observer: Observer,
     scrolls: Vec<Scroll>,
     copies: std::collections::HashMap<FrameId, FrameWork>,
     public: VecDeque<Public>,
     start: Option<Public>,
-    quiet: Quiet,
     /// Development log of dropped slots (`dev-log` only).
     drop_log: DropLog,
     diagnostics: diagnostics::Diagnostics,
@@ -248,9 +235,9 @@ impl Stills {
         let Inputs { input, saves, marks, rows } = inputs;
         let observer = Observer { activity: SessionTimeUs(0), at: SessionTimeUs(OBSERVE_US), frame: None, change: None };
         Self { again: false, input, rows, receipt: SessionTimeUs(0), saves, deferred_save: None, signals: Signals::default(), marks,
-             seen_action: SessionTimeUs(0), observer, scrolls: Vec::with_capacity(MAX_SCROLLS), copies: Default::default(),
+             observer, scrolls: Vec::with_capacity(MAX_SCROLLS), copies: Default::default(),
              public: VecDeque::with_capacity(PUBLIC_SLOTS), start: None,
-             quiet: Quiet::default(), drop_log: DropLog::default(), diagnostics: Default::default(), #[cfg(any(test, feature = "dev-log"))] counters: Default::default() }
+             drop_log: DropLog::default(), diagnostics: Default::default(), #[cfg(any(test, feature = "dev-log"))] counters: Default::default() }
     }
 
     pub fn arm_start(&mut self, boundary: AdmissionBoundary, geometry: GeometryId) {
@@ -269,11 +256,6 @@ impl Stills {
         if let Ok(latest) = self.marks.try_recv() { self.signals = latest; }
         let input_before = Some(SessionTimeUs(self.signals.input_before));
         self.receipt = self.receipt.max(now);
-        let action = SessionTimeUs(self.signals.last_action);
-        if action > self.seen_action && action <= now {
-            self.seen_action = action;
-            self.quiet.invalidate(action);
-        }
         self.start_step(history, self.receipt);
         self.drain_saves(step);
         self.drain_commands(step, false);
@@ -368,10 +350,7 @@ impl Stills {
             (SaveKind::Checkpoint, Some(interval)) => {
                 State::Selected(self.choose_latest(step.history, interval, at))
             }
-            (SaveKind::Final, Some(_)) => {
-                self.quiet.invalidate(at);
-                State::Settling
-            }
+            (SaveKind::Final, Some(_)) => State::settling(at),
             (_, None) => State::dropped(if command.admission != admission {
                 DropReason::AdmissionClosed
             } else {
@@ -469,7 +448,6 @@ impl Stills {
 
     fn close_selection(&mut self, prefix: AdmissionBoundary, reason: DropReason) {
         // Scrolls still need the last input ticks before their end is known.
-        self.quiet.reset();
         for slot in &mut self.public {
             if matches!((&slot.trigger, &slot.state), (Trigger::Next, State::Selected(Selected::Retained(_)))) {
                 // Preserve the first closure reason across repeated prefix-drain passes.
@@ -483,7 +461,6 @@ impl Stills {
     /// Retain existing choices and close unselected requests for the old geometry.
     /// No new request may select a replacement from the next geometry.
     fn finish_geometry_selections(&mut self, current: Option<GeometryId>) {
-        self.quiet.reset();
         for slot in &mut self.public {
             if current == Some(slot.geometry) { continue; }
             if slot.unselected() {
@@ -690,20 +667,18 @@ mod scheduling_tests {
     }
 
     #[test]
-    fn later_progress_preserves_action_and_activity_maxima() {
+    fn later_progress_preserves_activity_maximum() {
         let (_, mut rows, _worker) = still_png::Worker::new(1);
         let capture = Arc::new(Wake::default());
         let (requests, mut stills) = Stills::new(rows.remove(0), capture.clone());
         requests.activity(SessionTimeUs(40));
         assert!(capture.take());
-        requests.action(SessionTimeUs(30));
-        assert!(capture.take());
-        requests.action(SessionTimeUs(25));
+        requests.activity(SessionTimeUs(25));
         assert!(!capture.take());
         requests.input_progress(SessionTimeUs(60), true);
         assert!(capture.take());
         let marks = stills.marks.try_recv().unwrap();
-        assert_eq!((marks.last_activity, marks.last_action, marks.input_before, marks.rows_before), (40, 30, 60, 60));
+        assert_eq!((marks.last_activity, marks.input_before, marks.rows_before), (40, 60, 60));
         requests.input_progress(SessionTimeUs(80), false);
         let marks = stills.marks.try_recv().unwrap();
         assert_eq!((marks.input_before, marks.rows_before), (60, 80));

@@ -258,14 +258,15 @@ impl MetadataOwner {
 
     /// Check a staged revision with the existing strict reader, without ever
     /// publishing a provisional Complete manifest on disk.
-    pub(crate) fn validate_repair(&self, root: &Path, streams: &BTreeMap<StreamId, StreamSummary>,
+    pub(crate) fn validate_repair(&self, root: &Path, journals: &super::revocation::rows::JournalPaths,
+        streams: &BTreeMap<StreamId, StreamSummary>,
         video: &[MonitorVideo], images: &[ImageFile], canonical: &[MonitorVideo], check: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
         check()?;
         let mut candidate: AttemptManifest = serde_json::from_value(serde_json::to_value(&self.manifest)
             .map_err(io::Error::other)?).map_err(io::Error::other)?;
         candidate.streams = streams.clone(); candidate.monitor_video = video.to_vec(); candidate.images = Some(images.to_vec());
         candidate.health = None;
-        super::reader::PackageReader::for_repair(self.layout.root(), candidate).with_media_stage(root, canonical).validate_gates_checked(check).map_err(io::Error::other)?;
+        super::reader::PackageReader::for_repair(self.layout.root(), candidate).with_media_stage(root, journals, canonical).validate_gates_checked(check).map_err(io::Error::other)?;
         check()
     }
 

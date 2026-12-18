@@ -2,10 +2,7 @@
 //! stayed quiet for `QUIET_US` after its trigger.
 
 
-use crate::{
-    protocol::{FrameId, SessionTimeUs},
-    util::raise,
-};
+use crate::protocol::{FrameId, SessionTimeUs};
 
 use super::super::{native::FrameHistory, still_time::Interval};
 use super::{
@@ -17,10 +14,9 @@ pub(super) const QUIET_US: i64 = 500_000;
 const CHANGE_LIMIT: f64 = 0.002;
 
 /// Decision for one in-scope frame, independent of pixel ownership.
-pub(in crate::platform::windows) enum QuietStep { AlreadyExamined, AwaitScore, Extend, Restart }
+enum QuietStep { AlreadyExamined, AwaitScore, Extend, Restart }
 
-pub(in crate::platform::windows) fn quiet_step(last: Option<FrameId>, id: FrameId, sampled: bool, change: Option<f64>) -> QuietStep {
-    let Some(last) = last else { return QuietStep::Restart };
+fn quiet_step(last: FrameId, id: FrameId, sampled: bool, change: Option<f64>) -> QuietStep {
     if id.sequence.0 <= last.sequence.0 { return QuietStep::AlreadyExamined; }
     if !sampled { return QuietStep::AwaitScore; }
     if last.sequence.0.checked_add(1) == Some(id.sequence.0) && change.is_some_and(|value| value < CHANGE_LIMIT) {
@@ -30,58 +26,56 @@ pub(in crate::platform::windows) fn quiet_step(last: Option<FrameId>, id: FrameI
     }
 }
 
-/// The quiet tracker of the settling slots.
-#[derive(Default)]
+/// The selector belongs to the existing slot. The journal keeps the receipt,
+/// while the first eligible frame follows the action's actual occurrence.
 pub(super) struct Quiet {
-    /// Exclusive lower bound from actions, scroll ends and observed interruptions.
-    after: Option<SessionTimeUs>,
-    candidate: Option<Candidate>,
+    after: SessionTimeUs,
+    pub(super) candidate: Option<Candidate>,
 }
 
-/// The first frame of the current quiet run, held for the settling slots.
+#[derive(Clone, Copy)]
 pub(super) struct Candidate {
-    interval: Interval,
     last: FrameId,
     pub(super) since: SessionTimeUs,
     pub(super) frame: FrameId,
 }
 
 impl Candidate {
-    // A missing score stops the scan at last. Any later frame can start a new run.
-    pub(super) fn holds(&self, id: FrameId) -> bool {
+    fn new(frame: FrameId, since: SessionTimeUs) -> Self {
+        Self { frame, since, last: frame }
+    }
+
+    pub(super) fn eligible_at(self) -> SessionTimeUs {
+        SessionTimeUs(self.since.0.saturating_add(QUIET_US))
+    }
+
+    pub(super) fn holds(self, id: FrameId) -> bool {
         id == self.frame || (id.epoch == self.last.epoch && id.sequence.0 > self.last.sequence.0)
     }
 }
 
-impl Quiet {
-    /// An action or a scroll end at `at` restarts the quiet run after it.
-    pub(super) fn invalidate(&mut self, at: SessionTimeUs) {
-        raise(&mut self.after, at);
-        self.release();
+impl State {
+    pub(super) fn settling(after: SessionTimeUs) -> Self {
+        Self::Settling(Quiet { after, candidate: None })
     }
 
-    /// Forget the quiet run and its start.
-    pub(super) fn reset(&mut self) {
-        self.release();
-        self.after = None;
-    }
-
-    /// Release the candidate's hold; the quiet run starts again.
-    pub(super) fn release(&mut self) {
-        self.candidate = None;
-    }
-
-    pub(super) fn candidate(&self) -> Option<&Candidate> {
-        self.candidate.as_ref()
+    pub(super) fn candidate(&self) -> Option<Candidate> {
+        match self { Self::Settling(q) => q.candidate, _ => None }
     }
 }
 
 impl Stills {
-    /// A retained quiet candidate can outlive its metadata in FrameHistory.
+    /// Reuse an already chosen Next even when its pixels have finished encoding.
+    pub(super) fn settling_from_next(&self, after: SessionTimeUs, next: &Selected) -> State {
+        let Selected::Retained(id) = next else { return State::settling(after) };
+        let candidate = self.copies.get(id).map(|work| Candidate::new(*id, work.source_time()));
+        State::Settling(Quiet { after, candidate })
+    }
+
     pub(in crate::platform::windows) fn settled_history_start(&self, epoch: crate::protocol::AdmissionEpoch,
         first: SessionTimeUs) -> SessionTimeUs {
-        self.quiet.candidate().filter(|q| q.interval.admission == epoch)
-            .map_or(first, |q| first.min(q.since))
+        self.public.iter().filter(|s| s.admission == epoch)
+            .filter_map(|s| s.state.candidate()).fold(first, |at, c| at.min(c.since))
     }
 
     pub(super) fn settle_step(&mut self, step: Step<'_>, current: Option<Interval>,
@@ -89,43 +83,19 @@ impl Stills {
     ) {
         self.expire_settling(current, step.now);
         let Some(interval) = current else {
-            self.quiet.release();
+            for slot in &mut self.public {
+                if let State::Settling(q) = &mut slot.state { q.candidate = None; }
+            }
             return;
         };
-        if !self.public.iter().any(|slot| matches!(slot.state, State::Settling) && slot.interval == current) {
-            self.quiet.reset();
-            return;
-        }
-        let Some(after) = self.quiet.after else { return };
-        // A whole ban may have passed between polls. Keep the lower bound
-        // after pruning and apply it to both the candidate and history replay.
-        // Frame times are integral microseconds. The reopening itself is valid.
-        let after = if let Some(resume) = step.policy.bans.settled_resume(interval.admission, step.now) {
-            let edge = after.max(SessionTimeUs(resume.0.saturating_sub(1)));
-            self.quiet.after = Some(edge);
-            if self.quiet.candidate().is_some_and(|q| q.since < resume) {
-                self.quiet.release();
-            }
-            edge
-        } else { after };
-        if self.track_quiet(step.history, interval, after) {
-            self.confirm_quiet(interval, step.now, input_before);
-        }
+        if !self.public.iter().any(|s| matches!(s.state, State::Settling(_))) { return; }
+        let resume = step.policy.bans.settled_resume(interval.admission, step.now);
+        self.track_quiet(step.history, interval, resume, step.now, input_before);
     }
 
-    fn settling_history_lost(&mut self, interval: Interval, missing: super::super::still_time::Missing) {
-        for slot in &mut self.public {
-            if matches!(slot.state, State::Settling) && slot.interval == Some(interval) {
-                slot.state = State::Selected(Selected::Missing(missing));
-            }
-        }
-        self.quiet.reset();
-    }
-
-    /// End the settling slots that cannot be confirmed in `current`.
     fn expire_settling(&mut self, current: Option<Interval>, now: SessionTimeUs) {
         for slot in &mut self.public {
-            if !matches!(slot.state, State::Settling) { continue; }
+            if !matches!(slot.state, State::Settling(_)) { continue; }
             if slot.interval.is_none() {
                 slot.state = State::dropped(DropReason::NoApprovedSettledInterval);
             } else if now.0.saturating_sub(slot.at.0) >= SETTLED_US {
@@ -136,53 +106,65 @@ impl Stills {
         }
     }
 
-    /// Follow the quiet candidate of `interval` through the frames after
-    /// `after`: a run of consecutive frames each changing less than
-    /// `CHANGE_LIMIT`. False while a frame still awaits its change score.
-    fn track_quiet(&mut self, history: &FrameHistory, interval: Interval, after: SessionTimeUs) -> bool {
-        if self.quiet.candidate.as_ref().is_some_and(|run| run.interval != interval) {
-            self.quiet.release();
-        }
-        if self.quiet.candidate.is_none() && history.last_evicted.as_ref()
-            .is_some_and(|meta| interval.contains(meta) && meta.source_t_us > after) {
-            self.settling_history_lost(interval, super::super::still_time::Missing::HistoryLost);
-            return false;
-        }
-        for frame in history.records.iter().filter(|frame| interval.contains(&frame.metadata) && frame.metadata.source_t_us > after) {
-            let meta = &frame.metadata;
-            let previous = self.quiet.candidate.as_mut().filter(|quiet| quiet.interval == interval);
-            match quiet_step(previous.as_ref().map(|quiet| quiet.last), meta.id, frame.sampled_revision.is_some(), frame.change) {
-                QuietStep::AlreadyExamined => continue,
-                QuietStep::AwaitScore => return false,
-                QuietStep::Extend => {
-                    if let Some(quiet) = previous { quiet.last = meta.id; }
-                    continue;
-                }
-                QuietStep::Restart => {}
+    fn track_quiet(&mut self, history: &FrameHistory, interval: Interval, resume: Option<SessionTimeUs>,
+        now: SessionTimeUs, input_before: Option<SessionTimeUs>) {
+        let mut oldest: Option<FrameId> = None;
+        for slot in &mut self.public {
+            let State::Settling(q) = &mut slot.state else { continue };
+            // A whole prohibition can pass between polls. Reopening is inclusive.
+            if let Some(at) = resume {
+                q.after = q.after.max(SessionTimeUs(at.0.saturating_sub(1)));
+                if q.candidate.is_some_and(|c| c.since < at) { q.candidate = None; }
             }
-            self.quiet.candidate = Some(Candidate { interval, last: meta.id, since: meta.source_t_us, frame: meta.id });
+            let candidate = match q.candidate {
+                Some(c) => c,
+                None => match super::super::still_time::next(history, interval, q.after) {
+                    Ok(Some(row)) => {
+                        let c = Candidate::new(row.metadata.id, row.metadata.source_t_us);
+                        q.candidate = Some(c);
+                        c
+                    }
+                    Ok(None) => continue,
+                    Err(missing) => {
+                        slot.state = State::Selected(Selected::Missing(missing));
+                        continue;
+                    }
+                }
+            };
+            if oldest.is_none_or(|id| candidate.last.sequence.0 < id.sequence.0) {
+                oldest = Some(candidate.last);
+            }
         }
-        true
-    }
-
-    /// Select the quiet candidate for the settling slots of `interval` once
-    /// it stayed quiet for `QUIET_US`.
-    fn confirm_quiet(&mut self, interval: Interval, now: SessionTimeUs, input_before: Option<SessionTimeUs>) {
-        let Some(quiet) = &self.quiet.candidate else { return };
-        let current = Some(interval);
-        let eligible_at = SessionTimeUs(quiet.since.0.saturating_add(QUIET_US));
-        // Wait for the existing input certification prefix and any
-        // in-owner handoff which can still invalidate this candidate.
-        if now < eligible_at || input_before.is_none_or(|before| before <= eligible_at) {
-            return;
+        // Scan adjacent scores once per monitor, including any history needed
+        // by a late action. Never move a later candidate back to an older frame.
+        let Some(mut last) = oldest else { return };
+        for frame in &history.records {
+            let meta = &frame.metadata;
+            if !interval.contains(meta) { continue; }
+            let decision = quiet_step(last, meta.id, frame.sampled_revision.is_some(), frame.change);
+            if matches!(decision, QuietStep::AlreadyExamined) { continue; }
+            // A missing comparison concerns only candidates that cross it.
+            // A later Next can start at that frame without the previous score.
+            if !matches!(decision, QuietStep::AwaitScore) {
+                for slot in &mut self.public {
+                    let State::Settling(Quiet { candidate: Some(c), .. }) = &mut slot.state else { continue };
+                    if c.last != last { continue; }
+                    if matches!(decision, QuietStep::Restart) {
+                        *c = Candidate::new(meta.id, meta.source_t_us);
+                    } else {
+                        c.last = meta.id;
+                    }
+                }
+            }
+            last = meta.id;
         }
         for slot in &mut self.public {
-            if slot.interval == current && matches!(slot.state, State::Settling) {
-                slot.settled_confirmed_t_us = Some(now);
-                slot.state = State::Selected(Selected::Retained(quiet.frame));
-            }
+            let Some(c) = slot.state.candidate() else { continue };
+            let at = c.eligible_at();
+            if c.last != last || now < at || input_before.is_none_or(|before| before <= at) { continue; }
+            slot.settled_confirmed_t_us = Some(now);
+            slot.state = State::Selected(Selected::Retained(c.frame));
         }
-        self.quiet.reset();
     }
 }
 
@@ -205,7 +187,11 @@ mod tests {
         history.records.push_back(NativeFrame::record(meta.clone().into()));
         owner.remember(meta.clone().into());
         owner.receive_copy(meta.id, Ok(pixels));
-        assert!(owner.track_quiet(&history, scope, SessionTimeUs(0)));
+        let mut slot = Public::new(Trigger::Settled, Role::Image, SessionTimeUs(0), scope.geometry,
+            scope.admission, State::settling(SessionTimeUs(0)));
+        slot.interval = Some(scope);
+        owner.public.push_back(slot);
+        owner.track_quiet(&history, scope, None, meta.source_t_us, None);
         for (trigger, role, expected) in [
             (Trigger::Observe, Role::Image, (Priority::Idle, false)),
             (Trigger::PreAction, Role::Seen, (Priority::BeforeSeen, false)),
@@ -234,34 +220,39 @@ mod tests {
         let scope = Interval { geometry: first.geometry.id, capture: first.id.epoch,
             admission: first.admission, elevated: false };
         let start = SessionTimeUs(0);
-        owner.quiet.invalidate(start);
-        assert!(!owner.track_quiet(&history, scope, start));
-        assert_eq!(owner.quiet.candidate().unwrap().frame, first.id);
-        let run = owner.quiet.candidate().unwrap();
+        use super::super::slot::{Public, Role, Trigger};
+        let mut slot = Public::new(Trigger::Settled, Role::Image, start, scope.geometry, scope.admission,
+            State::settling(start));
+        slot.interval = Some(scope);
+        owner.public.push_back(slot);
+        let scan = |owner: &mut Stills, history: &FrameHistory| owner.track_quiet(history, scope, None, start, None);
+        scan(&mut owner, &history);
+        let run = owner.public[0].state.candidate().unwrap();
+        assert_eq!(run.frame, first.id);
         assert!(run.holds(first.id) && run.holds(second.id));
         history.records[1].sampled_revision = Some(1);
         history.records[1].change = Some(0.0019);
         history.records.pop_front();
         history.last_evicted = Some((*first).clone());
-        assert!(owner.track_quiet(&history, scope, start));
-        assert_eq!(owner.quiet.candidate().unwrap().frame, first.id);
-        assert!(!owner.quiet.candidate().unwrap().holds(second.id));
-        owner.quiet.invalidate(start);
-        assert!(!owner.track_quiet(&history, scope, start));
-        assert!(owner.quiet.candidate().is_none());
-        owner.quiet.invalidate(first.source_t_us);
-        assert!(owner.track_quiet(&history, scope, first.source_t_us));
-        assert_eq!(owner.quiet.candidate().unwrap().frame, second.id);
+        scan(&mut owner, &history);
+        assert_eq!(owner.public[0].state.candidate().unwrap().frame, first.id);
+        assert!(!owner.public[0].state.candidate().unwrap().holds(second.id));
+        owner.public[0].state = State::settling(start);
+        scan(&mut owner, &history);
+        assert!(matches!(owner.public[0].state, State::Selected(Selected::Missing(_))));
+        owner.public[0].state = State::settling(first.source_t_us);
+        scan(&mut owner, &history);
+        assert_eq!(owner.public[0].state.candidate().unwrap().frame, second.id);
         let mut third = NativeFrame::record(fixture_pixels(3).metadata.into());
         third.sampled_revision = Some(2);
         third.change = Some(CHANGE_LIMIT);
         let changed = third.metadata.id;
         history.records.push_back(third);
-        assert!(owner.track_quiet(&history, scope, first.source_t_us));
-        assert_eq!(owner.quiet.candidate().unwrap().frame, changed);
-        assert!(!owner.quiet.candidate().unwrap().holds(second.id));
-        assert!(matches!(quiet_step(Some(second.id), changed, true, None), QuietStep::Restart));
-        assert!(matches!(quiet_step(Some(first.id), changed, true, Some(0.0)), QuietStep::Restart));
+        scan(&mut owner, &history);
+        assert_eq!(owner.public[0].state.candidate().unwrap().frame, changed);
+        assert!(!owner.public[0].state.candidate().unwrap().holds(second.id));
+        assert!(matches!(quiet_step(second.id, changed, true, None), QuietStep::Restart));
+        assert!(matches!(quiet_step(first.id, changed, true, Some(0.0)), QuietStep::Restart));
     }
 }
 
@@ -311,10 +302,9 @@ mod interruption_tests {
         for &at in actions {
             assert!(at < first);
             let mut slot = Public::new(Trigger::Settled, Role::Image, SessionTimeUs(at),
-                interval.geometry, admission, State::Settling);
+                interval.geometry, admission, State::settling(SessionTimeUs(at)));
             slot.interval = Some(interval);
             owner.public.push_back(slot);
-            owner.quiet.invalidate(SessionTimeUs(at));
         }
         let poll = |owner: &mut Stills, history: &FrameHistory, time, before, approved| {
             let snapshot = policy.still_snapshot();
@@ -326,13 +316,13 @@ mod interruption_tests {
         };
         history.records.push_back(old);
         poll(&mut owner, &history, first, first, true);
-        assert!(owner.quiet.candidate().is_some());
+        assert!(owner.public[0].state.candidate().is_some());
         if let Some((ban, resume, observed)) = gap {
             assert!(first < ban && ban < resume && resume <= now);
             policy.fixture_foreground_change(SessionTimeUs(ban));
             if observed {
                 poll(&mut owner, &history, ban, ban, false);
-                assert!(owner.quiet.candidate().is_none());
+                assert!(owner.public[0].state.candidate().is_none());
             }
             let _ = policy.publish(Some(window), SessionTimeUs(resume), start, false);
         }
@@ -345,7 +335,7 @@ mod interruption_tests {
     }
 
     fn trace(owner: &Stills, case: &str, now: i64) {
-        let candidate = owner.quiet.candidate().map(|q| q.since.0);
+        let candidate = owner.public[0].state.candidate().map(|q| q.since.0);
         let confirmed = owner.public.iter().filter(|s| s.settled_confirmed_t_us.is_some()).count();
         let old = owner.public.iter().filter(|s| matches!(s.state,
             State::Selected(Selected::Retained(id)) if id.sequence.0 == 1)).count();
@@ -354,7 +344,7 @@ mod interruption_tests {
 
     fn pending(owner: &Stills, count: usize) {
         assert_eq!(owner.public.len(), count);
-        assert!(owner.public.iter().all(|s| matches!(s.state, State::Settling)
+        assert!(owner.public.iter().all(|s| matches!(s.state, State::Settling(_))
             && s.settled_confirmed_t_us.is_none()), "premature resolution");
     }
 
@@ -372,7 +362,7 @@ mod interruption_tests {
             Some((38_649_994, 40_153_926, true)), None, now, now);
         trace(&owner, "977", now);
         pending(&owner, 1);
-        assert!(owner.quiet.candidate().is_none());
+        assert!(owner.public[0].state.candidate().is_none());
     }
 
     #[test]
@@ -383,7 +373,7 @@ mod interruption_tests {
             Some((17_177_942, 18_553_611, true)), None, now, now);
         trace(&owner, "shared", now);
         pending(&owner, 5);
-        assert!(owner.quiet.candidate().is_none());
+        assert!(owner.public[0].state.candidate().is_none());
     }
 
     #[test]
@@ -392,7 +382,7 @@ mod interruption_tests {
         let owner = replay(&[10], 100, Some((500_099, 500_100, false)), None, 500_100, 500_101);
         trace(&owner, "between_polls", 500_100);
         pending(&owner, 1);
-        assert!(owner.quiet.candidate().is_none());
+        assert!(owner.public[0].state.candidate().is_none());
     }
 
     #[test]
@@ -404,7 +394,7 @@ mod interruption_tests {
         trace(&early, "fresh_499999", 1_199_999);
         trace(&exact, "fresh_500000", 1_200_000);
         pending(&early, 1);
-        assert_eq!(early.quiet.candidate().unwrap().since, SessionTimeUs(700_000));
+        assert_eq!(early.public[0].state.candidate().unwrap().since, SessionTimeUs(700_000));
         selected(&exact, 2, 1_200_000);
     }
 
@@ -435,6 +425,6 @@ mod interruption_tests {
         assert_eq!(owner.public.len(), 2);
         assert!(matches!(owner.public[0].state,
             State::Done(SlotOutcome::Dropped { reason: DropReason::SettledDeadline })));
-        assert!(matches!(owner.public[1].state, State::Settling));
+        assert!(matches!(owner.public[1].state, State::Settling(_)));
     }
 }

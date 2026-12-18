@@ -290,7 +290,7 @@ impl Worker {
             peak: 0,
             wake: png_wake, #[cfg(any(test, feature = "dev-log"))] input,
             boundaries: None, #[cfg(test)] fixture_rows: None, rate: RateWindow::default(), failing: None, encoder_lost: false, images: Vec::new(), provenance: None, provenance_prefix: ReadablePrefix { rows: 0, bytes: 0 },
-            live: None, live_checked: None, image_progress, live_wait: super::live_repair::WaitFor::default(), withdrawal_cleanup: Instant::now() + super::live_repair::CLEANUP_PERIOD,
+            live: None, live_checked: None, image_progress, live_wait: super::live_repair::WaitFor::default(), withdrawal_cleanup: Instant::now() + super::live_repair::CLEANUP_INTERVAL,
             #[cfg(test)] fixture_gate: None,
             #[cfg(test)] fixture_iteration: None,
             #[cfg(test)] fixture_synthetic_source_clock: false,
@@ -389,7 +389,7 @@ impl Worker {
                 if let Some(rows) = &self.image_progress.rows { rows.send(Update::Sweep(now)); }
                 self.image_progress.expire(now);
             }
-            self.withdrawal_cleanup = Instant::now() + super::live_repair::CLEANUP_PERIOD;
+            self.withdrawal_cleanup = Instant::now() + super::live_repair::CLEANUP_INTERVAL;
         }
         if session.stop_requested() {
             self.image_progress.receive_events();
@@ -1436,6 +1436,20 @@ mod burst_tests {
     }
 
     #[test]
+    fn r17_cleanup_png_deadline() {
+        let before = Instant::now();
+        let (_inbox, _rows, mut worker) = Worker::new(1);
+        let after = Instant::now();
+        let interval = std::time::Duration::from_secs(10);
+        assert!((before + interval..=after + interval).contains(&worker.withdrawal_cleanup));
+        let session = WorkerSession::still_fixture(std::env::temp_dir());
+        let due = Instant::now();
+        worker.withdrawal_cleanup = due;
+        assert!(worker.correct_live_images(&session, |_, _| Ok(())).is_ok());
+        assert!((due + interval..=Instant::now() + interval).contains(&worker.withdrawal_cleanup));
+    }
+
+    #[test]
     fn accepted_withdrawal_must_survive_sweep_before_a_paced_retry() {
         use crate::protocol::SessionTimeUs;
         let root = std::env::temp_dir().join(format!("screen-fix-sweep-{}-{}", std::process::id(),
@@ -1454,7 +1468,7 @@ mod burst_tests {
         assert!(ticket.poll().is_none());
         assert!(worker.jobs[0].digest.is_some());
 
-        // The individual withdrawal has reached this owner before minute
+        // The individual withdrawal has reached this owner before periodic
         // cleanup. The same head must not publish after the active mark expires.
         worker.image_progress.mark_active(id, captured);
         worker.image_progress.expire(SessionTimeUs(captured.0 + 60_000_001));

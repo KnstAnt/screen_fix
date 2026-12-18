@@ -669,7 +669,12 @@ impl Owner<'_> {
             if visit.focus.abort.check().is_err() {
                 return self.read_rejected(read, ReadUnavailable::Stale);
             };
-            let submitted = visit.context.submit(query, secondary, &visit.focus);
+            let point;
+            let scope = if matches!(query, Query::Pointer { .. }) {
+                point = visit.grant.pointer_scope(&visit.focus);
+                &point
+            } else { &visit.focus };
+            let submitted = visit.context.submit(query, secondary, scope);
             // A revoke can stop the read workers after the scope check above;
             // the read is then stale, not a transport fault (§3.2).
             let stopped = visit.grant.stopped();
